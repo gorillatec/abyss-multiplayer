@@ -3110,28 +3110,42 @@ float box_distance_squared(const ActorBox& box, const std::array<float, 3>& poin
     return distance;
 }
 
-// Requires the host's live world to still have a clear melee path from the authenticated guest pose.
-bool reachable_enemy(AActor* player, AActor* enemy, Pose attacker) {
-    constexpr float Reach = 275.0f; // Broad upper bound in centimeters before the stock line-of-sight check.
+// Tests the host's live visibility from the proxy, excluding the two ends of the attack.
+bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) {
+    constexpr float Reach = 275.0f; // Broad upper bound in centimeters before the stock visibility trace.
     const std::array<float, 3> origin{attacker.x, attacker.y, attacker.z};
     const auto box = actor_box(enemy);
-    auto* controller = object_field(player, L"Controller");
-    auto* query = function(L"/Script/Engine.Controller:LineOfSightTo", 4, 40);
-    if (!box || box_distance_squared(*box, origin) > Reach * Reach || !controller || !query) {
-        return false;
-    }
+    if (!box || box_distance_squared(*box, origin) > Reach * Reach) return false;
+    auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
+    auto* query = function(L"/Script/Engine.KismetSystemLibrary:LineTraceSingle", 13, 512, true);
+    if (!query || !usable(library) || query->GetOuterPrivate() != library->GetClassPrivate()) return false;
     const auto size = query->GetParmsSize();
-    auto* target = scalar(query, L"Other", L"ObjectProperty", sizeof(UObject*), size);
-    auto* view = scalar(query, L"ViewPoint", L"StructProperty", sizeof(origin), size);
+    auto* context = scalar(query, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+    auto* start = scalar(query, L"Start", L"StructProperty", sizeof(origin), size);
+    auto* end = scalar(query, L"End", L"StructProperty", sizeof(origin), size);
+    auto* channel = scalar(query, L"TraceChannel", L"EnumProperty", 1, size);
+    if (!channel) channel = scalar(query, L"TraceChannel", L"ByteProperty", 1, size);
+    auto* complex = scalar(query, L"bTraceComplex", L"BoolProperty", 1, size);
+    auto* ignored = scalar(query, L"ActorsToIgnore", L"ArrayProperty", sizeof(FScriptArray), size);
     auto* result = scalar(query, L"ReturnValue", L"BoolProperty", 1, size);
-    if (!target || !view || !result) {
-        return false;
-    }
-    alignas(16) std::array<std::byte, 40> frame{};
-    *target->ContainerPtrToValuePtr<UObject*>(frame.data()) = enemy;
-    *view->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = origin;
-    controller->ProcessEvent(query, frame.data());
-    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    auto* actor = ignored ? static_cast<FArrayProperty*>(ignored)->GetInner() : nullptr;
+    if (!context || !start || !end || !channel || !complex || !result || !actor ||
+        actor->GetElementSize() != sizeof(AActor*) || actor->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
+
+    alignas(16) std::array<std::byte, 512> frame{}; // Stock trace with zeroed draw settings.
+    *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = host;
+    *start->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = origin;
+    *end->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = box->center;
+    *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 0; // Stock TraceTypeQuery1 is Visibility.
+    static_cast<FBoolProperty*>(complex)->SetPropertyValueInContainer(frame.data(), true);
+    const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
+    const std::unique_ptr<FScriptArray, decltype(destroy)> list{
+        ::new (ignored->ContainerPtrToValuePtr<void*>(frame.data())) FScriptArray{}, destroy};
+    const std::array<AActor*, 3> exclusions{host, proxy, enemy}; // A proxy capsule must never block its own swing.
+    list->Add(static_cast<int>(exclusions.size()), sizeof(AActor*), alignof(AActor*));
+    std::copy(exclusions.begin(), exclusions.end(), static_cast<AActor**>(list->GetData()));
+    library->ProcessEvent(query, frame.data());
+    return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
 // Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
@@ -4969,6 +4983,7 @@ struct GameBridge::Impl {
         for (const auto& strike : received) {
             if (pending_proxy_hits.size() >= MaxPendingEnemyHits) break;
             if (current(strike)) pending_proxy_hits.push_back(strike);
+            else if (log) log("Host skipped a guest strike with stale combat state.");
         }
 
         restore_guest_target_health();
@@ -4989,10 +5004,13 @@ struct GameBridge::Impl {
             if (hit.peer != target->peer) return false;
             auto* enemy = enemy_mirror.live_enemy(world, hit.hit.enemy);
             const auto origin = actor_pose(target->pawn); // The actual proxy position supplies the native attack ray.
-            if (enemy && finite(origin) && reachable_enemy(host, enemy, origin) &&
-                apply_enemy_hit(enemy, target->pawn, hit)) {
+            if (!enemy || !finite(origin) || !reachable_enemy(host, target->pawn, enemy, origin)) {
+                if (log) log("Host guest strike did not pass live reach and visibility.");
+            } else if (apply_enemy_hit(enemy, target->pawn, hit)) {
                 next_enemy_capture = 0;
                 if (log) log("Host applied a guest melee hit through its combat proxy.");
+            } else if (log) {
+                log("Host guest strike left native enemy HP unchanged.");
             }
             return true;
         });
@@ -5015,6 +5033,44 @@ struct GameBridge::Impl {
         alignas(16) std::array<std::byte, 8> frame{};
         *amount->ContainerPtrToValuePtr<float>(frame.data()) = *maximum - *current;
         status->ProcessEvent(recovery, frame.data());
+        if (const auto restored = native_float(pawn, health)) guest_targets.replace_target_health(pawn, *restored);
+    }
+
+    // Sends only a real stock HP loss, attributed to an authoritative host enemy.
+    void report_guest_proxy_loss(AActor* pawn, UObject* causer, PeerId peer, MapId world_map,
+                                 std::uint32_t enemy, float before, float after) {
+        const float amount = before - after;
+        if (!usable(pawn) || after < 0.0f || !std::isfinite(amount) || amount <= 0.0f || amount > 1000.0f) return;
+        refill_guest_target = enemy_identity(pawn);
+        const std::lock_guard<std::mutex> lock(mailbox);
+        if (host_enemy_damage.size() >= MaxPendingEnemyHits) return;
+        host_enemy_damage.push_back({peer, world_map, enemy, amount});
+        if (log && usable(causer)) {
+            char line[160]; // The class distinguishes Man-toyer and both Vine-binder variants.
+            const auto name = causer->GetClassPrivate()->GetNamePrivate().ToString();
+            std::snprintf(line, sizeof(line), "Host enemy %ls hit the combat proxy (HP %.2f to %.2f).",
+                          name.c_str(), before, after);
+            log(line);
+        }
+    }
+
+    // Some stock attacks reach the pawn's native response without the observed sender event.
+    void observe_guest_proxy_response(UObject* recipient, UFunction* event, void* frame) {
+        if (native_enemy_receipt || event->GetNumParms() != 6) return;
+        const auto target = guest_targets.active_target();
+        if (!target || target->map != map || target->pawn != recipient ||
+            recipient->GetFunctionByNameInChain(L"BP_OnPostTakeDamage") != event) return;
+        auto* field = scalar(event, L"DamageCauser", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
+        const auto after = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        if (!field || !after) return;
+        const auto before = guest_targets.replace_target_health(target->pawn, *after); // Also settles unsupported damage.
+        auto* causer = *field->ContainerPtrToValuePtr<UObject*>(frame);
+        if (guest_target_range(causer) <= 0.0f) return;
+        auto* enemy = static_cast<AActor*>(causer);
+        const auto id = enemy_mirror.live_enemy_id(enemy);
+        if (id && ordinary_enemy(enemy, target->pawn->GetWorld())) {
+            report_guest_proxy_loss(target->pawn, causer, target->peer, target->map, id, before, *after);
+        }
     }
 
     // Observes audited stock enemies damaging the currently leased guest pawn.
@@ -5022,26 +5078,20 @@ struct GameBridge::Impl {
         if (!active.load() || !enemy_capture.load() || game_thread.load() != GetCurrentThreadId() ||
             !receiver || !event || !frame) return;
         static const FName send_damage(L"EventSendDamage", FNAME_Add);
-        if (event->GetNamePrivate() != send_damage) return;
+        static const FName pawn_response(L"BP_OnPostTakeDamage", FNAME_Add);
+        if (event->GetNamePrivate() != send_damage) {
+            if (finished && event->GetNamePrivate() == pawn_response) observe_guest_proxy_response(receiver, event, frame);
+            return;
+        }
         constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
         if (finished) {
             if (!native_enemy_receipt || native_enemy_receipt->frame != frame) return;
             const auto receipt = std::exchange(native_enemy_receipt, std::nullopt);
-            const auto after = native_float(receipt->pawn.Get(), health);
-            if (!after || *after < 0.0f || *after >= receipt->before) return;
-            const float amount = receipt->before - *after;
-            if (!std::isfinite(amount) || amount > 1000.0f) return;
-            refill_guest_target = receipt->pawn;
-            const std::lock_guard<std::mutex> lock(mailbox);
-            if (host_enemy_damage.size() < MaxPendingEnemyHits) {
-                host_enemy_damage.push_back({receipt->peer, receipt->map, receipt->enemy, amount});
-                if (log) {
-                    char line[104]; // Reports the proxy's stock health before and after the confirmed hit.
-                    std::snprintf(line, sizeof(line), "Host observed native enemy damage to the guest target (HP %.1f to %.1f).",
-                                  receipt->before, *after);
-                    log(line);
-                }
-            }
+            auto* pawn = static_cast<AActor*>(receipt->pawn.Get());
+            const auto after = native_float(pawn, health);
+            if (!after) return;
+            guest_targets.replace_target_health(pawn, *after);
+            report_guest_proxy_loss(pawn, receiver, receipt->peer, receipt->map, receipt->enemy, receipt->before, *after);
             return;
         }
         if (native_enemy_receipt || event->GetNumParms() != 5 || guest_target_range(receiver) <= 0.0f) return;

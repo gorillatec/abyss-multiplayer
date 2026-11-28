@@ -36,6 +36,7 @@ class EnemyGuestTargets {
     FUObjectItem* pawn_item_{}; // Releases the exact Party occupant even if it is pending kill.
     bool began_spawn_{}; // Distinguishes a blocked placement from an unsafe partial construction.
     float minimum_health_{}; // Stops exposing a damaged dummy to the native death path.
+    float target_health_{}; // Last measured native HP of the active companion.
     PeerId rejected_peer_{};
     MapId rejected_map_{};
     std::uint32_t rejected_appearance_{};
@@ -164,24 +165,35 @@ class EnemyGuestTargets {
             static_cast<UClass*>(type) : nullptr;
     }
 
-    // Hides only the stock Mesh and verifies that the actor and its collision stay active.
-    static bool hide_mesh(AActor* target) {
+    // Hides the companion's owned visuals independently of the sequence Blueprint's SetVisibility calls.
+    static bool hide_visuals(AActor* target) {
         auto* mesh = object_field(target, L"Mesh");
-        auto* mesh_class = static_cast<UClass*>(find(MeshComponentClass));
-        auto* call = function(L"/Script/Engine.SceneComponent:SetVisibility", 2, 8);
-        if (!usable(mesh) || !usable(mesh_class) || !mesh->IsA(mesh_class) ||
-            mesh->GetOuterPrivate() != target || !call ||
-            !mesh->IsA(static_cast<UClass*>(call->GetOuterPrivate())) ||
-            enemy_flag(target, L"bHidden").value_or(true) || !target->GetActorEnableCollision()) return false;
-        auto* visible = scalar(call, L"bNewVisibility", L"BoolProperty", 1, call->GetParmsSize());
+        auto* primitive = static_cast<UClass*>(find(L"/Script/Engine.PrimitiveComponent"));
+        auto* call = function(L"/Script/Engine.SceneComponent:SetHiddenInGame", 2, 8);
+        if (!usable(mesh) || mesh->GetOuterPrivate() != target || !usable(primitive) || !call) return false;
+        auto* hidden = scalar(call, L"NewHidden", L"BoolProperty", 1, call->GetParmsSize());
         auto* propagate = scalar(call, L"bPropagateToChildren", L"BoolProperty", 1, call->GetParmsSize());
-        if (!visible || !propagate) return false;
-        alignas(16) std::array<std::byte, 8> frame{}; // New visibility and propagation both stay false.
-        static_cast<FBoolProperty*>(visible)->SetPropertyValueInContainer(frame.data(), false);
-        static_cast<FBoolProperty*>(propagate)->SetPropertyValueInContainer(frame.data(), false);
-        mesh->ProcessEvent(call, frame.data());
-        return !enemy_flag(mesh, L"bVisible").value_or(true) &&
-               !enemy_flag(target, L"bHidden").value_or(true) && target->GetActorEnableCollision();
+        if (!hidden || !propagate) return false;
+        const auto parts = target->K2_GetComponentsByClass(primitive); // Includes later modular parts owned by this actor.
+        if (parts.Num() <= 0 || parts.Num() > 128) return false;
+        const auto* capsule = object_field(target, L"CapsuleComponent"); // Leave the contact component untouched.
+        bool stock_body_hidden{}; // The stock body must belong to this same component list.
+        for (auto* part : parts) {
+            if (!usable(part) || part == capsule) continue;
+            if (!part->IsA(primitive) || !part->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+            const auto state = enemy_flag(part, L"bHiddenInGame");
+            if (!state) return false;
+            if (!*state) {
+                alignas(16) std::array<std::byte, 8> frame{}; // Avoid propagating into other actors' attachments.
+                static_cast<FBoolProperty*>(hidden)->SetPropertyValueInContainer(frame.data(), true);
+                static_cast<FBoolProperty*>(propagate)->SetPropertyValueInContainer(frame.data(), false);
+                part->ProcessEvent(call, frame.data());
+                if (!enemy_flag(part, L"bHiddenInGame").value_or(false)) return false;
+            }
+            stock_body_hidden |= part == mesh;
+        }
+        return stock_body_hidden && !enemy_flag(target, L"bHidden").value_or(true) &&
+               !enemy_flag(target, L"bIsHided").value_or(true) && target->GetActorEnableCollision();
     }
 
     // Confirms that only the stock pawn capsule provides the live contact shape.
@@ -240,10 +252,11 @@ class EnemyGuestTargets {
         if (object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return nullptr;
         const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-        minimum_health_ = hp ? std::max(1.0f, *hp * 0.35f) : 1.0f;
-        return stock_capsule(target) && enemy_flag(target, L"bCanBeDamaged").value_or(false) &&
-               !enemy_flag(target, L"bIsHided").value_or(true) &&
-               hp && std::isfinite(*hp) && *hp > 0.0f && hide_mesh(target) ? target : nullptr;
+        if (!stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
+            !hp || !std::isfinite(*hp) || *hp <= 0.0f || !hide_visuals(target)) return nullptr;
+        target_health_ = *hp;
+        minimum_health_ = std::max(1.0f, *hp * 0.35f);
+        return target;
     }
 
     // Captures freshly initialized helper identities for the cleanup witness.
@@ -378,6 +391,7 @@ class EnemyGuestTargets {
     // Releases the Party and movement pair before waiting for stock target references.
     void retire(ULONGLONG now) {
         if (state_ == State::empty) return;
+        target_health_ = 0.0f;
         auto* target = static_cast<AActor*>(pawn_.Get());
         auto* mode = static_cast<AActor*>(mode_.Get());
         auto* slot_target = target;
@@ -411,6 +425,8 @@ class EnemyGuestTargets {
             !independent_storage(target, host, true) || !independent_items(target, host) ||
             object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return;
+        // A stock modular load can still finish while the old target is in a Blackboard.
+        hide_visuals(target);
         // After unlease, keep any AI finishing its current action from landing another contact.
         target->SetActorEnableCollision(false);
         if (target_referenced(target, target->GetWorld(), target)) return;
@@ -473,6 +489,13 @@ public:
                                                             std::nullopt;
     }
 
+    // Records a native health event only for the currently leased companion.
+    float replace_target_health(AActor* pawn, float current) {
+        if (!std::isfinite(current) || current < 0.0f) return 0.0f;
+        const auto target = active_target();
+        return target && target->pawn == pawn ? std::exchange(target_health_, current) : 0.0f;
+    }
+
     // Drives one native pawn from authorized same-map poses, with an optional validated melee request.
     void update(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
                 ULONGLONG now, GameBridge::Log log, PeerId melee_peer = {}) {
@@ -516,7 +539,7 @@ public:
             }
             if (threat_nearby || peer->peer == melee_peer) lease_until_ = now + LeaseGrace;
             if (now >= lease_until_) { clear(); return; }
-            if (!set_pose(target->pawn, peer->pose)) { refuse_presence(); clear(); }
+            if (!hide_visuals(target->pawn) || !set_pose(target->pawn, peer->pose)) { refuse_presence(); clear(); }
             return;
         }
         if (!playable || peers.empty() || now < next_census_) return;

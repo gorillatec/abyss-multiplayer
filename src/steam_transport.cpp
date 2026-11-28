@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "16"; // Guests hold the ordinary spawners on the shared map.
+constexpr char LobbyVersion[] = "17"; // Shares host enemy animation state apart from their poses.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 // Limit session fan-out and work per game update.

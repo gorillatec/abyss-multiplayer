@@ -1136,6 +1136,95 @@ void validates_enemy_hit_intents() {
     require(host.take_enemy_hits().empty(), "a request from a previous host world cannot cross travel back to the same map");
 }
 
+// Checks enemy action lifetime without changing roster or movement packet sizes.
+void replicates_enemy_actions() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.sessions[B].update(sample(Second), 0);
+    net.flush();
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    auto action = std::make_shared<ActionAnimation>();
+    action->asset = "/Game/MadeInAbyss/Enemies/1040Oryx/Animations/A_1040_Idle.A_1040_Idle";
+    action->instance = 31;
+    action->clip_end = 1;
+    auto other_action = std::make_shared<ActionAnimation>(*action);
+    other_action->instance = 32;
+    EnemyView view{First, {}};
+    view.enemies.push_back({7, mesh, sample(First, 30).pose, {70, 100}, action});
+    view.enemies.push_back({8, mesh, sample(First, 60).pose, {60, 100}, other_action});
+    host.update_enemies(view, 0);
+    const auto roster = take(host);
+    const auto first = take(host);
+    const auto second = take(host);
+    require(roster.reliable && roster.peer == A && roster.bytes.size() == 20 + 2 * (41 + mesh.size()) &&
+            first.reliable && first.peer == A && second.reliable && second.peer == A && !host.next_packet(),
+            "first roster sends each enemy's action separately to its same-map viewer");
+    deliver(guest, Host, first);
+    deliver(guest, Host, roster);
+    deliver(guest, B, first);
+    auto foreign = first;
+    const std::string folder = "1040Oryx";
+    const auto path = std::search(foreign.bytes.begin(), foreign.bytes.end(), folder.begin(), folder.end());
+    require(path != foreign.bytes.end(), "animation wire includes the checked stock folder");
+    *path = '9';
+    deliver(guest, Host, foreign);
+    auto wrong_map = first;
+    wrong_map.bytes[9] = static_cast<std::uint8_t>(Second);
+    deliver(guest, Host, wrong_map);
+    require(!guest.visible_enemies().enemies[0].animation,
+            "pre-roster, non-host, cross-folder and wrong-map actions are ignored");
+    deliver(guest, Host, first);
+    deliver(guest, Host, second);
+    require(guest.visible_enemies().enemies[0].animation && guest.visible_enemies().enemies[0].animation->instance == 31 &&
+            guest.visible_enemies().enemies[1].animation && guest.visible_enemies().enemies[1].animation->instance == 32,
+            "coalescing preserves independent action state for both enemies");
+
+    auto phase = std::make_shared<ActionAnimation>(*action);
+    phase->position = 0.2f;
+    view.enemies[0].animation = phase;
+    host.update_enemies(view, 100);
+    const auto motion = take(host);
+    require(!motion.reliable && motion.bytes.size() == 84 && !host.next_packet(),
+            "movement and phase-only changes do not send reliable animation updates");
+    deliver(guest, Host, motion);
+
+    auto rate = std::make_shared<ActionAnimation>(*phase);
+    rate->play_rate = 1.5f;
+    view.enemies[0].animation = rate;
+    host.update_enemies(view, 200); // Leave the reliable rate change queued behind motion.
+    view.enemies[0].health.current = 50;
+    host.update_enemies(view, 300); // Supersede that motion and carry the pending action to the new revision.
+    deliver(guest, Host, take(host));
+    const auto new_rate = take(host);
+    require(new_rate.reliable && !host.next_packet(), "a roster revision rebinds only its unsent action");
+    deliver(guest, Host, new_rate);
+    deliver(guest, Host, first);
+    require(guest.visible_enemies().enemies[0].animation->play_rate == 1.5f &&
+            guest.visible_enemies().enemies[1].animation->instance == 32,
+            "new roster preserves unrelated actions and rejects stale revision updates");
+
+    view.enemies[0].animation.reset();
+    host.update_enemies(view, 400);
+    view.enemies[0].health.current = 40;
+    host.update_enemies(view, 500);
+    deliver(guest, Host, take(host));
+    const auto cleared = take(host);
+    require(cleared.reliable && cleared.bytes.size() == 21 && !host.next_packet(),
+            "an empty reliable action clears an enemy and survives an intervening health revision");
+    deliver(guest, Host, cleared);
+    require(!guest.visible_enemies().enemies[0].animation, "expired stock action is cleared");
+
+    guest.update(sample(First), 751);
+    require(!guest.visible_enemies().map, "stale host view expires");
+    host.update_enemies(view, 800);
+    net.flush();
+    require(guest.visible_enemies().map == First && !guest.visible_enemies().enemies[1].animation,
+            "a resumed pose heartbeat does not replay a stale one-shot animation");
+}
+
 } // namespace
 
 // Runs the focused multiplayer protocol and routing checks.
@@ -1159,5 +1248,6 @@ int main() {
     full_party();
     shared_enemies();
     validates_enemy_hit_intents();
+    replicates_enemy_actions();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

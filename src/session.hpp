@@ -108,6 +108,7 @@ private:
     struct Pending {
         SessionPacket packet;
         PeerId subject{};
+        std::uint32_t enemy{}; // Separates reliable updates for each enemy on the same connection.
     };
 
     // Validates a sample while preserving raw finite position and velocity values.
@@ -117,7 +118,8 @@ private:
     static bool changed(const Pose& old_pose, const Pose& new_pose);
 
     // Bounds the outbox and retains each latest replaceable snapshot per peer and subject.
-    void enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0);
+    void enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0,
+                 std::uint32_t enemy = 0);
 
     // Handles the controlled pawn entering a different map or leaving gameplay.
     void change_map(MapId map, const Pose& pose, std::uint32_t level = 0,
@@ -164,10 +166,14 @@ private:
 
     // Sends the whole roster reliably or its current poses without repeating mesh and health.
     void send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster);
+    // Sends one enemy's animation, with an absent action clearing the previous one.
+    void send_enemy_action(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy);
     // Clears the old map's enemy authority and notifies guests that received it.
     void clear_enemies();
     // Validates a host-only roster or motion batch before updating the guest view.
     void receive_enemies(const std::uint8_t* bytes, std::size_t size, bool reliable);
+    // Applies an animation only to the matching current host roster.
+    void receive_enemy_action(const std::uint8_t* bytes, std::size_t size, bool reliable);
     // Checks one guest request against host state before selecting damage locally.
     void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
 

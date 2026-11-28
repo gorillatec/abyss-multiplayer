@@ -1,0 +1,389 @@
+// Adapts the verified stock loot actors without running a remote pawn through stock interaction scripts.
+class SharedLootNative {
+    static constexpr auto GimmickClass = L"/Script/MadeInAbyss.MIAGimmickBase";
+    static constexpr auto CorpseClass =
+        L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_DeadEnemy.BP_GM_DeadEnemy_C";
+    static constexpr auto GroundClass =
+        L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickItemOnMapPickable.BP_GimmickItemOnMapPickable_C";
+    static constexpr auto FecalClass =
+        L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_OttobusFecal.BP_GM_OttobusFecal_C";
+    static constexpr ULONGLONG SampleInterval = 250;
+    static constexpr float ViewRange = 3000.0f;
+    static constexpr float ClaimRange = 250.0f;
+
+    struct Source {
+        FWeakObjectPtr actor; // The authoritative stock actor, not its rendered replica.
+        std::uint32_t id{};
+        bool consumed{};
+        std::optional<std::vector<LootStack>> rolled; // A retry must not reroll corpse materials.
+    };
+
+    struct VisibilityLease {
+        FWeakObjectPtr actor;
+        bool hidden{};
+        bool collision{};
+        bool interactable{};
+    };
+
+    struct Drop {
+        UObject* state{}; // A current loaded MIAGimmickState owned by the world.
+        std::int32_t index{};
+        std::int32_t item{};
+    };
+
+    struct Candidate {
+        AActor* actor{};
+        LootVisual visual;
+        float distance{};
+    };
+
+    std::vector<Source> sources_;
+    std::vector<VisibilityLease> hidden_;
+    UWorld* host_world_{};
+    UWorld* guest_world_{};
+    MapId map_{};
+    std::uint32_t next_id_{};
+    ULONGLONG next_host_sample_{};
+    ULONGLONG next_guest_sample_{};
+
+    static std::optional<std::int32_t> stock_number(UObject* object, const wchar_t* name) {
+        auto* field = scalar(object, name, L"IntProperty", sizeof(std::int32_t),
+                             object->GetClassPrivate()->GetPropertiesSize());
+        return field ? std::optional(*field->ContainerPtrToValuePtr<std::int32_t>(object)) : std::nullopt;
+    }
+
+    // Asks the native interaction gate without invoking the pickup or cutting animation.
+    static std::optional<bool> stock_interaction(AActor* actor) {
+        auto* call = actor->GetFunctionByNameInChain(L"IsInteractable");
+        if (!usable(call) || call->GetNumParms() != 2 || call->GetParmsSize() > 8) return std::nullopt;
+        auto* input = scalar(call, L"gimmickInput", L"EnumProperty", 1, call->GetParmsSize());
+        auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
+        if (!input || !result) return std::nullopt;
+        alignas(16) std::array<std::byte, 8> frame{}; // EGimmickInput::Activate.
+        actor->ProcessEvent(call, frame.data());
+        return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    }
+
+    // Stock pickup records are only eligible if their saved slot confirms the same live item.
+    static std::optional<std::int32_t> dropped_id(UObject* state, std::int32_t index) {
+        auto* query = function(L"/Script/MadeInAbyss.MIAGimmickState:GetDroppedItemState", 6, 64);
+        if (!usable(state) || !query || !state->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) {
+            return std::nullopt;
+        }
+        const auto size = query->GetParmsSize();
+        auto* in = scalar(query, L"Index", L"IntProperty", sizeof(index), size);
+        auto* found = scalar(query, L"bFound", L"BoolProperty", 1, size);
+        auto* item = scalar(query, L"ItemId", L"IntProperty", sizeof(std::int32_t), size);
+        if (!in || !found || !item) return std::nullopt;
+        alignas(16) std::array<std::byte, 64> frame{};
+        *in->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = index;
+        state->ProcessEvent(query, frame.data());
+        return static_cast<FBoolProperty*>(found)->GetPropertyValueInContainer(frame.data()) ?
+            *item->ContainerPtrToValuePtr<std::int32_t>(frame.data()) : 0;
+    }
+
+    static bool ordinary_item(std::int32_t id) {
+        auto* call = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:IsImportantItem", 2, 8, true);
+        auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
+        if (id <= 0 || !call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return false;
+        auto* item = scalar(call, L"ID", L"IntProperty", sizeof(id), call->GetParmsSize());
+        auto* important = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
+        if (!item || !important) return false;
+        alignas(16) std::array<std::byte, 8> frame{};
+        *item->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = id;
+        library->ProcessEvent(call, frame.data());
+        return !static_cast<FBoolProperty*>(important)->GetPropertyValueInContainer(frame.data());
+    }
+
+    static std::optional<Drop> ground(AActor* actor, UWorld* world) {
+        const auto type = actor->GetClassPrivate()->GetPathName();
+        if (type != GroundClass && type != FecalClass) return std::nullopt;
+        const auto item = stock_number(actor, L"ItemId");
+        const auto index = stock_number(actor, L"GimmickIndex");
+        auto* state = object_field(object_field(world, L"OwningGameInstance"), L"GimmickState");
+        if (!item || !ordinary_item(*item) || !index || *index < 0 ||
+            enemy_flag(actor, L"bInAdvance").value_or(true) || dropped_id(state, *index) != item) return std::nullopt;
+        return Drop{state, *index, *item};
+    }
+
+    // The stock corpse holds the native enemy; its own mesh and rewards are not independent.
+    static AActor* corpse_enemy(AActor* corpse, UWorld* world) {
+        if (corpse->GetClassPrivate()->GetPathName() != CorpseClass) return nullptr;
+        auto* enemy = object_field(corpse, L"DeadEnemy");
+        auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+        if (!usable(type) || !enemy || !enemy->IsA(type) || enemy->GetWorld() != world) return nullptr;
+        auto* pawn = static_cast<AActor*>(enemy);
+        const auto hp = native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        return hp && std::isfinite(*hp) && *hp <= 0.0f && ordinary_enemy(pawn, world) ? pawn : nullptr;
+    }
+
+    static bool interactable(AActor* actor) {
+        if (!enemy_flag(actor, L"bInteractable").value_or(false)) return false;
+        auto* busy = function(L"/Script/MadeInAbyss.MIAGimmickBase:IsBusy", 1, 8);
+        if (!busy || !actor->IsA(static_cast<UClass*>(busy->GetOuterPrivate()))) return false;
+        auto* busy_result = scalar(busy, L"ReturnValue", L"BoolProperty", 1, busy->GetParmsSize());
+        if (!busy_result) return false;
+        alignas(16) std::array<std::byte, 8> frame{};
+        actor->ProcessEvent(busy, frame.data());
+        return !static_cast<FBoolProperty*>(busy_result)->GetPropertyValueInContainer(frame.data()) &&
+               stock_interaction(actor).value_or(false);
+    }
+
+    static std::string mesh_path(UObject* component, const wchar_t* property) {
+        auto* mesh = object_field(component, property);
+        return mesh ? item_name(mesh->GetPathName()) : std::string{};
+    }
+
+    static std::string ground_mesh(AActor* actor) {
+        auto* type = static_cast<UClass*>(find(L"/Script/Engine.StaticMeshComponent"));
+        if (!usable(type)) return {};
+        const auto components = actor->K2_GetComponentsByClass(type);
+        if (components.Num() < 0 || components.Num() > 32) return {};
+        for (auto* component : components) {
+            if (usable(component) && component->IsA(type) && visible_part(component)) {
+                if (auto mesh = mesh_path(component, L"StaticMesh"); !mesh.empty()) return mesh;
+            }
+        }
+        return {};
+    }
+
+    static float distance_squared(const Pose& a, const Pose& b) {
+        const auto dx = a.x - b.x;
+        const auto dy = a.y - b.y;
+        const auto dz = a.z - b.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    // Calls the stock corpse's GetItems once and copies only the reflected POD fields.
+    static std::optional<std::vector<LootStack>> corpse_items(AActor* corpse) {
+        auto* call = corpse->GetFunctionByNameInChain(L"GetItems");
+        if (!usable(call) || call->GetNumParms() != 1 || call->GetParmsSize() > 32 ||
+            call->GetOuterPrivate() != corpse->GetClassPrivate()) return std::nullopt;
+        auto* out = scalar(call, L"OutItems", L"ArrayProperty", sizeof(FScriptArray), call->GetParmsSize());
+        auto* inner = out ? static_cast<FArrayProperty*>(out)->GetInner() : nullptr;
+        if (!inner || inner->GetClass().GetFName().ToString() != L"StructProperty" ||
+            inner->GetElementSize() != 3 * sizeof(std::int32_t)) return std::nullopt;
+        auto* type = static_cast<FStructProperty*>(inner)->GetStruct();
+        if (!usable(type) || type->GetPathName() != L"/Script/MadeInAbyss.MIAItem" ||
+            type->GetStructureSize() != 3 * sizeof(std::int32_t)) return std::nullopt;
+        constexpr auto stride = 3 * sizeof(std::int32_t);
+        auto* id = scalar(type, L"ID", L"IntProperty", sizeof(std::int32_t), stride);
+        auto* num = scalar(type, L"Num", L"IntProperty", sizeof(std::int32_t), stride);
+        auto* work = scalar(type, L"Work", L"IntProperty", sizeof(std::int32_t), stride);
+        if (!id || !num || !work) return std::nullopt;
+        alignas(16) std::array<std::byte, 32> frame{};
+        corpse->ProcessEvent(call, frame.data());
+        const auto release = [](FScriptArray* array) { array->Empty(0, stride, alignof(std::int32_t)); };
+        const std::unique_ptr<FScriptArray, decltype(release)> list(out->ContainerPtrToValuePtr<FScriptArray>(frame.data()), release);
+        auto* entries = static_cast<std::byte*>(list->GetData());
+        if (list->Num() < 0 || list->Num() > static_cast<int>(MaxLootStacks) || (list->Num() && !entries)) {
+            return std::nullopt;
+        }
+        std::vector<LootStack> result;
+        for (int index = 0; index < list->Num(); ++index) {
+            auto* entry = entries + index * stride;
+            const auto item = *id->ContainerPtrToValuePtr<std::int32_t>(entry);
+            const auto count = *num->ContainerPtrToValuePtr<std::int32_t>(entry);
+            const auto value = *work->ContainerPtrToValuePtr<std::int32_t>(entry);
+            if (item <= 0 || count != 1 || value != -1 || !ordinary_item(item)) return std::nullopt;
+            result.push_back({static_cast<std::uint32_t>(item), static_cast<std::uint32_t>(count), value});
+        }
+        return result;
+    }
+
+    // Captures original guest state and uses the same controls for a committed host claim.
+    static std::optional<VisibilityLease> hide(AActor* actor) {
+        const auto hidden = enemy_flag(actor, L"bHidden");
+        auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
+                             actor->GetClassPrivate()->GetPropertiesSize());
+        const auto identity = enemy_identity(actor);
+        if (!hidden || !field || identity.Get() != actor) return std::nullopt;
+        auto* enabled = static_cast<FBoolProperty*>(field);
+        const VisibilityLease prior{identity, *hidden, actor->GetActorEnableCollision(),
+                                    enabled->GetPropertyValueInContainer(actor)};
+        enabled->SetPropertyValueInContainer(actor, false);
+        actor->SetActorEnableCollision(false);
+        actor->SetActorHiddenInGame(true);
+        if (enabled->GetPropertyValueInContainer(actor) || actor->GetActorEnableCollision() ||
+            !enemy_flag(actor, L"bHidden").value_or(false) || stock_interaction(actor).value_or(true)) {
+            restore(prior);
+            return std::nullopt;
+        }
+        return prior;
+    }
+
+    static void restore(const VisibilityLease& prior) {
+        auto* actor = static_cast<AActor*>(prior.actor.Get());
+        if (!usable(actor)) return;
+        auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
+                             actor->GetClassPrivate()->GetPropertiesSize());
+        if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, prior.interactable);
+        actor->SetActorEnableCollision(prior.collision);
+        actor->SetActorHiddenInGame(prior.hidden);
+    }
+
+    static bool consume_ground(AActor* actor, const Drop& drop) {
+        const auto prior = hide(actor);
+        if (!prior) return false;
+        // Its own ReceiveDestroyed removes the verified dropped-item record.
+        actor->K2_DestroyActor();
+        if (dropped_id(drop.state, drop.index) != 0) {
+            restore(*prior);
+            return false;
+        }
+        return true;
+    }
+
+    static bool consume_corpse(AActor* corpse, AActor* enemy) {
+        auto* call = enemy->GetFunctionByNameInChain(L"EventDestroy");
+        auto* expected = find(L"/Game/MadeInAbyss/Core/Characters/Enemy/BP_EnemyCoreLogic.BP_EnemyCoreLogic_C:EventDestroy");
+        if (!usable(call) || call != expected || call->GetNumParms() != 1 || call->GetParmsSize() > 8 ||
+            !scalar(call, L"bInstantDeath", L"BoolProperty", 1, call->GetParmsSize()) || !hide(corpse)) return false;
+        alignas(16) std::array<std::byte, 8> frame{};
+        enemy->ProcessEvent(call, frame.data()); // The same finalization used by a successful stock cut.
+        return true;
+    }
+
+    void clear_guest() {
+        for (const auto& prior : hidden_) restore(prior);
+        hidden_.clear();
+        guest_world_ = nullptr;
+        next_guest_sample_ = 0;
+    }
+
+    // Holds one reversible visibility lease when the current guest world owns a duplicate.
+    void suppress_actor(AActor* actor) {
+        if (!usable(actor) || actor->GetWorld() != guest_world_ ||
+            (!corpse_enemy(actor, guest_world_) && !ground(actor, guest_world_))) return;
+        const auto state = std::find_if(hidden_.begin(), hidden_.end(), [actor](const auto& prior) {
+            return prior.actor.Get() == actor;
+        });
+        if (state == hidden_.end()) {
+            if (auto prior = hide(actor)) hidden_.push_back(*prior);
+        } else if (!enemy_flag(actor, L"bHidden").value_or(false) || actor->GetActorEnableCollision() ||
+                   enemy_flag(actor, L"bInteractable").value_or(false)) {
+            hide(actor);
+        }
+    }
+
+public:
+    std::optional<LootView> capture(AActor* player, UWorld* world, MapId map,
+                                    const std::vector<RemotePlayer>& peers, const EnemyMirror& enemies, ULONGLONG now) {
+        if (!usable(world) || !map) return std::nullopt;
+        if (host_world_ != world || map_ != map) {
+            sources_.clear();
+            host_world_ = world;
+            map_ = map;
+            next_host_sample_ = 0;
+        }
+        if (now < next_host_sample_) return std::nullopt;
+        next_host_sample_ = now + SampleInterval;
+        std::erase_if(sources_, [world](const Source& source) {
+            auto* actor = source.actor.Get();
+            return !usable(actor) || actor->GetWorld() != world;
+        });
+        const auto local = actor_pose(player);
+        std::vector<Candidate> candidates;
+        const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
+            if (enemy_flag(actor, L"bHidden").value_or(true) || !enemy_flag(actor, L"bInteractable").value_or(false)) return;
+            const auto pose = actor_pose(actor);
+            if (!finite(pose)) return;
+            auto distance = distance_squared(pose, local);
+            for (const auto& peer : peers) {
+                if (peer.map == map && finite(peer.pose)) distance = std::min(distance, distance_squared(pose, peer.pose));
+            }
+            if (distance > ViewRange * ViewRange) return;
+            auto* enemy = corpse_enemy(actor, world);
+            if (enemy) {
+                const auto id = enemies.live_enemy_id(enemy);
+                auto mesh = mesh_path(object_field(enemy, L"Mesh"), L"SkeletalMesh");
+                if (stock_enemy_mesh(mesh) && mesh.size() <= MaxLootMeshPath) {
+                    candidates.push_back({actor, {0, LootKind::corpse, id, std::move(mesh), pose}, distance});
+                }
+            } else if (ground(actor, world)) {
+                auto mesh = ground_mesh(actor);
+                if (!mesh.empty() && mesh.size() <= MaxLootMeshPath) {
+                    candidates.push_back({actor, {0, LootKind::ground, 0, std::move(mesh), pose}, distance});
+                }
+            }
+        });
+        if (!ok) return std::nullopt;
+        std::stable_sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
+            return left.distance < right.distance;
+        });
+        LootView view{map, {}};
+        for (auto& entry : candidates) {
+            if (view.items.size() >= MaxSharedLoot) break;
+            auto source = std::find_if(sources_.begin(), sources_.end(), [&](const Source& row) {
+                return row.actor.Get() == entry.actor;
+            });
+            if (source == sources_.end()) {
+                const auto identity = enemy_identity(entry.actor);
+                if (identity.Get() != entry.actor) continue;
+                if (++next_id_ == 0) ++next_id_;
+                sources_.push_back({identity, next_id_, false, std::nullopt});
+                source = std::prev(sources_.end());
+            }
+            if (source->consumed) continue;
+            entry.visual.id = source->id;
+            view.items.push_back(std::move(entry.visual));
+        }
+        return view;
+    }
+
+    std::optional<LootGrant> claim(AActor* player, UWorld* world, const GuestLootClaim& claim) {
+        if (!usable(player) || player->GetWorld() != world || world != host_world_ || !claim.peer ||
+            claim.map != map_ || !claim.id || !claim.appearance || !finite(claim.claimant)) return std::nullopt;
+        const auto source = std::find_if(sources_.begin(), sources_.end(), [&](const Source& entry) {
+            return entry.id == claim.id && !entry.consumed;
+        });
+        if (source == sources_.end()) return std::nullopt;
+        auto* actor = static_cast<AActor*>(source->actor.Get());
+        if (!usable(actor) || actor->GetWorld() != world || !interactable(actor)) return std::nullopt;
+        const auto pose = actor_pose(actor);
+        if (!finite(pose) || distance_squared(pose, claim.claimant) > ClaimRange * ClaimRange) return std::nullopt;
+        if (auto* enemy = corpse_enemy(actor, world)) {
+            if (!source->rolled) source->rolled = corpse_items(actor);
+            if (!source->rolled) return std::nullopt;
+            LootGrant grant{claim.peer, claim.map, claim.id, *source->rolled};
+            if (!consume_corpse(actor, enemy)) return std::nullopt;
+            source->consumed = true;
+            return grant;
+        }
+        if (const auto drop = ground(actor, world)) {
+            LootGrant grant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(drop->item), 1, -1}}};
+            if (!consume_ground(actor, *drop)) return std::nullopt;
+            source->consumed = true;
+            return grant;
+        }
+        return std::nullopt;
+    }
+
+    void suppress(AActor* player, UWorld* world, bool shared, ULONGLONG now) {
+        if (!shared || !usable(world)) {
+            clear_guest();
+            return;
+        }
+        if (guest_world_ != world) {
+            clear_guest();
+            guest_world_ = world;
+        }
+        if (now < next_guest_sample_) return;
+        next_guest_sample_ = now + SampleInterval;
+        std::erase_if(hidden_, [](const VisibilityLease& prior) { return !usable(prior.actor.Get()); });
+        for_each_stock_actor(player, world, GimmickClass, [this](AActor* actor) { suppress_actor(actor); });
+    }
+
+    // Stock BeginPlay may precede pickup-state registration, so the bounded census retries discovery.
+    void actor_started(AActor* actor) {
+        if (guest_world_) suppress_actor(actor);
+    }
+
+    void clear() {
+        clear_guest();
+        sources_.clear();
+        host_world_ = nullptr;
+        map_ = 0;
+        next_host_sample_ = 0;
+    }
+};

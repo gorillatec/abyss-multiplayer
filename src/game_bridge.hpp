@@ -48,6 +48,14 @@ public:
     std::vector<HostEnemyDamage> take_host_enemy_damage();
     // Schedules authenticated incoming enemy damage on the local game thread.
     void queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage);
+    // Moves stock loot through the game thread and reliable session independently of combat motion.
+    std::optional<LootView> local_loot() const;
+    void publish_loot(const LootView& view);
+    void request_loot();
+    std::uint32_t take_local_loot_request();
+    void queue_loot_claims(std::vector<GuestLootClaim> claims);
+    std::vector<LootGrant> take_host_loot_grants();
+    void queue_loot_grants(std::vector<LootGrant> grants);
 
     GameBridge(const GameBridge&) = delete;
     GameBridge& operator=(const GameBridge&) = delete;

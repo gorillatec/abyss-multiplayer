@@ -3170,6 +3170,10 @@ class EnemyMirror {
         AnimationSource animation; // Stock visual state for this native enemy.
         ULONGLONG death_until{}; // Keeps the verified death pose in the roster after native cleanup.
     };
+    struct SoundMark {
+        float at{}; // Authored sequence time.
+        std::int32_t kind{}, id{}; // Selectors in the creature's stock sound cue.
+    };
     struct Replica {
         std::string mesh; // The checked stock mesh bound to this owned actor.
         FWeakObjectPtr actor;
@@ -3179,6 +3183,10 @@ class EnemyMirror {
         std::shared_ptr<const ActionAnimation> animation{}; // The authoritative descriptor currently presented.
         MontagePlayback montage{}; // Paused native slot for visual crossfades.
         ActionPlayback playback{}; // Local phase clock and notify-free sequence fallback.
+        std::string sound_bank{}; // Locally derived from the approved stock mesh.
+        std::array<SoundMark, 12> sound_marks{}; // The current sequence's authored one-shots.
+        std::size_t sound_count{};
+        float sound_phase{-1.0f}; // Last phase considered for audio.
     };
 public:
     // Shares stock enemies already in the host world near any party member on that map.
@@ -3463,9 +3471,96 @@ public:
         reported_ = false;
         reported_animation_ = reported_action_ = false;
         reported_collision_ = false;
+        reported_sound_ = false;
     }
 
 private:
+    // Stock creature CDOs generally name their cue bank after the cooked mesh family.
+    static std::string enemy_sound_bank(std::string_view mesh) {
+        constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
+        const auto family = stock_enemy_animation_family(mesh);
+        if (!family.starts_with(Root) || family.size() <= Root.size()) return {};
+        auto name = family.substr(Root.size());
+        if (name == "1160Onituchibashi") name = "1160Onitsuchibashi"; // Shared Hammerbeak bank spelling.
+        if (name == "1651Ozen") name = "1650Ozen"; // Both authored variants use the first bank.
+        const auto object = "A_" + std::string(name) + (name == "1370HoudaiShokubutsu" ? "" : "_Cue");
+        return "/Game/MadeInAbyss/Sounds/Cue/" + object + "." + object;
+    }
+
+    // Copies the stock sound markers without invoking the original notify objects.
+    static void read_enemy_sounds(Replica& replica, UObject* clip, const ActionAnimation& action) {
+        if (replica.sound_bank.empty()) replica.sound_bank = enemy_sound_bank(replica.mesh);
+        if (replica.sound_bank.empty()) return;
+        const auto end = action_clip_end(action, replica.playback.length);
+        const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
+        auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAN_PlayEnemySe"));
+        if (!usable(type)) return;
+        for (std::int32_t index = 0; index < rows.count && replica.sound_count < replica.sound_marks.size(); ++index) {
+            const auto event = rows.row(index);
+            auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
+            if (!usable(notify) || notify->GetClassPrivate() != type) continue;
+            const auto time = action_notify_time(event, action.clip_start, end);
+            const AnimRow data{type, notify};
+            const auto kind = animation_field<std::uint8_t>(data, L"Kind", L"EnumProperty")
+                .value_or(animation_field<std::uint8_t>(data, L"Kind", L"ByteProperty").value_or(255));
+            const auto id = animation_field<std::int32_t>(data, L"ID", L"IntProperty");
+            if (!time || kind > 7 || !id || *id < 0 || *id > 63) continue;
+            const auto tail = replica.sound_marks.begin() + replica.sound_count;
+            if (std::any_of(replica.sound_marks.begin(), tail, [&](const SoundMark& mark) {
+                return mark.kind == kind && mark.id == *id && std::abs(mark.at - *time) < 0.001f;
+            })) continue;
+            replica.sound_marks[replica.sound_count++] = {*time, kind, *id};
+        }
+    }
+
+    // Lets the stock audio path handle attachment, attenuation, and sound switches.
+    static bool play_enemy_sound(AActor* actor, std::string_view bank, const SoundMark& mark) {
+        auto* sound = load_typed_asset(bank, L"/Script/Engine.SoundCue", L"SoundCue");
+        auto* get = function(L"/Script/MadeInAbyss.MIASingletonObject:GetInstance", 1, 16, true);
+        auto* play = function(L"/Script/MadeInAbyss.MIASingletonObject:PlayEnemySe", 5, 48);
+        auto* defaults = find(L"/Script/MadeInAbyss.Default__MIASingletonObject");
+        if (!sound || !get || !play || !usable(defaults) || !object_field(actor, L"RootComponent") ||
+            get->GetOuterPrivate() != defaults->GetClassPrivate() || play->GetOuterPrivate() != defaults->GetClassPrivate()) {
+            return false;
+        }
+        auto* instance_out = scalar(get, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), get->GetParmsSize());
+        const auto size = play->GetParmsSize();
+        auto* source = scalar(play, L"Actor", L"ObjectProperty", sizeof(UObject*), size);
+        auto* cue = scalar(play, L"SoundCue", L"ObjectProperty", sizeof(UObject*), size);
+        auto* kind = scalar(play, L"Kind", L"IntProperty", sizeof(mark.kind), size);
+        auto* id = scalar(play, L"ID", L"IntProperty", sizeof(mark.id), size);
+        auto* audio = scalar(play, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+        if (!instance_out || !source || !cue || !kind || !id || !audio) return false;
+        alignas(16) std::array<std::byte, 48> frame{};
+        defaults->ProcessEvent(get, frame.data());
+        auto* instance = *instance_out->ContainerPtrToValuePtr<UObject*>(frame.data());
+        if (!usable(instance) || !instance->IsA(defaults->GetClassPrivate())) return false;
+        frame = {};
+        *source->ContainerPtrToValuePtr<UObject*>(frame.data()) = actor;
+        *cue->ContainerPtrToValuePtr<UObject*>(frame.data()) = sound;
+        *kind->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = mark.kind;
+        *id->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = mark.id;
+        instance->ProcessEvent(play, frame.data());
+        return usable(*audio->ContainerPtrToValuePtr<UObject*>(frame.data()));
+    }
+
+    // Plays newly crossed markers, including each loop, without replaying missed audio.
+    void present_enemy_sounds(AActor* actor, Replica& replica, float phase, GameBridge::Log log) {
+        if (!replica.sound_count) return;
+        const bool wrapped = replica.animation->looping && phase + 0.01f < replica.sound_phase;
+        const float previous = wrapped ? -1.0f : replica.sound_phase;
+        if (phase < previous) return;
+        replica.sound_phase = phase;
+        for (std::size_t index = 0; index < replica.sound_count; ++index) {
+            const auto& mark = replica.sound_marks[index];
+            if (mark.at > previous && mark.at <= phase && phase - mark.at <= 0.18f &&
+                play_enemy_sound(actor, replica.sound_bank, mark) && log && !reported_sound_) {
+                reported_sound_ = true;
+                log(("Host enemy stock sound presented: " + replica.sound_bank).c_str());
+            }
+        }
+    }
+
     // The stock death montage provides one reliable visual clip for this already-shared native enemy.
     static void record_death(Source& source, EnemyVisual& previous, UWorld* world, ULONGLONG now) {
         if (source.death_until || previous.health.current <= 0.0f) return;
@@ -3600,6 +3695,8 @@ private:
                 replica.playback.started_at = now;
             } else {
                 replica.playback = {};
+                replica.sound_count = 0;
+                replica.sound_phase = -1.0f;
                 auto* body = object_field(actor, L"SkeletalMeshComponent");
                 auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
                 auto* clip = incoming && stock_enemy_animation(replica.mesh, incoming->asset) ?
@@ -3617,12 +3714,14 @@ private:
                         replica.playback = prepare_action(body, clip, *length, now);
                     }
                     replica.playback.start_position = phase;
+                    if (replica.playback.length > 0.0f) read_enemy_sounds(replica, clip, *incoming);
                 }
             }
         }
         if (!replica.animation || replica.playback.length <= 0.0f) return;
         const float phase = phase_at();
         const bool displayed = replica.montage.disabled ? seek_sequence(replica.playback, phase) : seek_montage(replica.montage, phase);
+        if (displayed) present_enemy_sounds(actor, replica, phase, log);
         if (displayed && log) {
             if (!reported_animation_) {
                 reported_animation_ = true;
@@ -3756,7 +3855,11 @@ private:
     bool reported_action_{}; // One successful one-shot action binding per map.
     bool reported_{}; // One spawn confirmation per visited map.
     bool reported_collision_{}; // One physics-query configuration confirmation per map.
+    bool reported_sound_{}; // One stock audio confirmation per map.
 };
+
+#include "shared_loot_native.inc"
+#include "shared_loot_guest.inc"
 
 // Protects callback addresses for the pinned UE4SS version's non-removable hooks.
 bool pin_callbacks() {
@@ -3794,6 +3897,17 @@ struct GameBridge::Impl {
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
     MapId incoming_damage_map{}; // Each batch belongs to the world observed by the session.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
+    SharedLootNative loot_native; // Real host stocks and reversible local pickup suppression.
+    SharedLootDisplay loot_display; // Guest mirrors do not run stock native pickup code.
+    std::atomic<bool> loot_button{}; // One edge request from the session pump.
+    std::optional<LootView> host_loot; // Mailbox snapshot from the latest checked world scan.
+    std::shared_ptr<const LootView> desired_loot; // Mailbox snapshot from the authenticated host.
+    std::uint32_t local_loot_request{}; // Chosen on the game thread from the current host view.
+    std::vector<GuestLootClaim> accepted_loot_claims; // Bounded mailbox into the host game thread.
+    std::vector<LootGrant> host_loot_grants; // Committed stock grants for the session pump.
+    std::vector<LootGrant> incoming_loot_grants; // Bounded mailbox into the guest game thread.
+    std::vector<LootGrant> pending_loot_inventory; // Confirmed stock grants waiting for backpack capacity.
+    ULONGLONG next_loot_inventory{}; // A full backpack is checked at a low rate.
     ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
     std::uint32_t last_contact_attack{}; // One target per physical swing on the guest.
     // Captures actual native health on either side of one stock EventSendDamage call.
@@ -4221,6 +4335,9 @@ struct GameBridge::Impl {
         guest_targets.clear();
         guest_spawn_authority.clear();
         pending_proxy_hits.clear();
+        loot_native.clear();
+        loot_display.clear();
+        next_loot_inventory = 0;
         native_enemy_receipt.reset();
         refill_guest_target = {};
         enemy_mirror.clear();
@@ -4277,6 +4394,10 @@ struct GameBridge::Impl {
         host_enemy_damage.clear();
         incoming_enemy_damage.clear();
         incoming_damage_map = 0;
+        host_loot.reset();
+        accepted_loot_claims.clear();
+        local_loot_request = 0;
+        loot_button.store(false);
     }
 
     // Publishes a completed position before signaling the join handshake.
@@ -4961,6 +5082,7 @@ struct GameBridge::Impl {
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();
+        update_shared_loot(actor, world, pose, remotes, now, hosting);
         if (shared_world) {
             constexpr auto health_path = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
             for (const auto& damage : damage_for_guest) {
@@ -5001,6 +5123,71 @@ struct GameBridge::Impl {
                     if (log) {
                         log("Guest melee touched a host enemy visual.");
                     }
+                }
+            }
+        }
+    }
+
+    // Stocks and claims live on the host game thread. The guest's duplicate actors are suspended.
+    void update_shared_loot(AActor* player, UWorld* world, Pose pose, const std::vector<RemotePlayer>& remotes,
+                            ULONGLONG now, bool hosting) {
+        std::shared_ptr<const LootView> view;
+        std::vector<GuestLootClaim> claims;
+        std::vector<LootGrant> incoming;
+        {
+            const std::lock_guard<std::mutex> lock(mailbox);
+            view = desired_loot;
+            claims.swap(accepted_loot_claims);
+            incoming.swap(incoming_loot_grants);
+        }
+        const bool requested = loot_button.exchange(false);
+        for (auto& grant : incoming) pending_loot_inventory.push_back(std::move(grant));
+        if (!pending_loot_inventory.empty() && now >= next_loot_inventory) {
+            next_loot_inventory = now + 300;
+            std::erase_if(pending_loot_inventory, [&](auto& grant) {
+                if (grant.map != map || !apply_stock_loot(player, grant)) return false;
+                if (log) log("Received shared loot in the stock backpack.");
+                return true;
+            });
+        }
+        if (hosting) {
+            loot_display.clear();
+            loot_native.suppress(player, world, false, now);
+            std::vector<LootGrant> grants;
+            for (const auto& claim : claims) {
+                if (claim.map != map || std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
+                    return peer.peer == claim.peer && peer.map == map && peer.appearance == claim.appearance;
+                })) continue;
+                if (auto grant = loot_native.claim(player, world, claim)) {
+                    grants.push_back(std::move(*grant));
+                    if (log) log("Host committed one shared loot claim.");
+                } else {
+                    grants.push_back({claim.peer, claim.map, claim.id, {}}); // Release the request for a later retry.
+                }
+            }
+            auto stock = loot_native.capture(player, world, map, remotes, enemy_mirror, now);
+            if (stock || !grants.empty()) {
+                const std::lock_guard<std::mutex> lock(mailbox);
+                if (stock) host_loot = std::move(stock);
+                for (auto& grant : grants) host_loot_grants.push_back(std::move(grant));
+            }
+            return;
+        }
+
+        const bool authoritative = view && view->map == map;
+        loot_native.suppress(player, world, authoritative, now);
+        if (!authoritative) loot_display.clear();
+        else {
+            loot_display.show(world, map, *view, enemy_mirror, now);
+            auto* controller = requested ? object_field(player, L"Controller") : nullptr;
+            if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
+                !stock_menu_flag(controller, L"bOpenedSystemMenu")) {
+                const auto id = loot_display.nearest(*view, map, pose);
+                if (id) {
+                    const std::lock_guard<std::mutex> lock(mailbox);
+                    local_loot_request = id;
+                } else if (log) {
+                    log("No shared loot within reach.");
                 }
             }
         }
@@ -5208,6 +5395,7 @@ struct GameBridge::Impl {
         }
         try {
             guest_enemy_view.actor_started(actor);
+            loot_native.actor_started(actor);
         } catch (...) {
             // The next game-thread pawn tick retries discovery through the ordinary world scan.
         }
@@ -5311,6 +5499,13 @@ void GameBridge::stop() {
     impl_->host_enemy_damage.clear();
     impl_->incoming_enemy_damage.clear();
     impl_->incoming_damage_map = 0;
+    impl_->host_loot.reset();
+    impl_->desired_loot.reset();
+    impl_->accepted_loot_claims.clear();
+    impl_->host_loot_grants.clear();
+    impl_->incoming_loot_grants.clear();
+    impl_->local_loot_request = 0;
+    impl_->loot_button.store(false);
     impl_->local.reset();
     impl_->restore_request.reset();
     impl_->restore_result.reset();
@@ -5446,6 +5641,48 @@ void GameBridge::queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage) 
         if (impl_->incoming_enemy_damage.size() >= MaxPendingEnemyHits) break;
         impl_->incoming_enemy_damage.push_back(hit);
     }
+}
+
+std::optional<LootView> GameBridge::local_loot() const {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return impl_->host_loot;
+}
+
+void GameBridge::publish_loot(const LootView& view) {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (!view.map) impl_->desired_loot.reset();
+    else if (!impl_->desired_loot || impl_->desired_loot->map != view.map || impl_->desired_loot->items != view.items) {
+        impl_->desired_loot = std::make_shared<LootView>(view);
+    }
+}
+
+void GameBridge::request_loot() {
+    impl_->loot_button.store(true);
+}
+
+std::uint32_t GameBridge::take_local_loot_request() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->local_loot_request, 0);
+}
+
+void GameBridge::queue_loot_claims(std::vector<GuestLootClaim> claims) {
+    if (claims.empty()) return;
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    for (auto& claim : claims) {
+        if (impl_->accepted_loot_claims.size() >= MaxSharedLoot) break;
+        impl_->accepted_loot_claims.push_back(claim);
+    }
+}
+
+std::vector<LootGrant> GameBridge::take_host_loot_grants() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->host_loot_grants, {});
+}
+
+void GameBridge::queue_loot_grants(std::vector<LootGrant> grants) {
+    if (grants.empty()) return;
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    for (auto& grant : grants) impl_->incoming_loot_grants.push_back(std::move(grant));
 }
 
 } // namespace abyss

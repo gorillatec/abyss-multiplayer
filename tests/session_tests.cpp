@@ -1445,6 +1445,105 @@ void bounds_enemy_damage_backlog() {
     require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
 }
 
+// Exercises the reliable loot view, claims racing for one source, and a single idempotent grant.
+void shares_loot_with_one_winner() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    auto& other = net.sessions[C];
+    auto position = sample(First);
+    position.campaign = Campaign::deep;
+    host.update(position, 0);
+    first.update(position, 0);
+    second.update(position, 0);
+    auto other_campaign = position;
+    other_campaign.campaign = Campaign::hello;
+    other.update(other_campaign, 0);
+    net.flush();
+
+    const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    LootView view{First, {{9, LootKind::ground, 0, mesh, position.pose},
+                          {10, LootKind::corpse, 7, {}, position.pose},
+                          {11, LootKind::ground, 0, "/Game/Other/Bad.Bad", position.pose},
+                          {12, LootKind::ground, 0, mesh, sample(First, 400).pose}}};
+    host.update_loot(view);
+    const auto first_roster = take(host);
+    const auto second_roster = take(host);
+    require(first_roster.peer == A && first_roster.reliable && second_roster.peer == B && second_roster.reliable &&
+            !host.next_packet(), "a reliable loot roster reaches only the current map and campaign");
+    deliver(first, B, first_roster);
+    require(first.visible_loot().items.empty(), "a guest cannot publish loot");
+    deliver(first, Host, first_roster);
+    deliver(second, Host, second_roster);
+    require(first.visible_loot().items.size() == 3 && other.visible_loot().items.empty(),
+            "loot filters untrusted assets and supports a corpse linked to a known visual");
+    host.update_loot(view);
+    require(!host.next_packet(), "unchanged loot sends no per-tick traffic");
+    require(!first.submit_loot_claim(12) && !other.submit_loot_claim(9), "far or unauthorised guests cannot claim loot");
+
+    require(!host.send_loot_grant({A, First, 9, {}}) && first.submit_loot_claim(9),
+            "the host can only decline an existing request");
+    net.flush();
+    require(host.take_loot_claims().size() == 1 && host.send_loot_grant({A, First, 9, {}}) &&
+            !host.send_loot_grant({A, First, 9, {}}), "a decline consumes exactly one pending request");
+    const auto decline = take(host);
+    deliver(first, B, decline);
+    require(!first.submit_loot_claim(9), "a forged decline cannot reset a pending request");
+    deliver(first, Host, decline);
+    require(first.take_loot_grants().empty() && first.visible_loot().items.size() == 3,
+            "an authenticated decline grants nothing and leaves the source available");
+
+    require(first.submit_loot_claim(9) && second.submit_loot_claim(9) && !first.submit_loot_claim(9),
+            "two guests may race but each sends one intent per source");
+    deliver(host, A, take(first)); // A reliable current pose precedes the intent.
+    const auto claim = take(first);
+    auto malformed = claim;
+    malformed.bytes.push_back(1);
+    deliver(host, A, malformed);
+    require(host.take_loot_claims().empty(), "claim cannot smuggle guest-selected item data");
+    deliver(host, A, claim);
+    deliver(host, A, claim);
+    net.flush();
+    const auto contenders = host.take_loot_claims();
+    require(contenders.size() == 2 && contenders[0].peer == A && contenders[1].peer == B &&
+            contenders.front().id == 9 && contenders.front().appearance != 0,
+            "the host game thread receives each authenticated contender once");
+
+    view.items.erase(view.items.begin()); // The native host consumes the source before granting it.
+    host.update_loot(view);
+    require(!host.send_loot_grant({A, First, 9, {{3915, 1, -2}}}), "malformed stack work is rejected");
+    require(host.send_loot_grant({A, First, 9, {{3915, 2, -1}, {4001, 1, 53}}}) &&
+            !host.send_loot_grant({B, First, 9, {{3915, 1, -1}}}), "only one contender can win the source");
+    deliver(first, Host, take(host));
+    deliver(second, Host, take(host));
+    require(first.visible_loot().items.size() == 2 && second.visible_loot().items.size() == 2,
+            "the reliable removal precedes the winner's inventory result");
+    const auto grant = take(host);
+    deliver(first, B, grant);
+    deliver(other, Host, grant);
+    require(first.take_loot_grants().empty() && other.take_loot_grants().empty(), "forged or unsolicited grants are ignored");
+    deliver(first, Host, grant);
+    deliver(first, Host, grant);
+    deliver(first, Host, first_roster); // A replayed roster cannot bring back consumed loot.
+    const auto received = first.take_loot_grants();
+    require(received.size() == 1 && received.front().peer == A && received.front().id == 9 &&
+            received.front().items.size() == 2 && received.front().items[0].work == -1 &&
+            received.front().items[1].work == 53 && first.visible_loot().items.size() == 2 &&
+            second.take_loot_grants().empty(), "the winner independently deduplicates an exact native item grant");
+
+    first.update(sample(Second), 1000);
+    net.flush();
+    deliver(first, Host, grant);
+    require(first.visible_loot().items.empty() && first.take_loot_grants().empty(), "travel clears loot and rejects an old grant");
+    other.update(position, 1100);
+    net.flush();
+    require(other.visible_loot().items.size() == 2, "a guest gets the latest loot immediately upon entering its campaign");
+    host.update(sample(Second), 1200);
+    net.flush();
+    require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");
+}
+
 } // namespace
 
 // Runs the focused multiplayer protocol and routing checks.
@@ -1473,5 +1572,6 @@ int main() {
     replicates_enemy_death();
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
+    shares_loot_with_one_winner();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

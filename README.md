@@ -6,7 +6,7 @@ This first milestone shows other players on the same playable Made in Abyss map.
 
 1. Extract the release ZIP into the game's inner `MadeInAbyss-BSFD/Binaries/Win64` directory, beside `MadeInAbyss-Win64-Shipping.exe`. Use the UE4SS v3.0.1 beta loader at commit `d935b5b` and the same release on each PC.
 2. For this test, run AbyssMultiplayer as the only multiplayer mod. Launch the game through Steam. The host presses **F6** to open the invitation dialog. The guest accepts the Steam invite while their game is open.
-3. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. **F8** leaves the session.
+3. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. Guests use **F7** to claim nearby shared loot. **F8** leaves the session.
 
 Steam names appear above nearby party members. The stock inventory and system menus keep the shared world running during multiplayer.
 
@@ -15,6 +15,8 @@ Shared encounters show up to 24 supported roaming enemies from the host world wi
 While hosting on the supported retail build, the stock game creates a queued roaming enemy only when a same-map guest enters its spawner's territory. Connect before either player enters the field to test load-time suppression. Ordinary Man-toyers and Vine-binders in Map04 or Map07 can target one nearby guest through a hidden stock party pawn. The host forwards confirmed damage to that guest. The guest's Man-toyer replica uses the game's physics asset for pawn movement collision.
 
 Supported stock pickaxes and hatchets can report normal melee contact to the host. The host validates the target and swing, applies stock item damage through that guest's hidden party pawn, and shares the enemy's resulting health.
+
+The host owns ordinary enemy carcasses and verified stock drops backed by the game's saved dropped-item records. Only one player can collect each shared source. Guests display host loot, suppress their local copies of those two families while on the shared map, and receive the stock reward in their backpack. Authored gathering and quest pickups follow the game's local rules.
 
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` in the Win64 directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 

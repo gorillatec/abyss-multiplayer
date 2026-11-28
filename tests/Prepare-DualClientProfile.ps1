@@ -4,27 +4,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$profilePath = (Resolve-Path -LiteralPath $Profile).ProviderPath
-$configPath = Join-Path $profilePath 'Saved\Config\WindowsNoEditor'
-$settingsPath = Join-Path $configPath 'GameUserSettings.ini'
-New-Item -ItemType Directory -Path $configPath -Force | Out-Null
-
-# Both copied profiles use the same engine FPS limit to share the GPU.
-$section = '[/Script/Engine.GameUserSettings]'
-$settings = if (Test-Path -LiteralPath $settingsPath) { [IO.File]::ReadAllText($settingsPath) } else { '' }
-$sectionPattern = '(?ims)^\[/Script/Engine\.GameUserSettings\][ \t]*\r?\n(?<values>.*?)(?=^\[|\z)'
-$sectionMatch = [regex]::Match($settings, $sectionPattern)
-if ($sectionMatch.Success) {
-    $values = $sectionMatch.Groups['values']
-    $updated = [regex]::Replace($values.Value, '(?im)^[ \t]*FrameRateLimit[ \t]*=[^\r\n]*', 'FrameRateLimit=60.000000')
-    if ($updated -notmatch '(?m)^FrameRateLimit=') {
-        $updated = "FrameRateLimit=60.000000`r`n" + $updated
-    }
-    $settings = $settings.Remove($values.Index, $values.Length).Insert($values.Index, $updated)
-} else {
-    $settings += "`r`n$section`r`nVersion=5`r`nFrameRateLimit=60.000000`r`n"
+if (!(Test-Path -LiteralPath (Join-Path $Profile 'Saved\SaveGames') -PathType Container)) {
+    throw 'The copied test profile is missing its SaveGames folder.'
 }
-[IO.File]::WriteAllText($settingsPath, $settings)
 
 # Keep both 800x450 test windows visible where the primary work area has room.
 Add-Type -AssemblyName System.Windows.Forms

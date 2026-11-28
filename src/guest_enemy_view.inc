@@ -26,7 +26,17 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
         if (!field || *field->ContainerPtrToValuePtr<UObject*>(spawner)) return false;
     }
     auto* supporters = scalar(spawner, L"QTE_SupporterLocations", L"ArrayProperty", sizeof(FScriptArray), size);
-    return supporters && supporters->ContainerPtrToValuePtr<FScriptArray>(spawner)->Num() == 0;
+    auto* inner = supporters ? static_cast<FArrayProperty*>(supporters)->GetInner() : nullptr;
+    if (!inner || supporters->GetOwnerVariant().ToUObject() != type->GetSuperClass() ||
+        inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UObject*) ||
+        inner->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
+    // MIASpawnSimple reserves three null supporter slots even for ordinary encounters.
+    const auto* locations = supporters->ContainerPtrToValuePtr<FScriptArray>(spawner);
+    const auto count = locations->Num();
+    const auto capacity = locations->Max();
+    const auto* entries = static_cast<UObject* const*>(locations->GetData());
+    if (count < 0 || count > 16 || capacity < count || (capacity != 0) != (entries != nullptr)) return false;
+    return count == 0 || std::all_of(entries, entries + count, [](const auto* entry) { return entry == nullptr; });
 }
 
 // Identifies the exact stock Vine-binder, excluding variants with different behavior trees.

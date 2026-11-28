@@ -33,8 +33,8 @@ public:
     std::optional<bool> take_restore_result();
     // Replaces the session's visible actors and connected health-bar entries together.
     void publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health);
-    // Copies the latest host-side enemy roster, sampled on the game thread.
-    EnemyView local_enemies() const;
+    // Copies the host roster. A missed game sample is distinct from a cleared world.
+    std::optional<EnemyView> local_enemies() const;
     // Sets enemy sharing and queues any view supplied by the authenticated host.
     void publish_enemies(bool connected, bool hosting, bool capture, PeerId host, MapId authority_map,
                          const EnemyView& view);

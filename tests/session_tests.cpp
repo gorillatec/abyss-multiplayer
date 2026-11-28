@@ -309,7 +309,7 @@ void replicates_held_items_and_actions() {
         "/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_C_Idle.A_Seeker_C_Idle");
     player.held_item = item;
     player.action_animation = action;
-    player.idle_animation = idle;
+    player.locomotion_animation = idle;
     net.sessions[Host].update(sample(First), 0);
     net.sessions[A].update(player, 0);
     net.flush();
@@ -322,10 +322,10 @@ void replicates_held_items_and_actions() {
     auto remote = visible(net.sessions[B], A);
     require(remote && remote->held_item && *remote->held_item == *item &&
             remote->action_animation && *remote->action_animation == *action &&
-            remote->idle_animation && *remote->idle_animation == *idle,
-            "late same-map viewers receive current held equipment, action and standing clip");
+            remote->locomotion_animation && *remote->locomotion_animation == *idle,
+            "late same-map viewers receive current held equipment, action and idle clip");
 
-    player.idle_animation = std::make_shared<const std::string>(*idle);
+    player.locomotion_animation = std::make_shared<const std::string>(*idle);
     net.sessions[A].update(player, 20);
     require(!net.sessions[A].next_packet(), "unchanged presentation state does not resend");
     player.pose.x += 10;
@@ -336,7 +336,7 @@ void replicates_held_items_and_actions() {
     net.flush();
     remote = visible(net.sessions[B], A);
     require(remote && remote->held_item && remote->action_animation &&
-            remote->idle_animation && *remote->idle_animation == *idle, "motion preserves visual state");
+            remote->locomotion_animation && *remote->locomotion_animation == *idle, "motion preserves visual state");
 
     auto stance = std::make_shared<HeldItemAppearance>(*item); // Keep the same item and grip.
     stance->stance = "Pickel/BS_Seeker_F_Pickel_IdleWalk";
@@ -368,23 +368,23 @@ void replicates_held_items_and_actions() {
             "the run sibling is derived locally from a split stance");
     player.held_item = stance;
 
-    const auto alternate_idle = std::make_shared<const std::string>(
-        "/Game/MadeInAbyss/Characters/Test/Animations/A_Idle_2.A_Idle_2");
-    player.idle_animation = alternate_idle;
+    const auto run = std::make_shared<const std::string>(
+        "/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_F_Jog_Bkpk.A_Seeker_F_Jog_Bkpk");
+    player.locomotion_animation = run;
     net.sessions[A].update(player, 56);
-    const auto idle_change = take(net.sessions[A]);
-    require(idle_change.reliable && !net.sessions[A].next_packet(), "a standing clip changes through one reliable update");
-    invalid = idle_change;
+    const auto gait_change = take(net.sessions[A]);
+    require(gait_change.reliable && !net.sessions[A].next_packet(), "idle to run sends one reliable gait update");
+    invalid = gait_change;
     invalid.bytes.back() = 'X'; // The name after the dot must match the package name.
     deliver(net.sessions[Host], A, invalid);
     remote = visible(net.sessions[Host], A);
-    require(remote && remote->idle_animation && *remote->idle_animation == *idle &&
-            !net.sessions[Host].next_packet(), "malformed standing paths preserve the old clip");
-    deliver(net.sessions[Host], A, idle_change);
+    require(remote && remote->locomotion_animation && *remote->locomotion_animation == *idle &&
+            !net.sessions[Host].next_packet(), "malformed gait paths preserve the old clip");
+    deliver(net.sessions[Host], A, gait_change);
     net.flush();
     remote = visible(net.sessions[B], A);
-    require(remote && remote->idle_animation && *remote->idle_animation == *alternate_idle,
-            "the host forwards the updated standing clip to the matching viewer");
+    require(remote && remote->locomotion_animation && *remote->locomotion_animation == *run,
+            "the host forwards the selected running clip to the matching viewer");
 
     auto repeated = std::make_shared<ActionAnimation>(*action);
     ++repeated->instance;
@@ -401,26 +401,37 @@ void replicates_held_items_and_actions() {
     require(remote && remote->action_animation && remote->action_animation->instance == repeated->instance,
             "viewers can restart the same action");
 
+    player.pose.x += 10;
+    net.sessions[A].update(player, 64);
+    const auto run_motion = take(net.sessions[A]);
+    require(!run_motion.reliable && run_motion.bytes.size() == 35 && !net.sessions[A].next_packet(),
+            "running sends the unchanged movement payload without resending the gait");
+    deliver(net.sessions[Host], A, run_motion);
+    net.flush();
+    remote = visible(net.sessions[B], A);
+    require(remote && remote->locomotion_animation && *remote->locomotion_animation == *run,
+            "movement preserves the selected running clip");
+
     player.held_item.reset();
     player.action_animation.reset();
-    player.idle_animation.reset();
+    player.locomotion_animation.reset();
     net.sessions[A].update(player, 80);
     const auto clear_item = take(net.sessions[A]);
     const auto clear_action = take(net.sessions[A]);
-    const auto clear_idle = take(net.sessions[A]);
-    require(clear_item.reliable && clear_action.reliable && clear_idle.reliable && !net.sessions[A].next_packet(),
+    const auto clear_gait = take(net.sessions[A]);
+    require(clear_item.reliable && clear_action.reliable && clear_gait.reliable && !net.sessions[A].next_packet(),
             "each clear sends exactly one reliable control message");
     deliver(net.sessions[Host], A, clear_item);
     deliver(net.sessions[Host], A, clear_action);
-    deliver(net.sessions[Host], A, clear_idle);
+    deliver(net.sessions[Host], A, clear_gait);
     net.flush();
     deliver(net.sessions[Host], A, clear_item);
     deliver(net.sessions[Host], A, clear_action);
-    deliver(net.sessions[Host], A, clear_idle);
+    deliver(net.sessions[Host], A, clear_gait);
     require(!net.sessions[Host].next_packet(), "the host does not rebroadcast redundant clears");
     remote = visible(net.sessions[B], A);
-    require(remote && !remote->held_item && !remote->action_animation && !remote->idle_animation,
-            "clears remove the equipment, action and standing clip");
+    require(remote && !remote->held_item && !remote->action_animation && !remote->locomotion_animation,
+            "clears remove the equipment, action and locomotion clip");
 }
 
 // Provides one body emitter and one held-weapon trail in a single active set.

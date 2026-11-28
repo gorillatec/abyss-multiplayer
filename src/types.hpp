@@ -166,7 +166,7 @@ struct LocalPlayer {
     std::shared_ptr<const ActionAnimation> action_animation{}; // Current action, if any.
     std::shared_ptr<const CharacterEffects> effects{}; // Cached visual emitters.
     std::optional<PlayerHealth> health{}; // Unknown until the game provides a valid sample.
-    std::shared_ptr<const std::string> idle_animation{}; // Exact stock standing animation path.
+    std::shared_ptr<const std::string> locomotion_animation{}; // Stock clip selected for the current gait.
 };
 
 // Durable player location. Velocity is cleared when capturing a checkpoint.
@@ -188,7 +188,7 @@ struct RemotePlayer {
     std::shared_ptr<const HeldItemAppearance> held_item{};
     std::shared_ptr<const ActionAnimation> action_animation{};
     std::shared_ptr<const CharacterEffects> effects{};
-    std::shared_ptr<const std::string> idle_animation{}; // Current stock standing animation path.
+    std::shared_ptr<const std::string> locomotion_animation{}; // Peer-selected stock locomotion clip path.
 };
 
 } // namespace abyss

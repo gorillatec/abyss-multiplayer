@@ -75,7 +75,7 @@ private:
         std::shared_ptr<const HeldItemAppearance> held_item{};
         std::shared_ptr<const ActionAnimation> action_animation{};
         std::shared_ptr<const CharacterEffects> effects{}; // Active cosmetic components for this map presence.
-        std::shared_ptr<const std::string> idle_animation{}; // Current standing clip for this map presence.
+        std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
     };
 
     // A host-assigned appearance ID distinguishes reconnects and map re-entry.
@@ -129,7 +129,7 @@ private:
     void forward_assets(PeerId subject, const Presence& presence, std::uint32_t appearance);
     void publish_local_assets(const std::shared_ptr<const CharacterAppearance>& assets);
     // Handles independent cosmetic state changes outside the motion stream.
-    enum class Detail { item, action, effects, idle_animation };
+    enum class Detail { item, action, effects, locomotion_animation };
     void send_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
                      const Presence& presence, std::uint32_t appearance, Detail detail);
     void forward_detail(PeerId subject, const Presence& presence, std::uint32_t appearance, Detail detail);

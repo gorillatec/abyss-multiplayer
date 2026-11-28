@@ -1,0 +1,179 @@
+// Displays stock host loot without running a second copy of the pickup Blueprint.
+class SharedLootDisplay {
+public:
+    // Uses one interaction radius for a guest's key press and host-side validation.
+    static std::uint32_t nearest(const LootView& view, MapId map, Pose player) {
+        if (view.map != map) return 0;
+        constexpr float Reach = 220.0f;
+        float closest = Reach * Reach;
+        std::uint32_t id{};
+        for (const auto& item : view.items) {
+            const auto dx = item.pose.x - player.x;
+            const auto dy = item.pose.y - player.y;
+            const auto dz = item.pose.z - player.z;
+            const auto distance = dx * dx + dy * dy + dz * dz;
+            if (distance < closest) {
+                closest = distance;
+                id = item.id;
+            }
+        }
+        return id;
+    }
+
+    void show(UWorld* world, MapId map, const LootView& view, const EnemyMirror& enemies, ULONGLONG now) {
+        if (view.map != map) {
+            clear();
+            return;
+        }
+        const auto wanted = [&](std::uint32_t id) {
+            return std::any_of(view.items.begin(), view.items.end(), [&](const auto& item) { return item.id == id; });
+        };
+        std::erase_if(display_, [&](const auto& entry) {
+            auto* actor = static_cast<AActor*>(entry.second.Get());
+            if (wanted(entry.first) && usable(actor) && actor->GetWorld() == world) return false;
+            if (usable(actor)) actor->K2_DestroyActor();
+            return true;
+        });
+        std::erase_if(unavailable_, [&](const auto id) { return !wanted(id); });
+        if (now >= renew_at_) {
+            renew_at_ = now + 3000;
+            for (const auto& [id, entry] : display_) {
+                if (auto* actor = static_cast<AActor*>(entry.Get()); usable(actor)) renew(actor);
+            }
+        }
+        if (now < spawn_at_) return;
+        for (const auto& item : view.items) {
+            if (display_.contains(item.id) || std::find(unavailable_.begin(), unavailable_.end(), item.id) != unavailable_.end() ||
+                (item.enemy && enemies.visual_enemy(item.enemy, world))) continue;
+            spawn_at_ = now + 100; // Avoid loading all the meshes on a single frame.
+            if (auto* actor = spawn(world, item); usable(actor)) {
+                const auto identity = enemy_identity(actor);
+                if (identity.Get() == actor) {
+                    display_.emplace(item.id, identity);
+                    return;
+                }
+                actor->K2_DestroyActor();
+            }
+            // A failed old mesh must not prevent nearby pickups from appearing.
+            unavailable_.push_back(item.id);
+            break;
+        }
+    }
+
+    // Retires only display actors created by this module.
+    void clear() {
+        for (const auto& [id, entry] : display_) {
+            if (auto* actor = static_cast<AActor*>(entry.Get()); usable(actor)) actor->K2_DestroyActor();
+        }
+        display_.clear();
+        unavailable_.clear();
+        renew_at_ = spawn_at_ = 0;
+    }
+
+private:
+    // Uses a stock floor pickup mesh or the final stock death pose of a carcass.
+    static AActor* spawn(UWorld* world, const LootVisual& item) {
+        const bool corpse = item.kind == LootKind::corpse;
+        auto* mesh = corpse ? load_typed_asset(item.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") :
+                              load_typed_asset(item.mesh, L"/Script/Engine.StaticMesh", L"StaticMesh");
+        auto* type = static_cast<UClass*>(find(corpse ? MeshActorClass : L"/Script/Engine.StaticMeshActor"));
+        auto* actor = mesh && usable(type) ? spawn_actor(world, type, item.pose) : nullptr;
+        if (!usable(actor)) return nullptr;
+        actor->SetActorEnableCollision(false);
+        actor->SetActorTickEnabled(false);
+        auto* component = object_field(actor, corpse ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
+        const bool ready = component && (corpse ? bind_mesh(component, mesh) && corpse_pose(component, mesh, item.mesh) :
+                                                  bind_item_static_mesh(component, mesh));
+        if (ready && renew(actor)) return actor;
+        actor->K2_DestroyActor();
+        return nullptr;
+    }
+
+    // The normal stock death clips have a pose at their last frame.
+    static bool corpse_pose(UObject* component, UObject* mesh, std::string_view path) {
+        constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
+        const auto family = stock_enemy_animation_family(path);
+        if (family.size() < Root.size() + 4) return false;
+        const auto name = "A_" + std::string(family.substr(Root.size(), 4)) + "_Die";
+        const auto asset = std::string(family) + "/Animations/" + name + "." + name;
+        auto* sequence = load_typed_asset(asset, L"/Script/Engine.AnimSequence", L"AnimSequence");
+        const auto duration = action_length(sequence);
+        if (!duration || object_field(sequence, L"Skeleton") != object_field(mesh, L"Skeleton")) return false;
+        auto playback = prepare_action(component, sequence, *duration, 0);
+        return seek_sequence(playback, std::max(0.0f, *duration - 0.015f));
+    }
+
+    std::unordered_map<std::uint32_t, FWeakObjectPtr> display_; // Only host roster entries may create displays.
+    std::vector<std::uint32_t> unavailable_; // Failed stock assets are not reloaded every frame.
+    ULONGLONG renew_at_{};
+    ULONGLONG spawn_at_{};
+};
+
+// Reads the native quantity so failed or partial grants cannot be credited twice.
+std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t item) {
+    auto* call = function(L"/Script/MadeInAbyss.MIAPlayerBase:GetHasItemIdNum", 2, 8);
+    auto* id = call ? scalar(call, L"ItemId", L"IntProperty", 4, call->GetParmsSize()) : nullptr;
+    auto* result = call ? scalar(call, L"ReturnValue", L"IntProperty", 4, call->GetParmsSize()) : nullptr;
+    if (!id || !result || !player->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return std::nullopt;
+    alignas(16) std::array<std::byte, 8> frame{};
+    *id->ContainerPtrToValuePtr<std::uint32_t>(frame.data()) = item;
+    player->ProcessEvent(call, frame.data());
+    return std::max(0, *result->ContainerPtrToValuePtr<std::int32_t>(frame.data()));
+}
+
+// Applies the verified stock list to the locally possessed player, retaining items until they fit.
+bool apply_stock_loot(AActor* player, LootGrant& grant) {
+    auto* check = function(L"/Script/MadeInAbyss.MIAPlayerBase:CanAddItems", 2, 32);
+    auto* add = function(L"/Script/MadeInAbyss.MIAPlayerBase:AddItems", 1, 32);
+    auto* type = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.MIAItem"));
+    const auto list_field = [&](UFunction* call) -> FProperty* {
+        if (!call || !player->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return nullptr;
+        auto* array = scalar(call, L"List", L"ArrayProperty", sizeof(FScriptArray), call->GetParmsSize());
+        auto* inner = array ? static_cast<FArrayProperty*>(array)->GetInner() : nullptr;
+        return inner && array->GetOffset_Internal() == 0 && inner->GetElementSize() == 12 &&
+            inner->GetClass().GetFName().ToString() == L"StructProperty" &&
+            static_cast<FStructProperty*>(inner)->GetStruct() == type ? array : nullptr;
+    };
+    auto* list_param = usable(type) && type->GetStructureSize() == 12 ? list_field(check) : nullptr;
+    auto* result = check ? scalar(check, L"ReturnValue", L"BoolProperty", 1, check->GetParmsSize()) : nullptr;
+    if (!list_param || !list_field(add) || !result || grant.items.empty() || grant.items.size() > MaxLootStacks) return false;
+    auto* id = scalar(type, L"ID", L"IntProperty", 4, 12);
+    auto* count = scalar(type, L"Num", L"IntProperty", 4, 12);
+    auto* work = scalar(type, L"Work", L"IntProperty", 4, 12);
+    if (!id || !count || !work) return false;
+
+    std::unordered_map<std::uint32_t, std::int32_t> before; // Duplicate stock rows share one quantity check.
+    for (const auto& item : grant.items) {
+        if (before.contains(item.item)) continue;
+        const auto quantity = stock_item_quantity(player, item.item);
+        if (!quantity) return false;
+        before.emplace(item.item, *quantity);
+    }
+    alignas(16) std::array<std::byte, 32> frame{};
+    const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
+    const std::unique_ptr<FScriptArray, decltype(destroy)> list{::new (frame.data()) FScriptArray{}, destroy};
+    list->Add(static_cast<int>(grant.items.size()), 12, alignof(std::int32_t));
+    for (std::size_t index = 0; index < grant.items.size(); ++index) {
+        const auto& item = grant.items[index];
+        auto* entry = static_cast<std::byte*>(list->GetData()) + index * 12;
+        *id->ContainerPtrToValuePtr<std::uint32_t>(entry) = item.item;
+        *count->ContainerPtrToValuePtr<std::uint32_t>(entry) = item.amount;
+        *work->ContainerPtrToValuePtr<std::int32_t>(entry) = item.work;
+    }
+    player->ProcessEvent(check, frame.data());
+    if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data())) return false;
+    player->ProcessEvent(add, frame.data());
+    for (auto& [item, quantity] : before) {
+        const auto current = stock_item_quantity(player, item);
+        // An unreadable post-state must never cause a second native grant.
+        quantity = current ? std::max(0, *current - quantity) : std::numeric_limits<std::int32_t>::max();
+    }
+    std::erase_if(grant.items, [&](LootStack& item) {
+        auto& granted = before.at(item.item);
+        const auto amount = std::min(item.amount, static_cast<std::uint32_t>(granted));
+        item.amount -= amount;
+        granted -= static_cast<std::int32_t>(amount);
+        return item.amount == 0;
+    });
+    return grant.items.empty();
+}

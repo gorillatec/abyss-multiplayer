@@ -270,6 +270,54 @@ struct HostEnemyDamage {
     float amount{};
 };
 
+// Shared loot uses a compact reliable roster separate from movement.
+inline constexpr std::size_t MaxSharedLoot = 16;
+inline constexpr std::size_t MaxLootStacks = 8;
+inline constexpr std::size_t MaxLootMeshPath = 160;
+enum class LootKind : std::uint8_t { ground = 1, corpse = 2 };
+
+// A display-only copy of a stock loot source on the host's map.
+struct LootVisual {
+    std::uint32_t id{}; // Never reused within the host instance.
+    LootKind kind{};
+    std::uint32_t enemy{}; // Links a corpse to an existing death visual when available.
+    std::string mesh; // Canonical stock static or skeletal mesh.
+    Pose pose{}; // Individual stock pickups are presented without motion prediction.
+    bool operator==(const LootVisual& other) const {
+        return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh &&
+               pose.x == other.pose.x && pose.y == other.pose.y && pose.z == other.pose.z && pose.yaw == other.pose.yaw;
+    }
+};
+
+struct LootView {
+    MapId map{};
+    std::vector<LootVisual> items;
+};
+
+// Native inventory data determined on the host.
+struct LootStack {
+    std::uint32_t item{};
+    std::uint32_t amount{};
+    std::int32_t work{}; // Stock durability or other work value.
+};
+
+// A same-map claim reconstructed from an authenticated guest's last pose.
+struct GuestLootClaim {
+    PeerId peer{};
+    MapId map{};
+    std::uint32_t id{};
+    std::uint32_t appearance{};
+    Pose claimant{};
+};
+
+// A committed result. Only the claiming player receives its inventory grant.
+struct LootGrant {
+    PeerId peer{};
+    MapId map{};
+    std::uint32_t id{};
+    std::vector<LootStack> items;
+};
+
 // Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
 inline bool stock_enemy_mesh(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";

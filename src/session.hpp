@@ -7,6 +7,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -58,6 +59,16 @@ public:
     bool send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount);
     // Hands authenticated, non-duplicate damage events to the guest game thread.
     std::vector<EnemyDamage> take_enemy_damage();
+
+    // Reliably publishes the host's current loot sources without sending motion updates.
+    void update_loot(const LootView& view);
+    const LootView& visible_loot() const;
+    // Requests one visible source without letting the guest choose its contents.
+    bool submit_loot_claim(std::uint32_t id);
+    std::vector<GuestLootClaim> take_loot_claims();
+    // Routes a committed inventory grant or an empty decline to the matching claimant.
+    bool send_loot_grant(const LootGrant& grant);
+    std::vector<LootGrant> take_loot_grants();
 
     // Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
@@ -111,6 +122,8 @@ private:
         std::uint64_t action_at{}; // Arrival time of this swing, excluding rate updates.
         std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
         std::uint32_t damage_serial{}; // Host-issued event order for this connected viewer.
+        std::uint32_t loot_revision{}; // Latest reliable loot roster queued for this map visit.
+        std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
     };
 
     // The subject allows unsent updates for each player to be coalesced independently.
@@ -186,6 +199,13 @@ private:
     // Checks one guest request against host state before selecting damage locally.
     void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
 
+    // Sends an authenticated snapshot or an explicit release of the old map.
+    void send_loot(PeerId peer, Guest& guest);
+    void clear_loot();
+    void receive_loot_roster(const std::uint8_t* bytes, std::size_t size);
+    void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
+
     // Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
@@ -231,6 +251,13 @@ private:
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
     std::uint32_t received_damage_serial_{}; // Last valid damage event from the connected host.
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
+
+    LootView loot_; // Last checked host roster or authenticated guest view.
+    std::uint32_t loot_revision_{}; // Reliable revision for the current host world.
+    std::set<std::uint32_t> loot_requests_; // Guest intents retained across ordinary roster removals.
+    std::set<std::uint32_t> committed_loot_; // Distinct source IDs awarded in this map lifetime.
+    std::vector<GuestLootClaim> loot_claims_; // Native host validations still pending.
+    std::vector<LootGrant> loot_grants_; // Verified results awaiting the guest game thread.
 
     // Bounded FIFO with a terminal flag for reliable backpressure.
     std::deque<Pending> outbox_;

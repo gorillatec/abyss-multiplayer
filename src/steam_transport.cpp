@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "19"; // Delivers confirmed stock enemy damage to the affected guest.
+constexpr char LobbyVersion[] = "20"; // Keeps the host-only pickup rules consistent on every client.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 // Limit session fan-out and work per game update.

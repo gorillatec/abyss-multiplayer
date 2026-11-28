@@ -69,7 +69,7 @@ public:
     // Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.37");
+        ModVersion = STR("0.1.38");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         // Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -110,6 +110,7 @@ public:
         next_update_ = now + PumpIntervalMs;
 
         const bool host = pressed(VK_F6, host_down_);
+        const bool loot = pressed(VK_F7, loot_down_);
         const bool leave = pressed(VK_F8, leave_down_);
         if (!steam_ready_ && (host || now >= next_steam_attempt_)) {
             next_steam_attempt_ = now + 5000;
@@ -125,6 +126,7 @@ public:
             sync_role();
             receive_events();
         }
+        if (loot && role_ == SessionRole::guest) game_.request_loot();
 
         const auto guest_contacts = game_.take_local_enemy_hits(); // Read contacts before the actor snapshot that produced them.
         auto local = game_.local_player();
@@ -165,6 +167,15 @@ public:
             }
         }
         game_.queue_enemy_damage(session_.enemy_authority_map(), session_.take_enemy_damage());
+        if (const auto stock = game_.local_loot()) session_.update_loot(*stock);
+        if (const auto claim = game_.take_local_loot_request(); claim && session_.submit_loot_claim(claim)) {
+            write_log("Guest asked the host to pick up shared loot.");
+        }
+        game_.queue_loot_claims(session_.take_loot_claims());
+        for (const auto& grant : game_.take_host_loot_grants()) {
+            if (session_.send_loot_grant(grant) && !grant.items.empty()) write_log("Host sent shared loot to its claimant.");
+        }
+        game_.queue_loot_grants(session_.take_loot_grants());
         if (positions_ && now >= next_checkpoint_) {
             next_checkpoint_ = now + CheckpointIntervalMs;
             save_locations();
@@ -179,6 +190,7 @@ public:
         auto remotes = session_.visible_remotes();
         game_.publish_enemies(role_ != SessionRole::idle, role_ == SessionRole::host && !remotes.empty(),
                               session_.host_id(), session_.enemy_authority_map(), session_.visible_enemies());
+        game_.publish_loot(session_.visible_loot());
         if (remotes.size() != visible_count_) {
             visible_count_ = remotes.size();
             char line[96];
@@ -391,6 +403,7 @@ private:
     std::uint64_t next_steam_attempt_{}; // Earliest automatic retry after a startup failure.
     bool steam_ready_{}; // Steam initialization completed.
     bool host_down_{}; // Previous state of the host key.
+    bool loot_down_{}; // Previous state of the guest pickup key.
     bool leave_down_{}; // Previous state of the leave key.
 };
 

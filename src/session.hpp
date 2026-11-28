@@ -40,6 +40,11 @@ public:
     // Samples the local player at a monotonic millisecond timestamp.
     void update(std::optional<LocalPlayer> player, std::uint64_t now_ms);
 
+    // Publishes the host's bounded enemy view to guests in its current map.
+    void update_enemies(const EnemyView& view, std::uint64_t now_ms);
+    // Borrows the guest's current authoritative enemy view while it is fresh.
+    const EnemyView& visible_enemies() const;
+
     // Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
     // Releases guest publication after the game has completed or declined the restore.
@@ -84,6 +89,7 @@ private:
         std::uint32_t appearance{};
         std::optional<PlayerCheckpoint> checkpoint{};
         std::optional<PlayerVitals> vitals{}; // Survives travel until this guest disconnects.
+        std::uint32_t enemy_revision{}; // Last enemy roster queued for this map visit.
     };
 
     // The subject allows unsent updates for each player to be coalesced independently.
@@ -144,6 +150,13 @@ private:
     // Sends changed native stats without adding data to movement or other peers' HUD.
     void publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t now_ms);
 
+    // Sends the whole roster reliably or its current poses without repeating mesh and health.
+    void send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster);
+    // Clears the old map's enemy authority and notifies guests that received it.
+    void clear_enemies();
+    // Validates a host-only roster or motion batch before updating the guest view.
+    void receive_enemies(const std::uint8_t* bytes, std::size_t size, bool reliable);
+
     // Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
@@ -177,6 +190,13 @@ private:
     std::optional<PlayerVitals> reported_vitals_; // Guest's last queued native stats.
     std::uint64_t next_vitals_ms_{}; // Earliest next changed report.
     bool report_vitals_{true}; // A failed checkpoint restore preserves the host's saved gauges.
+
+    EnemyView enemies_{}; // Latest validated host sample or received guest roster.
+    std::uint32_t enemy_revision_{}; // Changes when enemy identities, health or map change.
+    std::uint16_t enemy_sequence_{}; // Orders pose batches within the current revision.
+    std::uint64_t next_enemy_update_{}; // Earliest paced host batch.
+    std::uint64_t enemy_received_at_{}; // Local pump time of the last complete received batch.
+    std::uint64_t now_ms_{}; // Last session pump timestamp for expiration.
 
     // Bounded FIFO with a terminal flag for reliable backpressure.
     std::deque<Pending> outbox_;

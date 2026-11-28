@@ -134,6 +134,36 @@ bool locally_controlled(UObject* controller) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
+// Reads the stock controller flags without replacing its menu or input mode.
+bool stock_menu_flag(UObject* controller, const wchar_t* name) {
+    auto* field = scalar(controller, name, L"BoolProperty", 1, controller->GetClassPrivate()->GetPropertiesSize());
+    return field && static_cast<FBoolProperty*>(field)->GetPropertyValueInContainer(controller);
+}
+
+// Queries or sets the local world's pause through Unreal's supported gameplay entry points.
+std::optional<bool> stock_pause(AActor* local, std::optional<bool> desired = std::nullopt) {
+    auto* call = desired ? function(L"/Script/Engine.GameplayStatics:SetGamePaused", 3, 16, true) :
+                           function(L"/Script/Engine.GameplayStatics:IsGamePaused", 2, 16, true);
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) {
+        return std::nullopt;
+    }
+    const auto bytes = call->GetParmsSize();
+    auto* context = scalar(call, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), bytes);
+    auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, bytes);
+    auto* pause = desired ? scalar(call, L"bPaused", L"BoolProperty", 1, bytes) : nullptr;
+    if (!context || !result || (desired && !pause)) {
+        return std::nullopt;
+    }
+    alignas(16) std::array<std::byte, 16> frame{};
+    *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = local;
+    if (pause) {
+        static_cast<FBoolProperty*>(pause)->SetPropertyValueInContainer(frame.data(), *desired);
+    }
+    library->ProcessEvent(call, frame.data());
+    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+}
+
 // Only route to numbered playable packages from the shipping map table.
 bool supported_level(std::uint32_t level) {
     return (level >= 1 && level <= 50 && level != 27 && level != 36) || level == 60 || level == 80;
@@ -1799,9 +1829,19 @@ struct RemoteEffectSlot {
     bool trail{};
 };
 
+// A nearby Steam label follows the owned replica and never controls gameplay.
+struct PlayerNameTag {
+    FWeakObjectPtr actor; // Only this locally spawned text actor may be changed.
+    std::shared_ptr<const std::wstring> display_name; // Last name successfully assigned to the actor.
+    ULONGLONG next_spawn{}; // Bounds failed spawn or text binding retries.
+    ULONGLONG next_bounds{}; // Rechecks a moving replica's height at low cadence.
+    float height{150.0f}; // Offset from the replica origin until bounds are available.
+};
+
 // Holds only serial-backed identities of test-independent visual actors.
 struct Proxy {
     FWeakObjectPtr actor;
+    PlayerNameTag name_tag; // The label has the same map lifetime as this replica.
     FWeakObjectPtr held_actor; // Inert visual for the current hand item.
     std::shared_ptr<const HeldItemAppearance> held_item; // Applied descriptor and asset cache key.
     std::array<RemoteEffectSlot, 4> effects; // Bounded active cosmetic emitters.
@@ -1823,6 +1863,138 @@ struct Proxy {
     std::uint32_t appearance{};
     ULONGLONG renewed{};
 };
+
+// Removes the owned label on map change, disconnect, or leaving its display range.
+void retire_name_tag(PlayerNameTag& tag) {
+    if (auto* actor = static_cast<AActor*>(tag.actor.Get()); usable(actor)) {
+        actor->SetActorHiddenInGame(true);
+        actor->K2_DestroyActor();
+    }
+    tag = {};
+}
+
+// Copies UTF-16 Steam text through Unreal's own string-to-text converter.
+bool set_name_tag_text(UObject* text_component, const std::wstring& name) {
+    auto* set_text = function(L"/Script/Engine.TextRenderComponent:K2_SetText", 1, 32);
+    auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
+    auto* library = find(L"/Script/Engine.Default__KismetTextLibrary");
+    auto* input = convert ? scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize()) : nullptr;
+    auto* text = convert ? scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize()) : nullptr;
+    auto* value = set_text ? scalar(set_text, L"Value", L"TextProperty", sizeof(FText), set_text->GetParmsSize()) : nullptr;
+    if (!usable(text_component) || !input || !text || !value || !usable(library) ||
+        convert->GetOuterPrivate() != library->GetClassPrivate()) {
+        return false;
+    }
+    const FString display{name.c_str()};
+    alignas(16) std::array<std::byte, 48> conversion{};
+    alignas(16) std::array<std::byte, 32> frame{};
+    input->InitializeValue_InContainer(conversion.data());
+    text->InitializeValue_InContainer(conversion.data());
+    input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(conversion.data()), &display);
+    library->ProcessEvent(convert, conversion.data());
+    value->InitializeValue_InContainer(frame.data());
+    value->CopyCompleteValue(value->ContainerPtrToValuePtr<void>(frame.data()),
+                             text->ContainerPtrToValuePtr<void>(conversion.data()));
+    text_component->ProcessEvent(set_text, frame.data());
+    value->DestroyValue_InContainer(frame.data());
+    text->DestroyValue_InContainer(conversion.data());
+    input->DestroyValue_InContainer(conversion.data());
+    return true;
+}
+
+// Uses the native text actor's centered, bottom-aligned world geometry.
+bool configure_name_tag(UObject* component) {
+    auto* scale = function(L"/Script/Engine.TextRenderComponent:SetWorldSize", 1, 8);
+    auto* align = function(L"/Script/Engine.TextRenderComponent:SetHorizontalAlignment", 1, 8);
+    auto* size = scale ? scalar(scale, L"Value", L"FloatProperty", sizeof(float), scale->GetParmsSize()) : nullptr;
+    auto* center = align ? scalar(align, L"Value", L"ByteProperty", 1, align->GetParmsSize()) : nullptr;
+    if (!usable(component) || !size || !center) {
+        return false;
+    }
+    alignas(8) std::array<std::byte, 8> frame{};
+    *size->ContainerPtrToValuePtr<float>(frame.data()) = 18.0f; // Centimeters at the default text scale.
+    component->ProcessEvent(scale, frame.data());
+    frame = {};
+    *center->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 1; // EHTA_Center.
+    component->ProcessEvent(align, frame.data());
+    return true;
+}
+
+// Measures the proxy body without including its held item or cosmetic actors.
+void update_name_tag_height(PlayerNameTag& tag, AActor* body, float body_z, ULONGLONG now) {
+    if (now < tag.next_bounds) {
+        return;
+    }
+    tag.next_bounds = now + 125;
+    auto* bounds = function(L"/Script/Engine.Actor:GetActorBounds", 4, 32);
+    auto* origin = bounds ? scalar(bounds, L"Origin", L"StructProperty", 3 * sizeof(float), bounds->GetParmsSize()) : nullptr;
+    auto* extent = bounds ? scalar(bounds, L"BoxExtent", L"StructProperty", 3 * sizeof(float), bounds->GetParmsSize()) : nullptr;
+    if (origin && extent) {
+        alignas(16) std::array<std::byte, 32> frame{}; // No collision-only or attached-actor bounds.
+        body->ProcessEvent(bounds, frame.data());
+        const auto center_z = (*origin->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()))[2];
+        const auto radius_z = (*extent->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()))[2];
+        const auto height = center_z + radius_z - body_z;
+        if (radius_z > 0.0f && height > 0.0f && height < 350.0f) {
+            tag.height = height + 12.0f;
+        }
+    }
+}
+
+// Places one local label above the body and turns its positive X axis toward the camera.
+void sync_name_tag(Proxy& proxy, AActor* body, UWorld* world, Pose local, const std::array<float, 3>& camera,
+                   const std::shared_ptr<const std::wstring>& display_name, ULONGLONG now) {
+    auto& tag = proxy.name_tag;
+    auto* actor = static_cast<AActor*>(tag.actor.Get());
+    const auto range = usable(actor) ? 600.0f : 500.0f; // Hysteresis prevents flicker around five meters.
+    const auto dx = proxy.pose.x - local.x;
+    const auto dy = proxy.pose.y - local.y;
+    const auto dz = proxy.pose.z - local.z;
+    if (!display_name || display_name->empty() || dx * dx + dy * dy + dz * dz > range * range) {
+        retire_name_tag(tag);
+        return;
+    }
+    const auto at = aligned(proxy.pose, proxy.offset);
+    update_name_tag_height(tag, body, at.z, now);
+    const auto label_z = at.z + tag.height;
+    if (!usable(actor)) {
+        if (now < tag.next_spawn) {
+            return;
+        }
+        tag.next_spawn = now + 1000;
+        auto* type = static_cast<UClass*>(find(L"/Script/Engine.TextRenderActor"));
+        actor = usable(type) ? spawn_actor(world, type, {at.x, at.y, label_z, 0.0f}) : nullptr;
+        if (!usable(actor)) {
+            return;
+        }
+        actor->SetActorEnableCollision(false);
+        actor->SetActorTickEnabled(false);
+        if (!configure_name_tag(object_field(actor, L"TextRender")) || !renew(actor)) {
+            actor->K2_DestroyActor();
+            return;
+        }
+        tag.actor = actor;
+        tag.display_name.reset();
+        if (tag.actor.Get() != actor) {
+            actor->K2_DestroyActor();
+            return;
+        }
+    }
+    if (tag.display_name != display_name) {
+        if (!set_name_tag_text(object_field(actor, L"TextRender"), *display_name)) {
+            retire_name_tag(tag);
+            tag.next_spawn = now + 1000;
+            return;
+        }
+        tag.display_name = display_name;
+    }
+    const auto view_x = camera[0] - at.x;
+    const auto view_y = camera[1] - at.y;
+    const auto pitch = std::atan2(camera[2] - label_z, std::hypot(view_x, view_y)) / DegreesToRadians;
+    const auto yaw = std::atan2(view_y, view_x) / DegreesToRadians;
+    FHitResult hit{};
+    actor->K2_SetActorLocationAndRotation({at.x, at.y, label_z}, {pitch, yaw, 0.0f}, false, hit, true);
+}
 
 // Destroys only the inert actor owned by this replica.
 void retire_held_visual(Proxy& proxy) {
@@ -2857,6 +3029,237 @@ bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, Player
            matches(read_gauge(status, SubGauge::stamina), saved.stamina);
 }
 
+// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
+class EnemyMirror {
+    struct Source {
+        EffectIdentity actor; // Compared only against live actors returned by this world's query.
+        std::uint32_t id{}; // Host identity survives roster and pose changes.
+    };
+    struct Replica {
+        std::string mesh; // The checked stock mesh bound to this owned actor.
+        FWeakObjectPtr actor;
+        Pose pose{}; // The current visual pose.
+        Pose target{}; // The most recent accepted host pose.
+    };
+public:
+    // Queries only the current playable world and captures its closest stock enemies.
+    EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin) {
+        constexpr float Range = 3000.0f; // Share only the host's local encounter, in centimeters.
+        auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+        auto* query = function(L"/Script/Engine.GameplayStatics:GetAllActorsOfClass", 3, 48, true);
+        auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+        if (!usable(type) || !usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) {
+            return {};
+        }
+        const auto size = query->GetParmsSize();
+        auto* context = scalar(query, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+        auto* actor_class = scalar(query, L"ActorClass", L"ClassProperty", sizeof(UClass*), size);
+        auto* out = scalar(query, L"OutActors", L"ArrayProperty", sizeof(FScriptArray), size);
+        auto* inner = out ? static_cast<FArrayProperty*>(out)->GetInner() : nullptr;
+        if (!context || !actor_class || !inner || inner->GetElementSize() != sizeof(UObject*) ||
+            inner->GetClass().GetFName().ToString() != L"ObjectProperty") {
+            return {};
+        }
+        alignas(16) std::array<std::byte, 48> frame{};
+        *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
+        *actor_class->ContainerPtrToValuePtr<UClass*>(frame.data()) = type;
+        library->ProcessEvent(query, frame.data());
+        auto release = [](FScriptArray* array) { array->Empty(0, sizeof(UObject*), alignof(UObject*)); };
+        const std::unique_ptr<FScriptArray, decltype(release)> actors(out->ContainerPtrToValuePtr<FScriptArray>(frame.data()), release);
+        struct Candidate { AActor* actor; float distance; };
+        std::vector<Candidate> nearest;
+        nearest.reserve(MaxSharedEnemies + 1);
+        auto* entries = static_cast<AActor**>(actors->GetData());
+        for (int index = 0; entries && index < actors->Num(); ++index) {
+            auto* actor = entries[index];
+            if (!usable(actor) || actor->GetWorld() != world || !actor->IsA(type)) {
+                continue;
+            }
+            const auto pose = actor_pose(actor);
+            const float x = pose.x - origin.x, y = pose.y - origin.y, z = pose.z - origin.z;
+            const float distance = x * x + y * y + z * z;
+            if (!std::isfinite(distance) || distance > Range * Range ||
+                (nearest.size() == MaxSharedEnemies && distance >= nearest.back().distance)) {
+                continue;
+            }
+            const auto position = std::lower_bound(nearest.begin(), nearest.end(), distance,
+                [](const Candidate& prior, float value) { return prior.distance < value; });
+            nearest.insert(position, {actor, distance});
+            if (nearest.size() > MaxSharedEnemies) {
+                nearest.pop_back();
+            }
+        }
+        EnemyView view{map, {}};
+        std::vector<Source> sources;
+        view.enemies.reserve(nearest.size());
+        sources.reserve(nearest.size());
+        for (const auto& candidate : nearest) {
+            auto* body = object_field(candidate.actor, L"Mesh");
+            auto* asset = object_field(body, L"SkeletalMesh");
+            const auto mesh = asset ? item_name(asset->GetPathName()) : std::string{};
+            auto* hidden_flag = scalar(candidate.actor, L"bHidden", L"BoolProperty", 1,
+                                       candidate.actor->GetClassPrivate()->GetPropertiesSize());
+            const bool hidden = hidden_flag &&
+                static_cast<FBoolProperty*>(hidden_flag)->GetPropertyValueInContainer(candidate.actor);
+            if (!stock_enemy_mesh(mesh) || hidden || !visible_part(body)) {
+                continue;
+            }
+            const auto health = native_float(candidate.actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+            const auto maximum = native_float(candidate.actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+            std::array<float, 3> point{}, rotation{};
+            if (!health || !maximum || *maximum <= 0.0f ||
+                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
+                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) {
+                continue;
+            }
+            const auto prior = std::find_if(sources_.begin(), sources_.end(),
+                [&](const Source& source) { return source.actor.matches(candidate.actor); });
+            const auto id = prior == sources_.end() ? ++next_id_ : prior->id;
+            if (!id) {
+                continue;
+            }
+            sources.push_back({EffectIdentity(candidate.actor), id});
+            view.enemies.push_back({id, mesh, {point[0], point[1], point[2], rotation[1]}, {std::clamp(*health, 0.0f, *maximum), *maximum}});
+        }
+        sources_ = std::move(sources);
+        std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        return view;
+    }
+
+    // Draws only inert stock meshes for the enemy view supplied by the host.
+    void show(UWorld* world, MapId map, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
+        const auto& desired = view.enemies;
+        const auto visible = [map, &view](const EnemyVisual& enemy) {
+            return map == view.map && enemy.health.current > 0.0f && finite(enemy.pose);
+        };
+        for (auto it = replicas_.begin(); it != replicas_.end();) {
+            const auto found = std::find_if(desired.begin(), desired.end(),
+                [&](const auto& enemy) { return enemy.id == it->first && enemy.mesh == it->second.mesh && visible(enemy); });
+            if (!usable(it->second.actor.Get()) || found == desired.end()) {
+                retire(it->second);
+                it = replicas_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        const auto elapsed = shown_at_ ? now - shown_at_ : 0;
+        shown_at_ = now;
+        const auto blend = std::min(1.0f, static_cast<float>(elapsed) / 65.0f);
+        for (const auto& enemy : desired) {
+            if (!visible(enemy)) {
+                continue;
+            }
+            auto found = replicas_.find(enemy.id);
+            if (found == replicas_.end()) {
+                if (now >= next_spawn_) {
+                    next_spawn_ = now + 150; // Spread cold asset loads across frames.
+                    if (spawn(world, enemy) && log && !reported_) {
+                        reported_ = true;
+                        log("Host enemy visual created on the current map.");
+                    }
+                }
+                continue;
+            }
+            auto& replica = found->second;
+            replica.target = enemy.pose;
+            auto* actor = static_cast<AActor*>(replica.actor.Get());
+            if (!usable(actor) || actor->GetWorld() != world) {
+                continue;
+            }
+            const auto& current = replica.pose;
+            const auto& target = replica.target;
+            const auto yaw = std::remainder(target.yaw - current.yaw, 360.0f);
+            if (std::hypot(target.x - current.x, target.y - current.y, target.z - current.z) < 0.1f &&
+                std::abs(yaw) < 0.1f) {
+                continue;
+            }
+            const Pose pose{std::lerp(current.x, target.x, blend), std::lerp(current.y, target.y, blend),
+                            std::lerp(current.z, target.z, blend), current.yaw + yaw * blend};
+            if (set_pose(actor, pose)) {
+                replica.pose = pose;
+            }
+        }
+        if (now >= next_renew_) {
+            next_renew_ = now + 3000;
+            for (auto& [id, replica] : replicas_) {
+                if (auto* actor = static_cast<AActor*>(replica.actor.Get()); usable(actor)) {
+                    renew(actor);
+                }
+            }
+        }
+    }
+
+    // Retires only our actors and releases source identities on travel or session end.
+    void clear() {
+        for (auto& [id, replica] : replicas_) {
+            retire(replica);
+        }
+        replicas_.clear();
+        sources_.clear();
+        next_spawn_ = shown_at_ = next_renew_ = 0;
+        reported_ = false;
+    }
+
+private:
+    // Seeds the model with a compatible stock idle pose when that family ships one.
+    static void bind_idle(UObject* body, UObject* mesh, std::string_view path) {
+        constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
+        const auto folder = path.find("/Meshes/");
+        if (folder < Root.size() + 4) {
+            return;
+        }
+        const auto object = "A_" + std::string(path.substr(Root.size(), 4)) + "_Idle";
+        const auto clip_path = std::string(path.substr(0, folder)) + "/Animations/" + object + "." + object;
+        auto* clip = load_typed_asset(clip_path, L"/Script/Engine.AnimSequence", L"AnimSequence");
+        const auto length = action_length(clip);
+        if (length && object_field(clip, L"Skeleton") == object_field(mesh, L"Skeleton")) {
+            auto pose = prepare_action(body, clip, *length, 0);
+            seek_sequence(pose, 0.0f);
+        }
+    }
+
+    // Loads a typed stock mesh and initializes one collision-free display actor.
+    bool spawn(UWorld* world, const EnemyVisual& enemy) {
+        auto* mesh = stock_enemy_mesh(enemy.mesh) ?
+            load_typed_asset(enemy.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") : nullptr;
+        auto* type = static_cast<UClass*>(find(MeshActorClass));
+        auto* actor = mesh && usable(type) ? spawn_actor(world, type, enemy.pose) : nullptr;
+        if (!usable(actor)) {
+            return false;
+        }
+        actor->SetActorEnableCollision(false);
+        actor->SetActorTickEnabled(false);
+        auto* body = object_field(actor, L"SkeletalMeshComponent");
+        if (body && bind_mesh(body, mesh) && renew(actor)) {
+            Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose};
+            replica.actor = actor;
+            if (replica.actor.Get() == actor) {
+                bind_idle(body, mesh, enemy.mesh);
+                replicas_.emplace(enemy.id, std::move(replica));
+                return true;
+            }
+        }
+        actor->K2_DestroyActor();
+        return false;
+    }
+
+    // Never touches actors belonging to the local game or the host's AI.
+    static void retire(Replica& replica) {
+        if (auto* actor = static_cast<AActor*>(replica.actor.Get()); usable(actor)) {
+            actor->SetActorHiddenInGame(true);
+            actor->K2_DestroyActor();
+        }
+    }
+
+    std::vector<Source> sources_; // Bounded current capture identities.
+    std::unordered_map<std::uint32_t, Replica> replicas_; // Owned guest visual actors.
+    std::uint32_t next_id_{}; // Avoids reusing previous world identities.
+    ULONGLONG next_spawn_{}; // Limits synchronous stock asset loading.
+    ULONGLONG next_renew_{}; // Keeps only currently visible proxies alive.
+    ULONGLONG shown_at_{}; // Last visual frame for interpolation.
+    bool reported_{}; // One spawn confirmation per visited map.
+};
+
 // Protects callback addresses for the pinned UE4SS version's non-removable hooks.
 bool pin_callbacks() {
     HMODULE module{};
@@ -2868,6 +3271,12 @@ bool pin_callbacks() {
 
 // Owns engine handles on the game thread and exports only plain snapshots.
 struct GameBridge::Impl {
+    std::atomic<bool> session_running{false}; // Multiplayer menus keep this shared world running.
+    std::atomic<bool> enemy_capture{false}; // The host only scans while a guest shares its map.
+    EnemyView local_enemy_view; // Game-thread capture published through the mailbox.
+    EnemyView desired_enemies; // Snapshot from the host, published through the mailbox.
+    EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
+    ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
     explicit Impl(Log logger) : log(logger) {}
 
     // A connection can cancel this request while native map travel is in progress.
@@ -2899,6 +3308,9 @@ struct GameBridge::Impl {
     FWeakObjectPtr pawn_identity; // Validates a retained pawn without dereferencing a stale address.
     UWorld* world_hint{};
     UClass* player_class{};
+    ULONGLONG next_menu_pause_check{}; // Keeps pause checks off the high-frequency hook path.
+    bool applying_menu_pause{}; // A reflected pause call can issue another ProcessEvent.
+    bool menu_pause_suppressed{}; // Restores the stock pause if the session ends inside the menu.
     MapId map{};
     std::uint32_t level{}; // Native travel ID if supported.
     Campaign campaign{}; // Game mode of the current possessed pawn.
@@ -2926,6 +3338,7 @@ struct GameBridge::Impl {
     ULONGLONG next_held_sample{}; // Item checks run separately from the fast motion path.
     std::shared_ptr<const HeldItemAppearance> held_item; // Reused until the visible grip changes.
     PeerHealthHud health_hud; // Owns only the multiplayer widgets appended to the stock panel.
+    std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
     std::optional<PlayerVitals> sampled_vitals; // Last complete checkpoint snapshot of the local gauges.
     ULONGLONG next_health_sample{}; // Limits native reads to once per tenth of a second.
@@ -3256,6 +3669,7 @@ struct GameBridge::Impl {
     // Retires a proxy only while its weak reference still identifies a live actor.
     static void retire(Proxy& proxy) {
         sync_remote_effects(proxy, {}, 0);
+        retire_name_tag(proxy.name_tag);
         retire_held_visual(proxy);
         for (auto& part : proxy.parts) {
             if (auto* child = static_cast<AActor*>(part.Get()); usable(child)) {
@@ -3271,7 +3685,12 @@ struct GameBridge::Impl {
 
     // Clears the previous map even if a network frame is still in flight.
     void clear_world() {
+        next_menu_pause_check = 0;
+        menu_pause_suppressed = false;
+        enemy_mirror.clear();
+        next_enemy_capture = 0;
         health_hud.clear();
+        name_roster.clear();
         sampled_health.reset();
         sampled_vitals.reset();
         next_health_sample = next_health_hud = 0;
@@ -3315,6 +3734,7 @@ struct GameBridge::Impl {
         next_pawn_check = 0;
         std::lock_guard<std::mutex> lock(mailbox);
         local.reset();
+        local_enemy_view = {};
     }
 
     // Publishes a completed position before signaling the join handshake.
@@ -3678,6 +4098,14 @@ struct GameBridge::Impl {
         }
 
         std::optional<Appearance> look;
+        std::array<float, 3> camera{pose.x, pose.y, pose.z + 100.0f};
+        if (!name_roster.empty()) {
+            auto* manager = object_field(object_field(player, L"Controller"), L"PlayerCameraManager");
+            std::array<float, 3> current_camera{};
+            if (manager && components(manager, L"/Script/Engine.PlayerCameraManager:GetCameraLocation", current_camera)) {
+                camera = current_camera;
+            }
+        }
         for (const auto& peer : players) {
             if (!permitted(peer)) {
                 continue;
@@ -3702,6 +4130,9 @@ struct GameBridge::Impl {
             sync_held_visual(proxy, world, actor, peer.held_item, now);
             if (now - proxy.renewed >= 3000) {
                 renew(actor);
+                if (auto* tag = static_cast<AActor*>(proxy.name_tag.actor.Get()); usable(tag)) {
+                    renew(tag);
+                }
                 if (auto* item = static_cast<AActor*>(proxy.held_actor.Get()); usable(item)) {
                     renew(item);
                 }
@@ -3727,6 +4158,9 @@ struct GameBridge::Impl {
                     report("Unreal rejected a remote body transform.");
                 }
             }
+            const auto name = std::ranges::find(name_roster, peer.peer, &PeerHealth::peer);
+            sync_name_tag(proxy, actor, world, pose, camera,
+                          name == name_roster.end() ? nullptr : name->display_name, now);
             animate(proxy, actor, next.velocity, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
             const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
             if (log && effects_started.particle && !logged_remote_particle) {
@@ -3757,10 +4191,98 @@ struct GameBridge::Impl {
         }
     }
 
+    // Reconciles only a normal menu opened by the possessed local player.
+    void sync_stock_menu_pause(AActor* actor, ULONGLONG now, bool immediate = false) {
+        const bool shared_world = active.load() && session_running.load();
+        if (applying_menu_pause || (!shared_world && !menu_pause_suppressed) || !map ||
+            (!immediate && now < next_menu_pause_check) || !usable(actor) || actor->GetWorld() != world_hint) {
+            return;
+        }
+        next_menu_pause_check = now + 80;
+        auto* controller = object_field(actor, L"Controller");
+        if (!controller || object_field(controller, L"Pawn") != actor || !locally_controlled(controller) ||
+            stock_menu_flag(controller, L"bIsEventPlay")) {
+            return;
+        }
+        if (!stock_menu_flag(controller, L"bOpenedSystemMenu") && !stock_menu_flag(controller, L"bShowedMenu")) {
+            menu_pause_suppressed = false;
+            return;
+        }
+        applying_menu_pause = true;
+        struct ResetFlag {
+            bool& flag;
+            ~ResetFlag() { flag = false; }
+        } reset{applying_menu_pause};
+        const auto paused = stock_pause(actor);
+        if (!paused) {
+            return;
+        }
+        if (shared_world && *paused) {
+            if (stock_pause(actor, false).value_or(false)) {
+                if (!menu_pause_suppressed && log) {
+                    log("Stock menu opened while the multiplayer world kept running.");
+                }
+                menu_pause_suppressed = true;
+            }
+        } else if (!shared_world && menu_pause_suppressed) {
+            menu_pause_suppressed = !*paused && !stock_pause(actor, true).value_or(false);
+        }
+    }
+
+    // Checks stock controller and widget callbacks even while regular actor ticks are paused.
+    void after_stock_menu(UObject* receiver, UFunction* event) noexcept {
+        if (!active.load() || game_thread.load() != GetCurrentThreadId() ||
+            (!session_running.load() && !menu_pause_suppressed) || applying_menu_pause ||
+            !map || !receiver || !event || event->HasAnyFunctionFlags(FUNC_Native)) {
+            return;
+        }
+        try {
+            auto* type = receiver->GetClassPrivate();
+            if (!type) {
+                return;
+            }
+            static const FName controller_name(L"BP_AbyssPlayerController_C", FNAME_Add);
+            static const FName inventory_name(L"WBP_MenuLayout_C", FNAME_Add);
+            static const FName system_name(L"WBP_SysMenuLayout_C", FNAME_Add);
+            const auto& name = type->GetNamePrivate();
+            if (name != controller_name && name != inventory_name && name != system_name) {
+                return;
+            }
+            auto* player = static_cast<AActor*>(pawn_identity.Get());
+            if (!usable(player)) {
+                return;
+            }
+            auto* controller = object_field(player, L"Controller");
+            if (!controller) {
+                return;
+            }
+            if (name == controller_name) {
+                if (receiver != controller) {
+                    return;
+                }
+            } else {
+                auto* widget_type = static_cast<UClass*>(find(L"/Script/UMG.UserWidget"));
+                if (!usable(widget_type) || !receiver->IsA(widget_type) ||
+                    animation_object(receiver, L"/Script/UMG.UserWidget:GetOwningPlayer") != controller) {
+                    return;
+                }
+            }
+            static const FName open_pause(L"OpenPauseMenu", FNAME_Add);
+            static const FName open_system(L"OpenSysMenu", FNAME_Add);
+            static const FName construct(L"Construct", FNAME_Add);
+            const auto& event_name = event->GetNamePrivate();
+            sync_stock_menu_pause(player, game_time_ms(),
+                                  event_name == open_pause || event_name == open_system || event_name == construct);
+        } catch (...) {
+            // A missing or replaced stock UI object must leave the engine's normal state intact.
+        }
+    }
+
     // Handles one proven local player tick. All gameplay calls stay on this thread.
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
             if (bound_thread == thread && pawn_hint) {
+                sync_stock_menu_pause(static_cast<AActor*>(pawn_identity.Get()), game_time_ms(), true);
                 clear_world();
             }
             return;
@@ -3803,6 +4325,7 @@ struct GameBridge::Impl {
             possessed_at = now;
         }
         last_frame = now;
+        sync_stock_menu_pause(actor, now);
         if (!map || restore_player(actor, world, now)) {
             return;
         }
@@ -3823,6 +4346,12 @@ struct GameBridge::Impl {
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
+        std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
+        if (enemy_capture.load() && now >= next_enemy_capture) {
+            next_enemy_capture = now + 200;
+            enemies_sample = enemy_mirror.capture(actor, world, map, pose);
+        }
+        EnemyView enemies;
         {
             std::lock_guard<std::mutex> lock(mailbox);
             if (restore_request) {
@@ -3832,6 +4361,12 @@ struct GameBridge::Impl {
                                 std::move(effects), health, std::move(locomotion), sampled_vitals};
             local_at = now;
             remotes = desired;
+            if (enemies_sample) {
+                local_enemy_view = std::move(*enemies_sample);
+            }
+            if (desired_enemies.map == map) {
+                enemies = desired_enemies;
+            }
             if (refresh_health_hud) {
                 party_health = desired_health;
             }
@@ -3839,8 +4374,10 @@ struct GameBridge::Impl {
         if (refresh_health_hud) {
             next_health_hud = now + 100;
             health_hud.sync(actor, party_health, now);
+            name_roster = std::move(party_health);
         }
         present(actor, world, pose, remotes, now);
+        enemy_mirror.show(world, map, enemies, now, log);
     }
 
     // Contains bridge exceptions within the UE4SS lifecycle callback.
@@ -3891,8 +4428,9 @@ void GameBridge::start() {
         Hook::RegisterProcessEventPreCallback([shared](UObject*, UFunction* notify, void* frame) {
             shared->on_footstep(notify, frame, false);
         });
-        Hook::RegisterProcessEventPostCallback([shared](UObject*, UFunction* notify, void* frame) {
+        Hook::RegisterProcessEventPostCallback([shared](UObject* receiver, UFunction* notify, void* frame) {
             shared->on_footstep(notify, frame, true);
+            shared->after_stock_menu(receiver, notify);
         });
         shared->footstep_hook = true;
     }
@@ -3905,9 +4443,13 @@ void GameBridge::start() {
 
 void GameBridge::stop() {
     impl_->active.store(false);
+    impl_->session_running.store(false);
+    impl_->enemy_capture.store(false);
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired.clear();
     impl_->desired_health.clear();
+    impl_->desired_enemies = {};
+    impl_->local_enemy_view = {};
     impl_->local.reset();
     impl_->restore_request.reset();
     impl_->restore_result.reset();
@@ -3964,6 +4506,25 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired = std::move(players);
     impl_->desired_health = std::move(health);
+}
+
+EnemyView GameBridge::local_enemies() const {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return impl_->enemy_capture.load() && impl_->local && game_time_ms() - impl_->local_at <= PawnTickGap ?
+        impl_->local_enemy_view : EnemyView{};
+}
+
+void GameBridge::publish_enemies(bool connected, bool capture, const EnemyView& view) {
+    if (!impl_->active.load()) {
+        return;
+    }
+    impl_->session_running.store(connected);
+    impl_->enemy_capture.store(capture);
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    impl_->desired_enemies = connected ? view : EnemyView{};
+    if (!capture) {
+        impl_->local_enemy_view = {};
+    }
 }
 
 } // namespace abyss

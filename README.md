@@ -8,6 +8,10 @@ This first milestone shows other players on the same playable Made in Abyss map.
 2. For this test, run AbyssMultiplayer as the only multiplayer mod. Launch the game through Steam. The host presses **F6** to open the invitation dialog. The guest accepts the Steam invite while their game is open.
 3. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. **F8** leaves the session.
 
+Steam names appear above nearby party members. The stock inventory and system menus keep the shared world running during multiplayer.
+
+The enemy preview shows up to eight stock enemies within 30 metres of the host to guests on the same map. The host publishes their positions and health. The preview runs alongside the guest's stock encounters. Shared hits and enemy replacement are pending.
+
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` in the Win64 directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 
 The host saves each guest's location, health, hunger, and stamina under `%LOCALAPPDATA%\AbyssMultiplayer\worlds\<host Steam ID>\<hello or deep>\players`. Rejoin the same host from the same campaign to restore the checkpoint. The mod loads the saved map before applying the position and gauges. Use copied game profiles for testing because the game's normal map travel can trigger its autosave.

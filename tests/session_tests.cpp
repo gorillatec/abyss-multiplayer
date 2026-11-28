@@ -938,6 +938,95 @@ void full_party() {
             "latest pose and sequence survive a backlog");
 }
 
+// Exercises authoritative enemy metadata, compact poses, and both kinds of map change.
+void shared_enemies() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    auto& other_map = net.sessions[C];
+    host.update(sample(First), 0);
+    first.update(sample(First), 0);
+    second.update(sample(First), 0);
+    other_map.update(sample(Second), 0);
+    net.flush();
+
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    EnemyView view{First, {}};
+    view.enemies.push_back({7, mesh, sample(First, 30).pose, {70, 100}});
+    view.enemies.push_back({8, "/Game/Custom/Fake.Fake", sample(First).pose, {70, 100}});
+    view.enemies.push_back({9, mesh, sample(First).pose, {101, 100}});
+    view.enemies.push_back({7, mesh, sample(First, 99).pose, {70, 100}});
+    host.update_enemies(view, 0);
+    const auto roster = take(host);
+    const auto second_roster = take(host);
+    require(roster.peer == A && second_roster.peer == B && roster.reliable && second_roster.reliable &&
+            roster.bytes.size() < 2048 && !host.next_packet(), "only same-map guests receive a bounded reliable enemy roster");
+
+    // Neither a guest's own samples nor its claims on the wire can create an enemy view.
+    first.update_enemies(view, 0);
+    deliver(host, A, roster);
+    deliver(first, B, roster);
+    auto malformed = roster;
+    malformed.bytes.push_back(0);
+    deliver(first, Host, malformed);
+    require(!first.next_packet() && !host.next_packet() && !first.visible_enemies().map &&
+            !host.visible_enemies().map && !other_map.visible_enemies().map, "forged and malformed enemy state is ignored");
+    deliver(first, Host, roster);
+    deliver(second, Host, second_roster);
+    const auto& initial = first.visible_enemies();
+    require(initial.map == First && initial.enemies.size() == 1 && initial.enemies[0].id == 7 &&
+            initial.enemies[0].mesh == mesh && initial.enemies[0].pose.x == 30 &&
+            initial.enemies[0].health == PlayerHealth{70, 100}, "host roster strips invalid entries and carries native health");
+
+    view.enemies[0].pose = sample(First, 45, {60, 0, 0}).pose;
+    host.update_enemies(view, 99);
+    require(!host.next_packet(), "enemy sampling never adds work to each player motion slot");
+    host.update_enemies(view, 100);
+    const auto older = take(host);
+    require(older.peer == A && !older.reliable && older.bytes.size() == 52,
+            "one-row enemy motion carries only bounded position, velocity and identity");
+    deliver(second, Host, take(host));
+    view.enemies[0].pose.x = 55;
+    host.update(sample(First, 14), 200);
+    host.update_enemies(view, 200);
+    net.flush();
+    deliver(first, Host, older);
+    require(first.visible_enemies().enemies[0].pose.x == 55 && peer_pose(first, Host).x == 14,
+            "stale enemy motion is ignored and the player motion stream remains independent");
+
+    view.enemies[0].health.current = 0;
+    host.update_enemies(view, 300);
+    const auto health = take(host);
+    require(health.reliable, "authoritative health changes use reliable metadata");
+    deliver(first, Host, health);
+    net.flush();
+    deliver(first, Host, older);
+    require(first.visible_enemies().enemies[0].pose.x == 55 &&
+            first.visible_enemies().enemies[0].health == PlayerHealth{0, 100},
+            "latest health and pose survive packets from older rosters");
+
+    first.update(sample(First), 751);
+    require(!first.visible_enemies().map, "a stalled enemy feed expires");
+    host.update_enemies(view, 800);
+    net.flush();
+    require(first.visible_enemies().map == First, "a stationary heartbeat resumes the accepted roster");
+    first.update(sample(Second), 900);
+    deliver(first, Host, health);
+    require(!first.visible_enemies().map, "guest travel clears the view and ignores its old epoch");
+    net.flush();
+    host.update(sample(Second), 900);
+    net.flush();
+    require(!second.visible_enemies().map && !other_map.visible_enemies().map, "host travel clears the departed map immediately");
+    view.map = Second;
+    host.update_enemies(view, 900);
+    net.flush();
+    require(first.visible_enemies().map == Second && other_map.visible_enemies().map == Second,
+            "new same-map guests receive the new world revision");
+    other_map.on_peer_left(Host);
+    require(!other_map.visible_enemies().map, "disconnect clears authoritative enemy state");
+}
+
 } // namespace
 
 // Runs the focused multiplayer protocol and routing checks.
@@ -959,5 +1048,6 @@ int main() {
     invalid_inputs();
     bounded_outbox();
     full_party();
+    shared_enemies();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

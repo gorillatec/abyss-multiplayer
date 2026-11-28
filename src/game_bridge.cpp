@@ -783,16 +783,13 @@ std::string capture_held_stance(AActor* player) {
 // Pairs authored one-dimensional speed coordinates with local stock clips.
 using HeldStanceSamples = std::array<std::pair<float, UObject*>, 3>;
 
-// Loads only the bounded stock key and checks its sample count and skeleton.
-std::optional<HeldStanceSamples> held_stance_samples(std::string_view stance, UObject* skeleton, std::int32_t count) {
-    std::string path(SeekerBlendRoot); // Build the canonical object path from the bounded key.
-    path.append(stance).append(".").append(stance.substr(stance.find('/') + 1));
-    auto* blend = load_typed_asset(path, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
+// Reads authored samples from a stock BlendSpace loaded by either client.
+std::optional<HeldStanceSamples> stance_samples(UObject* blend, UObject* skeleton, std::int32_t count = 0) {
     if (!blend || object_field(blend, L"Skeleton") != skeleton) {
         return std::nullopt;
     }
-    const auto rows = animation_rows({blend->GetClassPrivate(), blend}, L"SampleData", L"/Script/Engine.BlendSample", count);
-    if (rows.count != count) {
+    const auto rows = animation_rows({blend->GetClassPrivate(), blend}, L"SampleData", L"/Script/Engine.BlendSample", 3);
+    if (!rows.count || (count && rows.count != count)) {
         return std::nullopt;
     }
     HeldStanceSamples samples{};
@@ -805,12 +802,20 @@ std::optional<HeldStanceSamples> held_stance_samples(std::string_view stance, UO
         }
         samples[index] = {(*speed)[0], clip};
     }
-    const auto end = samples.begin() + count; // A split blend space fills only the first two entries.
+    const auto end = samples.begin() + rows.count; // A split blend space fills only the first two entries.
     std::sort(samples.begin(), end, [](const auto& a, const auto& b) { return a.first < b.first; });
     if (std::adjacent_find(samples.begin(), end, [](const auto& a, const auto& b) { return a.first == b.first; }) != end) {
         return std::nullopt;
     }
     return samples;
+}
+
+// Loads a BlendSpace only from a validated stock key supplied by the mod.
+std::optional<HeldStanceSamples> held_stance_samples(std::string_view stance, UObject* skeleton, std::int32_t count) {
+    std::string path(SeekerBlendRoot);
+    path.append(stance).append(".").append(stance.substr(stance.find('/') + 1));
+    auto* blend = load_typed_asset(path, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
+    return stance_samples(blend, skeleton, count);
 }
 
 // Selects idle, walk or jog from the stock combined blend space or validated split pair.
@@ -859,25 +864,19 @@ std::optional<float> montage_value(UObject* anim, UObject* montage, const wchar_
     return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
 }
 
-// Uses the same wall-time lead Unreal uses to leave its active montage list.
+// Reads the authored duration that stock playback uses for the outgoing fade.
 float montage_blend_out(UObject* montage) {
-    constexpr float maximum = 0.5f; // Bound a reported blend lead before replicating it.
-    constexpr float fallback = 0.2f; // Stock FAlphaBlend default if reflection is unavailable.
-    const auto trigger = animation_field<float>({montage->GetClassPrivate(), montage},
-                                                  L"BlendOutTriggerTime", L"FloatProperty");
-    if (trigger && std::isfinite(*trigger) && *trigger >= 0.0f) {
-        return std::min(*trigger, maximum);
-    }
+    constexpr float maximum = 0.5f; // Bounds the wire value before replication.
     auto* query = function(L"/Script/Engine.AnimMontage:GetDefaultBlendOutTime", 1, 8);
     auto* result = query ? scalar(query, L"ReturnValue", L"FloatProperty", sizeof(float),
                                   query->GetParmsSize()) : nullptr;
     if (!result) {
-        return fallback;
+        return 0.0f;
     }
     alignas(16) std::array<std::byte, 8> frame{};
     montage->ProcessEvent(query, frame.data());
     const auto value = *result->ContainerPtrToValuePtr<float>(frame.data());
-    return std::isfinite(value) && value >= 0.0f ? std::min(value, maximum) : fallback;
+    return std::isfinite(value) && value > 0.0f ? std::min(value, maximum) : 0.0f;
 }
 
 // Only plain sequences can be sampled on a stand-alone skeletal visual.
@@ -891,6 +890,22 @@ std::optional<float> action_length(UObject* clip) {
     const auto length = animation_field<float>(row, L"SequenceLength", L"FloatProperty");
     return additive && *additive == 0 && length && std::isfinite(*length) &&
                    *length > 0.0f && *length <= 600.0f ? length : std::nullopt;
+}
+
+// Reads the standing sample from the live Seeker graph, including its equipment changeover.
+UObject* capture_idle_clip(AActor* player) {
+    auto* mesh = object_field(player, L"Mesh");
+    auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+    auto* seeker = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAnimSeekerBase"));
+    auto* skeleton = object_field(object_field(mesh, L"SkeletalMesh"), L"Skeleton");
+    if (!anim || !usable(seeker) || !anim->IsA(seeker) || !skeleton) {
+        return nullptr;
+    }
+    const auto weight = animation_field<float>({anim->GetClassPrivate(), anim}, L"Normal_IdleWalkRunWeight", L"FloatProperty");
+    auto* blend = object_field(anim, weight && *weight >= 0.5f ? L"Normal_IdleWalk_B" : L"Normal_IdleWalk_A");
+    const auto samples = stance_samples(blend, skeleton);
+    auto* clip = samples && samples->front().first == 0.0f ? samples->front().second : nullptr;
+    return action_length(clip) ? clip : nullptr;
 }
 
 // One stock sequence currently evaluated by the local montage.
@@ -976,9 +991,6 @@ std::optional<ActionSample> capture_action(AActor* player) {
     return std::nullopt;
 }
 
-// Native cosmetic crossfade interval and guard against interrupting a partial blend.
-constexpr ULONGLONG ClipBlendMs = 110;
-
 // Owns the seek binding for the one active track in a private Unreal montage slot.
 struct MontagePlayback {
     FWeakObjectPtr anim; // Kept alive by the proxy's skeletal component.
@@ -1007,7 +1019,8 @@ bool seek_montage(MontagePlayback& playback, float phase) {
 }
 
 // Keeps the single-node montage slot installed and uses Unreal's native pose weights.
-bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float length, float phase, ULONGLONG now) {
+bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float length, float phase, ULONGLONG now,
+                  ULONGLONG blend_ms = DefaultActionBlendMs) {
     if (playback.disabled || !usable(body) || !usable(clip)) {
         return false;
     }
@@ -1060,7 +1073,8 @@ bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float
         }
         frame = {};
     }
-    const float blend = first ? 0.0f : static_cast<float>(ClipBlendMs) * 0.001f;
+    const auto duration = first ? ULONGLONG{0} : blend_ms; // The first slot anchor needs full weight immediately.
+    const float blend = static_cast<float>(duration) * 0.001f; // Unreal uses BlendIn to stop the outgoing same-slot montage.
     *asset->ContainerPtrToValuePtr<UObject*>(frame.data()) = clip;
     *slot->ContainerPtrToValuePtr<FName>(frame.data()) = FName(std::wstring(L"DefaultSlot"), FNAME_Add);
     *fade_in->ContainerPtrToValuePtr<float>(frame.data()) = blend;
@@ -1093,7 +1107,7 @@ bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float
     playback.length = length;
     playback.scale = rate;
     playback.presented = -1.0f; // The anchor bind may have reset the playhead.
-    playback.blend_until = first ? now : now + ClipBlendMs;
+    playback.blend_until = now + duration;
     playback.disabled = !seek_montage(playback, phase);
     return !playback.disabled;
 }
@@ -1105,7 +1119,7 @@ struct ActionPlayback {
     FProperty* phase{}; // Reflected float parameter in seek.
     FBoolProperty* notifies{}; // Always false for remote cosmetic animation.
     float length{}; // Length of the receiver's local stock sequence.
-    float presented{-1.0f}; // Last sampled pose time, including a finished or paused action.
+    float presented{-1.0f}; // Last pose submitted through the plain sequence sampler.
     ULONGLONG started_at{}; // When we began presenting this descriptor.
     float start_position{}; // Predicted local phase when the descriptor or rate changed.
 };
@@ -1160,7 +1174,7 @@ bool seek_sequence(ActionPlayback& playback, float position) {
 // Keeps same-instance timing changes anchored to what the remote viewer was seeing.
 ActionAnimation presentation_timing(const ActionPlayback& playback, const ActionAnimation& action) {
     return {.position = playback.start_position, .play_rate = action.play_rate, .clip_start = action.clip_start,
-            .clip_end = action.clip_end, .blend_out = action.blend_out, .looping = action.looping};
+            .clip_end = action.clip_end, .looping = action.looping};
 }
 
 // Keeps locomotion running on a local phase clock, including while an action plays.
@@ -2425,6 +2439,9 @@ struct GameBridge::Impl {
     ULONGLONG next_class_lookup{};
     ULONGLONG next_outfit_sample{}; // Avoid inspecting components on every movement frame.
     std::shared_ptr<const CharacterAppearance> outfit; // Reused until visible equipment changes.
+    FWeakObjectPtr captured_idle_clip; // Cached stock idle asset observed in the active graph.
+    std::shared_ptr<const std::string> idle_animation; // Reused until the stock standing pose changes.
+    ULONGLONG next_idle_sample{}; // Bound reflected equipment and idle lookups.
     std::shared_ptr<const ActionAnimation> captured_action; // Reused until an action transition.
     FWeakObjectPtr capture_montage; // Distinguishes montages that share a stock sequence.
     FWeakObjectPtr capture_sequence; // Selects the current active segment.
@@ -2477,6 +2494,29 @@ struct GameBridge::Impl {
             }
         }
         return outfit;
+    }
+
+    // Publishes the stock standing clip independently of the held item mesh or action.
+    std::shared_ptr<const std::string> local_idle_animation(AActor* actor, ULONGLONG now) {
+        if (now >= next_idle_sample) {
+            next_idle_sample = now + 100;
+            if (auto* clip = capture_idle_clip(actor); !clip) {
+                idle_animation.reset();
+                captured_idle_clip = FWeakObjectPtr{};
+            } else if (captured_idle_clip.Get() != clip || !idle_animation) {
+                auto path = action_path(clip);
+                if (path.empty()) {
+                    idle_animation.reset();
+                    captured_idle_clip = FWeakObjectPtr{};
+                } else {
+                    if (!idle_animation || *idle_animation != path) {
+                        idle_animation = std::make_shared<const std::string>(std::move(path));
+                    }
+                    captured_idle_clip = clip;
+                }
+            }
+        }
+        return idle_animation;
     }
 
     // Reads the local MIACharacterBase health pair through its SDK-declared native functions.
@@ -2776,6 +2816,9 @@ struct GameBridge::Impl {
         proxies.clear();
         outfit.reset();
         next_outfit_sample = 0;
+        idle_animation.reset();
+        captured_idle_clip = FWeakObjectPtr{};
+        next_idle_sample = 0;
         captured_action.reset();
         capture_montage = FWeakObjectPtr{};
         capture_sequence = FWeakObjectPtr{};
@@ -2863,7 +2906,7 @@ struct GameBridge::Impl {
             finish_restore(request->generation,
                            LocalPlayer{map, pose, level, campaign, local_appearance(actor, pose, now),
                                        local_held_item(actor, now), local_action_animation(actor, now),
-                                       local_effects(actor, now), local_health(actor, now)}, now);
+                                       local_effects(actor, now), local_health(actor, now), local_idle_animation(actor, now)}, now);
             return true;
         }
         if (level == checkpoint.level) {
@@ -2910,29 +2953,16 @@ struct GameBridge::Impl {
 
     // Presents stock actions on the owned replica, with a velocity-driven fallback gait.
     void animate(Proxy& proxy, AActor* actor, Velocity velocity, ULONGLONG now,
-                 const std::shared_ptr<const ActionAnimation>& action, const HeldItemAppearance* held) {
+                 const std::shared_ptr<const ActionAnimation>& action, const HeldItemAppearance* held,
+                 const std::string* idle) {
         const auto sample_action = [&](float phase) {
-            if (proxy.montage.disabled) {
-                return seek_sequence(proxy.playback, phase);
-            }
-            if (!seek_montage(proxy.montage, phase)) {
-                return false;
-            }
-            proxy.playback.presented = phase;
-            return true;
+            return proxy.montage.disabled ? seek_sequence(proxy.playback, phase) : seek_montage(proxy.montage, phase);
         };
         const auto current_phase = [&] {
             return action_pose_time(presentation_timing(proxy.playback, *proxy.action), proxy.playback.length,
                                     now - proxy.playback.started_at);
         };
-        // A clear may arrive before the last few remote frames have been displayed.
-        if (!action && proxy.action && proxy.playback.length > 0.0f &&
-            finish_action_tail(presentation_timing(proxy.playback, *proxy.action),
-                               proxy.playback.length, proxy.playback.presented,
-                               now - proxy.playback.started_at) &&
-            sample_action(current_phase())) {
-            return;
-        }
+        auto gait_blend_ms = DefaultActionBlendMs; // A completed action can supply its authored fade duration.
         // A rate or loop update for the same playback continues from its local phase.
         if (action && proxy.action && action != proxy.action && proxy.playback.length > 0.0f &&
             action->instance == proxy.action->instance && action->asset == proxy.action->asset &&
@@ -2942,16 +2972,17 @@ struct GameBridge::Impl {
             proxy.playback.started_at = now;
         }
         if (action != proxy.action) {
-            // Very fast changes wait for the current weights to settle to a full pose.
+            // Let a partial blend settle while holding the outgoing action's last pose.
             if (!proxy.montage.disabled && now < proxy.montage.blend_until) {
-                if (proxy.action && proxy.playback.length > 0.0f) {
-                    sample_action(current_phase());
-                } else if (proxy.gait) {
+                if (!proxy.action && proxy.gait) {
                     advance_gait(proxy.montage, now - proxy.gait_epoch);
                 }
                 return;
             }
             if (proxy.playback.length > 0.0f) {
+                if (!action && proxy.action) {
+                    gait_blend_ms = action_blend_ms(proxy.action->blend_out);
+                }
                 proxy.gait.reset();
                 proxy.clip = FWeakObjectPtr{};
                 proxy.next_clip_attempt = 0;
@@ -2996,7 +3027,9 @@ struct GameBridge::Impl {
         const auto gait = speed < (previous == Gait::idle ? 22.0f : 12.0f) ? Gait::idle :
                           speed > (previous == Gait::jog ? 220.0f : 265.0f) ? Gait::jog : Gait::walk;
         const std::string_view stance = held ? std::string_view(held->stance) : std::string_view{};
-        const bool same_gait = proxy.gait == gait && proxy.gait_stance == stance;
+        const std::string_view idle_path = gait == Gait::idle && idle ? std::string_view(*idle) : std::string_view{};
+        const auto gait_state = idle_path.empty() ? stance : idle_path;
+        const bool same_gait = proxy.gait == gait && proxy.gait_stance == gait_state;
         if (proxy.gait && (same_gait || now < proxy.montage.blend_until || now < proxy.next_clip_attempt)) {
             advance_gait(proxy.montage, now - proxy.gait_epoch);
             return;
@@ -3006,21 +3039,31 @@ struct GameBridge::Impl {
         }
         auto* body = object_field(actor, L"SkeletalMeshComponent");
         auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
-        auto* held_clip = held_locomotion_clip(stance, gait, skeleton); // The held stance is local stock content.
-        const auto held_length = action_length(held_clip);
-        auto* clip = held_length ? held_clip : locomotion_clip(gait, proxy.masculine, skeleton);
-        const auto length = held_length ? held_length : action_length(clip);
+        auto* clip = stock_action_path(idle_path) ?
+            load_typed_asset(idle_path, L"/Script/Engine.AnimSequence", L"AnimSequence") : nullptr;
+        auto length = skeleton && object_field(clip, L"Skeleton") == skeleton ? action_length(clip) : std::nullopt;
+        const bool stock_idle = length.has_value();
+        if (!length) {
+            clip = held_locomotion_clip(stance, gait, skeleton);
+            length = action_length(clip);
+        }
+        const bool stock_held = !stock_idle && length.has_value();
+        if (!length) {
+            clip = locomotion_clip(gait, proxy.masculine, skeleton);
+            length = action_length(clip);
+        }
         bool bound = clip && proxy.clip.Get() == clip;
         if (clip && !bound) {
-            bound = length && play_montage(body, proxy.montage, clip, *length, 0.0f, now);
+            bound = length && play_montage(body, proxy.montage, clip, *length, 0.0f, now, gait_blend_ms);
             if (!bound) {
                 proxy.montage.disabled = true;
                 bound = play(body, clip);
             }
         }
         if (bound) {
-            if (log && (!proxy.gait || proxy.gait_stance != stance)) {
-                log(held_length ? "Remote player stock held-item locomotion bound." :
+            if (log && (!proxy.gait || proxy.gait_stance != gait_state)) {
+                log(stock_idle ? "Remote player stock standing animation bound." :
+                    stock_held ? "Remote player stock held-item locomotion bound." :
                                   "Remote player locomotion bound to the local human skeleton.");
             }
             if (!proxy.gait_epoch) {
@@ -3028,7 +3071,7 @@ struct GameBridge::Impl {
             }
             proxy.clip = clip;
             proxy.gait = gait;
-            proxy.gait_stance = stance;
+            proxy.gait_stance = gait_state;
             advance_gait(proxy.montage, now - proxy.gait_epoch);
         } else {
             proxy.next_clip_attempt = now + 500;
@@ -3073,7 +3116,7 @@ struct GameBridge::Impl {
         const auto& face = look.parts[static_cast<std::size_t>(MeshSlot::face)];
         proxy.masculine = face.asset ? face.asset->GetName().ends_with(L"_M") :
                                       look.asset->GetName().ends_with(L"_M");
-        animate(proxy, actor, peer.pose.velocity, now, peer.action_animation, peer.held_item.get());
+        animate(proxy, actor, peer.pose.velocity, now, peer.action_animation, peer.held_item.get(), peer.idle_animation.get());
         for (std::size_t index = 1; index < look.parts.size(); ++index) {
             if (look.parts[index].asset) {
                 proxy.parts[index] = spawn_part(world, type, component, aligned(peer.pose, look.offset), look.parts[index]);
@@ -3160,7 +3203,7 @@ struct GameBridge::Impl {
             // The buffer ignores duplicate publications and late sequence numbers.
             proxy.motion.push(peer, now);
             const auto next = proxy.motion.sample(now);
-            animate(proxy, actor, next.velocity, now, peer.action_animation, peer.held_item.get());
+            animate(proxy, actor, next.velocity, now, peer.action_animation, peer.held_item.get(), peer.idle_animation.get());
             const float dx = next.x - proxy.pose.x;
             const float dy = next.y - proxy.pose.y;
             const float dz = next.z - proxy.pose.z;
@@ -3256,6 +3299,7 @@ struct GameBridge::Impl {
         auto action = local_action_animation(actor, now); // The current stock action, when available.
         auto effects = local_effects(actor, now); // Reuse the current cosmetic state until activation changes.
         const auto health = local_health(actor, now); // Session health changes travel reliably.
+        auto idle = local_idle_animation(actor, now); // The current stock standing pose.
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
@@ -3265,7 +3309,7 @@ struct GameBridge::Impl {
                 return;
             }
             local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
-                                std::move(effects), health};
+                                std::move(effects), health, std::move(idle)};
             local_at = now;
             remotes = desired;
             if (refresh_health_hud) {

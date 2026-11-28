@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace {
 
@@ -121,22 +122,14 @@ void rejects_old_samples_and_resets_teleports() {
     check(near(buffer.sample(200).x, 1000.0f), "teleport clears old interpolation");
 }
 
-// Verifies an action-end message can finish a short tail without prolonging cancellations.
-void finishes_only_short_one_shot_tails() {
-    abyss::ActionAnimation action;
-    action.position = 0.1f;
-    action.clip_end = 1.0f;
-    action.blend_out = 0.2f;
-    check(near(abyss::action_seconds(action, 830), 0.93f), "playhead advances from the transmitted phase");
-    check(!abyss::finish_action_tail(action, 1.0f, 0.4f, 300), "an early cancellation switches immediately");
-    check(abyss::finish_action_tail(action, 1.0f, 0.81f, 720), "the stock blend lead keeps a natural ending");
-    check(abyss::finish_action_tail(action, 1.0f, 0.92f, 830), "a short tail gets time to reach its final frame");
-    check(!abyss::finish_action_tail(action, 1.0f, 1.0f, 900), "the final frame returns to locomotion");
-    action.looping = true;
-    check(!abyss::finish_action_tail(action, 1.0f, 0.92f, 830), "clearing a looping action skips the tail");
-    action.looping = false;
-    action.play_rate = 0;
-    check(!abyss::finish_action_tail(action, 1.0f, 0.92f, 830), "clearing a paused action skips the tail");
+// Uses the authored duration for the release and bounds the native blend window.
+void bounds_stock_action_fades() {
+    check(abyss::action_blend_ms(0.2f) == 200, "authored stock fade duration is retained");
+    check(abyss::action_blend_ms(0.75f) == 500, "long stock fades are bounded");
+    check(abyss::action_blend_ms(0.0001f) == 1, "a positive stock fade keeps at least one millisecond");
+    check(abyss::action_blend_ms(0.0f) == 110, "zero stock fade uses the cosmetic fallback");
+    check(abyss::action_blend_ms(std::numeric_limits<float>::quiet_NaN()) == 110,
+          "missing stock fade uses the cosmetic fallback");
 }
 
 // A short segment can end or repeat without exposing frames from the rest of the asset.
@@ -146,13 +139,12 @@ void presents_only_authored_action_range() {
     action.clip_start = 0.25f;
     action.clip_end = 0.75f;
     action.blend_out = 0.2f;
-    check(near(abyss::action_pose_time(action, 1.5f, 250), 0.75f), "one shot clamps at the authored end");
-    check(abyss::finish_action_tail(action, 1.5f, 0.6f, 30), "tail is measured against the segment end");
-    check(!abyss::finish_action_tail(action, 1.5f, 0.75f, 250), "the segment's final pose clears the tail");
+    check(near(abyss::action_pose_time(action, 1.5f, 125), 0.725f),
+          "an active one shot can sample right up to the authored end during its blend window");
+    check(abyss::action_pose_time(action, 1.5f, 250) == action.clip_end, "one shot clamps at the exact authored end");
     check(near(abyss::action_pose_time(action, 0.7f, 250), 0.7f), "local asset length still bounds sampling");
     action.looping = true;
     check(near(abyss::action_pose_time(action, 1.5f, 250), 0.35f), "a trimmed loop wraps within its authored range");
-    check(!abyss::finish_action_tail(action, 1.5f, 0.6f, 30), "a trimmed loop clears immediately on stop");
 }
 
 } // namespace
@@ -166,6 +158,6 @@ int main() {
     bounds_prediction_and_holds_idle();
     corrects_prediction();
     rejects_old_samples_and_resets_teleports();
-    finishes_only_short_one_shot_tails();
+    bounds_stock_action_fades();
     presents_only_authored_action_range();
 }

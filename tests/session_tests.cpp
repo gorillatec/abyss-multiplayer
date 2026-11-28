@@ -94,6 +94,15 @@ Pose peer_pose(const Session& session, PeerId peer) {
     return remote->pose;
 }
 
+// Finds a reported health sample independently of map visibility.
+std::optional<PlayerHealth> health_of(const Session& session, PeerId peer) {
+    const auto roster = session.peer_health();
+    const auto found = std::find_if(roster.begin(), roster.end(), [peer](const PeerHealth& entry) {
+        return entry.peer == peer;
+    });
+    return found == roster.end() ? std::nullopt : std::optional<PlayerHealth>{found->health};
+}
+
 // Exercises matching maps, bandwidth, repair, unreliable ordering, and travel.
 void visibility_and_movement() {
     Network net{A, B, C};
@@ -524,6 +533,112 @@ void coalesces_cosmetic_backlog() {
     require(remote && remote->effects && *remote->effects == *player.effects, "backlog includes the latest effects");
 }
 
+// Routes health across maps and restores the roster for a newly connected client.
+void replicates_session_health() {
+    Network net{A, C};
+    auto host = sample(First);
+    host.health = PlayerHealth{420, 460};
+    auto player = sample(First, 15);
+    player.health = PlayerHealth{295.5f, 340};
+    net.sessions[Host].update(host, 0);
+    net.sessions[A].update(player, 0);
+    net.sessions[C].update(sample(Second), 0);
+    net.flush();
+    require(health_of(net.sessions[Host], A) == player.health &&
+            health_of(net.sessions[C], A) == player.health && health_of(net.sessions[C], Host) == host.health &&
+            !health_of(net.sessions[A], A) && !visible(net.sessions[C], A),
+            "health follows the session and includes the host without echo");
+
+    net.sessions[A].update(player, 20);
+    require(!net.sessions[A].next_packet(), "unchanged health stays off the wire");
+    player.pose.x += 10;
+    net.sessions[A].update(player, 40);
+    const auto movement = take(net.sessions[A]);
+    require(!movement.reliable && movement.bytes.size() == 35 && !net.sessions[A].next_packet(),
+            "movement retains its 35-byte format independently of health");
+    deliver(net.sessions[Host], A, movement);
+    net.flush();
+
+    net.sessions[A].update(std::nullopt, 50);
+    net.flush();
+    require(health_of(net.sessions[C], A) == player.health && health_of(net.sessions[Host], A) == player.health,
+            "a missing gameplay observation preserves the reported health");
+
+    const auto prior = player.health;
+    player.map = 0; // Health can update even without a playable map.
+    player.health = PlayerHealth{0, 380};
+    net.sessions[A].update(player, 60);
+    const auto changed = take(net.sessions[A]);
+    require(changed.reliable && changed.bytes.size() == 9 && !net.sessions[A].next_packet(),
+            "guest sends two health values in one reliable message");
+
+    auto invalid = changed; // A zero maximum is invalid even with zero current health.
+    std::fill(invalid.bytes.end() - 4, invalid.bytes.end(), std::uint8_t{0});
+    deliver(net.sessions[Host], A, invalid);
+    invalid = changed;
+    invalid.bytes.pop_back();
+    deliver(net.sessions[Host], A, invalid);
+    invalid = changed;
+    invalid.reliable = false;
+    deliver(net.sessions[Host], A, invalid);
+    deliver(net.sessions[Host], B, changed);
+    require(health_of(net.sessions[Host], A) == prior && !health_of(net.sessions[Host], B) &&
+            !net.sessions[Host].next_packet(), "invalid or unauthenticated health cannot change the roster");
+
+    deliver(net.sessions[Host], A, changed);
+    deliver(net.sessions[Host], A, changed);
+    const auto forwarded = take(net.sessions[Host]);
+    require(forwarded.reliable && forwarded.peer == C && forwarded.bytes.size() == 17 &&
+            !net.sessions[Host].next_packet(), "the host forwards one update with the authenticated identity");
+    deliver(net.sessions[C], Host, forwarded);
+    require(health_of(net.sessions[C], A) == player.health, "zero health and the new maximum reach the viewer");
+
+    net.sessions[B].reset(SessionRole::guest, B);
+    net.sessions[B].on_peer_joined(Host);
+    const PlayerCheckpoint checkpoint{First, 1, Campaign::deep, {}};
+    net.sessions[Host].on_peer_joined(B, checkpoint);
+    net.flush();
+    require(net.sessions[B].take_restore().has_value() && health_of(net.sessions[B], A) == player.health &&
+            health_of(net.sessions[B], Host) == host.health, "new guests receive the roster while restoration is pending");
+
+    net.sessions[Host].on_peer_left(A);
+    net.sessions[A].on_peer_left(Host);
+    net.flush();
+    require(!health_of(net.sessions[Host], A) && !health_of(net.sessions[C], A) &&
+            !health_of(net.sessions[B], A) && net.sessions[A].peer_health().empty(),
+            "connection loss removes bars and clears the disconnected roster");
+
+    net.sessions[A].on_peer_joined(Host);
+    net.sessions[Host].on_peer_joined(A);
+    net.sessions[A].update(player, 70); // Recapture the same health before the join arrives.
+    net.flush();
+    require(health_of(net.sessions[Host], A) == player.health && health_of(net.sessions[C], A) == player.health,
+            "rejoining republishes the first cached sample even if it matches the old session");
+}
+
+// Keeps the newest health and effects independently while the sender is backlogged.
+void coalesces_health_backlog() {
+    Network net{A};
+    auto player = sample(First);
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(player, 0);
+    net.flush();
+    player.effects = sample_effects();
+    for (std::uint64_t index = 1; index <= 150; ++index) {
+        player.health = PlayerHealth{static_cast<float>(index), 340};
+        net.sessions[A].update(player, index);
+    }
+    const auto effects = take(net.sessions[A]);
+    const auto health = take(net.sessions[A]);
+    require(effects.reliable && health.reliable && !net.sessions[A].next_packet() && !net.sessions[A].overflowed(),
+            "one health update and one effect update remain pending");
+    deliver(net.sessions[Host], A, effects);
+    deliver(net.sessions[Host], A, health);
+    const auto remote = visible(net.sessions[Host], A);
+    require(health_of(net.sessions[Host], A) == player.health && remote && remote->effects &&
+            *remote->effects == *player.effects, "each queued state retains its newest value");
+}
+
 // A reconnect with the same ID must reject old data and preserve departure controls.
 void reconnect_and_departure() {
     Network net{A, B, C};
@@ -651,6 +766,8 @@ int main() {
     replicates_held_items_and_actions();
     replicates_cosmetic_effects();
     coalesces_cosmetic_backlog();
+    replicates_session_health();
+    coalesces_health_backlog();
     reconnect_and_departure();
     invalid_inputs();
     bounded_outbox();

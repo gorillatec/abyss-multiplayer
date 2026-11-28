@@ -5,6 +5,8 @@
 #include <Windows.h>
 #include <Unreal/AActor.hpp>
 #include <Unreal/FProperty.hpp>
+#include <Unreal/FString.hpp>
+#include <Unreal/FText.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/Property/FArrayProperty.hpp>
@@ -2099,6 +2101,234 @@ void collect_effects(UObject* root, UObject* anchor, UObject* exclude, EffectAnc
     }
 }
 
+// Presents read-only peer health in separate instances of the stock companion gauge.
+class PeerHealthHud {
+    // Stores the last value sent to one owned widget and a fallback for unassigned weak serials.
+    struct Row {
+        PeerId peer{};
+        PlayerHealth health{};
+        EffectIdentity identity;
+        std::wstring path;
+    };
+
+    static constexpr auto GaugeClass =
+        L"/Game/MadeInAbyss/UI/HUD/WBP_NPCHPGauge.WBP_NPCHPGauge_C";
+
+    // Checks the Blueprint function and the object that owns its parameter frame.
+    static UFunction* gauge_event(UObject* gauge, const wchar_t* path, unsigned count, std::size_t capacity) {
+        auto* object = find(path);
+        if (!usable(gauge) || !usable(object) || !object->IsA<UFunction>()) {
+            return nullptr;
+        }
+        auto* event = static_cast<UFunction*>(object);
+        return event->GetOuterPrivate() == gauge->GetClassPrivate() && event->HasAnyFunctionFlags(FUNC_BlueprintEvent) &&
+               !event->HasAnyFunctionFlags(FUNC_Static) && event->GetNumParms() == count &&
+               event->GetParmsSize() <= capacity ? event : nullptr;
+    }
+
+    // Gets the original VerticalBox without touching the stock array of four gauges.
+    static UObject* panel_for(UObject* controller) {
+        auto* hud = object_field(controller, L"WBP_HUDLayout");
+        auto* base_gauge = object_field(hud, L"WBP_NPCHPGauge0");
+        auto* gauge_type = find(GaugeClass);
+        auto* panel_type = static_cast<UClass*>(find(L"/Script/UMG.VerticalBox"));
+        if (!base_gauge || base_gauge->GetClassPrivate() != gauge_type || !usable(panel_type)) {
+            return nullptr;
+        }
+        auto* panel = animation_object(base_gauge, L"/Script/UMG.Widget:GetParent");
+        return panel && panel->IsA(panel_type) ? panel : nullptr;
+    }
+
+    // Creates the same widget class the game uses, owned by the local player.
+    static UObject* create_gauge(UObject* controller) {
+        auto* make = function(L"/Script/UMG.WidgetBlueprintLibrary:Create", 4, 32, true);
+        auto* library = find(L"/Script/UMG.Default__WidgetBlueprintLibrary");
+        auto* gauge_type = find(GaugeClass);
+        if (!make || !usable(library) || !usable(gauge_type) || !gauge_type->IsA<UClass>() ||
+            !library->HasAnyFlags(RF_ClassDefaultObject) || make->GetOuterPrivate() != library->GetClassPrivate()) {
+            return nullptr;
+        }
+        const auto size = make->GetParmsSize(); // Blueprint's reflected CreateWidget parameters.
+        auto* context = scalar(make, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+        auto* type = scalar(make, L"WidgetType", L"ClassProperty", sizeof(UObject*), size);
+        auto* owner = scalar(make, L"OwningPlayer", L"ObjectProperty", sizeof(UObject*), size);
+        auto* result = scalar(make, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+        if (!context || !type || !owner || !result) {
+            return nullptr;
+        }
+        alignas(16) std::array<std::byte, 32> frame{};
+        *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = controller;
+        *type->ContainerPtrToValuePtr<UObject*>(frame.data()) = gauge_type;
+        *owner->ContainerPtrToValuePtr<UObject*>(frame.data()) = controller;
+        library->ProcessEvent(make, frame.data());
+        auto* gauge = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+        return usable(gauge) && gauge->GetClassPrivate() == gauge_type ? gauge : nullptr;
+    }
+
+    // Appends an owned gauge after the game-managed rows.
+    static bool append(UObject* panel, UObject* gauge) {
+        auto* add = function(L"/Script/UMG.VerticalBox:AddChildToVerticalBox", 2, 16);
+        auto* child = add ? scalar(add, L"Content", L"ObjectProperty", sizeof(UObject*), add->GetParmsSize()) : nullptr;
+        auto* result = add ? scalar(add, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), add->GetParmsSize()) : nullptr;
+        if (!child || !result) {
+            return false;
+        }
+        alignas(16) std::array<std::byte, 16> frame{};
+        *child->ContainerPtrToValuePtr<UObject*>(frame.data()) = gauge;
+        panel->ProcessEvent(add, frame.data());
+        return usable(*result->ContainerPtrToValuePtr<UObject*>(frame.data()));
+    }
+
+    // Initializes the stock gauge with a stable Steam identity and the current health.
+    static bool initialize(UObject* gauge, const PeerHealth& peer) {
+        auto* event = gauge_event(gauge,
+            L"/Game/MadeInAbyss/UI/HUD/WBP_NPCHPGauge.WBP_NPCHPGauge_C:InitializeParameters", 4, 48);
+        auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
+        auto* library = find(L"/Script/Engine.Default__KismetTextLibrary");
+        if (!event || !convert || !usable(library) || !library->HasAnyFlags(RF_ClassDefaultObject) ||
+            convert->GetOuterPrivate() != library->GetClassPrivate()) {
+            return false;
+        }
+        const auto size = event->GetParmsSize(); // Includes a nontrivial FText input.
+        auto* name = scalar(event, L"Name", L"TextProperty", sizeof(FText), size);
+        auto* max = scalar(event, L"MaxHealth", L"FloatProperty", sizeof(float), size);
+        auto* health = scalar(event, L"Health", L"FloatProperty", sizeof(float), size);
+        auto* job = scalar(event, L"JobIcon", L"IntProperty", sizeof(std::int32_t), size);
+        auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
+        auto* text = scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize());
+        if (!name || !max || !health || !job || !input || !text) {
+            return false;
+        }
+        const FString display{std::to_wstring(peer.peer).c_str()}; // Network peers need no local persona lookup.
+        alignas(16) std::array<std::byte, 48> conversion{};
+        alignas(16) std::array<std::byte, 48> frame{};
+        input->InitializeValue_InContainer(conversion.data());
+        text->InitializeValue_InContainer(conversion.data());
+        input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(conversion.data()), &display);
+        library->ProcessEvent(convert, conversion.data());
+        name->InitializeValue_InContainer(frame.data());
+        name->CopyCompleteValue(name->ContainerPtrToValuePtr<void>(frame.data()),
+                                text->ContainerPtrToValuePtr<void>(conversion.data()));
+        *max->ContainerPtrToValuePtr<float>(frame.data()) = peer.health.maximum;
+        *health->ContainerPtrToValuePtr<float>(frame.data()) = peer.health.current;
+        *job->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = 0; // No companion job is assigned.
+        gauge->ProcessEvent(event, frame.data());
+        name->DestroyValue_InContainer(frame.data());
+        text->DestroyValue_InContainer(conversion.data());
+        input->DestroyValue_InContainer(conversion.data());
+        return true;
+    }
+
+    // Updates the gauge's scale on a maximum change and animates normal health changes.
+    static bool update(UObject* gauge, PlayerHealth previous, PlayerHealth health) {
+        const bool rescale = previous.maximum != health.maximum;
+        auto* event = gauge_event(gauge, rescale ?
+            L"/Game/MadeInAbyss/UI/HUD/WBP_NPCHPGauge.WBP_NPCHPGauge_C:UpdateHealth" :
+            L"/Game/MadeInAbyss/UI/HUD/WBP_NPCHPGauge.WBP_NPCHPGauge_C:SetHealth", 2, 16);
+        if (!event) {
+            return false;
+        }
+        const auto size = event->GetParmsSize();
+        auto* value = scalar(event, L"Health", L"FloatProperty", sizeof(float), size);
+        auto* option = rescale ? scalar(event, L"MaxHealth", L"FloatProperty", sizeof(float), size) :
+                                 scalar(event, L"IsAnimation", L"BoolProperty", 1, size);
+        if (!value || !option) {
+            return false;
+        }
+        alignas(16) std::array<std::byte, 16> frame{};
+        *value->ContainerPtrToValuePtr<float>(frame.data()) = health.current;
+        if (rescale) {
+            *option->ContainerPtrToValuePtr<float>(frame.data()) = health.maximum;
+        } else {
+            static_cast<FBoolProperty*>(option)->SetPropertyValueInContainer(frame.data(), true);
+        }
+        gauge->ProcessEvent(event, frame.data());
+        return true;
+    }
+
+    // Resolves only a widget this class created, even after a HUD is replaced.
+    static UObject* widget(const Row& row) {
+        auto* object = row.identity.serial_backed ? row.identity.weak.Get() : find(row.path.c_str());
+        return usable(object) && row.identity.matches(object) ? object : nullptr;
+    }
+
+    // Removes one owned child without changing the stock panel or its spacers.
+    static void remove(UObject* gauge) {
+        auto* detach = function(L"/Script/UMG.Widget:RemoveFromParent", 0, 8);
+        if (usable(gauge) && detach) {
+            gauge->ProcessEvent(detach, nullptr);
+        }
+    }
+
+public:
+    // Reconciles the display with the latest authenticated peer health on the game thread.
+    void sync(AActor* player, const std::vector<PeerHealth>& peers, ULONGLONG now) {
+        if (peers.empty()) {
+            clear();
+            return;
+        }
+        if (now < next_update_) {
+            return;
+        }
+        next_update_ = now + 125; // Allow a regular HUD rebuild without per-frame reflection.
+        auto* controller = object_field(player, L"Controller");
+        auto* panel = panel_for(controller);
+        if (!panel || !panel_.matches(panel)) {
+            clear();
+            if (!panel) {
+                next_update_ = now + 500;
+                return;
+            }
+            panel_ = EffectIdentity(panel);
+            next_update_ = now + 125;
+        }
+        std::erase_if(rows_, [&](const Row& row) {
+            auto* gauge = widget(row);
+            if (!gauge) {
+                return true;
+            }
+            if (std::ranges::find(peers, row.peer, &PeerHealth::peer) != peers.end()) {
+                return false;
+            }
+            remove(gauge);
+            return true;
+        });
+        for (const auto& peer : peers) {
+            auto row = std::ranges::find(rows_, peer.peer, &Row::peer);
+            if (row != rows_.end()) {
+                if (!(row->health == peer.health) && update(widget(*row), row->health, peer.health)) {
+                    row->health = peer.health;
+                }
+            } else if (rows_.size() < MaxGuests && now >= next_create_) {
+                auto* gauge = create_gauge(controller);
+                if (gauge && append(panel, gauge) && initialize(gauge, peer)) {
+                    rows_.push_back({peer.peer, peer.health, EffectIdentity(gauge), gauge->GetPathName()});
+                } else {
+                    remove(gauge);
+                    next_create_ = now + 1000;
+                }
+            }
+        }
+    }
+
+    // Detaches our gauges on leave, level travel, or HUD replacement.
+    void clear() {
+        for (const auto& row : rows_) {
+            remove(widget(row));
+        }
+        rows_.clear();
+        panel_ = EffectIdentity{};
+        next_update_ = 0;
+        next_create_ = 0;
+    }
+
+private:
+    EffectIdentity panel_; // Detects replacement of the owning HUD.
+    std::vector<Row> rows_; // Preserves order as health changes.
+    ULONGLONG next_update_{}; // Bounds retry and lookup work between samples.
+    ULONGLONG next_create_{}; // Prevents recreating widgets repeatedly if binding fails.
+};
+
 // Protects callback addresses for the pinned UE4SS version's non-removable hooks.
 bool pin_callbacks() {
     HMODULE module{};
@@ -2124,6 +2354,7 @@ struct GameBridge::Impl {
     mutable std::mutex mailbox;
     std::optional<LocalPlayer> local;
     std::vector<RemotePlayer> desired;
+    std::vector<PeerHealth> desired_health; // The connected party, including peers on other maps.
     ULONGLONG local_at{};
     std::optional<RestoreRequest> restore_request; // Pending local game-thread work.
     std::optional<bool> restore_result; // Consumed once by the network pump.
@@ -2161,6 +2392,10 @@ struct GameBridge::Impl {
     bool logged_remote_trail{}; // Confirms the first successful remote trail start.
     ULONGLONG next_held_sample{}; // Item checks run separately from the fast motion path.
     std::shared_ptr<const HeldItemAppearance> held_item; // Reused until the visible grip changes.
+    PeerHealthHud health_hud; // Owns only the multiplayer widgets appended to the stock panel.
+    std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
+    ULONGLONG next_health_sample{}; // Limits native reads to once per tenth of a second.
+    ULONGLONG next_health_hud{}; // Coalesces UI work outside the movement update frequency.
     std::optional<HeldItemAppearance> pending_grip; // A grip-only change waiting for a second matching sample.
     ULONGLONG next_effect_sample{}; // Throttles reflected attachment scans.
     EffectCapture observed_effects; // Uses serials to recognize retained live effects.
@@ -2197,6 +2432,31 @@ struct GameBridge::Impl {
             }
         }
         return outfit;
+    }
+
+    // Reads the local MIACharacterBase health pair through its SDK-declared native functions.
+    std::optional<PlayerHealth> local_health(AActor* actor, ULONGLONG now) {
+        if (now >= next_health_sample) {
+            next_health_sample = now + 100;
+            auto read = [actor](const wchar_t* path) -> std::optional<float> {
+                auto* query = function(path, 1, 8);
+                auto* result = query ? scalar(query, L"ReturnValue", L"FloatProperty", sizeof(float),
+                                             query->GetParmsSize()) : nullptr;
+                if (!result || !actor->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) {
+                    return std::nullopt;
+                }
+                alignas(16) std::array<std::byte, 8> frame{};
+                actor->ProcessEvent(query, frame.data());
+                const float value = *result->ContainerPtrToValuePtr<float>(frame.data());
+                return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
+            };
+            const auto current = read(L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+            const auto maximum = read(L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+            if (current && maximum && *maximum > 0.0f) {
+                sampled_health = PlayerHealth{std::clamp(*current, 0.0f, *maximum), *maximum};
+            }
+        }
+        return sampled_health;
     }
 
     // Reports action transitions instead of sending the animation playhead every frame.
@@ -2462,6 +2722,9 @@ struct GameBridge::Impl {
 
     // Clears the previous map even if a network frame is still in flight.
     void clear_world() {
+        health_hud.clear();
+        sampled_health.reset();
+        next_health_sample = next_health_hud = 0;
         for (auto& [peer, proxy] : proxies) {
             retire(proxy);
         }
@@ -2555,7 +2818,7 @@ struct GameBridge::Impl {
             finish_restore(request->generation,
                            LocalPlayer{map, pose, level, campaign, local_appearance(actor, pose, now),
                                        local_held_item(actor, now), local_action_animation(actor, now),
-                                       local_effects(actor, now)}, now);
+                                       local_effects(actor, now), local_health(actor, now)}, now);
             return true;
         }
         if (level == checkpoint.level) {
@@ -2947,16 +3210,26 @@ struct GameBridge::Impl {
         auto held = local_held_item(actor, now); // Reuse the sampled hand state until it changes.
         auto action = local_action_animation(actor, now); // The current stock action, when available.
         auto effects = local_effects(actor, now); // Reuse the current cosmetic state until activation changes.
+        const auto health = local_health(actor, now); // Session health changes travel reliably.
+        const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
+        std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         {
             std::lock_guard<std::mutex> lock(mailbox);
             if (restore_request) {
                 return;
             }
             local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
-                                std::move(effects)};
+                                std::move(effects), health};
             local_at = now;
             remotes = desired;
+            if (refresh_health_hud) {
+                party_health = desired_health;
+            }
+        }
+        if (refresh_health_hud) {
+            next_health_hud = now + 100;
+            health_hud.sync(actor, party_health, now);
         }
         present(actor, world, pose, remotes, now);
     }
@@ -3025,6 +3298,7 @@ void GameBridge::stop() {
     impl_->active.store(false);
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired.clear();
+    impl_->desired_health.clear();
     impl_->local.reset();
     impl_->restore_request.reset();
     impl_->restore_result.reset();
@@ -3071,7 +3345,7 @@ std::optional<bool> GameBridge::take_restore_result() {
     return std::exchange(impl_->restore_result, std::nullopt);
 }
 
-void GameBridge::publish_remotes(std::vector<RemotePlayer> players) {
+void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health) {
     if (!impl_->active.load()) {
         return;
     }
@@ -3080,6 +3354,7 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players) {
     }
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired = std::move(players);
+    impl_->desired_health = std::move(health);
 }
 
 } // namespace abyss

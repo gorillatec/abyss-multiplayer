@@ -69,7 +69,7 @@ public:
     // Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.13");
+        ModVersion = STR("0.1.14");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         // Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -163,7 +163,7 @@ public:
             std::snprintf(line, sizeof(line), "Same-map peers: %zu", visible_count_);
             write_log(line);
         }
-        game_.publish_remotes(std::move(remotes));
+        game_.publish_remotes(std::move(remotes), session_.peer_health());
     }
 
 private:

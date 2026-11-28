@@ -50,6 +50,9 @@ public:
     // Copies the players currently visible in the local map.
     std::vector<RemotePlayer> visible_remotes() const;
 
+    // Copies reported health for connected peers, including peers on other maps.
+    std::vector<PeerHealth> peer_health() const;
+
     // Borrows the oldest pending message until the next mutating call.
     const SessionPacket* next_packet() const;
 
@@ -81,7 +84,7 @@ private:
         std::optional<PlayerCheckpoint> checkpoint{};
     };
 
-    // The subject allows unsent motion and effect snapshots to be coalesced independently.
+    // The subject allows unsent updates for each player to be coalesced independently.
     struct Pending {
         SessionPacket packet;
         PeerId subject{};
@@ -131,6 +134,11 @@ private:
     void forward_detail(PeerId subject, const Presence& presence, std::uint32_t appearance, Detail detail);
     void publish_local_details(const LocalPlayer& player);
 
+    // Publishes local health and forwards changed or removed entries through the host.
+    void publish_health(std::optional<PlayerHealth> health);
+    void send_health(PeerId viewer, PeerId subject, std::optional<PlayerHealth> health);
+    void forward_health(PeerId subject, std::optional<PlayerHealth> health);
+
     // Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
@@ -150,6 +158,9 @@ private:
     std::map<PeerId, Guest> guests_;
     std::map<PeerId, Presence> replicas_;
     std::optional<PlayerCheckpoint> local_checkpoint_{};
+
+    std::optional<PlayerHealth> local_health_; // Last valid value, retained through map changes.
+    std::map<PeerId, PlayerHealth> peer_health_; // Bounded session roster, excluding the local player.
 
     // Appearance sequence is assigned by the host and is independent of guest epochs.
     std::uint32_t appearance_counter_{};

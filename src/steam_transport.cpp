@@ -24,7 +24,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "6"; // Held-item state includes the stock locomotion stance.
+constexpr char LobbyVersion[] = "7"; // Adds session-wide health updates for the roster.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 // Limit session fan-out and work per game update.

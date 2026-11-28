@@ -32,7 +32,7 @@ constexpr std::uint64_t MotionRateHz = 60;
 constexpr std::uint64_t SettleIntervalMs = 200;
 constexpr std::uint64_t VitalsIntervalMs = 500; // Native stat changes need no frame-by-frame reports.
 constexpr std::uint64_t EnemyIntervalMs = 100; // Full transforms at 10 Hz, including stationary heartbeats.
-constexpr std::uint64_t EnemyTimeoutMs = 750; // Drop visuals after a stalled host feed.
+constexpr std::uint64_t EnemyTimeoutMs = 750; // A stale pose cannot support contact or an old one-shot action.
 constexpr std::uint64_t EnemyHitPoseAgeMs = 450; // Keep contact checks near a recent authenticated pose.
 constexpr std::uint64_t EnemyHitActionAgeMs = 900; // A request must arrive during the current short swing.
 constexpr std::uint64_t EnemyHitCooldownMs = 240; // Bounds damage requests independently of action IDs.
@@ -704,7 +704,7 @@ bool Session::changed(const Pose& old_pose, const Pose& new_pose) {
 void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     now_ms_ = now_ms;
     latest_local_pose_.reset();
-    if (role_ == SessionRole::guest && enemies_.map && now_ms - enemy_received_at_ >= EnemyTimeoutMs) {
+    if (enemy_authority_map() && !enemy_motion_fresh()) {
         for (auto& enemy : enemies_.enemies) {
             // A resumed pose heartbeat must not restart an old one-shot attack.
             if (enemy.animation && !enemy.animation->looping) {
@@ -1312,12 +1312,16 @@ void Session::receive_enemy_action(const std::uint8_t* bytes, std::size_t size, 
 }
 
 const EnemyView& Session::visible_enemies() const {
-    static const EnemyView empty; // Retain the roster internally so a late heartbeat can restore it.
-    return role_ == SessionRole::guest && now_ms_ - enemy_received_at_ < EnemyTimeoutMs ? enemies_ : empty;
+    static const EnemyView empty;
+    return enemy_authority_map() ? enemies_ : empty;
 }
 
 MapId Session::enemy_authority_map() const {
     return role_ == SessionRole::guest && admitted_ ? enemies_.map : 0;
+}
+
+bool Session::enemy_motion_fresh() const {
+    return enemy_authority_map() && now_ms_ - enemy_received_at_ < EnemyTimeoutMs;
 }
 
 bool Session::submit_enemy_hit(EnemyHit hit) {
@@ -1328,7 +1332,8 @@ bool Session::submit_enemy_hit(EnemyHit hit) {
         return false;
     }
     const auto& view = visible_enemies();
-    if (view.map != local_.map || std::none_of(view.enemies.begin(), view.enemies.end(), [&](const EnemyVisual& enemy) {
+    if (!enemy_motion_fresh() || view.map != local_.map ||
+        std::none_of(view.enemies.begin(), view.enemies.end(), [&](const EnemyVisual& enemy) {
             return enemy.id == hit.enemy && enemy.health.current > 0.0f;
         })) {
         return false;

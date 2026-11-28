@@ -69,7 +69,7 @@ public:
     // Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.30");
+        ModVersion = STR("0.1.31");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         // Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -146,7 +146,9 @@ public:
         }
         observe_map(local ? local->map : 0);
         session_.update(local, now);
-        session_.update_enemies(game_.local_enemies(), now);
+        if (const auto enemies = game_.local_enemies()) {
+            session_.update_enemies(*enemies, now);
+        }
         for (const auto hit : guest_contacts) {
             if (session_.submit_enemy_hit(hit)) {
                 write_log("Guest melee contact sent to host.");

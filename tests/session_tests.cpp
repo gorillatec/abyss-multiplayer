@@ -1030,10 +1030,16 @@ void shared_enemies() {
             "latest health and pose survive packets from older rosters");
 
     first.update(sample(First), 751);
-    require(!first.visible_enemies().map, "a stalled enemy feed expires");
+    deliver(first, Host, older);
+    require(!first.enemy_motion_fresh() && first.visible_enemies().map == First &&
+            first.visible_enemies().enemies.size() == 1 && first.visible_enemies().enemies[0].id == 7 &&
+            first.visible_enemies().enemies[0].pose.x == 55,
+            "stalled enemy motion retains the reliable roster and last position");
+    view.enemies[0].pose.x = 57;
     host.update_enemies(view, 800);
     net.flush();
-    require(first.visible_enemies().map == First, "a stationary heartbeat resumes the accepted roster");
+    require(first.enemy_motion_fresh() && first.visible_enemies().enemies[0].id == 7 &&
+            first.visible_enemies().enemies[0].pose.x == 57, "a resumed heartbeat updates the same roster identity");
     first.update(sample(Second), 900);
     deliver(first, Host, health);
     require(!first.visible_enemies().map, "guest travel clears the view and ignores its old epoch");
@@ -1157,6 +1163,10 @@ void validates_enemy_hit_intents() {
     net.flush();
     deliver(host, A, too_soon);
     require(host.take_enemy_hits().empty(), "a request from a previous host world cannot cross travel back to the same map");
+
+    guest.update(melee_player(4, true), 1'700);
+    require(guest.visible_enemies().map == First && !guest.enemy_motion_fresh() &&
+            !guest.submit_enemy_hit({7, 4}), "a retained enemy visual with stale motion cannot submit a contact");
 }
 
 // Checks enemy action lifetime without changing roster or movement packet sizes.
@@ -1241,7 +1251,8 @@ void replicates_enemy_actions() {
     require(!guest.visible_enemies().enemies[0].animation, "expired stock action is cleared");
 
     guest.update(sample(First), 751);
-    require(!guest.visible_enemies().map, "stale host view expires");
+    require(!guest.enemy_motion_fresh() && guest.visible_enemies().map == First &&
+            !guest.visible_enemies().enemies[1].animation, "a motion gap clears a one-shot action without retiring the enemy");
     require(guest.enemy_authority_map() == First, "a motion gap must not re-enable guest spawns");
     host.update_enemies(view, 800);
     net.flush();
@@ -1312,7 +1323,8 @@ void replicates_enemy_damage() {
             "malformed, untrusted, nonreliable and wrong-map damage is ignored");
 
     guest.update(local, 751); // Motion has expired, but the reliable host lease remains.
-    require(!guest.visible_enemies().map && guest.enemy_authority_map() == First, "render freshness is separate from host authority");
+    require(!guest.enemy_motion_fresh() && guest.visible_enemies().map == First && guest.enemy_authority_map() == First,
+            "motion freshness is separate from enemy lifetime and host authority");
     deliver(guest, Host, first);
     deliver(guest, Host, second);
     deliver(guest, Host, first);

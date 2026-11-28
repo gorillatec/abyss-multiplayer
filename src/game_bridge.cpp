@@ -3707,7 +3707,7 @@ struct GameBridge::Impl {
     FWeakObjectPtr pawn_identity; // Validates a retained pawn without dereferencing a stale address.
     UWorld* world_hint{};
     UClass* player_class{};
-    ULONGLONG next_menu_pause_check{}; // Keeps pause checks off the high-frequency hook path.
+    bool menu_session_running{}; // Last session role reconciled on the local game thread.
     bool applying_menu_pause{}; // A reflected pause call can issue another ProcessEvent.
     bool menu_pause_suppressed{}; // Restores the stock pause if the session ends inside the menu.
     MapId map{};
@@ -4084,7 +4084,7 @@ struct GameBridge::Impl {
 
     // Clears the previous map even if a network frame is still in flight.
     void clear_world() {
-        next_menu_pause_check = 0;
+        menu_session_running = false;
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
         guest_targets.clear();
@@ -4604,13 +4604,12 @@ struct GameBridge::Impl {
     }
 
     // Reconciles only a normal menu opened by the possessed local player.
-    void sync_stock_menu_pause(AActor* actor, ULONGLONG now, bool immediate = false) {
+    void sync_stock_menu_pause(AActor* actor) {
         const bool shared_world = active.load() && session_running.load();
         if (applying_menu_pause || (!shared_world && !menu_pause_suppressed) || !map ||
-            (!immediate && now < next_menu_pause_check) || !usable(actor) || actor->GetWorld() != world_hint) {
+            !usable(actor) || actor->GetWorld() != world_hint) {
             return;
         }
-        next_menu_pause_check = now + 80;
         auto* controller = object_field(actor, L"Controller");
         if (!controller || object_field(controller, L"Pawn") != actor || !locally_controlled(controller) ||
             stock_menu_flag(controller, L"bIsEventPlay")) {
@@ -4641,7 +4640,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Checks stock controller and widget callbacks even while regular actor ticks are paused.
+    // Handles only stock transitions, even when regular actor ticks have paused.
     void after_stock_menu(UObject* receiver, UFunction* event) noexcept {
         if (!active.load() || game_thread.load() != GetCurrentThreadId() ||
             (!session_running.load() && !menu_pause_suppressed) || applying_menu_pause ||
@@ -4649,6 +4648,20 @@ struct GameBridge::Impl {
             return;
         }
         try {
+            static const FName open_pause(L"OpenPauseMenu", FNAME_Add);
+            static const FName open_system(L"OpenSysMenu", FNAME_Add);
+            static const FName close_pause(L"ClosedMenu", FNAME_Add);
+            static const FName close_system(L"ClosedSysMenu", FNAME_Add);
+            static const FName inventory_input(L"InpActEvt_PAD_SELECT_K2Node_InputActionEvent_0", FNAME_Add);
+            static const FName system_input(L"InpActEvt_PAD_START_K2Node_InputActionEvent_1", FNAME_Add);
+            static const FName construct(L"Construct", FNAME_Add);
+            const auto& event_name = event->GetNamePrivate();
+            const bool controller_event = event_name == open_pause || event_name == open_system ||
+                event_name == close_pause || event_name == close_system ||
+                event_name == inventory_input || event_name == system_input;
+            if (!controller_event && event_name != construct) {
+                return;
+            }
             auto* type = receiver->GetClassPrivate();
             if (!type) {
                 return;
@@ -4657,7 +4670,7 @@ struct GameBridge::Impl {
             static const FName inventory_name(L"WBP_MenuLayout_C", FNAME_Add);
             static const FName system_name(L"WBP_SysMenuLayout_C", FNAME_Add);
             const auto& name = type->GetNamePrivate();
-            if (name != controller_name && name != inventory_name && name != system_name) {
+            if (controller_event ? name != controller_name : (name != inventory_name && name != system_name)) {
                 return;
             }
             auto* player = static_cast<AActor*>(pawn_identity.Get());
@@ -4668,7 +4681,7 @@ struct GameBridge::Impl {
             if (!controller) {
                 return;
             }
-            if (name == controller_name) {
+            if (controller_event) {
                 if (receiver != controller) {
                     return;
                 }
@@ -4679,12 +4692,7 @@ struct GameBridge::Impl {
                     return;
                 }
             }
-            static const FName open_pause(L"OpenPauseMenu", FNAME_Add);
-            static const FName open_system(L"OpenSysMenu", FNAME_Add);
-            static const FName construct(L"Construct", FNAME_Add);
-            const auto& event_name = event->GetNamePrivate();
-            sync_stock_menu_pause(player, game_time_ms(),
-                                  event_name == open_pause || event_name == open_system || event_name == construct);
+            sync_stock_menu_pause(player);
         } catch (...) {
             // A missing or replaced stock UI object must leave the engine's normal state intact.
         }
@@ -4694,7 +4702,7 @@ struct GameBridge::Impl {
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
             if (bound_thread == thread && pawn_hint) {
-                sync_stock_menu_pause(static_cast<AActor*>(pawn_identity.Get()), game_time_ms(), true);
+                sync_stock_menu_pause(static_cast<AActor*>(pawn_identity.Get()));
                 clear_world();
             }
             return;
@@ -4737,7 +4745,11 @@ struct GameBridge::Impl {
             possessed_at = now;
         }
         last_frame = now;
-        sync_stock_menu_pause(actor, now);
+        const auto shared_menu_world = session_running.load();
+        if (menu_session_running != shared_menu_world) {
+            menu_session_running = shared_menu_world;
+            sync_stock_menu_pause(actor);
+        }
         if (!map || restore_player(actor, world, now)) {
             guest_enemy_view.clear();
             return;
@@ -5112,10 +5124,15 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
     impl_->desired_health = std::move(health);
 }
 
-EnemyView GameBridge::local_enemies() const {
+std::optional<EnemyView> GameBridge::local_enemies() const {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return impl_->enemy_capture.load() && impl_->local && game_time_ms() - impl_->local_at <= PawnTickGap ?
-        impl_->local_enemy_view : EnemyView{};
+    if (!impl_->enemy_capture.load() || !impl_->local || impl_->local->map != impl_->local_enemy_view.map) {
+        return EnemyView{};
+    }
+    if (game_time_ms() - impl_->local_at > PawnTickGap) {
+        return std::nullopt;
+    }
+    return impl_->local_enemy_view;
 }
 
 void GameBridge::publish_enemies(bool connected, bool hosting, bool capture, PeerId host, MapId authority_map,

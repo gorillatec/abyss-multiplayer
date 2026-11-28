@@ -44,6 +44,8 @@ public:
     void update_enemies(const EnemyView& view, std::uint64_t now_ms);
     // Borrows the guest's current authoritative enemy view while it is fresh.
     const EnemyView& visible_enemies() const;
+    // Retains the reliable host lease across temporary gaps in the motion feed.
+    MapId enemy_authority_map() const;
     // Exposes the authenticated host for guest-side world presentation.
     PeerId host_id() const { return host_peer_; }
     // Queues one guest hit intent for the current stock melee swing.

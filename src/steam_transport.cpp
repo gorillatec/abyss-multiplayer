@@ -26,12 +26,12 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "17"; // Shares host enemy animation state apart from their poses.
+constexpr char LobbyVersion[] = "18"; // Carries the larger stable enemy roster.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 // Limit session fan-out and work per game update.
 constexpr int MaxPlayers = 8;
-constexpr std::size_t MaxPayload = 2048; // Holds one bounded stock outfit.
+constexpr std::size_t MaxPayload = MaxSessionPayload;
 constexpr std::size_t MaxEvents = 256;
 constexpr int ReceiveBatch = 16;
 constexpr std::size_t CallbackCapacity = 128;

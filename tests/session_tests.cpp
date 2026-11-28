@@ -454,6 +454,34 @@ std::shared_ptr<CharacterEffects> sample_effects() {
     return effects;
 }
 
+// The stock hit-blood root socket is valid only for the audited body emitters.
+void replicates_stock_blood_socket() {
+    Network net{A, B};
+    auto player = sample(First);
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(player, 0);
+    net.sessions[B].update(sample(First), 0);
+    net.flush();
+
+    CharacterEffect blood{};
+    blood.asset = "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_S.PS_Blood_S";
+    blood.socket = "@00";
+    blood.location = {0, 0, 65};
+    blood.instance = 1;
+    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{blood}});
+    net.sessions[A].update(player, 20);
+    require(net.sessions[A].next_packet() && net.sessions[A].next_packet()->reliable, "stock blood is a reliable effect update");
+    net.flush();
+    const auto remote = visible(net.sessions[B], A);
+    require(remote && remote->effects && remote->effects->active == std::vector<CharacterEffect>{blood},
+            "the stock blood socket and offset reach peers");
+
+    blood.asset = "/Game/MadeInAbyss/Effects/Test/PS_Eating.PS_Eating";
+    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{blood}});
+    net.sessions[A].update(player, 40);
+    require(!net.sessions[A].next_packet(), "other particle systems cannot use the blood socket exception");
+}
+
 // Confirms that effects follow presence through reliable, change-only messages.
 void replicates_cosmetic_effects() {
     Network net{A, C};
@@ -808,6 +836,7 @@ int main() {
     replicates_outfit_once();
     replicates_held_items_and_actions();
     replicates_cosmetic_effects();
+    replicates_stock_blood_socket();
     coalesces_cosmetic_backlog();
     replicates_session_health();
     coalesces_health_backlog();

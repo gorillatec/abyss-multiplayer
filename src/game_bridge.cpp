@@ -892,28 +892,69 @@ std::optional<float> action_length(UObject* clip) {
                    *length > 0.0f && *length <= 600.0f ? length : std::nullopt;
 }
 
-// Reads the same gameplay tag the stock Seeker graph uses to enter dash.
-bool seeker_dashing(AnimRow state) {
+// Identifies which stock locomotion branch is active.
+enum class SeekerMotion { ground, dash, wall };
+
+// Reads the same gameplay flags that drive the stock animation transitions.
+SeekerMotion seeker_motion(AnimRow state) {
     auto* field = state.type->GetPropertyByNameInChain(L"GameplayTags");
     if (!field || field->GetClass().GetFName().ToString() != L"StructProperty") {
-        return false;
+        return SeekerMotion::ground;
     }
     auto* type = static_cast<FStructProperty*>(field)->GetStruct();
     if (!usable(type) || type->GetPathName() != L"/Script/GameplayTags.GameplayTagContainer" ||
         type->GetStructureSize() <= 0 || !scalar(state.type, L"GameplayTags", L"StructProperty",
                                                 type->GetStructureSize(), state.type->GetStructureSize())) {
-        return false;
+        return SeekerMotion::ground;
     }
     const AnimRow container{type, field->ContainerPtrToValuePtr<void>(state.data)};
     const auto tags = animation_rows(container, L"GameplayTags", L"/Script/GameplayTags.GameplayTag", 128);
     static const FName dash(std::wstring(L"Flag.Player.Dashing"), FNAME_Add);
+    static const FName climb(std::wstring(L"Flag.Player.Climbing"), FNAME_Add);
+    auto motion = SeekerMotion::ground;
     for (std::int32_t index = 0; index < tags.count; ++index) {
         const auto name = animation_field<FName>(tags.row(index), L"TagName", L"NameProperty");
+        if (name && *name == climb) {
+            return SeekerMotion::wall;
+        }
         if (name && *name == dash) {
-            return true;
+            motion = SeekerMotion::dash;
         }
     }
-    return false;
+    return motion;
+}
+
+// Resolves the hanging or directional clip from the live wall BlendSpace.
+UObject* capture_wall_clip(AnimRow state, UObject* anim, UObject* skeleton) {
+    const auto input = animation_field<std::array<float, 2>>(state, L"InputMoveAxis", L"StructProperty");
+    const auto scale = animation_field<float>(state, L"MoveVectorScale_Other", L"FloatProperty").value_or(1.0f);
+    const auto curse = animation_field<float>(state, L"AbyssCursing_IdleWalkRunWeight", L"FloatProperty").value_or(0.0f);
+    auto* blend = object_field(anim, curse >= 0.5f ? L"AbyssCursing_IdleWalkRun" : L"Climb_Wall_MoveBS");
+    if (!input || !blend || object_field(blend, L"Skeleton") != skeleton) {
+        return nullptr;
+    }
+    const auto direction = wall_climb_direction((*input)[0] * scale, (*input)[1] * scale);
+    const auto samples = animation_rows({blend->GetClassPrivate(), blend}, L"SampleData", L"/Script/Engine.BlendSample", 8);
+    float best_distance = 4.0f;
+    UObject* clip{};
+    for (std::int32_t index = 0; index < samples.count; ++index) {
+        const auto row = samples.row(index);
+        const auto value = animation_field<std::array<float, 3>>(row, L"SampleValue", L"StructProperty");
+        if (!value) {
+            continue;
+        }
+        const float x = (*value)[0] - direction[0];
+        const float y = (*value)[1] - direction[1];
+        const float distance = x * x + y * y;
+        if (distance < best_distance) {
+            auto* candidate = animation_field<UObject*>(row, L"Animation", L"ObjectProperty").value_or(nullptr);
+            if (object_field(candidate, L"Skeleton") == skeleton && action_length(candidate)) {
+                clip = candidate;
+                best_distance = distance;
+            }
+        }
+    }
+    return clip;
 }
 
 // Chooses the stock loop from the same BlendSpace and speed input as the local Seeker graph.
@@ -926,13 +967,17 @@ UObject* capture_locomotion_clip(AActor* player) {
         return nullptr;
     }
     const AnimRow state{anim->GetClassPrivate(), anim};
+    const auto motion = seeker_motion(state);
+    if (motion == SeekerMotion::wall) {
+        return capture_wall_clip(state, anim, skeleton);
+    }
     const auto speed = animation_field<float>(state, L"Speed", L"FloatProperty");
     if (!speed || !std::isfinite(*speed)) {
         return nullptr;
     }
     const auto weight = animation_field<float>(state, L"Normal_IdleWalkRunWeight", L"FloatProperty");
     const auto normal = weight && *weight >= 0.5f ? L"Normal_IdleWalk_B" : L"Normal_IdleWalk_A";
-    const auto source = seeker_dashing(state) ? L"Dash_IdleRun" : normal;
+    const auto source = motion == SeekerMotion::dash ? L"Dash_IdleRun" : normal;
     const auto samples = stance_samples(object_field(anim, source), skeleton);
     if (!samples || samples->front().first != 0.0f) {
         return nullptr;
@@ -2005,7 +2050,8 @@ bool valid_local_effect(const CharacterEffect& effect) {
            path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") == std::string_view::npos &&
            dot != std::string_view::npos && dot > slash + 1 && path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1) &&
-           socket_is_safe(effect.socket) && socket_is_safe(effect.trail_start) && socket_is_safe(effect.trail_end) &&
+           (socket_is_safe(effect.socket) || uses_stock_blood_socket(effect)) &&
+           socket_is_safe(effect.trail_start) && socket_is_safe(effect.trail_end) &&
            effect.trail_start.empty() == effect.trail_end.empty() && effect.trail_width_mode <= 2 &&
            std::isfinite(effect.trail_width) && effect.trail_width > 0.0f && effect.trail_width <= 10.0f &&
            bounded(effect.location, -1000.0f, 1000.0f) && bounded(effect.rotation, -36000.0f, 36000.0f) &&

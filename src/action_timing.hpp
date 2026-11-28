@@ -10,6 +10,18 @@ namespace abyss {
 // The fallback matches the regular cosmetic crossfade.
 inline constexpr std::uint64_t DefaultActionBlendMs = 110;
 
+// Maps the stock two-axis wall input to an authored cardinal clip or the hanging idle.
+inline std::array<float, 2> wall_climb_direction(float x, float y) {
+    constexpr float DeadZone = 0.05f;
+    if (!std::isfinite(x) || !std::isfinite(y) || std::max(std::abs(x), std::abs(y)) < DeadZone) {
+        return {};
+    }
+    if (std::abs(x) > std::abs(y)) {
+        return {std::copysign(1.0f, x), 0.0f};
+    }
+    return {0.0f, std::copysign(1.0f, y)};
+}
+
 // Advances a stock action from its received phase using local elapsed time.
 inline float action_seconds(const ActionAnimation& action, std::uint64_t elapsed_ms) {
     return action.position + static_cast<float>(elapsed_ms) * 0.001f * action.play_rate;

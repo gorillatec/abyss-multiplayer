@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "10"; // Replicates the peer-selected stock locomotion animation.
+constexpr char LobbyVersion[] = "11"; // Accepts the stock body blood socket in cosmetic updates.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 // Limit session fan-out and work per game update.

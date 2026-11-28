@@ -131,6 +131,18 @@ struct CharacterEffect {
     }
 };
 
+// The stock player hit particles attach to the human skeleton's @00 root bone.
+inline bool uses_stock_blood_socket(const CharacterEffect& effect) {
+    constexpr std::string_view Root = "/Game/MadeInAbyss/Effects/Common/Blood/";
+    const std::string_view path = effect.asset;
+    if (effect.anchor != EffectAnchor::body || effect.socket != "@00" || !effect.trail_start.empty() ||
+        !effect.trail_end.empty() || path.substr(0, Root.size()) != Root) {
+        return false;
+    }
+    const auto asset = path.substr(Root.size());
+    return asset == "PS_Blood_S.PS_Blood_S" || asset == "PS_Blood_M.PS_Blood_M" || asset == "PS_Blood_L.PS_Blood_L";
+}
+
 // The current small set of active cosmetic emitters for a player.
 struct CharacterEffects {
     std::vector<CharacterEffect> active;

@@ -147,6 +147,16 @@ void presents_only_authored_action_range() {
     check(near(abyss::action_pose_time(action, 1.5f, 250), 0.35f), "a trimmed loop wraps within its authored range");
 }
 
+// Uses the same axis directions as the stock wall-climbing BlendSpace.
+void selects_wall_climb_direction() {
+    check(abyss::wall_climb_direction(0.02f, -0.03f) == std::array{0.0f, 0.0f}, "small input keeps the hanging idle");
+    check(abyss::wall_climb_direction(0.15f, 0.6f) == std::array{0.0f, 1.0f}, "dominant up input climbs up");
+    check(abyss::wall_climb_direction(0.15f, -0.6f) == std::array{0.0f, -1.0f}, "dominant down input climbs down");
+    check(abyss::wall_climb_direction(0.7f, 0.2f) == std::array{1.0f, 0.0f}, "dominant right input traverses right");
+    check(abyss::wall_climb_direction(-0.7f, 0.2f) == std::array{-1.0f, 0.0f}, "dominant left input traverses left");
+    check(abyss::wall_climb_direction(0.8f, 0.8f) == std::array{0.0f, 1.0f}, "diagonal ties consistently favor vertical");
+}
+
 } // namespace
 
 // Runs isolated motion regressions without UE4SS or Steam.
@@ -160,4 +170,5 @@ int main() {
     rejects_old_samples_and_resets_teleports();
     bounds_stock_action_fades();
     presents_only_authored_action_range();
+    selects_wall_climb_direction();
 }

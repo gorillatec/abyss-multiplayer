@@ -1655,7 +1655,18 @@ bool Session::send_loot_grant(const LootGrant& grant) {
     enqueue(grant.peer, true, std::move(bytes));
     if (overflowed_) return false;
     found->second.loot_requests.erase(grant.id);
-    if (awarded) committed_loot_.insert(grant.id);
+    if (awarded) {
+        committed_loot_.insert(grant.id);
+        const auto removed = std::remove_if(loot_.items.begin(), loot_.items.end(),
+            [&](const auto& item) { return item.id == grant.id; });
+        if (removed != loot_.items.end()) {
+            loot_.items.erase(removed, loot_.items.end());
+            advance(loot_revision_);
+            for (auto& [peer, viewer] : guests_) {
+                if (viewer.presence.map == loot_.map && viewer.presence.campaign == local_.campaign) send_loot(peer, viewer);
+            }
+        }
+    }
     return true;
 }
 

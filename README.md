@@ -6,11 +6,11 @@ This first milestone shows other players on the same playable Made in Abyss map.
 
 1. Extract the release ZIP into the game's inner `MadeInAbyss-BSFD/Binaries/Win64` directory, beside `MadeInAbyss-Win64-Shipping.exe`. Use the UE4SS v3.0.1 beta loader at commit `d935b5b` and the same release on each PC.
 2. For this test, run AbyssMultiplayer as the only multiplayer mod. Launch the game through Steam. The host presses **F6** to open the invitation dialog. The guest accepts the Steam invite while their game is open.
-3. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. Guests use **F7** to claim nearby shared loot. **F8** leaves the session.
+3. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. Guests use the stock interaction button when **Dismantle** or **Pick up** appears. **F8** leaves the session.
 
 Steam names appear above nearby party members. The stock inventory and system menus keep the shared world running during multiplayer.
 
-Shared encounters show up to 24 supported roaming enemies from the host world within 30 metres of a party member on the same map. The supported retail build blocks guest-local creation of ordinary roaming mobs as soon as the Steam host connects, including during map load and save restoration. This covers ordinary simple and reinforcement spawners plus the audited ambient raids in Map04 and Map07. Existing local enemies are suspended when a guest shares the host's map. Scripted, event, QTE, and other unaudited encounters follow the game's local rules.
+Shared encounters show up to 24 supported roaming enemies from the host world within 45 metres of a party member on the same map, or 60 metres for stock flying enemies. The supported retail build blocks guest-local creation of ordinary roaming mobs as soon as the Steam host connects, including during map load and save restoration. This covers ordinary simple and reinforcement spawners plus the audited ambient raids in Map04 and Map07. Existing local enemies are suspended when a guest shares the host's map. Scripted, event, QTE, and other unaudited encounters follow the game's local rules.
 
 While hosting on the supported retail build, the stock game creates a queued roaming enemy only when a same-map guest enters its spawner's territory. Connect before either player enters the field to test load-time suppression. Ordinary Man-toyers and Vine-binders in Map04 or Map07 can target one nearby guest through a hidden stock party pawn. The host forwards confirmed damage to that guest. The guest's Man-toyer replica uses the game's physics asset for pawn movement collision.
 

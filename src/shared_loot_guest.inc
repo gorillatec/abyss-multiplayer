@@ -109,6 +109,122 @@ private:
     ULONGLONG spawn_at_{};
 };
 
+// Borrows the local player's shipped action prompt only while stock has no action selected.
+class SharedLootPrompt {
+public:
+    std::uint32_t update(AActor* player, UObject* controller, std::uint32_t item, LootKind kind) {
+        auto* interaction = object_field(player, L"GimmickInteraction");
+        auto* help = action_help(player);
+        if (!item || !help || !interaction || object_field(interaction, L"CurrentGimmick") ||
+            stock_menu_flag(controller, L"bIsEventPlay")) {
+            clear();
+            return 0;
+        }
+        if (item_ != item || owner_.Get() != player) {
+            clear();
+            const auto owner = enemy_identity(player);
+            if (owner.Get() != player || opened(help).value_or(true) || !show(help, kind)) return 0;
+            owner_ = owner;
+            item_ = item;
+        }
+        return pressed(controller) ? item_ : 0;
+    }
+
+    // A stock system can replace our prompt without our cleanup hiding its message.
+    void stock_event(UObject* receiver, UFunction* event) {
+        if (changing_ || !item_ || !receiver || !event || receiver != action_help(owner_.Get())) return;
+        static const FName show_name(L"Show", FNAME_Add);
+        static const FName hide_name(L"Hide", FNAME_Add);
+        if (event->GetNamePrivate() == show_name || event->GetNamePrivate() == hide_name) {
+            item_ = 0;
+            owner_ = {};
+        }
+    }
+
+    void clear() {
+        auto* help = item_ ? action_help(owner_.Get()) : nullptr;
+        item_ = 0;
+        owner_ = {};
+        auto* call = method(help, L"Hide", 1, 8);
+        auto* value = call ? scalar(call, L"bImmediately", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
+        if (!value) return;
+        alignas(16) std::array<std::byte, 8> frame{};
+        static_cast<FBoolProperty*>(value)->SetPropertyValueInContainer(frame.data(), true);
+        help->ProcessEvent(call, frame.data());
+    }
+
+private:
+    static UObject* action_help(UObject* player) {
+        auto* help = object_field(player, L"ActionHelpComponent");
+        constexpr auto Path = L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickActionHelpWithInterfaceComponent."
+                              L"BP_GimmickActionHelpWithInterfaceComponent_C";
+        return help && help->GetOuterPrivate() == player && help->GetClassPrivate()->GetPathName() == Path ? help : nullptr;
+    }
+
+    static UFunction* method(UObject* object, const wchar_t* name, unsigned parameters, unsigned limit) {
+        auto* call = usable(object) ? object->GetFunctionByNameInChain(name) : nullptr;
+        return usable(call) && call->GetNumParms() == parameters && call->GetParmsSize() <= limit ? call : nullptr;
+    }
+
+    static std::optional<bool> opened(UObject* help) {
+        auto* call = method(help, L"IsOpenedHelp", 1, 8);
+        auto* result = call ? scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
+        if (!result) return std::nullopt;
+        alignas(16) std::array<std::byte, 8> frame{};
+        help->ProcessEvent(call, frame.data());
+        return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    }
+
+    // PAD_RL is the stock Activate button, including keyboard and gamepad remaps.
+    static bool pressed(UObject* controller) {
+        auto* call = function(L"/Script/MadeInAbyss.MIAPlayerController:IsButtonPressed", 2, 8);
+        if (!call || !controller->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+        auto* assign = scalar(call, L"Assign", L"EnumProperty", 1, call->GetParmsSize());
+        if (!assign) assign = scalar(call, L"Assign", L"ByteProperty", 1, call->GetParmsSize());
+        auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
+        if (!assign || !result) return false;
+        alignas(16) std::array<std::byte, 8> frame{};
+        *assign->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 6;
+        controller->ProcessEvent(call, frame.data());
+        return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    }
+
+    bool show(UObject* help, LootKind kind) {
+        auto* call = method(help, L"Show", 2, 48);
+        auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
+        auto* library = find(L"/Script/Engine.Default__KismetTextLibrary");
+        if (!call || !convert || !usable(library) || convert->GetOuterPrivate() != library->GetClassPrivate()) return false;
+        const auto size = call->GetParmsSize();
+        auto* activate = scalar(call, L"gimmickInput", L"EnumProperty", 1, size);
+        if (!activate) activate = scalar(call, L"gimmickInput", L"ByteProperty", 1, size);
+        auto* label = scalar(call, L"HelpText", L"TextProperty", sizeof(FText), size);
+        auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
+        auto* text = scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize());
+        if (!activate || !label || !input || !text) return false;
+        const FString name{kind == LootKind::corpse ? L"Dismantle" : L"Pick up"};
+        alignas(16) std::array<std::byte, 48> conversion{};
+        alignas(16) std::array<std::byte, 48> frame{}; // Zero is stock EGimmickInput::Activate.
+        input->InitializeValue_InContainer(conversion.data());
+        text->InitializeValue_InContainer(conversion.data());
+        label->InitializeValue_InContainer(frame.data());
+        input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(conversion.data()), &name);
+        library->ProcessEvent(convert, conversion.data());
+        label->CopyCompleteValue(label->ContainerPtrToValuePtr<void>(frame.data()),
+                                 text->ContainerPtrToValuePtr<void>(conversion.data()));
+        changing_ = true;
+        help->ProcessEvent(call, frame.data());
+        changing_ = false;
+        label->DestroyValue_InContainer(frame.data());
+        text->DestroyValue_InContainer(conversion.data());
+        input->DestroyValue_InContainer(conversion.data());
+        return true;
+    }
+
+    FWeakObjectPtr owner_; // The player who owns the stock prompt component.
+    std::uint32_t item_{}; // Current authoritative source displayed by the borrowed prompt.
+    bool changing_{}; // Our reflected Show call must not release its own prompt.
+};
+
 // Reads the native quantity so failed or partial grants cannot be credited twice.
 std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t item) {
     auto* call = function(L"/Script/MadeInAbyss.MIAPlayerBase:GetHasItemIdNum", 2, 8);

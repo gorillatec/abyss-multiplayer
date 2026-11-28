@@ -536,6 +536,9 @@ void routes_authored_swing_bursts_only_through_actions() {
             "the stock first pickaxe arc is owned by the action");
     require(authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick_Combo_02_Wind.PS_Stick_Combo_02_Wind"),
             "a separate authored wind layer also has one playback route");
+    require(authored_swing_burst(StockAssaultParticle) && !authored_swing_burst(
+                "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Assault_01.Other"),
+            "the authored attack movement burst has one playback route");
     require(!authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_1.PS_Slash_Trail_1") &&
             !authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Particle.PS_Slash_Particle"),
             "stock hit particles and conditional blade trails remain observable");

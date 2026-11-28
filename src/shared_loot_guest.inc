@@ -234,21 +234,29 @@ bool apply_stock_loot(AActor* player, LootGrant& grant) {
     auto* check = function(L"/Script/MadeInAbyss.MIAPlayerBase:CanAddItems", 2, 32);
     auto* add = function(L"/Script/MadeInAbyss.MIAPlayerBase:AddItems", 1, 32);
     auto* type = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.MIAItem"));
+    auto* make = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:MakeMIAItem", 4, 64, true);
+    auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
+    if (!usable(type) || !make || !usable(library) || make->GetOuterPrivate() != library->GetClassPrivate()) return false;
+    const auto stride = type->GetStructureSize(); // The installed retail struct includes a fourth dword.
+    if (stride < 12 || stride > 48) return false;
     const auto list_field = [&](UFunction* call) -> FProperty* {
         if (!call || !player->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return nullptr;
         auto* array = scalar(call, L"List", L"ArrayProperty", sizeof(FScriptArray), call->GetParmsSize());
         auto* inner = array ? static_cast<FArrayProperty*>(array)->GetInner() : nullptr;
-        return inner && array->GetOffset_Internal() == 0 && inner->GetElementSize() == 12 &&
+        return inner && array->GetOffset_Internal() == 0 && inner->GetElementSize() == stride &&
             inner->GetClass().GetFName().ToString() == L"StructProperty" &&
             static_cast<FStructProperty*>(inner)->GetStruct() == type ? array : nullptr;
     };
-    auto* list_param = usable(type) && type->GetStructureSize() == 12 ? list_field(check) : nullptr;
+    auto* list_param = list_field(check);
     auto* result = check ? scalar(check, L"ReturnValue", L"BoolProperty", 1, check->GetParmsSize()) : nullptr;
     if (!list_param || !list_field(add) || !result || grant.items.empty() || grant.items.size() > MaxLootStacks) return false;
-    auto* id = scalar(type, L"ID", L"IntProperty", 4, 12);
-    auto* count = scalar(type, L"Num", L"IntProperty", 4, 12);
-    auto* work = scalar(type, L"Work", L"IntProperty", 4, 12);
-    if (!id || !count || !work) return false;
+    const auto make_size = make->GetParmsSize();
+    auto* id = scalar(make, L"ID", L"IntProperty", 4, make_size);
+    if (!id) id = scalar(make, L"Id", L"IntProperty", 4, make_size);
+    auto* count = scalar(make, L"Num", L"IntProperty", 4, make_size);
+    auto* work = scalar(make, L"Work", L"IntProperty", 4, make_size);
+    auto* item_result = scalar(make, L"ReturnValue", L"StructProperty", stride, make_size);
+    if (!id || !count || !work || !item_result || static_cast<FStructProperty*>(item_result)->GetStruct() != type) return false;
 
     std::unordered_map<std::uint32_t, std::int32_t> before; // Duplicate stock rows share one quantity check.
     for (const auto& item : grant.items) {
@@ -260,13 +268,16 @@ bool apply_stock_loot(AActor* player, LootGrant& grant) {
     alignas(16) std::array<std::byte, 32> frame{};
     const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
     const std::unique_ptr<FScriptArray, decltype(destroy)> list{::new (frame.data()) FScriptArray{}, destroy};
-    list->Add(static_cast<int>(grant.items.size()), 12, alignof(std::int32_t));
+    list->Add(static_cast<int>(grant.items.size()), stride, alignof(std::int32_t));
     for (std::size_t index = 0; index < grant.items.size(); ++index) {
         const auto& item = grant.items[index];
-        auto* entry = static_cast<std::byte*>(list->GetData()) + index * 12;
-        *id->ContainerPtrToValuePtr<std::uint32_t>(entry) = item.item;
-        *count->ContainerPtrToValuePtr<std::uint32_t>(entry) = item.amount;
-        *work->ContainerPtrToValuePtr<std::int32_t>(entry) = item.work;
+        alignas(16) std::array<std::byte, 64> native{};
+        *id->ContainerPtrToValuePtr<std::uint32_t>(native.data()) = item.item;
+        *count->ContainerPtrToValuePtr<std::uint32_t>(native.data()) = item.amount;
+        *work->ContainerPtrToValuePtr<std::int32_t>(native.data()) = item.work;
+        library->ProcessEvent(make, native.data());
+        auto* entry = static_cast<std::byte*>(list->GetData()) + index * stride;
+        std::memcpy(entry, item_result->ContainerPtrToValuePtr<void>(native.data()), stride);
     }
     player->ProcessEvent(check, frame.data());
     if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data())) return false;

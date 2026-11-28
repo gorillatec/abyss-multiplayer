@@ -10,7 +10,7 @@ This first milestone shows other players on the same playable Made in Abyss map.
 
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` in the Win64 directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 
-Player locations are saved on the host under `%LOCALAPPDATA%\AbyssMultiplayer\worlds\<host Steam ID>\<hello or deep>\players`. Load the same campaign to resume a saved location. The mod restores the map first and then places the local character. Use copied game profiles for testing because the game's normal map travel can trigger its autosave.
+The host saves each guest's location, health, hunger, and stamina under `%LOCALAPPDATA%\AbyssMultiplayer\worlds\<host Steam ID>\<hello or deep>\players`. Rejoin the same host from the same campaign to restore the checkpoint. The mod loads the saved map before applying the position and gauges. Use copied game profiles for testing because the game's normal map travel can trigger its autosave.
 
 ## Architecture
 
@@ -22,7 +22,7 @@ Player locations are saved on the host under `%LOCALAPPDATA%\AbyssMultiplayer\wo
 
 The mod uses the listen server. The UE4SS game bridge reads the playable map through the SDK's `LibLevel::GetMapIdByName` contract and owns remote visuals. The session owns presence and pose messages. The Steam adapter owns invitations and connections. Stable player IDs remain independent of connection handles.
 
-Map entry, travel, appearance, and disappearance are reliable messages. Stock outfits, held-item meshes, active action sequences, and supported cosmetic emitters are sent on entry or when they change. Remote clients attach items, play action poses, and simulate stock particles locally. Movement uses position, yaw, and velocity up to 60 times per second while moving. Sequence numbers filter late snapshots. The game bridge buffers poses for interpolation on game frames and predicts briefly from velocity when a fresh sample is late. A reliable final pose settles a stopped visual.
+Map entry, travel, appearance, and disappearance are reliable messages. Stock outfits, held-item meshes, active action sequences, and supported cosmetic emitters are sent on entry or when they change. Remote clients attach items, play action poses and supported action sounds, and simulate stock particles locally. Movement uses position, yaw, and velocity up to 60 times per second while moving. Sequence numbers filter late snapshots. The game bridge buffers poses for interpolation on game frames and predicts briefly from velocity when a fresh sample is late. A reliable final pose settles a stopped visual.
 
 This build ends the session when the host leaves. Future host migration can add authority transfer and a state checkpoint to the session. State history and reconciliation can be added as the mod gains host-simulated interactions. Those changes can use the existing game bridge and transport interfaces.
 

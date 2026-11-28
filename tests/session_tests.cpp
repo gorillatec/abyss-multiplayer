@@ -236,11 +236,85 @@ void restores_last_playable_location() {
     net.sessions[A].update(sample(First, 12), 60);
     require(!net.sessions[A].next_packet(), "pre-restore gameplay cannot replace the checkpoint");
     require(net.sessions[Host].checkpoints().empty(), "host waits for the actual restored map");
-    net.sessions[A].complete_restore();
+    net.sessions[A].complete_restore(true);
     net.sessions[A].update(destination, 80);
     net.flush();
     require(net.sessions[Host].checkpoints().size() == 1 &&
             net.sessions[Host].checkpoints()[0].second.map == Second, "restored map is published after completion");
+}
+
+// Persists valid guest stats at low cadence and privately sends them back on rejoin.
+void restores_guest_vitals() {
+    Network net{A, B};
+    auto player = sample(First, 30);
+    player.level = 1;
+    player.campaign = Campaign::deep;
+    net.sessions[A].update(player, 0);
+    net.sessions[B].update(sample(First), 0);
+    net.flush();
+
+    player.vitals = PlayerVitals{233.5f, 80, 64.25f};
+    net.sessions[A].update(player, 2);
+    const auto first = take(net.sessions[A]);
+    require(first.reliable && first.bytes.size() == 13, "initial vitals use one small reliable update");
+    auto malformed = first;
+    malformed.bytes.pop_back();
+    deliver(net.sessions[Host], A, malformed);
+    malformed = first;
+    malformed.reliable = false;
+    deliver(net.sessions[Host], A, malformed);
+    deliver(net.sessions[Host], C, first);
+    require(!net.sessions[Host].checkpoints().front().second.vitals,
+            "invalid, unreliable and unauthenticated vitals are ignored");
+    deliver(net.sessions[Host], A, first);
+    require(net.sessions[Host].checkpoints().front().second.vitals == player.vitals &&
+            !net.sessions[Host].next_packet(), "host saves vitals without forwarding them");
+
+    player.vitals = PlayerVitals{210, 75, 45};
+    net.sessions[A].update(player, 501);
+    require(!net.sessions[A].next_packet(), "changed vitals wait for the 500 ms send interval");
+    net.sessions[A].update(player, 502);
+    deliver(net.sessions[Host], A, take(net.sessions[A]));
+    player.pose.x += 10;
+    net.sessions[A].update(player, 520);
+    const auto move = take(net.sessions[A]);
+    require(!move.reliable && move.bytes.size() == 35 && !net.sessions[A].next_packet(),
+            "movement stays 35 bytes and does not repeat saved vitals");
+    deliver(net.sessions[Host], A, move);
+    net.flush();
+
+    net.sessions[A].update(std::nullopt, 540);
+    net.flush();
+    auto arrived = sample(Second, 99);
+    arrived.level = 4;
+    arrived.campaign = Campaign::deep;
+    net.sessions[A].update(arrived, 600);
+    net.flush();
+    const auto checkpoint = net.sessions[Host].checkpoints().front().second;
+    require(checkpoint.map == Second && checkpoint.vitals == player.vitals,
+            "new map retains the last valid vitals when the arrival sample is missing");
+
+    net.sessions[Host].on_peer_left(A);
+    net.sessions[A].on_peer_left(Host);
+    net.flush();
+    net.sessions[A].on_peer_joined(Host);
+    net.sessions[Host].on_peer_joined(A, checkpoint);
+    const auto join = take(net.sessions[Host]);
+    require(join.reliable && join.bytes.size() == 54, "checkpoint adds only a 12-byte vitals trailer");
+    malformed = join;
+    malformed.bytes.pop_back();
+    deliver(net.sessions[A], Host, malformed);
+    require(!net.sessions[A].take_restore(), "a truncated checkpoint vitals trailer is rejected");
+    deliver(net.sessions[A], Host, join);
+    const auto restore = net.sessions[A].take_restore();
+    require(restore && restore->map == Second && restore->vitals == player.vitals,
+            "rejoin gives the guest its own saved location and all three vitals");
+    arrived.vitals = PlayerVitals{300, 100, 100};
+    net.sessions[A].complete_restore(false);
+    net.sessions[A].update(arrived, 1200);
+    net.flush();
+    require(net.sessions[Host].checkpoints().front().second.vitals == checkpoint.vitals,
+            "a failed restore does not overwrite saved vitals with the initial gauges");
 }
 
 // Stock outfit paths follow one reliable presence and survive unreliable pose updates.
@@ -454,8 +528,8 @@ std::shared_ptr<CharacterEffects> sample_effects() {
     return effects;
 }
 
-// The stock hit-blood root socket is valid only for the audited body emitters.
-void replicates_stock_blood_socket() {
+// The stock root socket is valid only for the audited body emitters.
+void replicates_stock_root_socket() {
     Network net{A, B};
     auto player = sample(First);
     net.sessions[Host].update(sample(First), 0);
@@ -476,10 +550,20 @@ void replicates_stock_blood_socket() {
     require(remote && remote->effects && remote->effects->active == std::vector<CharacterEffect>{blood},
             "the stock blood socket and offset reach peers");
 
-    blood.asset = "/Game/MadeInAbyss/Effects/Test/PS_Eating.PS_Eating";
-    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{blood}});
+    auto slash = blood;
+    slash.asset = "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash";
+    slash.instance = 2;
+    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{slash}});
     net.sessions[A].update(player, 40);
-    require(!net.sessions[A].next_packet(), "other particle systems cannot use the blood socket exception");
+    net.flush();
+    const auto swinging = visible(net.sessions[B], A);
+    require(swinging && swinging->effects && swinging->effects->active == std::vector<CharacterEffect>{slash},
+            "the stock machete slash can use the root socket");
+
+    slash.asset = "/Game/MadeInAbyss/Effects/Test/PS_Eating.PS_Eating";
+    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{slash}});
+    net.sessions[A].update(player, 60);
+    require(!net.sessions[A].next_packet(), "other particle systems cannot use the stock root socket");
 }
 
 // Confirms that effects follow presence through reliable, change-only messages.
@@ -833,10 +917,11 @@ int main() {
     sends_a_prompt_stop();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();
+    restores_guest_vitals();
     replicates_outfit_once();
     replicates_held_items_and_actions();
     replicates_cosmetic_effects();
-    replicates_stock_blood_socket();
+    replicates_stock_root_socket();
     coalesces_cosmetic_backlog();
     replicates_session_health();
     coalesces_health_backlog();

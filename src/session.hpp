@@ -43,7 +43,7 @@ public:
     // Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
     // Releases guest publication after the game has completed or declined the restore.
-    void complete_restore();
+    void complete_restore(bool restored);
     // Returns last playable positions, including peers currently between maps.
     std::vector<std::pair<PeerId, PlayerCheckpoint>> checkpoints() const;
 
@@ -83,6 +83,7 @@ private:
         Presence presence{};
         std::uint32_t appearance{};
         std::optional<PlayerCheckpoint> checkpoint{};
+        std::optional<PlayerVitals> vitals{}; // Survives travel until this guest disconnects.
     };
 
     // The subject allows unsent updates for each player to be coalesced independently.
@@ -140,6 +141,9 @@ private:
     void send_health(PeerId viewer, PeerId subject, std::optional<PlayerHealth> health);
     void forward_health(PeerId subject, std::optional<PlayerHealth> health);
 
+    // Sends changed native stats without adding data to movement or other peers' HUD.
+    void publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t now_ms);
+
     // Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
@@ -170,6 +174,9 @@ private:
     // Timing is local to each sender. A reliable settlement repairs any dropped tail packet.
     std::uint64_t last_motion_ms_{};
     bool pending_settlement_{};
+    std::optional<PlayerVitals> reported_vitals_; // Guest's last queued native stats.
+    std::uint64_t next_vitals_ms_{}; // Earliest next changed report.
+    bool report_vitals_{true}; // A failed checkpoint restore preserves the host's saved gauges.
 
     // Bounded FIFO with a terminal flag for reliable backpressure.
     std::deque<Pending> outbox_;

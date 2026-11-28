@@ -1198,6 +1198,14 @@ bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float
     return !playback.disabled;
 }
 
+// A one-shot audio cue read from the receiver's copy of the stock animation.
+struct ActionSound {
+    FWeakObjectPtr asset{}; // Stock SoundBase held by the animation or game.
+    float at{}; // Cue time in sequence seconds.
+    float volume{1.0f}; // Authored gain.
+    float pitch{1.0f}; // Authored playback rate.
+};
+
 // Cached vanilla sequence seek for engines that cannot establish the private slot.
 struct ActionPlayback {
     FWeakObjectPtr body{}; // The remote component being sampled.
@@ -1208,6 +1216,7 @@ struct ActionPlayback {
     float presented{-1.0f}; // Last pose submitted through the plain sequence sampler.
     ULONGLONG started_at{}; // When we began presenting this descriptor.
     float start_position{}; // Predicted local phase when the descriptor or rate changed.
+    std::array<ActionSound, 4> sounds{}; // Pending cues for this playback instance.
 };
 
 // Binds the plain sequence to the remote component without starting native animation events.
@@ -1365,6 +1374,84 @@ std::string item_name(std::wstring_view name) {
         result.push_back(static_cast<char>(character));
     }
     return result;
+}
+
+// Reads audio cues without executing animation notifies on the remote actor.
+void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAnimation& action) {
+    constexpr std::string_view machete = "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/";
+    constexpr auto weapon_sound = 4; // SDK EActionSeKind::ACTION_WEAPON.
+    const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
+    const auto end = action_clip_end(action, playback.length);
+    std::size_t count = 0;
+    for (std::int32_t index = 0; index < rows.count && count < playback.sounds.size(); ++index) {
+        const auto event = rows.row(index);
+        auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
+        const auto time = animation_field<float>(event, L"LinkValue", L"FloatProperty");
+        const auto link = animation_field<std::uint8_t>(event, L"CachedLinkMethod", L"ByteProperty");
+        if (!usable(notify) || link != 0 || !time || !std::isfinite(*time) ||
+            *time < action.clip_start || *time > end) {
+            continue;
+        }
+        const AnimRow data{notify->GetClassPrivate(), notify};
+        const auto type = data.type->GetPathName();
+        ActionSound cue{};
+        if (type == L"/Script/Engine.AnimNotify_PlaySound") {
+            auto* sound = object_field(notify, L"Sound");
+            if (!sound || !sound->GetPathName().starts_with(L"/Game/MadeInAbyss/Sounds/")) {
+                continue;
+            }
+            cue.asset = sound;
+            cue.volume = animation_field<float>(data, L"VolumeMultiplier", L"FloatProperty").value_or(1.0f);
+            cue.pitch = animation_field<float>(data, L"PitchMultiplier", L"FloatProperty").value_or(1.0f);
+        } else if (type == L"/Script/MadeInAbyss.MIAAN_SeekerActionSe" && action.asset.starts_with(machete) &&
+                   animation_field<std::uint8_t>(data, L"Kind", L"EnumProperty") == weapon_sound &&
+                   animation_field<std::int32_t>(data, L"ID", L"IntProperty") == 2) {
+            // The game's action cue chooses between these two shipped machete swishes.
+            const auto path = action.instance % 2 ?
+                "/Game/MadeInAbyss/Sounds/SeAction/A_Action_Machete_Swing1.A_Action_Machete_Swing1" :
+                "/Game/MadeInAbyss/Sounds/SeAction/A_Action_Machete_Swing2.A_Action_Machete_Swing2";
+            cue.asset = load_typed_asset(path, L"/Script/Engine.SoundWave", L"SoundWave");
+        }
+        if (usable(cue.asset.Get()) && std::isfinite(cue.volume) && cue.volume > 0.0f && cue.volume <= 4.0f &&
+            std::isfinite(cue.pitch) && cue.pitch > 0.0f && cue.pitch <= 4.0f) {
+            // Clamp the notify offset to the playable segment, including cues at time zero.
+            const auto offset = animation_field<float>(event, L"TriggerTimeOffset", L"FloatProperty").value_or(0.0f);
+            cue.at = std::isfinite(offset) ? std::clamp(*time + offset, action.clip_start, end) : *time;
+            playback.sounds[count++] = cue;
+        }
+    }
+}
+
+// Plays a stock sound from the replica's current position through Unreal's audio system.
+bool play_action_sound(AActor* actor, UObject* sound, const ActionSound& cue) {
+    auto* play = function(L"/Script/Engine.GameplayStatics:PlaySoundAtLocation", 10, 96, true);
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    if (!play || !usable(library) || play->GetOuterPrivate() != library->GetClassPrivate()) {
+        return false;
+    }
+    const auto size = play->GetParmsSize();
+    auto* world = scalar(play, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+    auto* asset = scalar(play, L"Sound", L"ObjectProperty", sizeof(UObject*), size);
+    auto* location = scalar(play, L"Location", L"StructProperty", 3 * sizeof(float), size);
+    auto* volume = scalar(play, L"VolumeMultiplier", L"FloatProperty", sizeof(float), size);
+    auto* pitch = scalar(play, L"PitchMultiplier", L"FloatProperty", sizeof(float), size);
+    auto* attenuation = scalar(play, L"AttenuationSettings", L"ObjectProperty", sizeof(UObject*), size);
+    const auto pose = actor_pose(actor);
+    if (!world || !asset || !location || !volume || !pitch || !attenuation || !finite(pose)) {
+        return false;
+    }
+    alignas(16) std::array<std::byte, 96> frame{};
+    *world->ContainerPtrToValuePtr<UObject*>(frame.data()) = actor;
+    *asset->ContainerPtrToValuePtr<UObject*>(frame.data()) = sound;
+    *location->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {pose.x, pose.y, pose.z};
+    *volume->ContainerPtrToValuePtr<float>(frame.data()) = cue.volume;
+    *pitch->ContainerPtrToValuePtr<float>(frame.data()) = cue.pitch;
+    if (!object_field(sound, L"AttenuationSettings")) {
+        *attenuation->ContainerPtrToValuePtr<UObject*>(frame.data()) =
+            load_typed_asset("/Game/MadeInAbyss/Sounds/Sfx/ATT_PC.ATT_PC", L"/Script/Engine.SoundAttenuation", L"SoundAttenuation");
+    }
+    library->ProcessEvent(play, frame.data());
+    return true;
 }
 
 using ItemTransform = FTransform::FTransform_AsPre500; // UE4.25's actual reflected transform size.
@@ -1688,6 +1775,9 @@ bool valid_remote_effect(const CharacterEffect& effect) {
         return false;
     }
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
+        if (name == &effect.socket && uses_stock_root_socket(effect)) {
+            continue;
+        }
         if (name->size() > 64 ||
             name->find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) {
             return false;
@@ -2050,7 +2140,7 @@ bool valid_local_effect(const CharacterEffect& effect) {
            path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") == std::string_view::npos &&
            dot != std::string_view::npos && dot > slash + 1 && path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1) &&
-           (socket_is_safe(effect.socket) || uses_stock_blood_socket(effect)) &&
+           (socket_is_safe(effect.socket) || uses_stock_root_socket(effect)) &&
            socket_is_safe(effect.trail_start) && socket_is_safe(effect.trail_end) &&
            effect.trail_start.empty() == effect.trail_end.empty() && effect.trail_width_mode <= 2 &&
            std::isfinite(effect.trail_width) && effect.trail_width > 0.0f && effect.trail_width <= 10.0f &&
@@ -2092,15 +2182,23 @@ struct EffectCapture {
 };
 
 // Publishes the real active trail before looking for its particle component.
-void collect_trails(UObject* body, const NativeTrails& trails, const EffectCapture& previous, EffectCapture& captured) {
+void collect_trails(UObject* body, UObject* held_mesh, const NativeTrails& trails,
+                    const EffectCapture& previous, EffectCapture& captured) {
     auto* asset_type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystem"));
     if (!usable(body) || !usable(asset_type)) {
         return;
     }
     for (std::size_t index = 0; index < trails.count && captured.count < captured.active.size(); ++index) {
         const auto& trail = trails.entries[index];
-        if (!trail.particle->IsA(asset_type) || !has_item_socket(body, trail.start) || !has_item_socket(body, trail.end)) {
+        if (!trail.particle->IsA(asset_type)) {
             continue;
+        }
+        auto anchor = EffectAnchor::body;
+        if (!has_item_socket(body, trail.start) || !has_item_socket(body, trail.end)) {
+            if (!held_mesh || !has_item_socket(held_mesh, trail.start) || !has_item_socket(held_mesh, trail.end)) {
+                continue;
+            }
+            anchor = EffectAnchor::held_item;
         }
         const auto start = item_name(trail.start.ToString());
         const auto end = item_name(trail.end.ToString());
@@ -2110,7 +2208,7 @@ void collect_trails(UObject* body, const NativeTrails& trails, const EffectCaptu
         const auto same_notify = [&](const LocalEffect& effect) {
             return effect.component.matches(trail.notify) && effect.notify_body.matches(body) &&
                    effect.particle.matches(trail.particle) && effect.details->trail_start == start &&
-                   effect.details->trail_end == end && effect.details->trail_width_mode == trail.mode;
+                   effect.details->trail_end == end && effect.details->trail_width_mode == trail.mode && effect.details->anchor == anchor;
         };
         if (std::any_of(captured.active.begin(), captured.active.begin() + captured.count, same_notify)) {
             continue;
@@ -2122,7 +2220,7 @@ void collect_trails(UObject* body, const NativeTrails& trails, const EffectCaptu
         }
         CharacterEffect effect{};
         effect.asset = item_name(trail.particle->GetPathName());
-        effect.anchor = EffectAnchor::body;
+        effect.anchor = anchor;
         effect.trail_start = start;
         effect.trail_end = end;
         effect.trail_width_mode = trail.mode;
@@ -2475,6 +2573,105 @@ private:
     ULONGLONG next_create_{}; // Prevents recreating widgets repeatedly if binding fails.
 };
 
+// Reads one native scalar from the initialized local player or status object.
+std::optional<float> native_float(UObject* object, const wchar_t* path) {
+    auto* query = function(path, 1, 8);
+    auto* result = query ? scalar(query, L"ReturnValue", L"FloatProperty", sizeof(float), query->GetParmsSize()) : nullptr;
+    if (!usable(object) || !result || !object->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) {
+        return std::nullopt;
+    }
+    alignas(16) std::array<std::byte, 8> frame{};
+    object->ProcessEvent(query, frame.data());
+    const float value = *result->ContainerPtrToValuePtr<float>(frame.data());
+    return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
+}
+
+// The stock status manager owns the live gauges rather than the HUD widgets.
+UObject* status_manager(AActor* actor) {
+    auto* status = object_field(actor, L"StatusManager");
+    auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIACharacterStatus"));
+    return status && usable(type) && status->IsA(type) ? status : nullptr;
+}
+
+enum class SubGauge : std::uint8_t { satiety = 0, stamina = 1 }; // SDK ECharaStatusKind.
+
+// Checks the stock one-byte reflected gauge selector.
+FProperty* gauge_kind(UFunction* call) {
+    if (!call) return nullptr;
+    auto* field = scalar(call, L"InKind", L"EnumProperty", 1, call->GetParmsSize());
+    return field ? field : scalar(call, L"InKind", L"ByteProperty", 1, call->GetParmsSize());
+}
+
+// Uses the game's current gauge value, including changes made by native gameplay.
+std::optional<float> read_gauge(UObject* status, SubGauge kind) {
+    auto* query = function(L"/Script/MadeInAbyss.MIACharacterStatus:GetSubGaugeValue", 2, 16);
+    auto* selector = gauge_kind(query);
+    auto* result = query ? scalar(query, L"ReturnValue", L"FloatProperty", sizeof(float), query->GetParmsSize()) : nullptr;
+    if (!status || !selector || !result) return std::nullopt;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *selector->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = static_cast<std::uint8_t>(kind);
+    status->ProcessEvent(query, frame.data());
+    const float value = *result->ContainerPtrToValuePtr<float>(frame.data());
+    return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
+}
+
+// Samples all three checkpoint gauges from the same living pawn.
+std::optional<PlayerVitals> read_vitals(UObject* status, float health) {
+    const auto satiety = read_gauge(status, SubGauge::satiety);
+    const auto stamina = read_gauge(status, SubGauge::stamina);
+    if (!satiety || !stamina || !valid_player_vitals({health, *satiety, *stamina})) {
+        return std::nullopt;
+    }
+    return PlayerVitals{health, *satiety, *stamina};
+}
+
+// Refreshes only the local stock health display after the status object changes.
+void refresh_player_health_gauge(AActor* actor, float current) {
+    auto* hud = object_field(object_field(actor, L"Controller"), L"WBP_HUDLayout");
+    auto* event = hud ? hud->GetFunctionByNameInChain(L"SetPlayerGauge") : nullptr;
+    if (!event || event->GetNumParms() != 2 || event->GetParmsSize() > 16) return;
+    auto* health = scalar(event, L"Health", L"FloatProperty", sizeof(float), event->GetParmsSize());
+    auto* animate = scalar(event, L"bAnimation", L"BoolProperty", 1, event->GetParmsSize());
+    if (!health || !animate) return;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *health->ContainerPtrToValuePtr<float>(frame.data()) = current;
+    static_cast<FBoolProperty*>(animate)->SetPropertyValueInContainer(frame.data(), false);
+    hud->ProcessEvent(event, frame.data());
+}
+
+// Applies signed deltas through the stock status functions on the restored local pawn.
+bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, PlayerVitals saved, float maximum) {
+    auto* life = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoveryLife", 1, 8);
+    auto* gauge = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoverySubGauge", 2, 16);
+    auto* life_delta = life ? scalar(life, L"deltaLife", L"FloatProperty", sizeof(float), life->GetParmsSize()) : nullptr;
+    auto* selector = gauge_kind(gauge);
+    auto* delta = gauge ? scalar(gauge, L"Value", L"FloatProperty", sizeof(float), gauge->GetParmsSize()) : nullptr;
+    if (!valid_player_vitals(saved) || !life_delta || !selector || !delta) {
+        return false;
+    }
+    saved.health = std::min(saved.health, maximum);
+    saved.satiety = std::min(saved.satiety, 100.0f); // The stock status gauges clamp to 100.
+    saved.stamina = std::min(saved.stamina, 100.0f);
+    alignas(16) std::array<std::byte, 8> life_frame{};
+    *life_delta->ContainerPtrToValuePtr<float>(life_frame.data()) = saved.health - current.health;
+    status->ProcessEvent(life, life_frame.data());
+    const auto apply_gauge = [&](SubGauge kind, float change) {
+        alignas(16) std::array<std::byte, 16> frame{};
+        *selector->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = static_cast<std::uint8_t>(kind);
+        *delta->ContainerPtrToValuePtr<float>(frame.data()) = change;
+        status->ProcessEvent(gauge, frame.data());
+    };
+    apply_gauge(SubGauge::satiety, saved.satiety - current.satiety);
+    apply_gauge(SubGauge::stamina, saved.stamina - current.stamina);
+    const auto applied_health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+    if (applied_health) refresh_player_health_gauge(actor, *applied_health);
+    const auto matches = [](std::optional<float> current, float target) {
+        return current && std::abs(*current - target) < 0.05f;
+    };
+    return matches(applied_health, saved.health) && matches(read_gauge(status, SubGauge::satiety), saved.satiety) &&
+           matches(read_gauge(status, SubGauge::stamina), saved.stamina);
+}
+
 // Protects callback addresses for the pinned UE4SS version's non-removable hooks.
 bool pin_callbacks() {
     HMODULE module{};
@@ -2537,12 +2734,14 @@ struct GameBridge::Impl {
     ULONGLONG next_action_sample{}; // Bounds montage inspection to about 30 Hz.
     std::uint32_t action_instance{}; // Nonzero identity of the current action.
     bool logged_action{}; // Confirms the first remote stock action without per-action logging.
+    bool logged_action_sound{}; // Confirms the first native remote audio call.
     bool logged_remote_particle{}; // Confirms the first successful remote particle spawn.
     bool logged_remote_trail{}; // Confirms the first successful remote trail start.
     ULONGLONG next_held_sample{}; // Item checks run separately from the fast motion path.
     std::shared_ptr<const HeldItemAppearance> held_item; // Reused until the visible grip changes.
     PeerHealthHud health_hud; // Owns only the multiplayer widgets appended to the stock panel.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
+    std::optional<PlayerVitals> sampled_vitals; // Last complete checkpoint snapshot of the local gauges.
     ULONGLONG next_health_sample{}; // Limits native reads to once per tenth of a second.
     ULONGLONG next_health_hud{}; // Coalesces UI work outside the movement update frequency.
     std::optional<HeldItemAppearance> pending_grip; // A grip-only change waiting for a second matching sample.
@@ -2610,23 +2809,12 @@ struct GameBridge::Impl {
     std::optional<PlayerHealth> local_health(AActor* actor, ULONGLONG now) {
         if (now >= next_health_sample) {
             next_health_sample = now + 100;
-            auto read = [actor](const wchar_t* path) -> std::optional<float> {
-                auto* query = function(path, 1, 8);
-                auto* result = query ? scalar(query, L"ReturnValue", L"FloatProperty", sizeof(float),
-                                             query->GetParmsSize()) : nullptr;
-                if (!result || !actor->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) {
-                    return std::nullopt;
-                }
-                alignas(16) std::array<std::byte, 8> frame{};
-                actor->ProcessEvent(query, frame.data());
-                const float value = *result->ContainerPtrToValuePtr<float>(frame.data());
-                return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
-            };
-            const auto current = read(L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-            const auto maximum = read(L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+            const auto current = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+            const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
             if (current && maximum && *maximum > 0.0f) {
                 sampled_health = PlayerHealth{std::clamp(*current, 0.0f, *maximum), *maximum};
             }
+            sampled_vitals = current && *current > 0.0f ? read_vitals(status_manager(actor), *current) : std::nullopt;
         }
         return sampled_health;
     }
@@ -2820,11 +3008,17 @@ struct GameBridge::Impl {
         auto* held_root = item && usable(item_type) && item->IsA(item_type) && object_field(item, L"Owner") == actor ?
                           object_field(item, L"RootComponent") : nullptr;
         auto* held_mesh = held_root && held_item ? object_field(item, held_item->skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent") : nullptr;
+        if (held_mesh) {
+            auto* mesh = object_field(held_mesh, held_item->skeletal ? L"SkeletalMesh" : L"StaticMesh");
+            if (!mesh || mesh->GetPathName() != std::wstring(held_item->mesh.begin(), held_item->mesh.end())) {
+                held_mesh = nullptr;
+            }
+        }
 
         EffectCapture current;
         current.serial = observed_effects.serial;
         const auto trails = active_trails(body);
-        collect_trails(body, trails, observed_effects, current);
+        collect_trails(body, held_mesh, trails, observed_effects, current);
         for (const auto& step : footsteps) {
             if (now < step.until && current.count < current.active.size()) {
                 current.active[current.count++] = step.effect;
@@ -2836,10 +3030,7 @@ struct GameBridge::Impl {
         }
         collect_effects(body, body, held_root, EffectAnchor::body, observed_effects, current);
         if (held_mesh) {
-            auto* mesh = object_field(held_mesh, held_item->skeletal ? L"SkeletalMesh" : L"StaticMesh");
-            if (mesh && mesh->GetPathName() == std::wstring(held_item->mesh.begin(), held_item->mesh.end())) {
-                collect_effects(held_root, held_mesh, nullptr, EffectAnchor::held_item, observed_effects, current);
-            }
+            collect_effects(held_root, held_mesh, nullptr, EffectAnchor::held_item, observed_effects, current);
         }
         std::sort(current.active.begin(), current.active.begin() + current.count,
                   [](const LocalEffect& a, const LocalEffect& b) { return a.details->instance < b.details->instance; });
@@ -2896,6 +3087,7 @@ struct GameBridge::Impl {
     void clear_world() {
         health_hud.clear();
         sampled_health.reset();
+        sampled_vitals.reset();
         next_health_sample = next_health_hud = 0;
         for (auto& [peer, proxy] : proxies) {
             retire(proxy);
@@ -2940,12 +3132,13 @@ struct GameBridge::Impl {
     }
 
     // Publishes a completed position before signaling the join handshake.
-    void finish_restore(std::uint64_t generation, std::optional<LocalPlayer> restored, ULONGLONG now) {
+    void finish_restore(std::uint64_t generation, std::optional<LocalPlayer> restored, ULONGLONG now,
+                        bool gauges_restored = true) {
         std::lock_guard<std::mutex> lock(mailbox);
         if (!restore_request || restore_request->generation != generation) {
             return;
         }
-        restore_result = restored.has_value();
+        restore_result = restored.has_value() && gauges_restored;
         if (restored) {
             local = std::move(restored);
             local_at = now;
@@ -2973,6 +3166,18 @@ struct GameBridge::Impl {
         }
         const auto& checkpoint = request->checkpoint;
         if (map == checkpoint.map && level == checkpoint.level) {
+            auto* status = checkpoint.vitals ? status_manager(actor) : nullptr;
+            std::optional<PlayerVitals> current;
+            float maximum{};
+            if (checkpoint.vitals) {
+                // A newly possessed pawn may have a status object before its native gauges are ready.
+                const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f);
+                maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth").value_or(0.0f);
+                current = read_vitals(status, health);
+                if (!current || maximum <= 0.0f) {
+                    return true;
+                }
+            }
             {
                 const std::lock_guard<std::mutex> lock(mailbox);
                 if (!restore_request || restore_request->generation != request->generation) {
@@ -2990,10 +3195,19 @@ struct GameBridge::Impl {
                 finish_restore(request->generation, std::nullopt, now);
                 return true;
             }
+            bool gauges_restored = true;
+            if (current) {
+                gauges_restored = restore_vitals(actor, status, *current, *checkpoint.vitals, maximum);
+                if (log) {
+                    log(gauges_restored ? "Saved player vitals restored." : "Could not verify the saved player vitals.");
+                }
+                next_health_sample = 0;
+            }
             finish_restore(request->generation,
                            LocalPlayer{map, pose, level, campaign, local_appearance(actor, pose, now),
                                        local_held_item(actor, now), local_action_animation(actor, now),
-                                       local_effects(actor, now), local_health(actor, now), local_locomotion_animation(actor, now)}, now);
+                                       local_effects(actor, now), local_health(actor, now),
+                                       local_locomotion_animation(actor, now), sampled_vitals}, now, gauges_restored);
             return true;
         }
         if (level == checkpoint.level) {
@@ -3042,9 +3256,6 @@ struct GameBridge::Impl {
     void animate(Proxy& proxy, AActor* actor, Velocity velocity, ULONGLONG now,
                  const std::shared_ptr<const ActionAnimation>& action, const HeldItemAppearance* held,
                  const std::string* locomotion) {
-        const auto sample_action = [&](float phase) {
-            return proxy.montage.disabled ? seek_sequence(proxy.playback, phase) : seek_montage(proxy.montage, phase);
-        };
         const auto current_phase = [&] {
             return action_pose_time(presentation_timing(proxy.playback, *proxy.action), proxy.playback.length,
                                     now - proxy.playback.started_at);
@@ -3094,6 +3305,9 @@ struct GameBridge::Impl {
                         proxy.playback = prepare_action(body, clip, *length, now);
                     }
                     proxy.playback.start_position = phase;
+                    if (proxy.playback.length > 0.0f) {
+                        read_action_sounds(proxy.playback, clip, *action);
+                    }
                 }
                 if (proxy.playback.length > 0.0f && !logged_action && log) {
                     logged_action = true;
@@ -3103,7 +3317,20 @@ struct GameBridge::Impl {
             }
         }
         if (action && proxy.playback.length > 0.0f) {
-            if (sample_action(current_phase())) {
+            const auto phase = current_phase();
+            const bool sampled = proxy.montage.disabled ? seek_sequence(proxy.playback, phase) :
+                                                         seek_montage(proxy.montage, phase);
+            if (sampled) {
+                for (auto& cue : proxy.playback.sounds) {
+                    if (auto* sound = cue.asset.Get(); phase >= cue.at && usable(sound)) {
+                        cue.asset = FWeakObjectPtr{}; // A rate update or pose seek cannot replay a consumed cue.
+                        if (phase - cue.at <= 0.18f && play_action_sound(actor, sound, cue) &&
+                            !logged_action_sound && log) {
+                            logged_action_sound = true;
+                            log("Remote player stock action sound dispatched.");
+                        }
+                    }
+                }
                 return;
             }
             proxy.playback = {};
@@ -3402,7 +3629,7 @@ struct GameBridge::Impl {
                 return;
             }
             local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
-                                std::move(effects), health, std::move(locomotion)};
+                                std::move(effects), health, std::move(locomotion), sampled_vitals};
             local_at = now;
             remotes = desired;
             if (refresh_health_hud) {

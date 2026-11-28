@@ -69,7 +69,7 @@ public:
     // Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.19");
+        ModVersion = STR("0.1.20");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         // Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -136,9 +136,9 @@ public:
         if (restoring_) {
             if (const auto result = game_.take_restore_result()) {
                 restoring_ = false;
-                session_.complete_restore();
+                session_.complete_restore(*result);
                 local = game_.local_player();
-                write_log(*result ? "Saved player location restored." : "Saved location unavailable. Using the current spawn.");
+                write_log(*result ? "Saved player checkpoint restored." : "Saved player checkpoint could not be fully restored.");
             } else {
                 local.reset();
             }
@@ -219,7 +219,8 @@ private:
                 if (saved != committed_.end()) {
                     const auto& prev = saved->second;
                     if (prev.map == point.map && prev.level == point.level && prev.pose.x == point.pose.x &&
-                        prev.pose.y == point.pose.y && prev.pose.z == point.pose.z && prev.pose.yaw == point.pose.yaw) {
+                        prev.pose.y == point.pose.y && prev.pose.z == point.pose.z && prev.pose.yaw == point.pose.yaw &&
+                        prev.vitals == point.vitals) {
                         continue;
                     }
                 }

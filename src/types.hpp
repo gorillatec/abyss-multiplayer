@@ -131,14 +131,19 @@ struct CharacterEffect {
     }
 };
 
-// The stock player hit particles attach to the human skeleton's @00 root bone.
-inline bool uses_stock_blood_socket(const CharacterEffect& effect) {
+// Only the verified stock hit and slash particles can use the human @00 root bone.
+inline bool uses_stock_root_socket(const CharacterEffect& effect) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Effects/Common/Blood/";
     const std::string_view path = effect.asset;
     if (effect.anchor != EffectAnchor::body || effect.socket != "@00" || !effect.trail_start.empty() ||
-        !effect.trail_end.empty() || path.substr(0, Root.size()) != Root) {
+        !effect.trail_end.empty()) {
         return false;
     }
+    if (path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash" ||
+        path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Particle.PS_Slash_Particle") {
+        return true;
+    }
+    if (path.substr(0, Root.size()) != Root) return false;
     const auto asset = path.substr(Root.size());
     return asset == "PS_Blood_S.PS_Blood_S" || asset == "PS_Blood_M.PS_Blood_M" || asset == "PS_Blood_L.PS_Blood_L";
 }
@@ -160,6 +165,27 @@ struct PlayerHealth {
     }
 };
 
+// The living player's native stats carried with a position checkpoint.
+struct PlayerVitals {
+    float health{}; // A zero value represents a death and is not persisted.
+    float satiety{}; // Current food level.
+    float stamina{}; // Current stamina.
+
+    // Compares the three independently saved values.
+    bool operator==(const PlayerVitals& other) const {
+        return health == other.health && satiety == other.satiety && stamina == other.stamina;
+    }
+};
+
+inline constexpr float PlayerVitalsLimit = 10'000.0f; // Bounds saved values above stock ranges.
+
+// Rejects out-of-range and nonfinite values before any persistence or restore.
+inline bool valid_player_vitals(PlayerVitals value) {
+    return value.health > 0.0f && value.health <= PlayerVitalsLimit &&
+           value.satiety >= 0.0f && value.satiety <= PlayerVitalsLimit &&
+           value.stamina >= 0.0f && value.stamina <= PlayerVitalsLimit;
+}
+
 // An authenticated remote participant's latest health.
 struct PeerHealth {
     PeerId peer{}; // Stable Steam identity, independent of map.
@@ -179,14 +205,16 @@ struct LocalPlayer {
     std::shared_ptr<const CharacterEffects> effects{}; // Cached visual emitters.
     std::optional<PlayerHealth> health{}; // Unknown until the game provides a valid sample.
     std::shared_ptr<const std::string> locomotion_animation{}; // Stock clip selected for the current gait.
+    std::optional<PlayerVitals> vitals{}; // Current native stats when all three are available.
 };
 
-// Durable player location. Velocity is cleared when capturing a checkpoint.
+// Durable player location and optional native stats. Resuming clears velocity.
 struct PlayerCheckpoint {
     MapId map{}; // Map identity expected after travel.
     std::uint32_t level{}; // Native game destination.
     Campaign campaign{}; // Mode that must be active before applying the location.
     Pose pose{}; // Saved position and facing.
+    std::optional<PlayerVitals> vitals{}; // Last valid living sample, when available.
 };
 
 // Last presentation pose of a peer authorized for this map.

@@ -5,3 +5,5 @@ For each new mod version, commit its source, push the update to GitHub, and crea
 Keep tests under `tests/` and one-off experiments under `tests/temp/`. Package only the mod's runtime files. Use a separate Git worktree for changes when the user is editing in VS Code.
 
 For a two-client test on the same PC, run `tests/Prepare-DualClientProfile.ps1` for each copied profile and pass its window positions to the game.
+
+After publishing a new mod version, refresh the two dedicated Lily test clients with `tests/local-playtest/Start.ps1` on a configured machine. The paired launcher uses copied saves, keeps the 60 FPS test helper, and requires both clients to pass startup checks. Leave VS Code open.

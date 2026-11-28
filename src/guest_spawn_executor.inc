@@ -1,0 +1,265 @@
+#pragma comment(lib, "bcrypt.lib")
+
+namespace guest_spawn_native {
+
+using Execute = bool (*)(AActor*, bool); // Win64 this pointer, restore flag, and bool result.
+constexpr std::size_t ExecutorRva = 0xD8C3C0;
+constexpr std::size_t ExecutorBytes = 0x4EC; // One complete retail routine, through its final ret.
+constexpr std::size_t ImageBytes = 0x4DD1000;
+constexpr std::size_t FileBytes = 0x4AAEB18;
+constexpr std::size_t SpawnerBytes = 0x310;
+constexpr std::size_t ReadyOffset = 0x309;
+constexpr std::size_t ActorPlayOffset = 0x5C; // UE4.25 AActor::ActorHasBegunPlay bitfield.
+constexpr std::uint8_t ActorPlayMask = 0x60;
+constexpr std::uint8_t ActorPlayStarted = 0x40; // Retail AActor::BeginPlay leaves this value.
+constexpr std::int32_t QueueLimit = 256;
+constexpr std::array<UCHAR, 32> ImageSha{
+    0x52, 0x77, 0xed, 0xfd, 0xea, 0xf5, 0x79, 0xc1, 0x43, 0x55, 0x07, 0x4f, 0x6d, 0x5e, 0x2e, 0x54,
+    0xca, 0x14, 0x81, 0x0d, 0xf1, 0xca, 0x32, 0x89, 0x9a, 0x7d, 0x7f, 0x3b, 0x4f, 0x7f, 0x1a, 0x80
+};
+
+thread_local AActor* running_spawner{}; // Only this explicit stock call may pass the host spawn condition.
+
+// Ensures an address still belongs to the loaded executable's readable code.
+bool is_image_code(HMODULE image, const void* code, std::size_t bytes) {
+    MEMORY_BASIC_INFORMATION page{};
+    if (VirtualQuery(code, &page, sizeof(page)) != sizeof(page) || page.AllocationBase != image ||
+        page.State != MEM_COMMIT || page.Type != MEM_IMAGE || (page.Protect & PAGE_GUARD) ||
+        (page.Protect & 0xff) != PAGE_EXECUTE_READ) return false;
+    const auto offset = reinterpret_cast<std::uintptr_t>(code) - reinterpret_cast<std::uintptr_t>(page.BaseAddress);
+    return offset < page.RegionSize && bytes <= page.RegionSize - offset;
+}
+
+// Owns the digest handles and keeps the hash object's backing storage alive.
+struct ImageHash {
+    BCRYPT_ALG_HANDLE algorithm{};
+    BCRYPT_HASH_HANDLE hash{};
+    std::vector<UCHAR> object;
+
+    ~ImageHash() {
+        if (hash) BCryptDestroyHash(hash);
+        if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+    }
+
+    bool start() {
+        if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+        DWORD size{}, read{};
+        if (BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&size),
+                              sizeof(size), &read, 0) < 0 || read != sizeof(size) || !size || size > 65536) return false;
+        object.resize(size);
+        return BCryptCreateHash(algorithm, &hash, object.data(), size, nullptr, 0, 0) >= 0;
+    }
+};
+
+// Keeps the file pinned to its opened identity throughout verification.
+struct ImageFile {
+    HANDLE handle{INVALID_HANDLE_VALUE};
+    ~ImageFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+};
+
+// Confirms a supported binary even if it was launched from a copied game directory.
+bool hash_image(HANDLE file) {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart != static_cast<LONGLONG>(FileBytes)) return false;
+    ImageHash digest;
+    if (!digest.start()) return false;
+    std::array<UCHAR, 65536> chunk{};
+    std::size_t remaining = FileBytes;
+    while (remaining) {
+        const auto want = static_cast<DWORD>(std::min(remaining, chunk.size()));
+        DWORD count{};
+        if (!ReadFile(file, chunk.data(), want, &count, nullptr) || count != want ||
+            BCryptHashData(digest.hash, chunk.data(), count, 0) < 0) return false;
+        remaining -= count;
+    }
+    std::array<UCHAR, ImageSha.size()> result{};
+    return BCryptFinishHash(digest.hash, result.data(), static_cast<ULONG>(result.size()), 0) >= 0 && result == ImageSha;
+}
+
+// Binds the native entry to the verified file and unmodified loaded code.
+struct Executor {
+    HMODULE image{};
+    const std::byte* entry{};
+    std::array<std::byte, ExecutorBytes> original{};
+
+    bool unchanged() const {
+        return entry && is_image_code(image, entry, original.size()) &&
+               std::memcmp(entry, original.data(), original.size()) == 0;
+    }
+};
+
+// Verifies the PE layout independently of ASLR and reads the exact executor bytes from disk.
+Executor verify_executor() {
+    Executor result{};
+    const auto image = GetModuleHandleW(nullptr);
+    MEMORY_BASIC_INFORMATION headers{};
+    if (!image || VirtualQuery(image, &headers, sizeof(headers)) != sizeof(headers) ||
+        headers.Type != MEM_IMAGE || headers.State != MEM_COMMIT || headers.AllocationBase != image ||
+        (headers.Protect & PAGE_GUARD) || headers.RegionSize < sizeof(IMAGE_DOS_HEADER) ||
+        ((headers.Protect & 0xff) != PAGE_READONLY && (headers.Protect & 0xff) != PAGE_READWRITE)) return {};
+    const auto* base = reinterpret_cast<const std::byte*>(image);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < sizeof(IMAGE_DOS_HEADER) ||
+        headers.RegionSize < sizeof(IMAGE_NT_HEADERS64) ||
+        static_cast<std::size_t>(dos->e_lfanew) > headers.RegionSize - sizeof(IMAGE_NT_HEADERS64)) return {};
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.SizeOfImage != ImageBytes || !nt->FileHeader.NumberOfSections ||
+        nt->FileHeader.NumberOfSections > 16) return {};
+    const auto* section = IMAGE_FIRST_SECTION(nt);
+    const auto section_offset = reinterpret_cast<const std::byte*>(section) - base;
+    if (static_cast<std::size_t>(section_offset) + sizeof(*section) * nt->FileHeader.NumberOfSections >
+        headers.RegionSize) return {};
+    std::size_t file_offset{};
+    for (unsigned index = 0; index < nt->FileHeader.NumberOfSections; ++index, ++section) {
+        if (std::memcmp(section->Name, ".text\0\0\0", IMAGE_SIZEOF_SHORT_NAME) != 0 ||
+            !(section->Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+            ExecutorRva < section->VirtualAddress) continue;
+        const auto relative = ExecutorRva - section->VirtualAddress;
+        if (relative + ExecutorBytes <= section->Misc.VirtualSize && relative + ExecutorBytes <= section->SizeOfRawData) {
+            file_offset = section->PointerToRawData + relative;
+        }
+        break;
+    }
+    if (!file_offset || file_offset + ExecutorBytes > FileBytes) return {};
+    std::array<wchar_t, 32768> filename{};
+    const auto length = GetModuleFileNameW(image, filename.data(), static_cast<DWORD>(filename.size()));
+    if (!length || length >= filename.size()) return {};
+    ImageFile file{CreateFileW(filename.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    if (file.handle == INVALID_HANDLE_VALUE || !hash_image(file.handle)) return {};
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(file_offset);
+    DWORD count{};
+    if (!SetFilePointerEx(file.handle, position, nullptr, FILE_BEGIN) ||
+        !ReadFile(file.handle, result.original.data(), static_cast<DWORD>(result.original.size()), &count, nullptr) ||
+        count != result.original.size()) return {};
+    result.image = image;
+    result.entry = base + ExecutorRva;
+    return result.unchanged() ? result : Executor{};
+}
+
+const Executor& verified_executor() {
+    // Run the Win32-only verification once, even if the local provider is unavailable.
+    static const Executor executor = [] {
+        try { return verify_executor(); } catch (...) { return Executor{}; }
+    }();
+    return executor;
+}
+
+// Confirms the reflected array matches the native field and SDK element layout.
+FScriptArray* stock_array(AActor* spawner, UObject* base, const wchar_t* name, std::size_t offset,
+                         std::wstring_view kind, std::size_t stride, const wchar_t* structure = nullptr) {
+    auto* field = scalar(spawner, name, L"ArrayProperty", sizeof(FScriptArray), SpawnerBytes);
+    auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+    if (!inner || field->GetOwnerVariant().ToUObject() != base ||
+        field->GetOffset_Internal() != offset || inner->GetArrayDim() != 1 ||
+        inner->GetClass().GetFName().ToString() != kind ||
+        (stride && inner->GetElementSize() != stride)) return nullptr;
+    if (structure) {
+        auto* type = static_cast<FStructProperty*>(inner)->GetStruct();
+        if (!usable(type) || type->GetPathName() != structure) return nullptr;
+    }
+    auto* array = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
+    return array->Num() >= 0 && array->Num() <= QueueLimit && (array->Num() == 0 || array->GetData()) ? array : nullptr;
+}
+
+// Verifies native state populated by stock initialization before reading a pending record.
+struct State {
+    UWorld* world{};
+    FScriptArray* queue{};
+    FScriptArray* spawned{};
+};
+
+State state(AActor* spawner) {
+    if (!usable(spawner)) return {};
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(spawner);
+    if ((bytes[ActorPlayOffset] & ActorPlayMask) != ActorPlayStarted) return {};
+    auto* world = spawner->GetWorld();
+    auto* level = spawner->GetLevel();
+    auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
+    if (!usable(world) || !usable(level) || level->GetWorld() != world || !usable(base) ||
+        base->GetPropertiesSize() != SpawnerBytes || !spawner->IsA(base) || !object_field(spawner, L"RootComponent")) return {};
+    auto* queue = stock_array(spawner, base, L"SpawnStack", 0x2B0, L"StructProperty", 12,
+                              L"/Script/MadeInAbyss.SpawnEnemyInfo");
+    auto* enemies = stock_array(spawner, base, L"SpawnEnemies", 0x220, L"ClassProperty", sizeof(UClass*));
+    auto* sizes = stock_array(spawner, base, L"EnemySizeInfos", 0x268, L"StructProperty", 0,
+                              L"/Script/MadeInAbyss.EnemySizeInfo");
+    auto* spawned = stock_array(spawner, base, L"SpawnedList", 0x2A0, L"ObjectProperty", sizeof(UObject*));
+    if (!queue || !queue->Num() || !enemies || !sizes || !sizes->Num() || !spawned) return {};
+    const auto index = *static_cast<const std::uint8_t*>(queue->GetData());
+    if (index >= enemies->Num() || index >= sizes->Num()) return {};
+    auto* selected = static_cast<UObject**>(enemies->GetData())[index];
+    auto* enemy_base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+    auto* cdo = usable(selected) && selected->IsA<UClass>() ? static_cast<UClass*>(selected)->GetClassDefaultObject() : nullptr;
+    return usable(cdo) && usable(enemy_base) && cdo->IsA(enemy_base) ? State{world, queue, spawned} : State{};
+}
+
+// Restores the leased readiness byte only while it still belongs to our exact live object.
+struct ReadyLease {
+    AActor* spawner;
+    FWeakObjectPtr identity;
+    FUObjectItem* item;
+    std::uint8_t* readiness;
+    std::uint8_t previous;
+
+    ~ReadyLease() {
+        if (item->GetUObject() == spawner && identity.SerialNumbersMatch(item)) *readiness = previous;
+        running_spawner = nullptr;
+    }
+};
+
+} // namespace guest_spawn_native
+
+// May run on the network pump before enabling the stock host suppression policy.
+bool guest_spawn_executor_ready() {
+    return guest_spawn_native::verified_executor().unchanged();
+}
+
+// Used by the host ProcessEvent post-hook to preserve the stock condition for this one call.
+bool guest_spawn_in_progress(AActor* spawner) {
+    return spawner && guest_spawn_native::running_spawner == spawner;
+}
+
+// Reads only a current stock queue on the game thread; callers also enforce ordinary spawner scope.
+bool has_queued_guest_spawn(AActor* spawner) {
+    return guest_spawn_native::verified_executor().entry && guest_spawn_native::state(spawner).queue;
+}
+
+// Executes one original spawn record and confirms that the stock owner accepted the live enemy.
+bool activate_guest_spawn(AActor* spawner) {
+    using namespace guest_spawn_native;
+    const auto& executor = verified_executor();
+    if (running_spawner || !executor.unchanged()) return false;
+    const auto before = state(spawner);
+    if (!before.queue || before.spawned->Num() >= QueueLimit) return false;
+    auto* destroying = function(L"/Script/Engine.Actor:IsActorBeingDestroyed", 1, 8);
+    auto* out = destroying ? scalar(destroying, L"ReturnValue", L"BoolProperty", 1, destroying->GetParmsSize()) : nullptr;
+    if (!out) return false;
+    alignas(16) std::array<std::byte, 8> frame{};
+    spawner->ProcessEvent(destroying, frame.data());
+    if (static_cast<FBoolProperty*>(out)->GetPropertyValueInContainer(frame.data())) return false;
+    const auto identity = enemy_identity(spawner);
+    auto* item = spawner->GetObjectItem();
+    auto* readiness = reinterpret_cast<std::uint8_t*>(spawner) + ReadyOffset;
+    MEMORY_BASIC_INFORMATION field_page{};
+    if (identity.Get() != spawner || !item || spawner->GetWorld() != before.world ||
+        VirtualQuery(readiness, &field_page, sizeof(field_page)) != sizeof(field_page) ||
+        field_page.State != MEM_COMMIT || (field_page.Protect & PAGE_GUARD) ||
+        (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1) return false;
+    const auto queued = before.queue->Num();
+    const auto live = before.spawned->Num();
+    {
+        const ReadyLease restore{spawner, identity, item, readiness, *readiness};
+        running_spawner = spawner;
+        *readiness = 1;
+        const auto execute = reinterpret_cast<Execute>(executor.entry);
+        if (!execute(spawner, false)) return false;
+    }
+    if (identity.Get() != spawner || !usable(spawner) || spawner->GetWorld() != before.world ||
+        before.queue->Num() != queued - 1 || before.spawned->Num() != live + 1 || !before.spawned->GetData()) return false;
+    auto* actor = static_cast<AActor**>(before.spawned->GetData())[live];
+    return usable(actor) && actor->GetWorld() == before.world && object_field(actor, L"OwnerSpawner") == spawner;
+}

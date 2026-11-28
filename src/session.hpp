@@ -52,6 +52,10 @@ public:
     bool submit_enemy_hit(EnemyHit hit);
     // Hands the host's verified requests to its game thread and clears the inbox.
     std::vector<GuestEnemyHit> take_enemy_hits();
+    // Reports one native, host-observed enemy hit to its same-map guest.
+    bool send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount);
+    // Hands authenticated, non-duplicate damage events to the guest game thread.
+    std::vector<EnemyDamage> take_enemy_damage();
 
     // Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
@@ -104,6 +108,7 @@ private:
         std::uint64_t pose_at{}; // Arrival time of the latest authenticated position.
         std::uint64_t action_at{}; // Arrival time of this swing, excluding rate updates.
         std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
+        std::uint32_t damage_serial{}; // Host-issued event order for this connected viewer.
     };
 
     // The subject allows unsent updates for each player to be coalesced independently.
@@ -222,6 +227,8 @@ private:
     std::optional<Pose> latest_local_pose_{}; // Latest valid sample, not necessarily the last pose sent.
     std::uint32_t submitted_enemy_attack_{}; // Prevents multiple local intents for one swing.
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
+    std::uint32_t received_damage_serial_{}; // Last valid damage event from the connected host.
+    std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
 
     // Bounded FIFO with a terminal flag for reliable backpressure.
     std::deque<Pending> outbox_;

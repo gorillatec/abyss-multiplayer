@@ -254,6 +254,21 @@ struct GuestEnemyHit {
     float damage{}; // Base offense selected on the host from the supported stock weapon.
 };
 
+// One confirmed stock enemy hit, routed only to its target by the host.
+struct EnemyDamage {
+    std::uint32_t serial{}; // Reliable per-guest receipt identity.
+    std::uint32_t enemy{}; // Host roster actor that caused the hit.
+    float amount{}; // Observed health loss on the native host target.
+};
+
+// A confirmed receipt moving from the host's game thread to its session.
+struct HostEnemyDamage {
+    PeerId peer{};
+    MapId map{};
+    std::uint32_t enemy{};
+    float amount{};
+};
+
 // Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
 inline bool stock_enemy_mesh(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";

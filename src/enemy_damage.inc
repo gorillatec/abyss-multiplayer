@@ -58,31 +58,24 @@ FWeakObjectPtr enemy_identity(AActor* actor) {
     return identity;
 }
 
-// Applies one admitted guest contact to a live enemy through the stock host damage event.
-bool apply_enemy_hit(AActor* enemy, AActor* host_player, const GuestEnemyHit& hit) {
-    auto* world = usable(host_player) ? host_player->GetWorld() : nullptr;
-    auto* player_class = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAPlayerBase"));
-    if (!world || !usable(enemy) || enemy == host_player || enemy->GetWorld() != world ||
-        !usable(player_class) || !host_player->IsA(player_class) || !finite(hit.attacker) ||
-        !std::isfinite(hit.damage) || hit.damage <= 0.0f || !ordinary_enemy_damage_target(enemy)) {
-        return false;
-    }
-    auto* controller = object_field(host_player, L"Controller");
-    auto* collider = object_field(enemy, L"CapsuleComponent");
+// Applies an admitted normal hit through the game's stock point-damage path.
+bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controller, Pose source, float amount) {
+    auto* collider = object_field(victim, L"CapsuleComponent");
     auto* capsule_class = static_cast<UClass*>(find(L"/Script/Engine.CapsuleComponent"));
-    if (!controller || object_field(controller, L"Pawn") != host_player || !usable(capsule_class) ||
-        !collider || !collider->IsA(capsule_class) || object_field(enemy, L"RootComponent") != collider) {
+    if (!usable(victim) || !finite(source) || !std::isfinite(amount) || amount <= 0.0f ||
+        !usable(capsule_class) || !collider || !collider->IsA(capsule_class) ||
+        object_field(victim, L"RootComponent") != collider) {
         return false;
     }
     constexpr auto health_path = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
-    const auto before = native_float(enemy, health_path);
+    const auto before = native_float(victim, health_path);
     auto* is_dead = function(L"/Script/MadeInAbyss.MIACharacterBase:GetIsDead", 1, 8);
     auto* dead = is_dead ? scalar(is_dead, L"ReturnValue", L"BoolProperty", 1, is_dead->GetParmsSize()) : nullptr;
     if (!before || *before <= 0.0f || !dead) {
         return false;
     }
     alignas(16) std::array<std::byte, 8> state{};
-    enemy->ProcessEvent(is_dead, state.data());
+    victim->ProcessEvent(is_dead, state.data());
     if (static_cast<FBoolProperty*>(dead)->GetPropertyValueInContainer(state.data())) {
         return false;
     }
@@ -104,12 +97,12 @@ bool apply_enemy_hit(AActor* enemy, AActor* host_player, const GuestEnemyHit& hi
         return false;
     }
 
-    // The host uses its own collider and the admitted guest position for the cosmetic hit direction.
+    // Build the native hit direction from the source and the real target capsule.
     std::array<float, 3> point{};
     if (!components(collider, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point)) {
         return false;
     }
-    const std::array<float, 3> origin{hit.attacker.x, hit.attacker.y, hit.attacker.z};
+    const std::array<float, 3> origin{source.x, source.y, source.z};
     const std::array<float, 3> delta{point[0] - origin[0], point[1] - origin[1], point[2] - origin[2]};
     const float distance = std::hypot(delta[0], delta[1], delta[2]);
     if (!std::isfinite(distance) || distance < 0.01f) {
@@ -133,7 +126,7 @@ bool apply_enemy_hit(AActor* enemy, AActor* host_player, const GuestEnemyHit& hi
         return put(make, make_frame.data(), name, kind, value);
     };
     auto* blocking = scalar(make, L"bBlockingHit", L"BoolProperty", 1, make->GetParmsSize());
-    if (!blocking || !make_value(L"HitActor", L"ObjectProperty", enemy) ||
+    if (!blocking || !make_value(L"HitActor", L"ObjectProperty", victim) ||
         !make_value(L"HitComponent", L"ObjectProperty", collider) ||
         !make_value(L"Time", L"FloatProperty", 1.0f) || !make_value(L"Distance", L"FloatProperty", distance) ||
         !make_value(L"Location", L"StructProperty", point) || !make_value(L"ImpactPoint", L"StructProperty", point) ||
@@ -147,11 +140,11 @@ bool apply_enemy_hit(AActor* enemy, AActor* host_player, const GuestEnemyHit& hi
     const auto apply_value = [&](const wchar_t* name, const wchar_t* kind, const auto& value) {
         return put(apply, apply_frame.data(), name, kind, value);
     };
-    if (!apply_value(L"DamagedActor", L"ObjectProperty", enemy) ||
-        !apply_value(L"BaseDamage", L"FloatProperty", hit.damage) ||
+    if (!apply_value(L"DamagedActor", L"ObjectProperty", victim) ||
+        !apply_value(L"BaseDamage", L"FloatProperty", amount) ||
         !apply_value(L"HitFromDirection", L"StructProperty", direction) ||
         !apply_value(L"EventInstigator", L"ObjectProperty", controller) ||
-        !apply_value(L"DamageCauser", L"ObjectProperty", host_player) ||
+        !apply_value(L"DamageCauser", L"ObjectProperty", causer) ||
         !apply_value(L"DamageTypeClass", L"ClassProperty", damage_type)) {
         return false;
     }
@@ -161,12 +154,62 @@ bool apply_enemy_hit(AActor* enemy, AActor* host_player, const GuestEnemyHit& hi
 
     // MakeHitResult has just allocated the engine serial for the target's weak reference.
     FWeakObjectPtr target;
-    target = enemy;
-    if (target.Get() != enemy) {
+    target = victim;
+    if (target.Get() != victim) {
         return false;
     }
     library->ProcessEvent(apply, apply_frame.data());
     auto* current = target.Get();
     const auto after = native_float(current, health_path);
+    return after && *after < *before;
+}
+
+// Guest melee affects an ordinary enemy on the host through its verified local controller.
+bool apply_enemy_hit(AActor* enemy, AActor* host_player, const GuestEnemyHit& hit) {
+    auto* world = usable(host_player) ? host_player->GetWorld() : nullptr;
+    auto* player_class = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAPlayerBase"));
+    auto* controller = object_field(host_player, L"Controller");
+    return world && usable(enemy) && enemy != host_player && enemy->GetWorld() == world &&
+           usable(player_class) && host_player->IsA(player_class) && controller &&
+           object_field(controller, L"Pawn") == host_player && ordinary_enemy_damage_target(enemy) &&
+           apply_stock_point_damage(enemy, host_player, controller, hit.attacker, hit.damage);
+}
+
+// The stock generic damage path handles a valid hit even if its visual source retired before arrival.
+bool apply_shared_enemy_damage(AActor* player, AActor* mirror, float amount) {
+    auto* controller = object_field(player, L"Controller");
+    if (!usable(player) || !controller || object_field(controller, L"Pawn") != player ||
+        !std::isfinite(amount) || amount <= 0.0f || amount > 1000.0f) {
+        return false;
+    }
+    if (usable(mirror) && mirror->GetWorld() == player->GetWorld()) {
+        const auto source = actor_pose(mirror);
+        const auto current = actor_pose(player);
+        if (finite(source) && std::hypot(source.x - current.x, source.y - current.y, source.z - current.z) >= 1.0f) {
+            return apply_stock_point_damage(player, mirror, nullptr, source, amount);
+        }
+    }
+    auto* apply = function(L"/Script/Engine.GameplayStatics:ApplyDamage", 6, 48, true);
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageType_Normal"));
+    if (!apply || !usable(library) || apply->GetOuterPrivate() != library->GetClassPrivate() || !usable(type)) {
+        return false;
+    }
+    const auto size = apply->GetParmsSize();
+    auto* target = scalar(apply, L"DamagedActor", L"ObjectProperty", sizeof(UObject*), size);
+    auto* damage = scalar(apply, L"BaseDamage", L"FloatProperty", sizeof(float), size);
+    auto* damage_type = scalar(apply, L"DamageTypeClass", L"ClassProperty", sizeof(UClass*), size);
+    constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
+    const auto before = native_float(player, health);
+    if (!target || !damage || !damage_type || !before || *before <= 0.0f) {
+        return false;
+    }
+    alignas(16) std::array<std::byte, 48> frame{};
+    *target->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
+    *damage->ContainerPtrToValuePtr<float>(frame.data()) = amount;
+    *damage_type->ContainerPtrToValuePtr<UClass*>(frame.data()) = type;
+    const auto identity = enemy_identity(player);
+    library->ProcessEvent(apply, frame.data());
+    const auto after = native_float(identity.Get(), health);
     return after && *after < *before;
 }

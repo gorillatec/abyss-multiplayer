@@ -1198,11 +1198,6 @@ bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float
     return !playback.disabled;
 }
 
-// Chooses the shipped sword animation family used by the seeker's Machete.
-bool machete_action(std::string_view path) {
-    return path.starts_with("/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/");
-}
-
 // A one-shot audio cue held by path because UE4SS may see assets without a weak serial.
 struct ActionSound {
     std::string asset; // Stock wave or cue, resolved at playback.
@@ -1210,13 +1205,17 @@ struct ActionSound {
     float volume{1.0f}; // Authored gain.
     float pitch{1.0f}; // Authored playback rate.
     bool wave{}; // Use the package's exact Unreal sound class.
+    std::int32_t kind{-1}; // Stock action sound selector, or -1 for a direct SoundBase.
+    std::int32_t id{}; // Authored selector within the kind.
+    std::int32_t weapon{}; // WeaponType in the cooked action cue.
 };
 
-// A stock one-shot slash attached to the same body socket as the original notify.
-struct ActionSlash {
+// A stock one-shot weapon particle copied from the original notify.
+struct ActionParticle {
     CharacterEffect effect; // Authored stock particle and relative transform.
     float at{}; // Time in the stock swing sequence.
-    bool played{}; // Each action instance may spawn the slash once.
+    bool detached{}; // A world-space effect keeps its initial transform.
+    bool played{}; // Each action instance may spawn this cue once.
     bool spawned{}; // Keeps the observed effect available if local spawning fails.
 };
 
@@ -1231,7 +1230,7 @@ struct ActionPlayback {
     ULONGLONG started_at{}; // When we began presenting this descriptor.
     float start_position{}; // Predicted local phase when the descriptor or rate changed.
     std::array<ActionSound, 4> sounds{}; // Pending cues for this playback instance.
-    std::optional<ActionSlash> slash; // The unconditional visual from this stock Machete swing.
+    std::array<ActionParticle, 4> particles{}; // Bounded visual cues for this action's stock clip.
 };
 
 // Binds the plain sequence to the remote component without starting native animation events.
@@ -1402,9 +1401,40 @@ std::optional<float> action_notify_time(AnimRow event, float start, float end) {
     return std::isfinite(offset) ? std::clamp(*time + offset, start, end) : *time;
 }
 
+// The cooked sound cue orders weapon branches independently of the gameplay enum.
+std::optional<std::int32_t> action_sound_weapon(std::string_view path) {
+    constexpr std::string_view root = "/Game/MadeInAbyss/Characters/Seeker/Animations/";
+    constexpr std::array<std::string_view, 5> families{"Pickel", "Gun", "Bow", "Machete", "Reg"};
+    if (!path.starts_with(root)) {
+        return std::nullopt;
+    }
+    const auto relative = path.substr(root.size());
+    const auto family = relative.substr(0, relative.find('/'));
+    const auto found = std::find(families.begin(), families.end(), family);
+    return found == families.end() ? std::nullopt :
+        std::optional<std::int32_t>(static_cast<std::int32_t>(found - families.begin()));
+}
+
+// Uses the stock male or female Seeker effort voice in the listener's audio language.
+std::string action_voice_path(std::int32_t index, AActor* listener, bool masculine) {
+    // Cooked voice cue slots for short hurt, jump, and weapon effort sounds.
+    if ((index < 7 || index > 9) && index != 12 && index != 19 && index != 26) {
+        return {};
+    }
+    auto* local_cue = object_field(object_field(listener, L"ActionVoiceComponent"), L"VoiceSoundAsset");
+    const bool japanese = local_cue && local_cue->GetPathName().find(L"/CueVoice/ja/") != std::wstring::npos;
+    const std::string bank = masculine ? "1000_PCM/" : "1001_PCF/";
+    std::string wave = masculine ? "PCM_" : "PCF_";
+    wave += (index < 10 ? "00" : "0") + std::to_string(index);
+    return "/Game/MadeInAbyss/Sounds/CueVoice/" + std::string(japanese ? "ja/" : "en/") + bank + wave + "." + wave;
+}
+
 // Reads audio cues without executing animation notifies on the remote actor.
-void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAnimation& action) {
-    constexpr auto weapon_sound = 4; // SDK EActionSeKind::ACTION_WEAPON.
+void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAnimation& action,
+                        AActor* listener, bool masculine) {
+    constexpr auto movement_sound = 0; // SDK EActionSeKind.
+    constexpr auto damage_sound = 3;
+    constexpr auto weapon_sound = 4;
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
     const auto end = action_clip_end(action, playback.length);
     std::size_t count = 0;
@@ -1431,16 +1461,31 @@ void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAni
             cue.wave = sound_type == L"/Script/Engine.SoundWave";
             cue.volume = animation_field<float>(data, L"VolumeMultiplier", L"FloatProperty").value_or(1.0f);
             cue.pitch = animation_field<float>(data, L"PitchMultiplier", L"FloatProperty").value_or(1.0f);
-        } else if (type == L"/Script/MadeInAbyss.MIAAN_SeekerActionSe" && machete_action(action.asset) &&
-                   animation_field<std::uint8_t>(data, L"Kind", L"EnumProperty") == weapon_sound &&
-                   animation_field<std::int32_t>(data, L"ID", L"IntProperty") == 2) {
-            // The game's action cue chooses between these two shipped machete swishes.
-            cue.asset = action.instance % 2 ?
-                "/Game/MadeInAbyss/Sounds/SeAction/A_Action_Machete_Swing1.A_Action_Machete_Swing1" :
-                "/Game/MadeInAbyss/Sounds/SeAction/A_Action_Machete_Swing2.A_Action_Machete_Swing2";
+        } else if (type == L"/Script/MadeInAbyss.MIAAN_SeekerActionSe") {
+            const auto kind = animation_field<std::uint8_t>(data, L"Kind", L"EnumProperty")
+                .value_or(animation_field<std::uint8_t>(data, L"Kind", L"ByteProperty").value_or(255));
+            const auto id = animation_field<std::int32_t>(data, L"ID", L"IntProperty");
+            if (!id || *id < 0 || *id > 31) {
+                continue;
+            }
+            if (kind == weapon_sound) {
+                const auto weapon = action_sound_weapon(action.asset);
+                if (!weapon) {
+                    continue;
+                }
+                cue.weapon = *weapon;
+            } else if ((kind != damage_sound || *id > 5) &&
+                       (kind != movement_sound || (*id != 0 && *id != 4))) {
+                continue;
+            }
+            cue.kind = kind;
+            cue.id = *id;
+        } else if (type == L"/Script/MadeInAbyss.MIAAN_ActionVoice") {
+            const auto index = animation_field<std::int32_t>(data, L"Index", L"IntProperty").value_or(-1);
+            cue.asset = action_voice_path(index, listener, masculine);
             cue.wave = true;
         }
-        if (!cue.asset.empty() && std::isfinite(cue.volume) && cue.volume > 0.0f && cue.volume <= 4.0f &&
+        if ((cue.kind >= 0 || !cue.asset.empty()) && std::isfinite(cue.volume) && cue.volume > 0.0f && cue.volume <= 4.0f &&
             std::isfinite(cue.pitch) && cue.pitch > 0.0f && cue.pitch <= 4.0f) {
             cue.at = *time;
             playback.sounds[count++] = std::move(cue);
@@ -1448,8 +1493,45 @@ void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAni
     }
 }
 
+// Delegates audited SFX to the game's own spatial action cue and switch parameters.
+bool play_seeker_sound(AActor* actor, const ActionSound& cue) {
+    auto* get = function(L"/Script/MadeInAbyss.MIASingletonObject:GetInstance", 1, 16, true);
+    auto* play = function(L"/Script/MadeInAbyss.MIASingletonObject:PlayActionSe", 5, 48);
+    auto* defaults = find(L"/Script/MadeInAbyss.Default__MIASingletonObject");
+    if (!get || !play || !usable(defaults) || !object_field(actor, L"RootComponent") ||
+        get->GetOuterPrivate() != defaults->GetClassPrivate() || play->GetOuterPrivate() != defaults->GetClassPrivate()) {
+        return false;
+    }
+    auto* instance_out = scalar(get, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), get->GetParmsSize());
+    const auto size = play->GetParmsSize();
+    auto* source = scalar(play, L"Actor", L"ObjectProperty", sizeof(UObject*), size);
+    auto* kind = scalar(play, L"Kind", L"IntProperty", sizeof(std::int32_t), size);
+    auto* id = scalar(play, L"ID", L"IntProperty", sizeof(std::int32_t), size);
+    auto* weapon = scalar(play, L"WeaponType", L"IntProperty", sizeof(std::int32_t), size);
+    auto* audio = scalar(play, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+    if (!instance_out || !source || !kind || !id || !weapon || !audio) {
+        return false;
+    }
+    alignas(16) std::array<std::byte, 48> frame{};
+    defaults->ProcessEvent(get, frame.data());
+    auto* instance = *instance_out->ContainerPtrToValuePtr<UObject*>(frame.data());
+    if (!usable(instance) || !instance->IsA(defaults->GetClassPrivate())) {
+        return false;
+    }
+    frame = {};
+    *source->ContainerPtrToValuePtr<UObject*>(frame.data()) = actor;
+    *kind->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = cue.kind;
+    *id->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = cue.id;
+    *weapon->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = cue.weapon;
+    instance->ProcessEvent(play, frame.data());
+    return usable(*audio->ContainerPtrToValuePtr<UObject*>(frame.data()));
+}
+
 // Plays a stock sound from the replica's current position through Unreal's audio system.
 bool play_action_sound(AActor* actor, const ActionSound& cue) {
+    if (cue.kind >= 0) {
+        return play_seeker_sound(actor, cue);
+    }
     auto* sound = cue.wave ? load_typed_asset(cue.asset, L"/Script/Engine.SoundWave", L"SoundWave") :
                             load_typed_asset(cue.asset, L"/Script/Engine.SoundCue", L"SoundCue");
     auto* play = function(L"/Script/Engine.GameplayStatics:PlaySoundAtLocation", 10, 96, true);
@@ -1898,8 +1980,25 @@ bool begin_remote_trail(UObject* component, FName first, FName second, const Cha
     return true;
 }
 
+// Freezes a burst at its spawn transform when its stock notify uses world space.
+void detach_particle(UObject* component) {
+    auto* detach = function(L"/Script/Engine.SceneComponent:K2_DetachFromComponent", 4, 8);
+    if (!detach) {
+        return;
+    }
+    alignas(8) std::array<std::byte, 8> frame{};
+    for (const auto* name : {L"LocationRule", L"RotationRule", L"ScaleRule"}) {
+        auto* rule = scalar(detach, name, L"EnumProperty", 1, detach->GetParmsSize());
+        if (!rule) {
+            return;
+        }
+        *rule->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 1; // EDetachmentRule::KeepWorld.
+    }
+    component->ProcessEvent(detach, frame.data());
+}
+
 // Instantiates only a typed stock Cascade system through the native visual API.
-bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const CharacterEffect& effect) {
+bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const CharacterEffect& effect, bool detached = false) {
     auto* parent = effect_component(owner, effect.anchor);
     if (!parent) {
         return false;
@@ -1956,6 +2055,9 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     if (!usable(component) || !component->IsA(component_type) || object_field(component, L"AttachParent") != parent) {
         return false;
     }
+    if (detached && !trail) {
+        detach_particle(component);
+    }
     slot.owner = owner;
     slot.component = component;
     slot.address = reinterpret_cast<std::uintptr_t>(component);
@@ -1975,19 +2077,16 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     return true;
 }
 
-// Copies the unconditional flash. The retail blood trails depend on actual gameplay state.
-std::optional<ActionSlash> read_action_slash(UObject* clip, const ActionAnimation& action, float length) {
-    if (!machete_action(action.asset)) {
-        return std::nullopt;
-    }
-    constexpr std::wstring_view slash_path = L"/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash";
-    const auto end = action_clip_end(action, length);
+// Copies stock weapon bursts from the animation instead of hard-coding each weapon or combo.
+void read_action_particles(ActionPlayback& playback, UObject* clip, const ActionAnimation& action) {
+    const auto end = action_clip_end(action, playback.length);
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
-    for (std::int32_t index = 0; index < rows.count; ++index) {
+    std::size_t count{};
+    for (std::int32_t index = 0; index < rows.count && count < playback.particles.size(); ++index) {
         const auto event = rows.row(index);
         auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
         auto* particle = object_field(notify, L"PSTemplate");
-        if (!particle || particle->GetPathName() != slash_path) {
+        if (!particle) {
             continue;
         }
         const AnimRow data{notify->GetClassPrivate(), notify};
@@ -1998,7 +2097,10 @@ std::optional<ActionSlash> read_action_slash(UObject* clip, const ActionAnimatio
             continue;
         }
         CharacterEffect effect{};
-        effect.asset = item_name(slash_path);
+        effect.asset = item_name(particle->GetPathName());
+        if (!std::string_view(effect.asset).starts_with(StockItemEffects)) {
+            continue;
+        }
         effect.instance = action.instance;
         const auto socket = animation_field<FName>(data, L"SocketName", L"NameProperty").value_or(FName{});
         effect.socket = socket == FName{} ? std::string{} : item_name(socket.ToString());
@@ -2006,10 +2108,15 @@ std::optional<ActionSlash> read_action_slash(UObject* clip, const ActionAnimatio
         effect.rotation = animation_field<decltype(effect.rotation)>(data, L"RotationOffset", L"StructProperty").value_or(effect.rotation);
         effect.scale = animation_field<decltype(effect.scale)>(data, L"Scale", L"StructProperty").value_or(effect.scale);
         if (valid_remote_effect(effect)) {
-            return ActionSlash{std::move(effect), *at};
+            const auto extent = data.type->GetStructureSize();
+            auto* attached = scalar(data.type, L"Attached", L"BoolProperty", 1, extent);
+            if (!attached) {
+                attached = scalar(data.type, L"Attached", L"BoolProperty", sizeof(std::uint32_t), extent);
+            }
+            const bool detached = attached && !static_cast<FBoolProperty*>(attached)->GetPropertyValueInContainer(notify);
+            playback.particles[count++] = ActionParticle{std::move(effect), *at, detached};
         }
     }
-    return std::nullopt;
 }
 
 // Lets the bridge report the first successful start without logging every effect.
@@ -2029,10 +2136,11 @@ EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const Chara
         }
         return started;
     }
-    // The authored sword cue replaces the observed-emitter fallback for that asset.
+    // The authored cue replaces the observed-emitter fallback for that asset.
     const auto authored = [&](const CharacterEffect& effect) {
-        const auto& slash = proxy.playback.slash;
-        return slash && (!slash->played || slash->spawned) && slash->effect.asset == effect.asset;
+        return std::any_of(proxy.playback.particles.begin(), proxy.playback.particles.end(), [&](const auto& cue) {
+            return (!cue.played || cue.spawned) && cue.effect.asset == effect.asset;
+        });
     };
     for (auto& slot : proxy.effects) {
         if (slot.instance && std::none_of(desired->active.begin(), desired->active.end(),
@@ -2807,8 +2915,8 @@ struct GameBridge::Impl {
     ULONGLONG next_action_sample{}; // Bounds montage inspection to about 30 Hz.
     std::uint32_t action_instance{}; // Nonzero identity of the current action.
     bool logged_action{}; // Confirms the first remote stock action without per-action logging.
-    bool logged_action_sound{}; // Confirms the first native remote audio call.
-    bool logged_sword_slash{}; // Confirms a timed slash was spawned from stock animation metadata.
+    std::uint32_t logged_action_sounds{}; // Reports successful native audio by cue kind once per run.
+    unsigned logged_action_particles{}; // Reports the first few stock cues to identify their actual templates.
     bool logged_remote_particle{}; // Confirms the first successful remote particle spawn.
     bool logged_remote_trail{}; // Confirms the first successful remote trail start.
     ULONGLONG next_held_sample{}; // Item checks run separately from the fast motion path.
@@ -3380,8 +3488,8 @@ struct GameBridge::Impl {
                     }
                     proxy.playback.start_position = phase;
                     if (proxy.playback.length > 0.0f) {
-                        read_action_sounds(proxy.playback, clip, *action);
-                        proxy.playback.slash = read_action_slash(clip, *action, *length);
+                        read_action_sounds(proxy.playback, clip, *action, pawn_hint, proxy.masculine);
+                        read_action_particles(proxy.playback, clip, *action);
                     }
                 }
                 if (proxy.playback.length > 0.0f && !logged_action && log) {
@@ -3397,22 +3505,27 @@ struct GameBridge::Impl {
                                                          seek_montage(proxy.montage, phase);
             if (sampled) {
                 for (auto& cue : proxy.playback.sounds) {
-                    if (phase >= cue.at && !cue.asset.empty()) {
+                    if (phase >= cue.at && (cue.kind >= 0 || !cue.asset.empty())) {
+                        const auto flag = 1u << (cue.kind + 1); // Direct sounds use the first bit.
                         if (phase - cue.at <= 0.18f && play_action_sound(actor, cue) &&
-                            !logged_action_sound && log) {
-                            logged_action_sound = true;
-                            log("Remote player stock action sound dispatched.");
+                            !(logged_action_sounds & flag) && log) {
+                            logged_action_sounds |= flag;
+                            log(("Remote stock action sound: " + action->asset).c_str());
                         }
                         cue.asset.clear(); // A pose correction cannot replay a consumed cue.
+                        cue.kind = -1;
                     }
                 }
-                if (auto& slash = proxy.playback.slash; slash && !slash->played && phase >= slash->at) {
-                    slash->played = true;
+                for (auto& cue : proxy.playback.particles) {
+                    if (cue.played || cue.effect.asset.empty() || phase < cue.at) {
+                        continue;
+                    }
+                    cue.played = true;
                     RemoteEffectSlot particle{}; // Cascade auto-destroys this one-shot after it finishes.
-                    slash->spawned = phase - slash->at <= 0.18f && spawn_remote_effect(particle, actor, slash->effect);
-                    if (slash->spawned && log && !logged_sword_slash) {
-                        logged_sword_slash = true;
-                        log("Remote Machete slash spawned from the stock swing.");
+                    cue.spawned = phase - cue.at <= 0.18f && spawn_remote_effect(particle, actor, cue.effect, cue.detached);
+                    if (cue.spawned && log && logged_action_particles < 4) {
+                        ++logged_action_particles;
+                        log(("Remote stock action particle: " + cue.effect.asset).c_str());
                     }
                 }
                 return;
@@ -3598,6 +3711,18 @@ struct GameBridge::Impl {
             // The buffer ignores duplicate publications and late sequence numbers.
             proxy.motion.push(peer, now);
             const auto next = proxy.motion.sample(now);
+            const float dx = next.x - proxy.pose.x;
+            const float dy = next.y - proxy.pose.y;
+            const float dz = next.z - proxy.pose.z;
+            const float yaw = std::remainder(next.yaw - proxy.pose.yaw, 360.0f);
+            const float distance = dx * dx + dy * dy + dz * dz;
+            if (distance >= 0.05f || std::abs(yaw) >= 0.02f) {
+                if (set_pose(actor, aligned(next, proxy.offset))) {
+                    proxy.pose = next;
+                } else {
+                    report("Unreal rejected a remote body transform.");
+                }
+            }
             animate(proxy, actor, next.velocity, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
             const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
             if (log && effects_started.particle && !logged_remote_particle) {
@@ -3607,19 +3732,6 @@ struct GameBridge::Impl {
             if (log && effects_started.trail && !logged_remote_trail) {
                 logged_remote_trail = true;
                 log("Remote player stock trail started.");
-            }
-            const float dx = next.x - proxy.pose.x;
-            const float dy = next.y - proxy.pose.y;
-            const float dz = next.z - proxy.pose.z;
-            const float yaw = std::remainder(next.yaw - proxy.pose.yaw, 360.0f);
-            const float distance = dx * dx + dy * dy + dz * dz;
-            if (distance < 0.05f && std::abs(yaw) < 0.02f) {
-                continue;
-            }
-            if (set_pose(actor, aligned(next, proxy.offset))) {
-                proxy.pose = next;
-            } else {
-                report("Unreal rejected a remote body transform.");
             }
         }
     }

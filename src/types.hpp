@@ -131,7 +131,9 @@ struct CharacterEffect {
     }
 };
 
-// Only the verified stock hit and slash particles can use the human @00 root bone.
+inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; // Shipped item particle packages.
+
+// Stock item bursts and audited hit particles can use the human @00 root bone.
 inline bool uses_stock_root_socket(const CharacterEffect& effect) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Effects/Common/Blood/";
     const std::string_view path = effect.asset;
@@ -139,8 +141,7 @@ inline bool uses_stock_root_socket(const CharacterEffect& effect) {
         !effect.trail_end.empty()) {
         return false;
     }
-    if (path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash" ||
-        path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Particle.PS_Slash_Particle") {
+    if (path.substr(0, StockItemEffects.size()) == StockItemEffects) {
         return true;
     }
     if (path.substr(0, Root.size()) != Root) return false;

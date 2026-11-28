@@ -719,6 +719,35 @@ AnimRows animation_rows(AnimRow owner, const wchar_t* name, std::wstring_view ro
 }
 
 constexpr std::string_view SeekerBlendRoot = "/Game/MadeInAbyss/Characters/Seeker/BlendSpaces/"; // Cooked stance assets.
+constexpr std::string_view IdleWalkSuffix = "_IdleWalk"; // Native split stance name shared with its run sibling.
+
+// Extracts the compact key from a canonical stock object path.
+std::string held_stance_key(UObject* stance) {
+    if (!usable(stance)) {
+        return {};
+    }
+    const auto path = stance->GetPathName(); // The object path repeats the package's final name after the dot.
+    const std::wstring root(SeekerBlendRoot.begin(), SeekerBlendRoot.end());
+    if (!path.starts_with(root) || path.size() > root.size() + 2 * MaxHeldStanceLength + 1) {
+        return {};
+    }
+    const auto dot = path.find(L'.', root.size());
+    const auto slash = path.rfind(L'/');
+    if (dot == std::wstring::npos || dot <= slash || path.substr(slash + 1, dot - slash - 1) != path.substr(dot + 1)) {
+        return {};
+    }
+    const auto key_view = std::wstring_view(path).substr(root.size(), dot - root.size());
+    if (std::any_of(key_view.begin(), key_view.end(), [](wchar_t ch) { return ch > 127; })) {
+        return {};
+    }
+    return {key_view.begin(), key_view.end()};
+}
+
+// Derives the run sibling of a validated split idle/walk key.
+std::string held_run_key(std::string_view walk) {
+    std::string run(walk.substr(0, walk.size() - IdleWalkSuffix.size())); // Keep the stock folder and family.
+    return run.append("_IdleRun");
+}
 
 // Reads the stock stance selected for the current held item and outfit.
 std::string capture_held_stance(AActor* player) {
@@ -739,57 +768,66 @@ std::string capture_held_stance(AActor* player) {
     }
     alignas(16) std::array<std::byte, 64> frame{}; // All fields are object references or the blend-type enum.
     player->ProcessEvent(query, frame.data());
-    auto* stance = animation_field<UObject*>({type, result->ContainerPtrToValuePtr<void>(frame.data())},
-                                             L"IdleBS", L"ObjectProperty").value_or(nullptr);
-    if (!usable(stance)) {
-        return {};
+    const AnimRow loaded{type, result->ContainerPtrToValuePtr<void>(frame.data())};
+    const auto key_for = [loaded](const wchar_t* name) {
+        return held_stance_key(animation_field<UObject*>(loaded, name, L"ObjectProperty").value_or(nullptr));
+    };
+    auto walk = key_for(L"IdleWalkBS"); // The normal stock graph uses this authored stance.
+    if (walk.ends_with(IdleWalkSuffix) && valid_held_stance(walk) && key_for(L"IdleRunBS") == held_run_key(walk)) {
+        return walk;
     }
-    const auto path = stance->GetPathName(); // The object path repeats the package's final name after the dot.
-    const std::wstring root(SeekerBlendRoot.begin(), SeekerBlendRoot.end());
-    if (!path.starts_with(root) || path.size() > root.size() + 2 * MaxHeldStanceLength + 1) {
-        return {};
-    }
-    const auto dot = path.find(L'.', root.size());
-    const auto slash = path.rfind(L'/');
-    if (dot == std::wstring::npos || dot <= slash || path.substr(slash + 1, dot - slash - 1) != path.substr(dot + 1)) {
-        return {};
-    }
-    const auto key_view = std::wstring_view(path).substr(root.size(), dot - root.size());
-    if (std::any_of(key_view.begin(), key_view.end(), [](wchar_t ch) { return ch > 127; })) {
-        return {};
-    }
-    std::string key(key_view.begin(), key_view.end());
-    return valid_held_stance(key) ? std::move(key) : std::string{};
+    auto combined = key_for(L"IdleBS"); // Older or differently named combined blend spaces still work.
+    return valid_held_stance(combined) ? std::move(combined) : std::string{};
 }
 
-// Selects idle, walk, or jog from the stock stance's three authored speed samples.
-UObject* held_locomotion_clip(std::string_view stance, Gait gait, UObject* skeleton) {
-    if (stance.empty() || !valid_held_stance(stance) || !skeleton) {
-        return nullptr;
-    }
+// Pairs authored one-dimensional speed coordinates with local stock clips.
+using HeldStanceSamples = std::array<std::pair<float, UObject*>, 3>;
+
+// Loads only the bounded stock key and checks its sample count and skeleton.
+std::optional<HeldStanceSamples> held_stance_samples(std::string_view stance, UObject* skeleton, std::int32_t count) {
     std::string path(SeekerBlendRoot); // Build the canonical object path from the bounded key.
     path.append(stance).append(".").append(stance.substr(stance.find('/') + 1));
     auto* blend = load_typed_asset(path, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
     if (!blend || object_field(blend, L"Skeleton") != skeleton) {
-        return nullptr;
+        return std::nullopt;
     }
-    const auto rows = animation_rows({blend->GetClassPrivate(), blend}, L"SampleData", L"/Script/Engine.BlendSample", 3);
-    if (rows.count != 3) {
-        return nullptr;
+    const auto rows = animation_rows({blend->GetClassPrivate(), blend}, L"SampleData", L"/Script/Engine.BlendSample", count);
+    if (rows.count != count) {
+        return std::nullopt;
     }
-    std::array<std::pair<float, UObject*>, 3> samples{}; // Speed on the 1D axis and the referenced sequence.
+    HeldStanceSamples samples{};
     for (std::int32_t index = 0; index < rows.count; ++index) {
         const auto row = rows.row(index);
         const auto speed = animation_field<std::array<float, 3>>(row, L"SampleValue", L"StructProperty");
         auto* clip = animation_field<UObject*>(row, L"Animation", L"ObjectProperty").value_or(nullptr);
         if (!speed || !std::isfinite((*speed)[0]) || object_field(clip, L"Skeleton") != skeleton) {
-            return nullptr;
+            return std::nullopt;
         }
         samples[index] = {(*speed)[0], clip};
     }
-    std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    return samples[0].first < samples[1].first && samples[1].first < samples[2].first ?
-           samples[static_cast<std::size_t>(gait)].second : nullptr;
+    const auto end = samples.begin() + count; // A split blend space fills only the first two entries.
+    std::sort(samples.begin(), end, [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (std::adjacent_find(samples.begin(), end, [](const auto& a, const auto& b) { return a.first == b.first; }) != end) {
+        return std::nullopt;
+    }
+    return samples;
+}
+
+// Selects idle, walk or jog from the stock combined blend space or validated split pair.
+UObject* held_locomotion_clip(std::string_view stance, Gait gait, UObject* skeleton) {
+    if (stance.empty() || !valid_held_stance(stance) || !skeleton) {
+        return nullptr;
+    }
+    const bool split = stance.ends_with(IdleWalkSuffix);
+    const auto samples = held_stance_samples(stance, skeleton, split ? 2 : 3);
+    if (!samples) {
+        return nullptr;
+    }
+    if (split && gait == Gait::jog) {
+        const auto run = held_stance_samples(held_run_key(stance), skeleton, 2);
+        return run && (*run)[0].second == (*samples)[0].second ? (*run)[1].second : nullptr;
+    }
+    return (*samples)[static_cast<std::size_t>(gait)].second;
 }
 
 // Reads a native animation query without invoking an ability or animation event.
@@ -2107,6 +2145,7 @@ class PeerHealthHud {
     struct Row {
         PeerId peer{};
         PlayerHealth health{};
+        std::shared_ptr<const std::wstring> display_name; // Last Steam label shown in the gauge.
         EffectIdentity identity;
         std::wstring path;
     };
@@ -2199,7 +2238,7 @@ class PeerHealthHud {
         if (!name || !max || !health || !job || !input || !text) {
             return false;
         }
-        const FString display{std::to_wstring(peer.peer).c_str()}; // Network peers need no local persona lookup.
+        const FString display{peer.display_name ? peer.display_name->c_str() : L"Steam player"};
         alignas(16) std::array<std::byte, 48> conversion{};
         alignas(16) std::array<std::byte, 48> frame{};
         input->InitializeValue_InContainer(conversion.data());
@@ -2296,13 +2335,19 @@ public:
         for (const auto& peer : peers) {
             auto row = std::ranges::find(rows_, peer.peer, &Row::peer);
             if (row != rows_.end()) {
-                if (!(row->health == peer.health) && update(widget(*row), row->health, peer.health)) {
+                // Steam can supply the name shortly after the health row first appears.
+                if (row->display_name != peer.display_name) {
+                    if (initialize(widget(*row), peer)) {
+                        row->display_name = peer.display_name;
+                        row->health = peer.health;
+                    }
+                } else if (!(row->health == peer.health) && update(widget(*row), row->health, peer.health)) {
                     row->health = peer.health;
                 }
             } else if (rows_.size() < MaxGuests && now >= next_create_) {
                 auto* gauge = create_gauge(controller);
                 if (gauge && append(panel, gauge) && initialize(gauge, peer)) {
-                    rows_.push_back({peer.peer, peer.health, EffectIdentity(gauge), gauge->GetPathName()});
+                    rows_.push_back({peer.peer, peer.health, peer.display_name, EffectIdentity(gauge), gauge->GetPathName()});
                 } else {
                     remove(gauge);
                     next_create_ = now + 1000;

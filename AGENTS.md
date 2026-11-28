@@ -3,3 +3,5 @@
 For each new mod version, commit its source, push the update to GitHub, and create a GitHub Release. Tag the commit that matches the build and attach the runtime ZIP. Keep the release notes short and use plain language to explain what changed, how to install it, and what to try in-game. Mention any gameplay check still pending.
 
 Keep tests under `tests/` and one-off experiments under `tests/temp/`. Package only the mod's runtime files. Use a separate Git worktree for changes when the user is editing in VS Code.
+
+For a two-client test on the same PC, run `tests/Prepare-DualClientProfile.ps1` for each copied profile and pass its window arguments to the game.

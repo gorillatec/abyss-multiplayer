@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace abyss {
@@ -53,6 +54,9 @@ public:
 
     // Returns the local authenticated Steam identity, or zero before startup.
     PeerId local_id() const;
+
+    // Resolves a current lobby member's Steam display name on the transport thread.
+    std::shared_ptr<const std::wstring> display_name(PeerId peer);
 
     // Sends one bounded application message to an established peer.
     bool send(PeerId peer, const std::uint8_t* bytes, std::size_t length, bool reliable);

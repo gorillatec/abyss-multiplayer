@@ -68,7 +68,7 @@ inline bool valid_held_stance(std::string_view key) {
         return name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix;
     };
     return name.substr(0, Prefix.size()) == Prefix &&
-           (ends_with("_IdleWalkRun") || ends_with("_IdleWalkRun_Bkpk"));
+           (ends_with("_IdleWalk") || ends_with("_IdleWalkRun") || ends_with("_IdleWalkRun_Bkpk"));
 }
 
 // A stock item mesh, hand-relative transform, and optional locomotion stance.
@@ -152,6 +152,7 @@ struct PlayerHealth {
 struct PeerHealth {
     PeerId peer{}; // Stable Steam identity, independent of map.
     PlayerHealth health{}; // Read-only health for display.
+    std::shared_ptr<const std::wstring> display_name{}; // Resolved locally through Steam for the HUD.
 };
 
 // Snapshot of the local controlled pawn.

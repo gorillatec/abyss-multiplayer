@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(AbyssMultiplayer VERSION 0.1.24 LANGUAGES CXX)
+project(AbyssMultiplayer VERSION 0.1.25 LANGUAGES CXX)
 
 set(MIA_SDK_DIR "" CACHE PATH "Made in Abyss Modding Kit")
 set(UE4SS_SDK "" CACHE PATH "RE-UE4SS checkout matching the installed loader")

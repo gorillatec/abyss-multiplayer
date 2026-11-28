@@ -1027,6 +1027,115 @@ void shared_enemies() {
     require(!other_map.visible_enemies().map, "disconnect clears authoritative enemy state");
 }
 
+// Provides a decoded stock normal melee state without accessing Unreal.
+LocalPlayer melee_player(std::uint32_t instance, bool pickax = false) {
+    auto player = sample(First);
+    player.pose.yaw = 0;
+    auto item = std::make_shared<HeldItemAppearance>();
+    item->mesh = pickax ? "/Game/MadeInAbyss/Items/4396Pickel/S_4396Pickel.S_4396Pickel" :
+                          "/Game/MadeInAbyss/Items/4403Machete/S_4403Machete.S_4403Machete";
+    item->socket = "R_Weapon";
+    player.held_item = std::move(item);
+    auto action = std::make_shared<ActionAnimation>();
+    action->asset = pickax ? "/Game/MadeInAbyss/Characters/Seeker/Animations/Pickel/A_Seeker_C_Pickel_Attack_1_Swing.A_Seeker_C_Pickel_Attack_1_Swing" :
+                            "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_Atk1_Swing.A_Seeker_C_Machete_Atk1_Swing";
+    action->instance = instance;
+    action->clip_end = 1;
+    player.action_animation = std::move(action);
+    return player;
+}
+
+// Damage admission uses the host's roster and the guest's authenticated action and pose.
+void validates_enemy_hit_intents() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(melee_player(1), 0);
+    net.flush();
+    EnemyView view{First, {}};
+    view.enemies.push_back({7, "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body",
+                           sample(First, 100).pose, {80, 100}});
+    host.update_enemies(view, 0);
+    net.flush();
+
+    require(guest.host_id() == Host && !host.submit_enemy_hit({7, 1}) && !guest.submit_enemy_hit({8, 1}) &&
+            !guest.submit_enemy_hit({7, 2}) && guest.submit_enemy_hit({7, 1}) && !guest.submit_enemy_hit({7, 1}),
+            "only an active guest can submit one intent for its current swing and living enemy");
+    const auto hatchet = take(guest);
+    require(hatchet.peer == Host && hatchet.reliable && hatchet.bytes.size() == 17 && !guest.next_packet(),
+            "the hit RPC carries identity and epochs without damage, location, or a redundant fresh pose");
+
+    // Health changing in the same host world must not invalidate a pending legitimate swing.
+    host.update(sample(First), 100);
+    host.update_enemies(view, 100);
+    view.enemies[0].health.current = 60;
+    host.update(sample(First), 200);
+    host.update_enemies(view, 200);
+    net.flush();
+    auto forged = hatchet;
+    forged.bytes.insert(forged.bytes.end(), {0, 0, 0x7a, 0x44});
+    deliver(host, A, forged);
+    deliver(host, B, hatchet);
+    auto unreliable = hatchet;
+    unreliable.reliable = false;
+    deliver(host, A, unreliable);
+    require(host.take_enemy_hits().empty(), "forged senders, damage trailers and unreliable hit claims are ignored");
+    deliver(host, A, hatchet);
+    auto hits = host.take_enemy_hits();
+    require(hits.size() == 1 && hits[0].peer == A && hits[0].map == First && hits[0].hit.enemy == 7 &&
+            hits[0].hit.attack == 1 && hits[0].damage == 25 && hits[0].attacker.x == 0,
+            "the host selects stock hatchet base offense across a same-world roster change");
+    deliver(host, A, hatchet);
+    require(host.take_enemy_hits().empty(), "a reliable replay cannot apply a completed swing twice");
+
+    host.update(sample(First), 500);
+    guest.update(melee_player(2, true), 500);
+    host.update_enemies(view, 500);
+    net.flush();
+    require(guest.submit_enemy_hit({7, 2}), "a distinct stock pickax swing can submit again");
+    const auto pose = take(guest);
+    const auto pickax = take(guest);
+    require(pose.reliable && pose.bytes.size() == 35 && pickax.reliable && pickax.bytes.size() == 17,
+            "an old stationary position is refreshed before the reliable intent");
+    deliver(host, A, pickax);
+    require(host.take_enemy_hits().empty(), "the host rejects an intent with stale attacker pose");
+    deliver(host, A, pose);
+    deliver(host, A, pickax);
+    hits = host.take_enemy_hits();
+    require(hits.size() == 1 && hits[0].hit.attack == 2 && hits[0].damage == 30,
+            "the ordered pose refresh leaves the verified pickax action and stock base offense intact");
+
+    host.update(sample(First), 550);
+    guest.update(melee_player(3, true), 550);
+    net.flush();
+    require(guest.submit_enemy_hit({7, 3}), "another instance can be expressed independently");
+    const auto too_soon = take(guest);
+    deliver(host, A, too_soon);
+    require(host.take_enemy_hits().empty(), "distinct action IDs cannot bypass the host cooldown");
+
+    view.enemies[0].pose.x = 390;
+    host.update(sample(First), 760);
+    host.update_enemies(view, 760);
+    net.flush();
+    deliver(host, A, too_soon);
+    require(host.take_enemy_hits().empty(), "a target outside melee reach cannot be hit");
+    view.enemies[0].pose.x = -100;
+    host.update(sample(First), 860);
+    host.update_enemies(view, 860);
+    net.flush();
+    deliver(host, A, too_soon);
+    require(host.take_enemy_hits().empty(), "a target behind the authenticated attacker cannot be hit");
+
+    host.update(sample(Second), 870);
+    host.update(sample(First), 880);
+    view.enemies[0].pose.x = 100;
+    host.update_enemies(view, 880);
+    net.flush();
+    deliver(host, A, too_soon);
+    require(host.take_enemy_hits().empty(), "a request from a previous host world cannot cross travel back to the same map");
+}
+
 } // namespace
 
 // Runs the focused multiplayer protocol and routing checks.
@@ -1049,5 +1158,6 @@ int main() {
     bounded_outbox();
     full_party();
     shared_enemies();
+    validates_enemy_hit_intents();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

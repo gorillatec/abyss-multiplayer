@@ -3193,7 +3193,9 @@ public:
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
                       const std::vector<RemotePlayer>& observers, ULONGLONG now) {
         next_animation_sample_ = now + 50;
-        constexpr float Range = 3000.0f; // Same-map player interest range, in centimeters.
+        constexpr float GroundRange = 4500.0f; // Same-map interest for ordinary ground enemies, in centimeters.
+        constexpr float BirdRange = 6000.0f; // Give stock flyers room to remain visible while above the party.
+        static const FName BirdGraph(L"ABP_EnemyBird_C", FNAME_Add); // Shared stock animation class for flying species.
         struct Candidate {
             AActor* actor;
             float distance;
@@ -3236,11 +3238,15 @@ public:
                     distance = std::min(distance, distance_from(peer.pose));
                 }
             }
-            if (!std::isfinite(distance) || distance > Range * Range ||
+            if (!std::isfinite(distance) || distance > BirdRange * BirdRange ||
                 (nearest.size() == available && distance >= nearest.back().distance)) {
                 return;
             }
             auto* body = object_field(actor, L"Mesh");
+            if (distance > GroundRange * GroundRange) {
+                auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+                if (!anim || anim->GetClassPrivate()->GetNamePrivate() != BirdGraph) return;
+            }
             auto* asset = object_field(body, L"SkeletalMesh");
             auto mesh = asset ? item_name(asset->GetPathName()) : std::string{};
             if (!stock_enemy_mesh(mesh) || enemy_flag(actor, L"bHidden").value_or(false) || !visible_part(body)) {
@@ -3899,6 +3905,7 @@ struct GameBridge::Impl {
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
     SharedLootNative loot_native; // Real host stocks and reversible local pickup suppression.
     SharedLootDisplay loot_display; // Guest mirrors do not run stock native pickup code.
+    SharedLootPrompt loot_prompt; // Existing stock interaction UI on the guest pawn.
     std::atomic<bool> loot_button{}; // One edge request from the session pump.
     std::optional<LootView> host_loot; // Mailbox snapshot from the latest checked world scan.
     std::shared_ptr<const LootView> desired_loot; // Mailbox snapshot from the authenticated host.
@@ -3908,6 +3915,7 @@ struct GameBridge::Impl {
     std::vector<LootGrant> incoming_loot_grants; // Bounded mailbox into the guest game thread.
     std::vector<LootGrant> pending_loot_inventory; // Confirmed stock grants waiting for backpack capacity.
     ULONGLONG next_loot_inventory{}; // A full backpack is checked at a low rate.
+    bool reported_loot_{}; // Confirms one visible host source per visited map.
     ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
     std::uint32_t last_contact_attack{}; // One target per physical swing on the guest.
     // Captures actual native health on either side of one stock EventSendDamage call.
@@ -4337,7 +4345,9 @@ struct GameBridge::Impl {
         pending_proxy_hits.clear();
         loot_native.clear();
         loot_display.clear();
+        loot_prompt.clear();
         next_loot_inventory = 0;
+        reported_loot_ = false;
         native_enemy_receipt.reset();
         refill_guest_target = {};
         enemy_mirror.clear();
@@ -5152,6 +5162,7 @@ struct GameBridge::Impl {
         }
         if (hosting) {
             loot_display.clear();
+            loot_prompt.clear();
             loot_native.suppress(player, world, false, now);
             std::vector<LootGrant> grants;
             for (const auto& claim : claims) {
@@ -5166,6 +5177,10 @@ struct GameBridge::Impl {
                 }
             }
             auto stock = loot_native.capture(player, world, map, remotes, enemy_mirror, now);
+            if (stock && !stock->items.empty() && log && !reported_loot_) {
+                reported_loot_ = true;
+                log("Host found a stock shared loot source.");
+            }
             if (stock || !grants.empty()) {
                 const std::lock_guard<std::mutex> lock(mailbox);
                 if (stock) host_loot = std::move(stock);
@@ -5176,19 +5191,34 @@ struct GameBridge::Impl {
 
         const bool authoritative = view && view->map == map;
         loot_native.suppress(player, world, authoritative, now);
-        if (!authoritative) loot_display.clear();
+        if (!authoritative) {
+            loot_display.clear();
+            loot_prompt.clear();
+            if (requested && log) log("Host loot is unavailable on the guest's current map.");
+        }
         else {
+            if (!view->items.empty() && log && !reported_loot_) {
+                reported_loot_ = true;
+                log("Guest received the host's shared loot view.");
+            }
             loot_display.show(world, map, *view, enemy_mirror, now);
-            auto* controller = requested ? object_field(player, L"Controller") : nullptr;
+            auto* controller = object_field(player, L"Controller");
             if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
                 !stock_menu_flag(controller, L"bOpenedSystemMenu")) {
-                const auto id = loot_display.nearest(*view, map, pose);
-                if (id) {
+                const auto nearby = loot_display.nearest(*view, map, pose);
+                const auto item = std::find_if(view->items.begin(), view->items.end(),
+                    [nearby](const LootVisual& row) { return row.id == nearby; });
+                const auto normal = loot_prompt.update(player, controller, nearby,
+                    item == view->items.end() ? LootKind::ground : item->kind);
+                const auto claim = requested ? nearby : normal;
+                if (claim) {
                     const std::lock_guard<std::mutex> lock(mailbox);
-                    local_loot_request = id;
-                } else if (log) {
+                    local_loot_request = claim;
+                } else if (requested && log) {
                     log("No shared loot within reach.");
                 }
+            } else {
+                loot_prompt.clear();
             }
         }
     }
@@ -5464,6 +5494,9 @@ void GameBridge::start() {
     }
     if (Hook::StaticStorage::ProcessEventDetour) {
         Hook::RegisterProcessEventPreCallback([shared](UObject* receiver, UFunction* notify, void* frame) {
+            if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
+                shared->loot_prompt.stock_event(receiver, notify);
+            }
             shared->on_footstep(notify, frame, false);
             try { shared->watch_guest_target_damage(receiver, notify, frame, false); }
             catch (...) { shared->native_enemy_receipt.reset(); }

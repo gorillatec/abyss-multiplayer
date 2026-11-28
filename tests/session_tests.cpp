@@ -1510,16 +1510,16 @@ void shares_loot_with_one_winner() {
             contenders.front().id == 9 && contenders.front().appearance != 0,
             "the host game thread receives each authenticated contender once");
 
-    view.items.erase(view.items.begin()); // The native host consumes the source before granting it.
-    host.update_loot(view);
     require(!host.send_loot_grant({A, First, 9, {{3915, 1, -2}}}), "malformed stack work is rejected");
     require(host.send_loot_grant({A, First, 9, {{3915, 2, -1}, {4001, 1, 53}}}) &&
             !host.send_loot_grant({B, First, 9, {{3915, 1, -1}}}), "only one contender can win the source");
+    const auto grant = take(host); // Hold the inventory packet to exercise removal arriving first.
     deliver(first, Host, take(host));
     deliver(second, Host, take(host));
-    require(first.visible_loot().items.size() == 2 && second.visible_loot().items.size() == 2,
-            "the reliable removal precedes the winner's inventory result");
-    const auto grant = take(host);
+    require(first.visible_loot().items.size() == 2 && second.visible_loot().items.size() == 2 && !host.next_packet(),
+            "committing loot removes it for the winner and losing claimant without waiting for another native view");
+    host.update_loot(view);
+    require(!host.next_packet(), "a stale native view cannot republish a committed source");
     deliver(first, B, grant);
     deliver(other, Host, grant);
     require(first.take_loot_grants().empty() && other.take_loot_grants().empty(), "forged or unsolicited grants are ignored");

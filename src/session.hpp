@@ -44,6 +44,12 @@ public:
     void update_enemies(const EnemyView& view, std::uint64_t now_ms);
     // Borrows the guest's current authoritative enemy view while it is fresh.
     const EnemyView& visible_enemies() const;
+    // Exposes the authenticated host for guest-side world presentation.
+    PeerId host_id() const { return host_peer_; }
+    // Queues one guest hit intent for the current stock melee swing.
+    bool submit_enemy_hit(EnemyHit hit);
+    // Hands the host's verified requests to its game thread and clears the inbox.
+    std::vector<GuestEnemyHit> take_enemy_hits();
 
     // Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
@@ -90,6 +96,12 @@ private:
         std::optional<PlayerCheckpoint> checkpoint{};
         std::optional<PlayerVitals> vitals{}; // Survives travel until this guest disconnects.
         std::uint32_t enemy_revision{}; // Last enemy roster queued for this map visit.
+        std::uint32_t first_enemy_revision{}; // Earliest roster sent in the current host world.
+        std::uint32_t latest_action{}; // Monotonic stock animation instance last received.
+        std::uint32_t last_enemy_attack{}; // Last accepted hit for this map visit.
+        std::uint64_t pose_at{}; // Arrival time of the latest authenticated position.
+        std::uint64_t action_at{}; // Arrival time of this swing, excluding rate updates.
+        std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
     };
 
     // The subject allows unsent updates for each player to be coalesced independently.
@@ -156,6 +168,8 @@ private:
     void clear_enemies();
     // Validates a host-only roster or motion batch before updating the guest view.
     void receive_enemies(const std::uint8_t* bytes, std::size_t size, bool reliable);
+    // Checks one guest request against host state before selecting damage locally.
+    void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
 
     // Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
@@ -197,6 +211,9 @@ private:
     std::uint64_t next_enemy_update_{}; // Earliest paced host batch.
     std::uint64_t enemy_received_at_{}; // Local pump time of the last complete received batch.
     std::uint64_t now_ms_{}; // Last session pump timestamp for expiration.
+    std::optional<Pose> latest_local_pose_{}; // Latest valid sample, not necessarily the last pose sent.
+    std::uint32_t submitted_enemy_attack_{}; // Prevents multiple local intents for one swing.
+    std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
 
     // Bounded FIFO with a terminal flag for reliable backpressure.
     std::deque<Pending> outbox_;

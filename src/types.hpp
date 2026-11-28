@@ -236,6 +236,21 @@ struct EnemyView {
     std::vector<EnemyVisual> enemies;
 };
 
+// A guest reports contact from one stock melee action against one host enemy.
+struct EnemyHit {
+    std::uint32_t enemy{}; // Identity from the current host roster.
+    std::uint32_t attack{}; // Identity of the guest's active reliable action.
+};
+
+// The host reconstructs these inputs after accepting a hit from the authenticated peer.
+struct GuestEnemyHit {
+    PeerId peer{};
+    MapId map{};
+    EnemyHit hit;
+    Pose attacker; // Authenticated guest presence used for the world-space check.
+    float damage{}; // Base offense selected on the host from the supported stock weapon.
+};
+
 // Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
 inline bool stock_enemy_mesh(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";

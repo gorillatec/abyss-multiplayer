@@ -69,7 +69,7 @@ public:
     // Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.24");
+        ModVersion = STR("0.1.25");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         // Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -146,6 +146,16 @@ public:
         observe_map(local ? local->map : 0);
         session_.update(local, now);
         session_.update_enemies(game_.local_enemies(), now);
+        for (const auto hit : game_.take_local_enemy_hits()) {
+            if (session_.submit_enemy_hit(hit)) {
+                write_log("Guest melee contact sent to host.");
+            }
+        }
+        auto enemy_hits = session_.take_enemy_hits();
+        if (!enemy_hits.empty()) {
+            write_log("Host accepted a guest melee contact.");
+            game_.queue_guest_enemy_hits(std::move(enemy_hits));
+        }
         if (positions_ && now >= next_checkpoint_) {
             next_checkpoint_ = now + CheckpointIntervalMs;
             save_locations();
@@ -159,7 +169,7 @@ public:
 
         auto remotes = session_.visible_remotes();
         game_.publish_enemies(role_ != SessionRole::idle, role_ == SessionRole::host && !remotes.empty(),
-                              session_.visible_enemies());
+                              session_.host_id(), session_.visible_enemies());
         if (remotes.size() != visible_count_) {
             visible_count_ = remotes.size();
             char line[96];

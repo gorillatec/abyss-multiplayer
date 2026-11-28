@@ -1920,22 +1920,41 @@ bool configure_name_tag(UObject* component) {
     return true;
 }
 
-// Measures the proxy body without including its held item or cosmetic actors.
+// Stock actor bounds used by name placement and melee contact checks.
+struct ActorBox {
+    std::array<float, 3> center{};
+    std::array<float, 3> extent{};
+};
+
+// Measures the actor without including attached cosmetic actors.
+std::optional<ActorBox> actor_box(AActor* actor) {
+    auto* bounds = function(L"/Script/Engine.Actor:GetActorBounds", 4, 32);
+    auto* origin = bounds ? scalar(bounds, L"Origin", L"StructProperty", 3 * sizeof(float), bounds->GetParmsSize()) : nullptr;
+    auto* extent = bounds ? scalar(bounds, L"BoxExtent", L"StructProperty", 3 * sizeof(float), bounds->GetParmsSize()) : nullptr;
+    if (!origin || !extent) {
+        return std::nullopt;
+    }
+    alignas(16) std::array<std::byte, 32> frame{}; // No collision-only or attached-actor bounds.
+    actor->ProcessEvent(bounds, frame.data());
+    const ActorBox box{*origin->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()),
+                       *extent->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data())};
+    for (std::size_t i = 0; i < box.center.size(); ++i) {
+        if (!std::isfinite(box.center[i]) || !std::isfinite(box.extent[i]) || box.extent[i] <= 0.0f) {
+            return std::nullopt;
+        }
+    }
+    return box;
+}
+
+// Updates name height at a lower rate than camera-facing placement.
 void update_name_tag_height(PlayerNameTag& tag, AActor* body, float body_z, ULONGLONG now) {
     if (now < tag.next_bounds) {
         return;
     }
     tag.next_bounds = now + 125;
-    auto* bounds = function(L"/Script/Engine.Actor:GetActorBounds", 4, 32);
-    auto* origin = bounds ? scalar(bounds, L"Origin", L"StructProperty", 3 * sizeof(float), bounds->GetParmsSize()) : nullptr;
-    auto* extent = bounds ? scalar(bounds, L"BoxExtent", L"StructProperty", 3 * sizeof(float), bounds->GetParmsSize()) : nullptr;
-    if (origin && extent) {
-        alignas(16) std::array<std::byte, 32> frame{}; // No collision-only or attached-actor bounds.
-        body->ProcessEvent(bounds, frame.data());
-        const auto center_z = (*origin->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()))[2];
-        const auto radius_z = (*extent->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()))[2];
-        const auto height = center_z + radius_z - body_z;
-        if (radius_z > 0.0f && height > 0.0f && height < 350.0f) {
+    if (const auto box = actor_box(body)) {
+        const auto height = box->center[2] + box->extent[2] - body_z;
+        if (height > 0.0f && height < 350.0f) {
             tag.height = height + 12.0f;
         }
     }
@@ -3029,6 +3048,77 @@ bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, Player
            matches(read_gauge(status, SubGauge::stamina), saved.stamina);
 }
 
+// Visits live enemies in the current world and releases the engine's reflected output array.
+template<class Visit>
+bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
+    auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+    auto* query = function(L"/Script/Engine.GameplayStatics:GetAllActorsOfClass", 3, 48, true);
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    if (!usable(type) || !usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) {
+        return false;
+    }
+    const auto size = query->GetParmsSize();
+    auto* context = scalar(query, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+    auto* actor_class = scalar(query, L"ActorClass", L"ClassProperty", sizeof(UClass*), size);
+    auto* out = scalar(query, L"OutActors", L"ArrayProperty", sizeof(FScriptArray), size);
+    auto* inner = out ? static_cast<FArrayProperty*>(out)->GetInner() : nullptr;
+    if (!context || !actor_class || !inner || inner->GetElementSize() != sizeof(UObject*) ||
+        inner->GetClass().GetFName().ToString() != L"ObjectProperty") {
+        return false;
+    }
+    alignas(16) std::array<std::byte, 48> frame{};
+    *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
+    *actor_class->ContainerPtrToValuePtr<UClass*>(frame.data()) = type;
+    library->ProcessEvent(query, frame.data());
+    auto release = [](FScriptArray* array) { array->Empty(0, sizeof(UObject*), alignof(UObject*)); };
+    const std::unique_ptr<FScriptArray, decltype(release)> actors(out->ContainerPtrToValuePtr<FScriptArray>(frame.data()), release);
+    auto* entries = static_cast<AActor**>(actors->GetData());
+    for (int index = 0; entries && index < actors->Num(); ++index) {
+        auto* actor = entries[index];
+        if (usable(actor) && actor->GetWorld() == world && actor->IsA(type)) {
+            visit(actor);
+        }
+    }
+    return true;
+}
+
+#include "enemy_damage.inc"
+#include "guest_enemy_view.inc"
+
+// Computes a sphere-to-body test from the world's current stock component bounds.
+float box_distance_squared(const ActorBox& box, const std::array<float, 3>& point) {
+    float distance = 0.0f;
+    for (std::size_t i = 0; i < point.size(); ++i) {
+        const auto gap = std::max(0.0f, std::abs(point[i] - box.center[i]) - box.extent[i]);
+        distance += gap * gap;
+    }
+    return distance;
+}
+
+// Requires the host's live world to still have a clear melee path from the authenticated guest pose.
+bool reachable_enemy(AActor* player, AActor* enemy, Pose attacker) {
+    constexpr float Reach = 275.0f; // Broad upper bound in centimeters before the stock line-of-sight check.
+    const std::array<float, 3> origin{attacker.x, attacker.y, attacker.z};
+    const auto box = actor_box(enemy);
+    auto* controller = object_field(player, L"Controller");
+    auto* query = function(L"/Script/Engine.Controller:LineOfSightTo", 4, 40);
+    if (!box || box_distance_squared(*box, origin) > Reach * Reach || !controller || !query) {
+        return false;
+    }
+    const auto size = query->GetParmsSize();
+    auto* target = scalar(query, L"Other", L"ObjectProperty", sizeof(UObject*), size);
+    auto* view = scalar(query, L"ViewPoint", L"StructProperty", sizeof(origin), size);
+    auto* result = scalar(query, L"ReturnValue", L"BoolProperty", 1, size);
+    if (!target || !view || !result) {
+        return false;
+    }
+    alignas(16) std::array<std::byte, 40> frame{};
+    *target->ContainerPtrToValuePtr<UObject*>(frame.data()) = enemy;
+    *view->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = origin;
+    controller->ProcessEvent(query, frame.data());
+    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+}
+
 // Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
     struct Source {
@@ -3040,47 +3130,25 @@ class EnemyMirror {
         FWeakObjectPtr actor;
         Pose pose{}; // The current visual pose.
         Pose target{}; // The most recent accepted host pose.
+        PlayerHealth health{}; // Last applied authoritative health change.
     };
 public:
     // Queries only the current playable world and captures its closest stock enemies.
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin) {
         constexpr float Range = 3000.0f; // Share only the host's local encounter, in centimeters.
-        auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
-        auto* query = function(L"/Script/Engine.GameplayStatics:GetAllActorsOfClass", 3, 48, true);
-        auto* library = find(L"/Script/Engine.Default__GameplayStatics");
-        if (!usable(type) || !usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) {
-            return {};
-        }
-        const auto size = query->GetParmsSize();
-        auto* context = scalar(query, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
-        auto* actor_class = scalar(query, L"ActorClass", L"ClassProperty", sizeof(UClass*), size);
-        auto* out = scalar(query, L"OutActors", L"ArrayProperty", sizeof(FScriptArray), size);
-        auto* inner = out ? static_cast<FArrayProperty*>(out)->GetInner() : nullptr;
-        if (!context || !actor_class || !inner || inner->GetElementSize() != sizeof(UObject*) ||
-            inner->GetClass().GetFName().ToString() != L"ObjectProperty") {
-            return {};
-        }
-        alignas(16) std::array<std::byte, 48> frame{};
-        *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
-        *actor_class->ContainerPtrToValuePtr<UClass*>(frame.data()) = type;
-        library->ProcessEvent(query, frame.data());
-        auto release = [](FScriptArray* array) { array->Empty(0, sizeof(UObject*), alignof(UObject*)); };
-        const std::unique_ptr<FScriptArray, decltype(release)> actors(out->ContainerPtrToValuePtr<FScriptArray>(frame.data()), release);
         struct Candidate { AActor* actor; float distance; };
         std::vector<Candidate> nearest;
         nearest.reserve(MaxSharedEnemies + 1);
-        auto* entries = static_cast<AActor**>(actors->GetData());
-        for (int index = 0; entries && index < actors->Num(); ++index) {
-            auto* actor = entries[index];
-            if (!usable(actor) || actor->GetWorld() != world || !actor->IsA(type)) {
-                continue;
+        const bool enumerated = for_each_enemy(player, world, [&](AActor* actor) {
+            if (!ordinary_enemy(actor, world)) {
+                return;
             }
             const auto pose = actor_pose(actor);
             const float x = pose.x - origin.x, y = pose.y - origin.y, z = pose.z - origin.z;
             const float distance = x * x + y * y + z * z;
             if (!std::isfinite(distance) || distance > Range * Range ||
                 (nearest.size() == MaxSharedEnemies && distance >= nearest.back().distance)) {
-                continue;
+                return;
             }
             const auto position = std::lower_bound(nearest.begin(), nearest.end(), distance,
                 [](const Candidate& prior, float value) { return prior.distance < value; });
@@ -3088,6 +3156,10 @@ public:
             if (nearest.size() > MaxSharedEnemies) {
                 nearest.pop_back();
             }
+        });
+        if (!enumerated) {
+            sources_.clear();
+            return {};
         }
         EnemyView view{map, {}};
         std::vector<Source> sources;
@@ -3126,6 +3198,62 @@ public:
         return view;
     }
 
+    // Revalidates a host roster identity against the current world before any native damage call.
+    AActor* live_enemy(AActor* player, UWorld* world, std::uint32_t id) const {
+        const auto found = std::find_if(sources_.begin(), sources_.end(),
+            [id](const Source& source) { return source.id == id; });
+        if (found == sources_.end()) {
+            return nullptr;
+        }
+        AActor* target = nullptr;
+        for_each_enemy(player, world, [&](AActor* actor) {
+            if (found->actor.matches(actor) && ordinary_enemy(actor, world)) {
+                target = actor;
+            }
+        });
+        return target;
+    }
+
+    // Matches the real equipped weapon's active stock attack sphere against a visible host enemy.
+    std::uint32_t melee_contact(AActor* player) const {
+        auto* manager = object_field(player, L"HoldingItemManagerComponent");
+        auto* item = object_field(manager, L"CurrentHoldingItem");
+        auto* melee = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase"));
+        if (replicas_.empty() || !item || !usable(melee) || !item->IsA(melee) || object_field(item, L"Owner") != player) {
+            return 0;
+        }
+        auto* attacking = scalar(item, L"bIsAttacking", L"BoolProperty", 1, item->GetClassPrivate()->GetPropertiesSize());
+        if (!attacking || !static_cast<FBoolProperty*>(attacking)->GetPropertyValueInContainer(item)) {
+            return 0;
+        }
+        auto* sphere = object_field(item, L"BoundingSphereComponent");
+        const auto radius = native_float(sphere, L"/Script/Engine.SphereComponent:GetScaledSphereRadius");
+        std::array<float, 3> center{};
+        if (!radius || *radius <= 0.0f || !sphere ||
+            !components(sphere, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", center) ||
+            !std::all_of(center.begin(), center.end(), [](float value) { return std::isfinite(value); })) {
+            return 0;
+        }
+        const auto reach = std::min(*radius, 110.0f); // Keep the broad-phase volume bounded for guest contact generation.
+        float nearest = reach * reach;
+        std::uint32_t target{};
+        for (const auto& [id, replica] : replicas_) {
+            auto* body = static_cast<AActor*>(replica.actor.Get());
+            if (!usable(body)) {
+                continue;
+            }
+            const auto box = actor_box(body);
+            if (box) {
+                const auto distance = box_distance_squared(*box, center);
+                if (distance < nearest || (distance == nearest && id < target)) {
+                    nearest = distance;
+                    target = id;
+                }
+            }
+        }
+        return target;
+    }
+
     // Draws only inert stock meshes for the enemy view supplied by the host.
     void show(UWorld* world, MapId map, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
         const auto& desired = view.enemies;
@@ -3161,6 +3289,15 @@ public:
                 continue;
             }
             auto& replica = found->second;
+            if (!(replica.health == enemy.health)) {
+                replica.health = enemy.health;
+                if (log) {
+                    char line[96];
+                    std::snprintf(line, sizeof(line), "Host enemy %u health %.1f / %.1f",
+                                  enemy.id, enemy.health.current, enemy.health.maximum);
+                    log(line);
+                }
+            }
             replica.target = enemy.pose;
             auto* actor = static_cast<AActor*>(replica.actor.Get());
             if (!usable(actor) || actor->GetWorld() != world) {
@@ -3231,7 +3368,7 @@ private:
         actor->SetActorTickEnabled(false);
         auto* body = object_field(actor, L"SkeletalMeshComponent");
         if (body && bind_mesh(body, mesh) && renew(actor)) {
-            Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose};
+            Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose, enemy.health};
             replica.actor = actor;
             if (replica.actor.Get() == actor) {
                 bind_idle(body, mesh, enemy.mesh);
@@ -3275,8 +3412,13 @@ struct GameBridge::Impl {
     std::atomic<bool> enemy_capture{false}; // The host only scans while a guest shares its map.
     EnemyView local_enemy_view; // Game-thread capture published through the mailbox.
     EnemyView desired_enemies; // Snapshot from the host, published through the mailbox.
+    PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
+    std::vector<EnemyHit> local_hits; // Contacts from the guest's live stock weapon.
+    std::vector<GuestEnemyHit> accepted_hits; // Network-validated intents for the host game thread.
+    GuestEnemyView guest_enemy_view; // Suspends local ordinary enemies in the shared encounter.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
     ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
+    std::uint32_t last_contact_attack{}; // One target per physical swing on the guest.
     explicit Impl(Log logger) : log(logger) {}
 
     // A connection can cancel this request while native map travel is in progress.
@@ -3687,8 +3829,10 @@ struct GameBridge::Impl {
     void clear_world() {
         next_menu_pause_check = 0;
         menu_pause_suppressed = false;
+        guest_enemy_view.clear();
         enemy_mirror.clear();
         next_enemy_capture = 0;
+        last_contact_attack = 0;
         health_hud.clear();
         name_roster.clear();
         sampled_health.reset();
@@ -3735,6 +3879,8 @@ struct GameBridge::Impl {
         std::lock_guard<std::mutex> lock(mailbox);
         local.reset();
         local_enemy_view = {};
+        local_hits.clear();
+        accepted_hits.clear();
     }
 
     // Publishes a completed position before signaling the join handshake.
@@ -4340,6 +4486,7 @@ struct GameBridge::Impl {
         auto look = local_appearance(actor, pose, now); // Read engine fields before publishing the copy.
         auto held = local_held_item(actor, now); // Reuse the sampled hand state until it changes.
         auto action = local_action_animation(actor, now); // The current stock action, when available.
+        const auto attack = action ? action->instance : 0; // Keep this contact's action identity after publication.
         auto effects = local_effects(actor, now); // Reuse the current cosmetic state until activation changes.
         const auto health = local_health(actor, now); // Session health changes travel reliably.
         auto locomotion = local_locomotion_animation(actor, now); // Current stock locomotion loop.
@@ -4347,11 +4494,29 @@ struct GameBridge::Impl {
         std::vector<RemotePlayer> remotes;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
-        if (enemy_capture.load() && now >= next_enemy_capture) {
+        const bool hosting = enemy_capture.load();
+        if (hosting) {
+            std::vector<GuestEnemyHit> hits;
+            {
+                const std::lock_guard<std::mutex> lock(mailbox);
+                hits.swap(accepted_hits);
+            }
+            for (const auto& hit : hits) {
+                auto* enemy = hit.map == map ? enemy_mirror.live_enemy(actor, world, hit.hit.enemy) : nullptr;
+                if (enemy && reachable_enemy(actor, enemy, hit.attacker) && apply_enemy_hit(enemy, actor, hit)) {
+                    next_enemy_capture = 0;
+                    if (log) {
+                        log("Host applied a guest melee hit to a native enemy.");
+                    }
+                }
+            }
+        }
+        if (hosting && now >= next_enemy_capture) {
             next_enemy_capture = now + 200;
             enemies_sample = enemy_mirror.capture(actor, world, map, pose);
         }
         EnemyView enemies;
+        PeerId host{};
         {
             std::lock_guard<std::mutex> lock(mailbox);
             if (restore_request) {
@@ -4366,6 +4531,7 @@ struct GameBridge::Impl {
             }
             if (desired_enemies.map == map) {
                 enemies = desired_enemies;
+                host = enemy_host;
             }
             if (refresh_health_hud) {
                 party_health = desired_health;
@@ -4378,6 +4544,28 @@ struct GameBridge::Impl {
         }
         present(actor, world, pose, remotes, now);
         enemy_mirror.show(world, map, enemies, now, log);
+        const auto host_player = std::find_if(remotes.begin(), remotes.end(),
+            [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
+        const Pose* host_origin = host_player == remotes.end() ? nullptr : &host_player->pose;
+        const auto previous_local_enemies = guest_enemy_view.count();
+        guest_enemy_view.update(actor, world, host_origin, now);
+        if (log && guest_enemy_view.count() != previous_local_enemies) {
+            char line[80];
+            std::snprintf(line, sizeof(line), "Guest local enemies suspended: %zu", guest_enemy_view.count());
+            log(line);
+        }
+        if (host_origin && attack && attack != last_contact_attack) {
+            if (const auto target = enemy_mirror.melee_contact(actor)) {
+                last_contact_attack = attack;
+                const std::lock_guard<std::mutex> lock(mailbox);
+                if (local_hits.size() < MaxSharedEnemies) {
+                    local_hits.push_back({target, attack});
+                    if (log) {
+                        log("Guest melee touched a host enemy visual.");
+                    }
+                }
+            }
+        }
     }
 
     // Contains bridge exceptions within the UE4SS lifecycle callback.
@@ -4450,6 +4638,8 @@ void GameBridge::stop() {
     impl_->desired_health.clear();
     impl_->desired_enemies = {};
     impl_->local_enemy_view = {};
+    impl_->local_hits.clear();
+    impl_->accepted_hits.clear();
     impl_->local.reset();
     impl_->restore_request.reset();
     impl_->restore_result.reset();
@@ -4514,7 +4704,7 @@ EnemyView GameBridge::local_enemies() const {
         impl_->local_enemy_view : EnemyView{};
 }
 
-void GameBridge::publish_enemies(bool connected, bool capture, const EnemyView& view) {
+void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, const EnemyView& view) {
     if (!impl_->active.load()) {
         return;
     }
@@ -4522,8 +4712,31 @@ void GameBridge::publish_enemies(bool connected, bool capture, const EnemyView& 
     impl_->enemy_capture.store(capture);
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired_enemies = connected ? view : EnemyView{};
+    impl_->enemy_host = connected ? host : 0;
     if (!capture) {
         impl_->local_enemy_view = {};
+        impl_->accepted_hits.clear();
+    }
+    if (!connected) {
+        impl_->local_hits.clear();
+    }
+}
+
+std::vector<EnemyHit> GameBridge::take_local_enemy_hits() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->local_hits, {});
+}
+
+void GameBridge::queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits) {
+    if (hits.empty()) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    for (const auto& hit : hits) {
+        if (impl_->accepted_hits.size() >= MaxSharedEnemies) {
+            break;
+        }
+        impl_->accepted_hits.push_back(hit);
     }
 }
 

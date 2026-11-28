@@ -23,8 +23,22 @@ class EnemyGuestTargets {
     static constexpr ULONGLONG MoveInterval = 50; // The independent cosmetic proxy handles rendering at frame rate.
     static constexpr ULONGLONG CensusInterval = 500; // Limits native scans for threat discovery and safe retirement.
     static constexpr ULONGLONG LeaseGrace = 1000; // Preserve the target through a short lunge or a second melee strike.
+    static constexpr ULONGLONG RetryDelay = 1000; // Wait after verified cleanup before retrying initialization.
+    static constexpr ULONGLONG AwaitingCleanup = std::numeric_limits<ULONGLONG>::max();
 
     enum class State { empty, active, retiring, destroying };
+
+    // Remembers a failed admission for one current appearance of an authenticated guest.
+    struct AdmissionFailure {
+        PeerId peer;
+        MapId map;
+        std::uint32_t appearance;
+        ULONGLONG retry_at; // Zero refuses further attempts for this appearance.
+
+        bool matches(PeerId player, MapId world_map, std::uint32_t visit) const {
+            return peer == player && map == world_map && appearance == visit;
+        }
+    };
 
     FWeakObjectPtr pawn_; // Authenticated guest's exact owned sequence pawn.
     FWeakObjectPtr host_; // Original possessed local pawn in Party slot zero.
@@ -35,11 +49,10 @@ class EnemyGuestTargets {
     FWeakObjectPtr threat_; // Live ordinary enemy using stock Party targeting near the guest.
     FUObjectItem* pawn_item_{}; // Releases the exact Party occupant even if it is pending kill.
     bool began_spawn_{}; // Distinguishes a blocked placement from an unsafe partial construction.
+    const char* admission_stage_{}; // Last stock check reached before an attempted admission failed.
     float minimum_health_{}; // Stops exposing a damaged dummy to the native death path.
     float target_health_{}; // Last measured native HP of the active companion.
-    PeerId rejected_peer_{};
-    MapId rejected_map_{};
-    std::uint32_t rejected_appearance_{};
+    std::vector<AdmissionFailure> admission_failures_; // At most one failure record per present guest.
     PeerId guest_{};
     MapId map_{};
     std::uint32_t appearance_{};
@@ -295,6 +308,7 @@ class EnemyGuestTargets {
         auto* target = *output->ContainerPtrToValuePtr<AActor*>(opening.data());
         if (!usable(target) || target == host || target->GetClassPrivate() != type || target->GetWorld() != world) return nullptr;
         began_spawn_ = true;
+        admission_stage_ = "deferred pawn isolation";
         target->SetFlags(RF_Transient);
         pawn_ = enemy_identity(target);
         if (pawn_.Get() == target) pawn_item_ = target->GetObjectItem();
@@ -302,18 +316,26 @@ class EnemyGuestTargets {
         alignas(16) std::array<std::byte, 80> closing{};
         *input->ContainerPtrToValuePtr<AActor*>(closing.data()) = target;
         std::memcpy(final->ContainerPtrToValuePtr<void>(closing.data()), &transform, sizeof(transform));
+        admission_stage_ = "initialized pawn isolation";
         library->ProcessEvent(finish, closing.data());
         if (pawn_.Get() != target || *completed->ContainerPtrToValuePtr<AActor*>(closing.data()) != target ||
             !usable(target) || target->GetWorld() != world || !independent_storage(target, host, true) ||
             object_field(target, L"Controller") || !target->GetActorEnableCollision()) return nullptr;
+        admission_stage_ = "rope helper ownership";
         rope_ = helper_identity(target, host, L"RopeActor");
         swing_ = helper_identity(target, host, L"RopeSwingHelper");
         if (object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return nullptr;
+        admission_stage_ = "stock capsule or health";
         const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
-            !hp || !std::isfinite(*hp) || *hp <= 0.0f || !hide_visuals(target) ||
-            !bind_stock_animation(target, source_animation) || !hide_visuals(target)) return nullptr;
+            !hp || !std::isfinite(*hp) || *hp <= 0.0f) return nullptr;
+        admission_stage_ = "initial mesh visibility";
+        if (!hide_visuals(target)) return nullptr;
+        admission_stage_ = "stock Seeker animation";
+        if (!bind_stock_animation(target, source_animation)) return nullptr;
+        admission_stage_ = "bound mesh visibility";
+        if (!hide_visuals(target)) return nullptr;
         target_health_ = *hp;
         minimum_health_ = std::max(1.0f, *hp * 0.35f);
         return target;
@@ -422,15 +444,28 @@ class EnemyGuestTargets {
         return ignores_target(capsule, target) == ignore;
     }
 
-    // A failed native admission should not repeatedly spawn actors for the same presence.
-    void refuse_presence() {
-        rejected_peer_ = guest_;
-        rejected_map_ = map_;
-        rejected_appearance_ = appearance_;
+    // A failed admission gets one retry; an integrity failure of a live lease does not.
+    void refuse_presence(bool retry = false) {
+        const auto prior = std::find_if(admission_failures_.begin(), admission_failures_.end(), [&](const auto& failure) {
+            return failure.matches(guest_, map_, appearance_);
+        });
+        if (prior == admission_failures_.end()) {
+            admission_failures_.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0});
+        } else {
+            prior->retry_at = 0;
+        }
     }
 
     // Clears local identities once the owned pawn and native helpers have retired.
-    void reset_lease() {
+    void reset_lease(ULONGLONG now) {
+        for (auto& failure : admission_failures_) {
+            if (failure.retry_at == AwaitingCleanup && failure.matches(guest_, map_, appearance_)) {
+                // Losing a weak handle alone does not prove that the failed pawn was destroyed.
+                failure.retry_at = state_ == State::destroying ? now + RetryDelay : 0;
+                if (failure.retry_at && log_) log_("Host cleaned up the failed guest target and scheduled one retry.");
+                break;
+            }
+        }
         pawn_ = FWeakObjectPtr{};
         host_ = FWeakObjectPtr{};
         mode_ = FWeakObjectPtr{};
@@ -440,6 +475,7 @@ class EnemyGuestTargets {
         host_capsule_ = nullptr;
         pawn_item_ = nullptr;
         began_spawn_ = false;
+        admission_stage_ = nullptr;
         guest_ = map_ = 0;
         appearance_ = 0;
         slot_ = -1;
@@ -476,7 +512,7 @@ class EnemyGuestTargets {
         }
         if (!target && !rope_.Get() && !swing_.Get()) {
             if (state_ == State::destroying && log_) log_("Host retired the guest enemy target.");
-            reset_lease();
+            reset_lease(now);
             return;
         }
         if (state_ == State::destroying || now < next_census_) return;
@@ -514,20 +550,29 @@ class EnemyGuestTargets {
         slot_ = static_cast<int>(selected - entries);
         state_ = State::retiring; // Retain responsibility for any pawn even if later readiness fails.
         auto* target = spawn(host, world, peer.pose);
+        if (target) admission_stage_ = "stock item ownership";
         if (target && independent_items(target, host)) {
+            admission_stage_ = "host capsule movement ignore";
             const auto existing = ignores_target(capsule, target);
             if (existing && !*existing) {
                 movement_ignored_ = true;
-                if (move_ignore(capsule, target, true) && exchange_slot(mode, host, slot_, nullptr, target)) {
-                    state_ = State::active;
-                    if (log_) log_("Host admitted one invisible guest target for native combat.");
-                    return;
+                if (move_ignore(capsule, target, true)) {
+                    admission_stage_ = "native Party slot";
+                    if (exchange_slot(mode, host, slot_, nullptr, target)) {
+                        state_ = State::active;
+                        if (log_) log_("Host admitted one invisible guest target for native combat.");
+                        return;
+                    }
                 }
             }
         }
         if (began_spawn_) {
-            refuse_presence();
-            if (log_) log_("Host could not safely admit a native guest target.");
+            refuse_presence(true);
+            if (log_) {
+                char line[112]; // The failed guard is only reported once per spawn attempt.
+                std::snprintf(line, sizeof(line), "Host could not safely admit a native guest target (%s).", admission_stage_);
+                log_(line);
+            }
         } else {
             next_census_ = game_time_ms() + 2000; // The stock placement can become clear as the guest moves.
         }
@@ -564,6 +609,11 @@ public:
             retire(now);
             return;
         }
+        std::erase_if(admission_failures_, [&](const auto& failure) {
+            return std::none_of(peers.begin(), peers.end(), [&](const auto& peer) {
+                return failure.matches(peer.peer, peer.map, peer.appearance);
+            });
+        });
         auto* controller = object_field(host, L"Controller");
         const bool local_gameplay = controller && usable(world) && host->GetWorld() == world && map &&
             !stock_menu_flag(controller, L"bIsEventPlay");
@@ -605,8 +655,9 @@ public:
         if (!playable || peers.empty() || now < next_census_) return;
         next_census_ = now + CensusInterval;
         for (const auto& peer : peers) {
-            const bool refused = peer.peer == rejected_peer_ && peer.map == rejected_map_ &&
-                                 peer.appearance == rejected_appearance_;
+            const bool refused = std::any_of(admission_failures_.begin(), admission_failures_.end(), [&](const auto& failure) {
+                return failure.matches(peer.peer, peer.map, peer.appearance) && (!failure.retry_at || now < failure.retry_at);
+            });
             if (!refused && permitted(peer) &&
                 (melee_peer ? peer.peer == melee_peer : find_threat(host, world, peer.pose))) {
                 admit(host, world, peer);

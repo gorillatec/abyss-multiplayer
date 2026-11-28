@@ -528,7 +528,7 @@ std::shared_ptr<CharacterEffects> sample_effects() {
     return effects;
 }
 
-// The stock root socket is valid only for the audited body emitters.
+// Stock item bursts and audited blood particles can attach to the stock root socket.
 void replicates_stock_root_socket() {
     Network net{A, B};
     auto player = sample(First);
@@ -560,9 +560,22 @@ void replicates_stock_root_socket() {
     require(swinging && swinging->effects && swinging->effects->active == std::vector<CharacterEffect>{slash},
             "the stock machete slash can use the root socket");
 
+    auto pickaxe = slash;
+    pickaxe.asset = "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick_Combo_02.PS_Stick_Combo_02";
+    pickaxe.instance = 3;
+    auto wind = pickaxe;
+    wind.asset = "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick_Combo_02_Wind.PS_Stick_Combo_02_Wind";
+    wind.instance = 4;
+    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{pickaxe, wind}});
+    net.sessions[A].update(player, 60);
+    net.flush();
+    const auto combo = visible(net.sessions[B], A);
+    require(combo && combo->effects && combo->effects->active == std::vector<CharacterEffect>{pickaxe, wind},
+            "a stock pickaxe combo can carry the arc and wind on the same root socket");
+
     slash.asset = "/Game/MadeInAbyss/Effects/Test/PS_Eating.PS_Eating";
     player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{slash}});
-    net.sessions[A].update(player, 60);
+    net.sessions[A].update(player, 80);
     require(!net.sessions[A].next_packet(), "other particle systems cannot use the stock root socket");
 }
 

@@ -1,0 +1,1017 @@
+#include "session.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <utility>
+
+namespace abyss {
+namespace {
+
+// Packet opcodes are stable within the lobby protocol version.
+enum class Kind : std::uint8_t { map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects };
+
+// Seven guests leaves room for the host in a party of eight.
+constexpr std::size_t MaxGuests = 7;
+constexpr std::size_t MaxOutbox = 128;
+constexpr std::size_t MaxPacket = 2048;
+constexpr std::size_t MaxAssetPath = 192;
+constexpr std::size_t MaxSocketName = 64;
+constexpr std::size_t MaxEffects = 4; // Keeps a complete cosmetic update within one message.
+constexpr float MaxTrailWidth = 10; // Maximum scale relative to the trail's stock width.
+constexpr std::string_view EffectRoot = "/Game/MadeInAbyss/Effects/"; // Cooked stock particle package root.
+// Allow one motion or stop update in each 60 Hz time slot.
+constexpr std::uint64_t MotionRateHz = 60;
+constexpr std::uint64_t SettleIntervalMs = 200;
+constexpr float CoordinateLimit = 10'000'000.0f;
+constexpr float VelocityLimit = 1'000'000.0f;
+constexpr float YawLimit = 1'000'000.0f;
+
+static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559,
+              "The motion protocol requires IEEE binary32 floats.");
+
+// Verifies a scalar before it participates in later game or interpolation math.
+bool valid_scalar(float value, float limit) {
+    return std::isfinite(value) && std::abs(value) <= limit;
+}
+
+// Accept bounded stock object paths, with a type check in the game bridge before use.
+bool valid_stock_path(std::string_view path) {
+    constexpr std::string_view Root = "/Game/MadeInAbyss/";
+    return path.size() <= MaxAssetPath && path.compare(0, Root.size(), Root) == 0 &&
+           path.find("..") == std::string_view::npos && path.find('.') != std::string_view::npos &&
+           path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==
+               std::string_view::npos;
+}
+
+// Outfits use only stock character and item folders.
+bool valid_asset(const std::string& path) {
+    constexpr std::string_view Characters = "/Game/MadeInAbyss/Characters/";
+    constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
+    if (path.empty()) {
+        return true;
+    }
+    return valid_stock_path(path) &&
+           (path.compare(0, Characters.size(), Characters) == 0 ||
+            path.compare(0, Items.size(), Items) == 0);
+}
+
+// Keeps hand-relative transforms within the range of normal equipment.
+bool valid_item(const HeldItemAppearance& item) {
+    return valid_stock_path(item.mesh) && !item.socket.empty() && item.socket.size() <= MaxSocketName &&
+           item.socket.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+               std::string::npos && valid_held_stance(item.stance) &&
+           std::all_of(item.location.begin(), item.location.end(), [](float n) { return valid_scalar(n, 1000); }) &&
+           std::all_of(item.rotation.begin(), item.rotation.end(), [](float n) { return valid_scalar(n, 36000); }) &&
+           std::all_of(item.scale.begin(), item.scale.end(), [](float n) { return n > 0 && n <= 10; });
+}
+
+// Bounds playback data before queuing an action for a remote client.
+bool valid_action(const ActionAnimation& action) {
+    return action.instance && valid_stock_path(action.asset) && action.clip_start >= 0 &&
+           action.clip_end > action.clip_start && action.clip_end <= 600 &&
+           action.position >= action.clip_start && action.position <= action.clip_end &&
+           action.play_rate >= 0 && action.play_rate <= 16 && action.blend_out >= 0 && action.blend_out <= 0.5f;
+}
+
+// Empty names attach at the component origin rather than at a named socket.
+bool valid_effect_socket(const std::string& socket) {
+    return socket.size() <= MaxSocketName &&
+           socket.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+               std::string::npos;
+}
+
+// Only canonical stock particle template paths and bounded attachment data can be represented.
+bool valid_effect(const CharacterEffect& effect) {
+    const std::string_view path = effect.asset; // Fully qualified object path from the local bridge.
+    const auto slash = path.rfind('/'); // Starts the package's leaf name.
+    const auto dot = path.find('.'); // Separates the package and object names.
+    return effect.instance && valid_stock_path(path) && path.compare(0, EffectRoot.size(), EffectRoot) == 0 &&
+           path.find("//") == std::string_view::npos && dot > slash + 1 &&
+           path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1) &&
+           (effect.anchor == EffectAnchor::body || effect.anchor == EffectAnchor::held_item) &&
+           valid_effect_socket(effect.socket) && valid_effect_socket(effect.trail_start) &&
+           valid_effect_socket(effect.trail_end) && effect.trail_start.empty() == effect.trail_end.empty() &&
+           effect.trail_width_mode <= 2 && effect.trail_width >= 0 && effect.trail_width <= MaxTrailWidth &&
+           std::all_of(effect.location.begin(), effect.location.end(), [](float n) { return valid_scalar(n, 1000); }) &&
+           std::all_of(effect.rotation.begin(), effect.rotation.end(), [](float n) { return valid_scalar(n, 36000); }) &&
+           std::all_of(effect.scale.begin(), effect.scale.end(), [](float n) { return n >= 0 && n <= 10; });
+}
+
+// Each active component has a distinct instance within its character's current map.
+bool valid_effects(const CharacterEffects& effects) {
+    if (effects.active.size() > MaxEffects) {
+        return false;
+    }
+    for (auto effect = effects.active.begin(); effect != effects.active.end(); ++effect) {
+        if (!valid_effect(*effect) || std::any_of(effects.active.begin(), effect, [effect](const auto& prior) {
+            return prior.instance == effect->instance;
+        })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A new allocation with the same values does not need another update.
+template <class T>
+bool changed_detail(const std::shared_ptr<const T>& previous, const std::shared_ptr<const T>& next) {
+    return previous != next && (!previous || !next || !(*previous == *next));
+}
+
+// A verified native destination and campaign are required for a durable location.
+bool valid_checkpoint(const PlayerCheckpoint& point) {
+    return point.map && point.level && point.level <= 1000 &&
+           (point.campaign == Campaign::hello || point.campaign == Campaign::deep) &&
+           valid_scalar(point.pose.x, CoordinateLimit) && valid_scalar(point.pose.y, CoordinateLimit) &&
+           valid_scalar(point.pose.z, CoordinateLimit) && valid_scalar(point.pose.yaw, YawLimit);
+}
+
+// Arms a final-state message even when a moving actor stops just after joining.
+bool has_velocity(const Pose& pose) {
+    return pose.velocity.x != 0 || pose.velocity.y != 0 || pose.velocity.z != 0;
+}
+
+// Appends an unsigned integer without relying on native layout or alignment.
+template <class T>
+void append(std::vector<std::uint8_t>& bytes, T value) {
+    for (std::size_t index = 0; index < sizeof(value); ++index) {
+        bytes.push_back(static_cast<std::uint8_t>(value >> (index * 8)));
+    }
+}
+
+// Encodes one IEEE float independently of native struct layout.
+void append_scalar(std::vector<std::uint8_t>& bytes, float value) {
+    std::uint32_t raw{};
+    std::memcpy(&raw, &value, sizeof(raw));
+    append(bytes, raw);
+}
+
+// Appends raw position, heading, and velocity as little-endian IEEE floats.
+void append_pose(std::vector<std::uint8_t>& bytes, const Pose& pose) {
+    for (const float value : {pose.x, pose.y, pose.z, pose.yaw,
+                              pose.velocity.x, pose.velocity.y, pose.velocity.z}) {
+        append_scalar(bytes, value);
+    }
+}
+
+// All strings use a bounded one-byte length followed by ASCII bytes.
+void append_text(std::vector<std::uint8_t>& bytes, const std::string& text) {
+    append(bytes, static_cast<std::uint8_t>(text.size()));
+    bytes.insert(bytes.end(), text.begin(), text.end());
+}
+
+// Assets are small, length-prefixed stock paths on the reliable channel.
+void append_assets(std::vector<std::uint8_t>& bytes, const CharacterAppearance& assets) {
+    for (const auto& path : assets.meshes) {
+        append_text(bytes, path);
+    }
+}
+
+// An absent item or action uses an empty payload, which reliably clears the old value.
+void append_item(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const HeldItemAppearance>& item) {
+    if (!item) {
+        return;
+    }
+    append_text(bytes, item->mesh);
+    append_text(bytes, item->socket);
+    append(bytes, static_cast<std::uint8_t>(item->skeletal));
+    for (const auto* components : {&item->location, &item->rotation, &item->scale}) {
+        for (const auto value : *components) {
+            append_scalar(bytes, value);
+        }
+    }
+    append_text(bytes, item->stance);
+}
+
+// The animation phase is part of the action start, not the movement stream.
+void append_action(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const ActionAnimation>& action) {
+    if (!action) {
+        return;
+    }
+    append_text(bytes, action->asset);
+    append(bytes, action->instance);
+    append_scalar(bytes, action->position);
+    append_scalar(bytes, action->play_rate);
+    append_scalar(bytes, action->clip_start);
+    append_scalar(bytes, action->clip_end);
+    append_scalar(bytes, action->blend_out);
+    append(bytes, static_cast<std::uint8_t>(action->looping));
+}
+
+// Encodes the current cosmetic components without any animation or movement samples.
+void append_effects(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const CharacterEffects>& effects) {
+    if (!effects) {
+        return;
+    }
+    append(bytes, static_cast<std::uint8_t>(effects->active.size()));
+    for (const auto& effect : effects->active) {
+        append_text(bytes, effect.asset);
+        append_text(bytes, effect.socket);
+        append_text(bytes, effect.trail_start);
+        append_text(bytes, effect.trail_end);
+        append(bytes, effect.instance);
+        append(bytes, static_cast<std::uint8_t>(effect.anchor));
+        append(bytes, effect.trail_width_mode);
+        append_scalar(bytes, effect.trail_width);
+        for (const auto* components : {&effect.location, &effect.rotation, &effect.scale}) {
+            for (const auto value : *components) {
+                append_scalar(bytes, value);
+            }
+        }
+    }
+}
+
+// Opens a packet with its single-byte opcode.
+std::vector<std::uint8_t> packet(Kind kind) {
+    return {static_cast<std::uint8_t>(kind)};
+}
+
+// Recognizes a replaceable active effect state in the outbox.
+bool effect_packet(const std::vector<std::uint8_t>& bytes) {
+    return bytes.front() == static_cast<std::uint8_t>(Kind::effects);
+}
+
+// Reads little-endian packet fields with bounds checks before every field.
+class Reader {
+public:
+    // Borrows one message buffer for the lifetime of its decoding.
+    Reader(const std::uint8_t* bytes, std::size_t size) : bytes_(bytes), size_(size) {}
+
+    // Reads the next unsigned field.
+    template <class T>
+    bool read(T& value) {
+        if (size_ < sizeof(value)) {
+            return false;
+        }
+        std::uint64_t result{};
+        for (std::size_t index = 0; index < sizeof(value); ++index) {
+            result |= static_cast<std::uint64_t>(bytes_[index]) << (index * 8);
+        }
+        bytes_ += sizeof(value);
+        size_ -= sizeof(value);
+        value = static_cast<T>(result);
+        return true;
+    }
+
+    // Reads a bounded movement sample.
+    bool pose(Pose& value) {
+        return scalar(value.x, CoordinateLimit) && scalar(value.y, CoordinateLimit) &&
+               scalar(value.z, CoordinateLimit) && scalar(value.yaw, YawLimit) &&
+               scalar(value.velocity.x, VelocityLimit) && scalar(value.velocity.y, VelocityLimit) &&
+               scalar(value.velocity.z, VelocityLimit);
+    }
+
+    // Rejects trailing data after a packet is decoded.
+    bool empty() const { return size_ == 0; }
+
+    // Copies one bounded string before the caller validates its semantic type.
+    bool text(std::string& path, std::size_t maximum = MaxAssetPath) {
+        std::uint8_t length{};
+        if (!read(length) || length > maximum || length > size_) {
+            return false;
+        }
+        path.assign(reinterpret_cast<const char*>(bytes_), length);
+        bytes_ += length;
+        size_ -= length;
+        return true;
+    }
+
+    // Reads a raw IEEE float and rejects invalid or out-of-range input.
+    bool scalar(float& value, float limit) {
+        std::uint32_t raw{};
+        if (!read(raw)) {
+            return false;
+        }
+        std::memcpy(&value, &raw, sizeof(value));
+        return valid_scalar(value, limit);
+    }
+
+private:
+    // Cursor and count of the unread portion of the packet.
+    const std::uint8_t* bytes_;
+    std::size_t size_;
+};
+
+// Rejects incomplete outfits and messages with extra data.
+std::shared_ptr<const CharacterAppearance> read_assets(Reader& reader) {
+    auto assets = std::make_shared<CharacterAppearance>();
+    for (auto& path : assets->meshes) {
+        if (!reader.text(path) || !valid_asset(path)) {
+            return {};
+        }
+    }
+    return reader.empty() && !assets->meshes[0].empty() ? assets : nullptr;
+}
+
+// Reads item state atomically so a malformed message cannot clear existing equipment.
+bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output) {
+    if (reader.empty()) {
+        const bool changed = static_cast<bool>(output);
+        output.reset();
+        return changed;
+    }
+    auto item = std::make_shared<HeldItemAppearance>();
+    std::uint8_t skeletal{};
+    if (!reader.text(item->mesh) || !reader.text(item->socket, MaxSocketName) || !reader.read(skeletal) || skeletal > 1) {
+        return false;
+    }
+    for (auto* components : {&item->location, &item->rotation, &item->scale}) {
+        for (auto& value : *components) {
+            if (!reader.scalar(value, 36000)) {
+                return false;
+            }
+        }
+    }
+    item->skeletal = skeletal != 0;
+    if (!reader.text(item->stance, MaxHeldStanceLength) || !reader.empty() ||
+        !valid_item(*item) || (output && *output == *item)) {
+        return false;
+    }
+    output = std::move(item);
+    return true;
+}
+
+// Reads one complete action state, including an explicit clear.
+bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output) {
+    if (reader.empty()) {
+        const bool changed = static_cast<bool>(output);
+        output.reset();
+        return changed;
+    }
+    auto action = std::make_shared<ActionAnimation>();
+    std::uint8_t looping{};
+    if (!reader.text(action->asset) || !reader.read(action->instance) ||
+        !reader.scalar(action->position, 600) || !reader.scalar(action->play_rate, 16) ||
+        !reader.scalar(action->clip_start, 600) || !reader.scalar(action->clip_end, 600) ||
+        !reader.scalar(action->blend_out, 0.5f) ||
+        !reader.read(looping) || looping > 1 || !reader.empty() || !valid_action(*action)) {
+        return false;
+    }
+    action->looping = looping != 0;
+    if (output && *output == *action) {
+        return false;
+    }
+    output = std::move(action);
+    return true;
+}
+
+// Builds the full next cosmetic state before replacing the validated current state.
+bool read_effects(Reader& reader, std::shared_ptr<const CharacterEffects>& output) {
+    if (reader.empty()) {
+        const bool changed = static_cast<bool>(output); // An empty payload is a clear.
+        output.reset();
+        return changed;
+    }
+    std::uint8_t count{}; // A nonempty message always carries at least one component.
+    if (!reader.read(count) || !count || count > MaxEffects) {
+        return false;
+    }
+    auto effects = std::make_shared<CharacterEffects>();
+    effects->active.resize(count);
+    for (auto& effect : effects->active) {
+        std::uint8_t anchor{}; // The only supported targets are stock visuals on the replica.
+        if (!reader.text(effect.asset) || !reader.text(effect.socket, MaxSocketName) ||
+            !reader.text(effect.trail_start, MaxSocketName) || !reader.text(effect.trail_end, MaxSocketName) ||
+            !reader.read(effect.instance) || !reader.read(anchor) || !reader.read(effect.trail_width_mode) ||
+            !reader.scalar(effect.trail_width, MaxTrailWidth)) {
+            return false;
+        }
+        effect.anchor = static_cast<EffectAnchor>(anchor);
+        for (auto* components : {&effect.location, &effect.rotation, &effect.scale}) {
+            for (auto& value : *components) {
+                if (!reader.scalar(value, 36000)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (!reader.empty() || !valid_effects(*effects) || (output && *output == *effects)) {
+        return false;
+    }
+    output = std::move(effects);
+    return true;
+}
+
+// Compares a wrapping motion sequence within one map generation.
+bool newer(std::uint16_t incoming, std::uint16_t last) {
+    const auto difference = static_cast<std::uint16_t>(incoming - last);
+    return difference != 0 && difference < 0x8000u;
+}
+
+// Orders nonzero map and appearance generations across wraparound.
+bool newer_epoch(std::uint32_t incoming, std::uint32_t last) {
+    const auto difference = incoming - last;
+    return incoming && (!last || (difference != 0 && difference < 0x80000000u));
+}
+
+// Advances a generation while reserving zero for an uninitialized state.
+std::uint32_t advance(std::uint32_t& generation) {
+    ++generation;
+    if (!generation) {
+        ++generation;
+    }
+    return generation;
+}
+
+} // namespace
+
+void Session::reset(SessionRole role, PeerId local_id) {
+    *this = Session{};
+    role_ = local_id ? role : SessionRole::idle;
+    local_id_ = local_id;
+}
+
+void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkpoint) {
+    if (!peer || peer == local_id_) {
+        return;
+    }
+    if (role_ == SessionRole::host && guests_.size() < MaxGuests) {
+        if (!guests_.try_emplace(peer).second) {
+            return;
+        }
+        auto bytes = packet(Kind::join);
+        if (checkpoint && valid_checkpoint(*checkpoint)) {
+            append(bytes, checkpoint->map);
+            append(bytes, checkpoint->level);
+            append(bytes, static_cast<std::uint8_t>(checkpoint->campaign));
+            checkpoint->pose.velocity = {};
+            append_pose(bytes, checkpoint->pose);
+        }
+        enqueue(peer, true, std::move(bytes));
+    } else if (role_ == SessionRole::guest && !host_peer_) {
+        host_peer_ = peer;
+        local_.sequence = 0;
+        pending_settlement_ = has_velocity(local_.pose);
+        received_join_ = false;
+        admitted_ = false;
+    }
+}
+
+void Session::on_peer_left(PeerId peer) {
+    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
+        return pending.packet.peer == peer || (pending.subject == peer &&
+               (!pending.packet.reliable || effect_packet(pending.packet.bytes)));
+    }), outbox_.end());
+    if (role_ == SessionRole::host) {
+        const auto found = guests_.find(peer);
+        if (found != guests_.end()) {
+            const Guest departed = found->second;
+            guests_.erase(found);
+            refresh_visibility(peer, departed.presence.map, departed.appearance, {}, 0);
+        }
+    } else if (peer == host_peer_) {
+        replicas_.clear();
+        host_peer_ = 0;
+        restore_.reset();
+        received_join_ = admitted_ = false;
+    }
+}
+
+std::optional<PlayerCheckpoint> Session::take_restore() {
+    return std::exchange(restore_, std::nullopt);
+}
+
+void Session::complete_restore() {
+    if (role_ != SessionRole::guest || !host_peer_ || !received_join_ || admitted_) {
+        return;
+    }
+    // Force the next actual gameplay observation to announce a new map generation.
+    local_.map = 0;
+    local_.appearance_assets.reset();
+    replicas_.clear();
+    admitted_ = true;
+}
+
+std::vector<std::pair<PeerId, PlayerCheckpoint>> Session::checkpoints() const {
+    std::vector<std::pair<PeerId, PlayerCheckpoint>> players;
+    if (role_ != SessionRole::host) {
+        return players;
+    }
+    if (local_checkpoint_) {
+        players.emplace_back(local_id_, *local_checkpoint_);
+    }
+    for (const auto& [peer, guest] : guests_) {
+        if (guest.checkpoint) {
+            players.emplace_back(peer, *guest.checkpoint);
+        }
+    }
+    return players;
+}
+
+void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable) {
+    if (!bytes || size == 0 || size > MaxPacket || !peer) {
+        return;
+    }
+    if (role_ == SessionRole::host) {
+        receive_guest(peer, bytes, size, reliable);
+    } else if (role_ == SessionRole::guest && peer == host_peer_) {
+        receive_host(bytes, size, reliable);
+    }
+}
+
+std::optional<Pose> Session::valid_sample(Pose pose) {
+    if (!valid_scalar(pose.x, CoordinateLimit) || !valid_scalar(pose.y, CoordinateLimit) ||
+        !valid_scalar(pose.z, CoordinateLimit) || !valid_scalar(pose.yaw, YawLimit)) {
+        return std::nullopt;
+    }
+    if (!valid_scalar(pose.velocity.x, VelocityLimit) || !valid_scalar(pose.velocity.y, VelocityLimit) ||
+        !valid_scalar(pose.velocity.z, VelocityLimit)) {
+        pose.velocity = {};
+    }
+    return pose;
+}
+
+bool Session::changed(const Pose& old_pose, const Pose& new_pose) {
+    constexpr float MovementThresholdCm = 4;
+    constexpr float FacingThresholdDegrees = 1.5f;
+    const auto dx = old_pose.x - new_pose.x;
+    const auto dy = old_pose.y - new_pose.y;
+    const auto dz = old_pose.z - new_pose.z;
+    return std::abs(std::remainder(new_pose.yaw - old_pose.yaw, 360.0f)) >= FacingThresholdDegrees ||
+           dx * dx + dy * dy + dz * dz >= MovementThresholdCm * MovementThresholdCm;
+}
+
+void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
+    if (role_ == SessionRole::idle) {
+        return;
+    }
+    if (!player || !player->map) {
+        if (local_.map) {
+            change_map(0, {});
+        }
+        return;
+    }
+    const auto pose = valid_sample(player->pose);
+    if (!pose) {
+        if (local_.map && local_.map != player->map) {
+            change_map(0, {});
+        }
+        return;
+    }
+    if (role_ == SessionRole::host) {
+        PlayerCheckpoint point{player->map, player->level, player->campaign, *pose};
+        if (valid_checkpoint(point)) {
+            point.pose.velocity = {};
+            local_checkpoint_ = point;
+        }
+    }
+    if (local_.map != player->map || local_.level != player->level || local_.campaign != player->campaign) {
+        change_map(player->map, *pose, player->level, player->campaign);
+        publish_local_assets(player->appearance_assets);
+        publish_local_details(*player);
+        last_motion_ms_ = now_ms;
+        return;
+    }
+    publish_local_assets(player->appearance_assets);
+    publish_local_details(*player);
+    // Compare slots so rounding an interval to whole milliseconds cannot accumulate drift.
+    const auto motion_slot = now_ms * MotionRateHz / 1000;
+    const auto last_motion_slot = last_motion_ms_ * MotionRateHz / 1000;
+    if (motion_slot == last_motion_slot) {
+        return;
+    }
+    const auto elapsed = now_ms - last_motion_ms_;
+    const bool moving = changed(local_.pose, *pose);
+    // A zero-velocity sample ends prediction at the next send opportunity.
+    const bool stopped = has_velocity(local_.pose) && !has_velocity(*pose);
+    if (pending_settlement_ && (stopped || (!moving && elapsed >= SettleIntervalMs))) {
+        auto settled = *pose;
+        settled.velocity = {};
+        send_local_pose(settled, true);
+        last_motion_ms_ = now_ms;
+        pending_settlement_ = false;
+    } else if (moving) {
+        send_local_pose(*pose, false);
+        last_motion_ms_ = now_ms;
+        pending_settlement_ = true;
+    }
+}
+
+void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign) {
+    const MapId prior_map = local_.map;
+    local_.map = map;
+    advance(local_.epoch);
+    local_.sequence = 0;
+    local_.pose = pose;
+    local_.level = level;
+    local_.campaign = campaign;
+    local_.appearance_assets.reset();
+    local_.held_item.reset();
+    local_.action_animation.reset();
+    local_.effects.reset();
+    pending_settlement_ = has_velocity(pose);
+    if (role_ == SessionRole::host) {
+        const auto prior_appearance = local_appearance_;
+        local_appearance_ = map ? advance(appearance_counter_) : 0;
+        refresh_visibility(local_id_, prior_map, prior_appearance, local_, local_appearance_);
+    } else {
+        replicas_.clear();
+        send_map();
+    }
+}
+
+void Session::send_map() {
+    if (!host_peer_ || !admitted_ || !local_.epoch) {
+        return;
+    }
+    auto bytes = packet(Kind::map);
+    append(bytes, local_.epoch);
+    append(bytes, local_.map);
+    if (local_.map) {
+        append(bytes, local_.level);
+        append(bytes, static_cast<std::uint8_t>(local_.campaign));
+        append_pose(bytes, local_.pose);
+    }
+    enqueue(host_peer_, true, std::move(bytes), local_id_);
+    if (local_.map && local_.appearance_assets) {
+        auto assets = packet(Kind::assets);
+        append(assets, local_.epoch);
+        append_assets(assets, *local_.appearance_assets);
+        enqueue(host_peer_, true, std::move(assets));
+    }
+    if (local_.map && local_.held_item) {
+        send_detail(host_peer_, local_.epoch, local_id_, local_, 0, Detail::item);
+    }
+    if (local_.map && local_.action_animation) {
+        send_detail(host_peer_, local_.epoch, local_id_, local_, 0, Detail::action);
+    }
+    if (local_.map && local_.effects) {
+        send_detail(host_peer_, local_.epoch, local_id_, local_, 0, Detail::effects);
+    }
+}
+
+void Session::send_local_pose(const Pose& pose, bool reliable) {
+    local_.pose = pose;
+    ++local_.sequence;
+    if (role_ == SessionRole::host) {
+        forward_pose(local_id_, local_, local_appearance_, reliable);
+    } else if (host_peer_ && admitted_) {
+        auto bytes = packet(Kind::movement);
+        append(bytes, local_.epoch);
+        append(bytes, local_.sequence);
+        append_pose(bytes, local_.pose);
+        enqueue(host_peer_, reliable, std::move(bytes), local_id_);
+    }
+}
+
+void Session::refresh_visibility(PeerId subject, MapId old_map, std::uint32_t old_appearance,
+                                 const Presence& presence, std::uint32_t appearance) {
+    for (const auto& [viewer, guest] : guests_) {
+        if (viewer == subject || !guest.presence.map) {
+            continue;
+        }
+        if (guest.presence.map == old_map) {
+            hide_remote(viewer, guest.presence.epoch, subject, old_appearance);
+        }
+        if (guest.presence.map == presence.map) {
+            send_remote(viewer, guest.presence.epoch, subject, presence, appearance, true, true);
+            if (subject != local_id_) {
+                send_remote(subject, presence.epoch, viewer, guest.presence, guest.appearance, true, true);
+            }
+        }
+    }
+    if (subject != local_id_ && presence.map && local_.map == presence.map) {
+        send_remote(subject, presence.epoch, local_id_, local_, local_appearance_, true, true);
+    }
+}
+
+void Session::send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
+                          const Presence& presence, std::uint32_t appearance, bool entering, bool reliable) {
+    auto bytes = packet(entering ? Kind::appear : Kind::snapshot);
+    append(bytes, viewer_epoch);
+    append(bytes, subject);
+    append(bytes, appearance);
+    append(bytes, presence.sequence);
+    append_pose(bytes, presence.pose);
+    enqueue(viewer, reliable, std::move(bytes), subject);
+    if (entering) {
+        send_assets(viewer, viewer_epoch, subject, presence, appearance);
+        if (presence.held_item) {
+            send_detail(viewer, viewer_epoch, subject, presence, appearance, Detail::item);
+        }
+        if (presence.action_animation) {
+            send_detail(viewer, viewer_epoch, subject, presence, appearance, Detail::action);
+        }
+        if (presence.effects) {
+            send_detail(viewer, viewer_epoch, subject, presence, appearance, Detail::effects);
+        }
+    }
+}
+
+void Session::send_assets(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
+                          const Presence& presence, std::uint32_t appearance) {
+    if (!presence.appearance_assets) {
+        return;
+    }
+    auto bytes = packet(Kind::assets);
+    append(bytes, viewer_epoch);
+    append(bytes, subject);
+    append(bytes, appearance);
+    append_assets(bytes, *presence.appearance_assets);
+    enqueue(viewer, true, std::move(bytes));
+}
+
+void Session::forward_assets(PeerId subject, const Presence& presence, std::uint32_t appearance) {
+    for (const auto& [viewer, guest] : guests_) {
+        if (viewer != subject && guest.presence.map == presence.map) {
+            send_assets(viewer, guest.presence.epoch, subject, presence, appearance);
+        }
+    }
+}
+
+void Session::publish_local_assets(const std::shared_ptr<const CharacterAppearance>& assets) {
+    if (!assets || assets->meshes[0].empty() || assets == local_.appearance_assets ||
+        (local_.appearance_assets && *assets == *local_.appearance_assets) ||
+        !std::all_of(assets->meshes.begin(), assets->meshes.end(), valid_asset)) {
+        return;
+    }
+    local_.appearance_assets = assets;
+    if (role_ == SessionRole::host) {
+        forward_assets(local_id_, local_, local_appearance_);
+    } else if (host_peer_ && admitted_) {
+        auto bytes = packet(Kind::assets);
+        append(bytes, local_.epoch);
+        append_assets(bytes, *assets);
+        enqueue(host_peer_, true, std::move(bytes));
+    }
+}
+
+void Session::send_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
+                          const Presence& presence, std::uint32_t appearance, Detail detail) {
+    constexpr std::array Kinds{Kind::held_item, Kind::action, Kind::effects}; // Matches the Detail declarations.
+    auto bytes = packet(Kinds[static_cast<std::size_t>(detail)]);
+    append(bytes, viewer_epoch);
+    if (role_ == SessionRole::host) {
+        append(bytes, subject);
+        append(bytes, appearance);
+    }
+    switch (detail) {
+        case Detail::item: append_item(bytes, presence.held_item); break;
+        case Detail::action: append_action(bytes, presence.action_animation); break;
+        case Detail::effects: append_effects(bytes, presence.effects); break;
+    }
+    enqueue(viewer, true, std::move(bytes), detail == Detail::effects ? subject : 0);
+}
+
+void Session::forward_detail(PeerId subject, const Presence& presence, std::uint32_t appearance, Detail detail) {
+    if (role_ == SessionRole::guest) {
+        if (host_peer_ && admitted_) {
+            send_detail(host_peer_, presence.epoch, local_id_, presence, 0, detail);
+        }
+        return;
+    }
+    for (const auto& [viewer, guest] : guests_) {
+        if (viewer != subject && guest.presence.map == presence.map) {
+            send_detail(viewer, guest.presence.epoch, subject, presence, appearance, detail);
+        }
+    }
+}
+
+void Session::publish_local_details(const LocalPlayer& player) {
+    if (changed_detail(local_.held_item, player.held_item) && (!player.held_item || valid_item(*player.held_item))) {
+        local_.held_item = player.held_item;
+        forward_detail(local_id_, local_, local_appearance_, Detail::item);
+    }
+    if (changed_detail(local_.action_animation, player.action_animation) &&
+        (!player.action_animation || valid_action(*player.action_animation))) {
+        local_.action_animation = player.action_animation;
+        forward_detail(local_id_, local_, local_appearance_, Detail::action);
+    }
+    const auto effects = player.effects && !player.effects->active.empty() ? player.effects : nullptr; // Canonical empty set.
+    if (changed_detail(local_.effects, effects) && (!effects || valid_effects(*effects))) {
+        local_.effects = effects;
+        forward_detail(local_id_, local_, local_appearance_, Detail::effects);
+    }
+}
+
+void Session::hide_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, std::uint32_t appearance) {
+    auto bytes = packet(Kind::hide);
+    append(bytes, viewer_epoch);
+    append(bytes, subject);
+    append(bytes, appearance);
+    enqueue(viewer, true, std::move(bytes), subject);
+}
+
+void Session::forward_pose(PeerId subject, const Presence& presence, std::uint32_t appearance, bool reliable) {
+    for (const auto& [viewer, guest] : guests_) {
+        if (viewer != subject && guest.presence.map == presence.map) {
+            send_remote(viewer, guest.presence.epoch, subject, presence, appearance, false, reliable);
+        }
+    }
+}
+
+void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable) {
+    const auto found = guests_.find(peer);
+    if (found == guests_.end()) {
+        return;
+    }
+    auto& guest = found->second;
+    Reader reader(bytes + 1, size - 1);
+    std::uint32_t epoch{};
+    if (!reader.read(epoch) || !epoch) {
+        return;
+    }
+    const auto kind = static_cast<Kind>(bytes[0]);
+    if (kind == Kind::map) {
+        Presence next{};
+        next.epoch = epoch;
+        std::uint8_t campaign{};
+        if (!reliable || !newer_epoch(epoch, guest.presence.epoch) || !reader.read(next.map) ||
+            (next.map && (!reader.read(next.level) || next.level > 1000 || !reader.read(campaign) ||
+                          campaign > static_cast<std::uint8_t>(Campaign::deep) || !reader.pose(next.pose))) ||
+            !reader.empty()) {
+            return;
+        }
+        next.campaign = static_cast<Campaign>(campaign);
+        const MapId prior_map = guest.presence.map;
+        const auto prior_appearance = guest.appearance;
+        guest.presence = next;
+        guest.appearance = next.map ? advance(appearance_counter_) : 0;
+        PlayerCheckpoint point{next.map, next.level, next.campaign, next.pose};
+        if (valid_checkpoint(point)) {
+            point.pose.velocity = {};
+            guest.checkpoint = point;
+        }
+        refresh_visibility(peer, prior_map, prior_appearance, next, guest.appearance);
+    } else if (kind == Kind::movement && guest.presence.map && epoch == guest.presence.epoch) {
+        std::uint16_t sequence{};
+        Pose pose{};
+        if (!reader.read(sequence) || !newer(sequence, guest.presence.sequence) ||
+            !reader.pose(pose) || !reader.empty()) {
+            return;
+        }
+        guest.presence.sequence = sequence;
+        guest.presence.pose = pose;
+        if (guest.checkpoint && guest.checkpoint->map == guest.presence.map &&
+            guest.checkpoint->level == guest.presence.level && guest.checkpoint->campaign == guest.presence.campaign) {
+            guest.checkpoint->pose = pose;
+            guest.checkpoint->pose.velocity = {};
+        }
+        forward_pose(peer, guest.presence, guest.appearance, reliable);
+    } else if (kind == Kind::assets && reliable && guest.presence.map && epoch == guest.presence.epoch) {
+        if (auto assets = read_assets(reader); assets && changed_detail(guest.presence.appearance_assets, assets)) {
+            guest.presence.appearance_assets = std::move(assets);
+            forward_assets(peer, guest.presence, guest.appearance);
+        }
+    } else if (reliable && guest.presence.map && epoch == guest.presence.epoch) {
+        if (kind == Kind::held_item && read_item(reader, guest.presence.held_item)) {
+            forward_detail(peer, guest.presence, guest.appearance, Detail::item);
+        } else if (kind == Kind::action && read_action(reader, guest.presence.action_animation)) {
+            forward_detail(peer, guest.presence, guest.appearance, Detail::action);
+        } else if (kind == Kind::effects && read_effects(reader, guest.presence.effects)) {
+            forward_detail(peer, guest.presence, guest.appearance, Detail::effects);
+        }
+    }
+}
+
+void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable) {
+    Reader reader(bytes + 1, size - 1);
+    const auto kind = static_cast<Kind>(bytes[0]);
+    if (kind == Kind::join && reliable && !received_join_) {
+        if (reader.empty()) {
+            admitted_ = received_join_ = true;
+            send_map();
+        } else {
+            PlayerCheckpoint checkpoint{};
+            std::uint8_t campaign{};
+            if (reader.read(checkpoint.map) && reader.read(checkpoint.level) && reader.read(campaign) &&
+                reader.pose(checkpoint.pose) && reader.empty()) {
+                checkpoint.campaign = static_cast<Campaign>(campaign);
+                if (valid_checkpoint(checkpoint)) {
+                    checkpoint.pose.velocity = {};
+                    restore_ = checkpoint;
+                    received_join_ = true;
+                }
+            }
+        }
+        return;
+    }
+    if (!admitted_) {
+        return;
+    }
+    std::uint32_t viewer_epoch{};
+    PeerId subject{};
+    std::uint32_t appearance{};
+    if (!local_.map || !reader.read(viewer_epoch) || viewer_epoch != local_.epoch ||
+        !reader.read(subject) || !subject || subject == local_id_ ||
+        !reader.read(appearance) || !appearance) {
+        return;
+    }
+    const auto found = replicas_.find(subject);
+    if (kind == Kind::hide) {
+        if (reliable && reader.empty() && found != replicas_.end() && found->second.epoch == appearance) {
+            replicas_.erase(found);
+        }
+        return;
+    }
+    if (kind == Kind::assets) {
+        if (reliable && found != replicas_.end() && found->second.epoch == appearance) {
+            if (auto assets = read_assets(reader); assets && changed_detail(found->second.appearance_assets, assets)) {
+                found->second.appearance_assets = std::move(assets);
+            }
+        }
+        return;
+    }
+    if (kind == Kind::held_item || kind == Kind::action || kind == Kind::effects) {
+        if (reliable && found != replicas_.end() && found->second.epoch == appearance) {
+            if (kind == Kind::held_item) {
+                read_item(reader, found->second.held_item);
+            } else if (kind == Kind::action) {
+                read_action(reader, found->second.action_animation);
+            } else {
+                read_effects(reader, found->second.effects);
+            }
+        }
+        return;
+    }
+    if (kind != Kind::appear && kind != Kind::snapshot) {
+        return;
+    }
+    Presence next{local_.map, appearance};
+    if (!reader.read(next.sequence) || !reader.pose(next.pose) || !reader.empty()) {
+        return;
+    }
+    if (kind == Kind::appear) {
+        if (reliable && ((found == replicas_.end() && replicas_.size() < MaxGuests) ||
+                         (found != replicas_.end() && newer_epoch(appearance, found->second.epoch)))) {
+            replicas_.insert_or_assign(subject, next);
+        }
+    } else if (found != replicas_.end() && found->second.epoch == appearance &&
+               newer(next.sequence, found->second.sequence)) {
+        next.appearance_assets = found->second.appearance_assets;
+        next.held_item = found->second.held_item;
+        next.action_animation = found->second.action_animation;
+        next.effects = found->second.effects;
+        found->second = std::move(next);
+    }
+}
+
+void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject) {
+    if (overflowed_) {
+        return;
+    }
+    if (subject) {
+        const bool cosmetic = effect_packet(bytes); // Coalesce independently of the pose stream.
+        const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [peer, subject, cosmetic](const Pending& pending) {
+            return pending.packet.peer == peer && pending.subject == subject &&
+                   (cosmetic ? effect_packet(pending.packet.bytes) : !pending.packet.reliable);
+        });
+        if (matching != outbox_.end()) {
+            outbox_.erase(matching);
+        }
+    }
+    if (outbox_.size() >= MaxOutbox) {
+        if (!reliable) {
+            return;
+        }
+        const auto optional = std::find_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+            return !pending.packet.reliable;
+        });
+        if (optional == outbox_.end()) {
+            overflowed_ = true;
+            return;
+        }
+        outbox_.erase(optional);
+    }
+    outbox_.push_back({{peer, reliable, std::move(bytes)}, subject});
+}
+
+std::vector<RemotePlayer> Session::visible_remotes() const {
+    std::vector<RemotePlayer> players;
+    if (!local_.map) {
+        return players;
+    }
+    for (const auto& [peer, guest] : guests_) {
+        if (guest.presence.map == local_.map) {
+            players.push_back({peer, local_.map, guest.presence.pose, guest.appearance, guest.presence.sequence,
+                               guest.presence.appearance_assets, guest.presence.held_item,
+                               guest.presence.action_animation, guest.presence.effects});
+        }
+    }
+    for (const auto& [peer, presence] : replicas_) {
+        if (presence.map == local_.map) {
+            players.push_back({peer, local_.map, presence.pose, presence.epoch, presence.sequence,
+                               presence.appearance_assets, presence.held_item, presence.action_animation, presence.effects});
+        }
+    }
+    return players;
+}
+
+const SessionPacket* Session::next_packet() const {
+    return outbox_.empty() ? nullptr : &outbox_.front().packet;
+}
+
+void Session::finish_packet() {
+    if (!outbox_.empty()) {
+        outbox_.pop_front();
+    }
+}
+
+bool Session::overflowed() const {
+    return overflowed_;
+}
+
+} // namespace abyss

@@ -1,0 +1,588 @@
+#include "steam_transport.hpp"
+
+#include <steam/steam_api.h>
+#include <steam/isteamnetworkingsockets.h>
+#include <steam/isteamnetworkingutils.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <utility>
+
+namespace abyss {
+namespace {
+
+// Isolate this mod's lobbies from the base game and other mods.
+constexpr AppId_t GameAppId = 1324340;
+constexpr int VirtualPort = 146;
+constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
+constexpr char LobbyVersion[] = "6"; // Held-item state includes the stock locomotion stance.
+constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
+
+// Limit session fan-out and work per game update.
+constexpr int MaxPlayers = 8;
+constexpr std::size_t MaxPayload = 2048; // Holds one bounded stock outfit.
+constexpr std::size_t MaxEvents = 256;
+constexpr int ReceiveBatch = 16;
+constexpr std::size_t CallbackCapacity = 128;
+constexpr auto MembershipGrace = std::chrono::milliseconds(2500);
+using Clock = std::chrono::steady_clock;
+
+// A Steam operation stays pending until its call result arrives.
+enum class Request { none, create, join };
+
+// Compact data copied from Steam before leaving the callback.
+enum class SignalKind { created, joined, invite, socket, membership };
+struct Signal {
+    SignalKind kind{};
+    PeerId id{};
+    PeerId subject{};
+    HSteamNetConnection connection{};
+    HSteamListenSocket listener{};
+    ESteamNetworkingConnectionState state{};
+    int reason{};
+    bool success{};
+};
+
+// A socket waiting for lobby admission, connecting, or ready for gameplay.
+enum class ConnectionPhase { awaiting_membership, connecting, ready };
+struct Connection {
+    PeerId peer{};
+    ConnectionPhase phase{};
+    Clock::time_point admission_deadline{};
+};
+
+} // namespace
+
+// Owns the Steam API attachment, connection table and queued events.
+struct SteamTransport::Impl {
+    // Attaches an optional logger without requiring Steam during construction.
+    explicit Impl(void (*logger)(const char*)) : log_(logger) {}
+
+    // Detaches callbacks, leaving a Steam API pipe opened by the game intact.
+    ~Impl() {
+        if (!sockets_) {
+            return;
+        }
+        connection_changed_.Unregister();
+        invite_.Unregister();
+        membership_changed_.Unregister();
+        create_result_.Cancel();
+        join_result_.Cancel();
+        close_session();
+        if (owns_steam_) {
+            SteamAPI_Shutdown();
+        }
+    }
+
+    // Writes a local diagnostic when the caller supplied a logger.
+    void log(const char* text) const {
+        if (log_) {
+            log_(text);
+        }
+    }
+
+    // Initializes the SDK or borrows the existing app pipe.
+    bool initialize() {
+        if (sockets_) {
+            return true;
+        }
+        const bool new_pipe = SteamAPI_GetHSteamPipe() == 0;
+        if (new_pipe && !SteamAPI_Init()) {
+            log("Steam initialization failed. Launch Made in Abyss through Steam.");
+            return false;
+        }
+        // Resolve all interfaces before registering callbacks.
+        auto* utils = SteamUtils();
+        auto* user = SteamUser();
+        auto* sockets = SteamNetworkingSockets();
+        auto* networking = SteamNetworkingUtils();
+        auto* matchmaking = SteamMatchmaking();
+        auto* friends = SteamFriends();
+        if (!utils || utils->GetAppID() != GameAppId || !user || !user->BLoggedOn() ||
+            !sockets || !networking || !matchmaking || !friends) {
+            log("Made in Abyss Steam interfaces or online identity unavailable.");
+            if (new_pipe) {
+                SteamAPI_Shutdown();
+            }
+            return false;
+        }
+        owns_steam_ = new_pipe;
+        local_id_ = user->GetSteamID().ConvertToUint64();
+        sockets_ = sockets;
+        matchmaking_ = matchmaking;
+        friends_ = friends;
+        connection_changed_.Register(this, &Impl::on_connection_changed);
+        invite_.Register(this, &Impl::on_invite);
+        membership_changed_.Register(this, &Impl::on_membership_changed);
+        networking->InitRelayNetworkAccess();
+        log("Steam transport ready for Made in Abyss (1324340).");
+        return true;
+    }
+
+    // Copies callback data while holding a lock independent of Steam API calls.
+    void post(Signal signal) {
+        std::lock_guard<std::mutex> lock(inbox_mutex_);
+        // Reserve one slot for the one lobby request allowed in flight.
+        const bool result = signal.kind == SignalKind::created || signal.kind == SignalKind::joined;
+        if (inbox_count_ < inbox_.size() - (result ? 0 : 1)) {
+            inbox_[inbox_count_++] = signal;
+        } else {
+            inbox_overflow_ = true;
+        }
+    }
+
+    // Queues completed Steam lobby creation.
+    void on_created(LobbyCreated_t* info, bool io_failure) {
+        post({SignalKind::created, info ? info->m_ulSteamIDLobby : 0, 0, 0, 0, {},
+              0, info && !io_failure && info->m_eResult == k_EResultOK});
+    }
+
+    // Queues completed Steam lobby entry.
+    void on_joined(LobbyEnter_t* info, bool io_failure) {
+        post({SignalKind::joined, info ? info->m_ulSteamIDLobby : 0, 0, 0, 0, {},
+              0, info && !io_failure && info->m_EChatRoomEnterResponse == k_EChatRoomEnterResponseSuccess});
+    }
+
+    // Queues a lobby invite accepted through the overlay or Steam chat.
+    void on_invite(GameLobbyJoinRequested_t* info) {
+        post({SignalKind::invite, info->m_steamIDLobby.ConvertToUint64()});
+    }
+
+    // Copies lobby departure data without changing shared transport state.
+    void on_membership_changed(LobbyChatUpdate_t* info) {
+        constexpr auto Departure = k_EChatMemberStateChangeLeft | k_EChatMemberStateChangeDisconnected |
+                                   k_EChatMemberStateChangeKicked | k_EChatMemberStateChangeBanned;
+        if ((info->m_rgfChatMemberStateChange & Departure) != 0) {
+            post({SignalKind::membership, info->m_ulSteamIDLobby, info->m_ulSteamIDUserChanged});
+        }
+    }
+
+    // Copies a socket state transition and its authenticated identity.
+    void on_connection_changed(SteamNetConnectionStatusChangedCallback_t* info) {
+        const auto& connection = info->m_info;
+        post({SignalKind::socket, connection.m_identityRemote.GetSteamID64(), 0, info->m_hConn,
+              connection.m_hListenSocket, connection.m_eState, connection.m_eEndReason});
+    }
+
+    // Creates an invite-only Steam lobby and a Steam P2P listen socket.
+    void host_or_invite() {
+        if (!initialize()) {
+            return;
+        }
+        if (role_ == TransportRole::host) {
+            show_invite_dialog();
+            return;
+        }
+        if (role_ != TransportRole::idle || request_ != Request::none) {
+            log("Leave the current Steam lobby before hosting.");
+            return;
+        }
+        listener_ = sockets_->CreateListenSocketP2P(VirtualPort, 0, nullptr);
+        if (listener_ == k_HSteamListenSocket_Invalid) {
+            log("Could not open the Steam P2P listener.");
+            return;
+        }
+        const auto call = matchmaking_->CreateLobby(k_ELobbyTypePrivate, MaxPlayers);
+        if (call == k_uAPICallInvalid) {
+            log("Could not request a private Steam lobby.");
+            close_session();
+            return;
+        }
+        request_ = Request::create;
+        create_result_.Set(call, this, &Impl::on_created);
+    }
+
+    // Uses Steam's existing overlay for friend selection.
+    void show_invite_dialog() {
+        if (SteamUtils()->IsOverlayEnabled()) {
+            friends_->ActivateGameOverlayInviteDialog(lobby_);
+        } else {
+            log("Steam Overlay is unavailable. Invite players from your Steam friends list.");
+        }
+    }
+
+    // Commits a newly created room, then publishes its immutable host identity.
+    void finish_create(const Signal& signal) {
+        request_ = Request::none;
+        if (!signal.success || cancelled_) {
+            if (signal.success) {
+                matchmaking_->LeaveLobby(CSteamID(signal.id));
+            }
+            if (!cancelled_) {
+                log("Steam did not create the lobby.");
+            }
+            cancelled_ = false;
+            close_session();
+            return;
+        }
+        lobby_ = CSteamID(signal.id);
+        const auto host = std::to_string(local_id_);
+        if (!matchmaking_->SetLobbyData(lobby_, LobbyHostKey, host.c_str()) ||
+            !matchmaking_->SetLobbyData(lobby_, LobbyKey, LobbyVersion)) {
+            log("Steam could not set the lobby's mod protocol.");
+            close_session();
+            return;
+        }
+        role_ = TransportRole::host;
+        show_invite_dialog();
+    }
+
+    // Starts joining only while idle so a late invite cannot disrupt a game.
+    void join_lobby(PeerId id) {
+        if (role_ != TransportRole::idle || request_ != Request::none) {
+            log("Invite ignored while a Steam lobby is active or being joined.");
+            return;
+        }
+        if (!CSteamID(id).IsLobby()) {
+            return;
+        }
+        const auto call = matchmaking_->JoinLobby(CSteamID(id));
+        if (call == k_uAPICallInvalid) {
+            log("Could not request entry to the Steam lobby.");
+            return;
+        }
+        request_ = Request::join;
+        join_result_.Set(call, this, &Impl::on_joined);
+    }
+
+    // Checks both the mod marker and unchanged host before dialing Steam.
+    void finish_join(const Signal& signal) {
+        request_ = Request::none;
+        if (!signal.success || cancelled_) {
+            if (signal.success) {
+                matchmaking_->LeaveLobby(CSteamID(signal.id));
+            }
+            if (!cancelled_) {
+                log("Steam did not let this player join the lobby.");
+            }
+            cancelled_ = false;
+            return;
+        }
+        lobby_ = CSteamID(signal.id);
+        const char* marker = matchmaking_->GetLobbyData(lobby_, LobbyKey);
+        if (!marker || std::strcmp(marker, LobbyVersion) != 0) {
+            log("The Steam lobby is not a compatible Abyss Multiplayer lobby.");
+            close_session();
+            return;
+        }
+        const char* host_value = matchmaking_->GetLobbyData(lobby_, LobbyHostKey);
+        PeerId host{};
+        if (!host_value) {
+            log("The Steam lobby did not provide a host identity.");
+            close_session();
+            return;
+        }
+        const auto* end = host_value + std::strlen(host_value);
+        const auto parsed = std::from_chars(host_value, end, host);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || host == local_id_ ||
+            !CSteamID(host).BIndividualAccount() || !CSteamID(host).IsValid() ||
+            matchmaking_->GetLobbyOwner(lobby_).ConvertToUint64() != host) {
+            log("Steam could not verify the lobby's original host.");
+            close_session();
+            return;
+        }
+        SteamNetworkingIdentity identity{};
+        identity.SetSteamID(CSteamID(host));
+        const auto handle = sockets_->ConnectP2P(identity, VirtualPort, 0, nullptr);
+        if (handle == k_HSteamNetConnection_Invalid) {
+            log("Could not connect to the Steam lobby host.");
+            close_session();
+            return;
+        }
+        role_ = TransportRole::guest;
+        connections_.emplace(handle, Connection{host, ConnectionPhase::connecting});
+    }
+
+    // Finds the socket bound to an authenticated identity.
+    auto find_peer(PeerId peer) {
+        return std::find_if(connections_.begin(), connections_.end(),
+                            [peer](const auto& entry) { return entry.second.peer == peer; });
+    }
+
+    // Accepts only sockets on this listener and keeps future admission bounded.
+    void incoming(const Signal& signal) {
+        if (signal.id == 0 || signal.id == local_id_ ||
+            !CSteamID(signal.id).BIndividualAccount() || !CSteamID(signal.id).IsValid() ||
+            connections_.size() >= MaxPlayers - 1 || find_peer(signal.id) != connections_.end()) {
+            sockets_->CloseConnection(signal.connection, 0, nullptr, false);
+            return;
+        }
+        connections_.emplace(signal.connection, Connection{signal.id, ConnectionPhase::awaiting_membership,
+                                                           Clock::now() + MembershipGrace});
+    }
+
+    // Handles only connection callbacks belonging to this mod.
+    void socket_event(const Signal& signal) {
+        auto connection = connections_.find(signal.connection);
+        if (connection == connections_.end()) {
+            if (role_ == TransportRole::host && signal.listener == listener_ &&
+                signal.state == k_ESteamNetworkingConnectionState_Connecting) {
+                incoming(signal);
+            }
+            return;
+        }
+        const auto phase = connection->second.phase;
+        if (signal.state == k_ESteamNetworkingConnectionState_Connected &&
+            phase == ConnectionPhase::connecting) {
+            connection->second.phase = ConnectionPhase::ready;
+            events_.push_back({TransportEventKind::peer_joined, connection->second.peer, {}});
+            log_connection(signal.connection);
+        } else if (signal.state == k_ESteamNetworkingConnectionState_ClosedByPeer ||
+                   signal.state == k_ESteamNetworkingConnectionState_ProblemDetectedLocally) {
+            char message[96]{};
+            std::snprintf(message, sizeof(message), "Steam peer connection ended (reason %d).", signal.reason);
+            log(message);
+            disconnect(connection->second.peer);
+        }
+    }
+
+    // Logs the relay point of presence when Steam reports an active one.
+    void log_connection(HSteamNetConnection handle) {
+        SteamNetConnectionInfo_t info{};
+        if (!sockets_->GetConnectionInfo(handle, &info) || !info.m_idPOPRelay) {
+            log("Steam peer connection established.");
+            return;
+        }
+        char pop[5]{};
+        char message[88]{};
+        GetSteamNetworkingLocationPOPStringFromID(info.m_idPOPRelay, pop);
+        std::snprintf(message, sizeof(message), "Steam peer connection established via relay %s.", pop);
+        log(message);
+    }
+
+    // Ends a socket when its user leaves the private lobby.
+    void lobby_departure(const Signal& signal) {
+        if (lobby_.ConvertToUint64() == signal.id) {
+            if (signal.subject == local_id_) {
+                close_session();
+            } else {
+                disconnect(signal.subject);
+            }
+        }
+    }
+
+    // Waits briefly for Steam membership to catch up to an arriving socket.
+    void admit_members() {
+        if (role_ != TransportRole::host) {
+            return;
+        }
+        const int member_count = matchmaking_->GetNumLobbyMembers(lobby_);
+        for (auto entry = connections_.begin(); entry != connections_.end();) {
+            const auto current = entry++;
+            auto& connection = current->second;
+            if (connection.phase != ConnectionPhase::awaiting_membership) {
+                continue;
+            }
+            bool authorized = false;
+            for (int i = 0; i < member_count; ++i) {
+                if (matchmaking_->GetLobbyMemberByIndex(lobby_, i).ConvertToUint64() == connection.peer) {
+                    authorized = true;
+                    break;
+                }
+            }
+            if (authorized && sockets_->AcceptConnection(current->first) == k_EResultOK) {
+                connection.phase = ConnectionPhase::connecting;
+            } else if (authorized || Clock::now() >= connection.admission_deadline) {
+                close_peer(current);
+            }
+        }
+    }
+
+    // Wraps a received message in an event and releases Steam's buffer.
+    void receive() {
+        for (const auto& entry : connections_) {
+            if (entry.second.phase != ConnectionPhase::ready || events_.size() >= MaxEvents) {
+                continue;
+            }
+            std::array<SteamNetworkingMessage_t*, ReceiveBatch> messages{};
+            const int room = static_cast<int>(std::min(messages.size(), MaxEvents - events_.size()));
+            const int count = sockets_->ReceiveMessagesOnConnection(entry.first, messages.data(), room);
+            for (int i = 0; i < count; ++i) {
+                auto* message = messages[i];
+                const auto size = message->GetSize();
+                if (size > 0 && size <= MaxPayload) {
+                    const auto* bytes = static_cast<const std::uint8_t*>(message->GetData());
+                    const bool reliable = (message->m_nFlags & k_nSteamNetworkingSend_Reliable) != 0;
+                    events_.push_back({TransportEventKind::message, entry.second.peer,
+                                       {bytes, bytes + size}, reliable});
+                }
+                message->Release();
+            }
+        }
+    }
+
+    // Services Steam and serializes every game-facing transport event.
+    void tick() {
+        if (!sockets_) {
+            return;
+        }
+        SteamAPI_RunCallbacks();
+        std::array<Signal, CallbackCapacity> signals{};
+        std::size_t count{};
+        bool overflow{};
+        {
+            std::lock_guard<std::mutex> lock(inbox_mutex_);
+            count = std::exchange(inbox_count_, 0);
+            overflow = std::exchange(inbox_overflow_, false);
+            std::copy_n(inbox_.begin(), count, signals.begin());
+        }
+        if (overflow) {
+            log("Steam callback backlog exceeded the session limit.");
+            leave();
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& signal = signals[i];
+            switch (signal.kind) {
+            case SignalKind::created:
+                finish_create(signal);
+                break;
+            case SignalKind::joined:
+                finish_join(signal);
+                break;
+            case SignalKind::invite:
+                if (!overflow) {
+                    join_lobby(signal.id);
+                }
+                break;
+            case SignalKind::socket:
+                socket_event(signal);
+                break;
+            case SignalKind::membership:
+                lobby_departure(signal);
+                break;
+            }
+        }
+        admit_members();
+        receive();
+    }
+
+    // Closes one socket and reports departure only if it had established.
+    void close_peer(std::map<HSteamNetConnection, Connection>::iterator entry) {
+        sockets_->CloseConnection(entry->first, 0, nullptr, false);
+        if (entry->second.phase == ConnectionPhase::ready) {
+            const auto peer = entry->second.peer;
+            // Remove buffered messages from the departing connection.
+            events_.erase(std::remove_if(events_.begin(), events_.end(), [peer](const auto& event) {
+                return event.peer == peer && event.kind == TransportEventKind::message;
+            }), events_.end());
+            events_.push_back({TransportEventKind::peer_left, peer, {}});
+        }
+        connections_.erase(entry);
+    }
+
+    // A guest session always ends when its host connection ends.
+    void disconnect(PeerId peer) {
+        const auto connection = find_peer(peer);
+        if (connection == connections_.end()) {
+            return;
+        }
+        if (role_ == TransportRole::guest) {
+            close_session();
+        } else {
+            close_peer(connection);
+        }
+    }
+
+    // Drops all session state while retaining Steam API initialization.
+    void close_session() {
+        for (const auto& entry : connections_) {
+            sockets_->CloseConnection(entry.first, 0, nullptr, false);
+        }
+        connections_.clear();
+        if (listener_ != k_HSteamListenSocket_Invalid) {
+            sockets_->CloseListenSocket(listener_);
+            listener_ = k_HSteamListenSocket_Invalid;
+        }
+        if (lobby_.IsValid()) {
+            matchmaking_->LeaveLobby(lobby_);
+            lobby_ = CSteamID{};
+        }
+        if (std::exchange(role_, TransportRole::idle) != TransportRole::idle) {
+            events_.clear();
+            events_.push_back({TransportEventKind::session_ended, 0, {}});
+        }
+    }
+
+    // Marks asynchronous joins or creates for cleanup on eventual completion.
+    void leave() {
+        cancelled_ = request_ != Request::none;
+        close_session();
+    }
+
+    // Uses unreliable no-delay delivery for motion and reliable delivery for RPCs.
+    bool send(PeerId peer, const std::uint8_t* data, std::size_t size, bool reliable) {
+        if (!data || !size || size > MaxPayload) {
+            return false;
+        }
+        const auto entry = find_peer(peer);
+        if (entry == connections_.end() || entry->second.phase != ConnectionPhase::ready) {
+            return false;
+        }
+        const int flags = reliable ? k_nSteamNetworkingSend_ReliableNoNagle
+                                   : k_nSteamNetworkingSend_UnreliableNoDelay;
+        return sockets_->SendMessageToConnection(entry->first, data, static_cast<uint32>(size),
+                                                flags, nullptr) == k_EResultOK;
+    }
+
+    // Writer and Steam interfaces belong to the caller's transport thread.
+    void (*log_)(const char*){};
+    ISteamNetworkingSockets* sockets_{};
+    ISteamMatchmaking* matchmaking_{};
+    ISteamFriends* friends_{};
+    PeerId local_id_{};
+    bool owns_steam_{};
+
+    // Lobby state and authenticated peers, excluding the local user.
+    CSteamID lobby_;
+    HSteamListenSocket listener_{};
+    TransportRole role_{TransportRole::idle};
+    Request request_{Request::none};
+    bool cancelled_{};
+    std::map<HSteamNetConnection, Connection> connections_;
+    std::deque<TransportEvent> events_;
+
+    // Callback inbox may be written by Steam on another game thread.
+    std::mutex inbox_mutex_;
+    std::array<Signal, CallbackCapacity> inbox_{};
+    std::size_t inbox_count_{};
+    bool inbox_overflow_{};
+    CCallResult<Impl, LobbyCreated_t> create_result_;
+    CCallResult<Impl, LobbyEnter_t> join_result_;
+    CCallbackManual<Impl, SteamNetConnectionStatusChangedCallback_t> connection_changed_;
+    CCallbackManual<Impl, GameLobbyJoinRequested_t> invite_;
+    CCallbackManual<Impl, LobbyChatUpdate_t> membership_changed_;
+};
+
+SteamTransport::SteamTransport(void (*log)(const char*)) : impl_(std::make_unique<Impl>(log)) {}
+SteamTransport::~SteamTransport() = default;
+bool SteamTransport::initialize() { return impl_->initialize(); }
+void SteamTransport::tick() { impl_->tick(); }
+void SteamTransport::host_or_invite() { impl_->host_or_invite(); }
+void SteamTransport::leave() { impl_->leave(); }
+void SteamTransport::disconnect(PeerId peer) { impl_->disconnect(peer); }
+TransportRole SteamTransport::role() const { return impl_->role_; }
+PeerId SteamTransport::local_id() const { return impl_->local_id_; }
+
+bool SteamTransport::send(PeerId peer, const std::uint8_t* bytes, std::size_t length, bool reliable) {
+    return impl_->send(peer, bytes, length, reliable);
+}
+
+bool SteamTransport::next_event(TransportEvent& event) {
+    if (impl_->events_.empty()) {
+        return false;
+    }
+    event = std::move(impl_->events_.front());
+    impl_->events_.pop_front();
+    return true;
+}
+
+} // namespace abyss

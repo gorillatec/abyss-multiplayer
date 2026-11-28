@@ -1,0 +1,172 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace abyss {
+
+// Authenticated Steam user identity.
+using PeerId = std::uint64_t;
+
+// Stable identity of a loaded map. Zero denotes travel or a non-playable world.
+using MapId = std::uint64_t;
+
+// The game's two campaigns use separate host checkpoint files.
+enum class Campaign : std::uint8_t { unknown, hello, deep };
+
+// Linear velocity along the Unreal world axes in centimeters per second.
+struct Velocity {
+    float x{}; // Speed along the world X axis.
+    float y{}; // Speed along the world Y axis.
+    float z{}; // Speed along the world Z axis.
+};
+
+// Unreal world coordinates in centimeters, with facing in degrees.
+struct Pose {
+    float x{}; // Position along the world X axis.
+    float y{}; // Position along the world Y axis.
+    float z{}; // Height along the world Z axis.
+    float yaw{}; // Heading around the world Z axis.
+    Velocity velocity{}; // Velocity at the time of this authoritative sample.
+};
+
+// Stock mesh slots replicated only when entering view or changing equipment.
+enum class MeshSlot : std::size_t { body, face, hair, hat, tops, bottoms, gloves, boots, backpack, count };
+
+// Unreal asset paths resolved on the receiving machine.
+struct CharacterAppearance {
+    std::array<std::string, static_cast<std::size_t>(MeshSlot::count)> meshes; // Empty entries are unused slots.
+    // Compares outfit contents so equivalent captures do not resend.
+    bool operator==(const CharacterAppearance& other) const { return meshes == other.meshes; }
+};
+
+// Bounds the relative key for stock Seeker locomotion blend spaces.
+inline constexpr std::size_t MaxHeldStanceLength = 96;
+
+// Validates the optional folder and stock Seeker locomotion asset name.
+inline bool valid_held_stance(std::string_view key) {
+    if (key.empty()) {
+        return true;
+    }
+    if (key.size() > MaxHeldStanceLength ||
+        key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/") !=
+            std::string_view::npos) {
+        return false;
+    }
+    const auto slash = key.find('/');
+    if (slash == 0 || slash == std::string_view::npos || key.find('/', slash + 1) != std::string_view::npos) {
+        return false;
+    }
+    const auto name = key.substr(slash + 1);
+    constexpr std::string_view Prefix = "BS_Seeker_";
+    const auto ends_with = [name](std::string_view suffix) {
+        return name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix;
+    };
+    return name.substr(0, Prefix.size()) == Prefix &&
+           (ends_with("_IdleWalkRun") || ends_with("_IdleWalkRun_Bkpk"));
+}
+
+// A stock item mesh, hand-relative transform, and optional locomotion stance.
+struct HeldItemAppearance {
+    std::string mesh; // Object path resolved on the receiver.
+    std::string socket; // Attachment point on the human skeleton.
+    std::array<float, 3> location{}; // Relative X, Y, Z in centimeters.
+    std::array<float, 3> rotation{}; // Relative pitch, yaw, roll in degrees.
+    std::array<float, 3> scale{1, 1, 1};
+    bool skeletal{}; // Selects the receiver's visual-only component class.
+    std::string stance; // Stock blend space key, or empty for regular locomotion.
+    // Compares stable equipment state rather than a component pointer.
+    bool operator==(const HeldItemAppearance& other) const {
+        return mesh == other.mesh && socket == other.socket && location == other.location &&
+               rotation == other.rotation && scale == other.scale && skeletal == other.skeletal &&
+               stance == other.stance;
+    }
+};
+
+// A stock visual sequence captured when an action starts or changes.
+struct ActionAnimation {
+    std::string asset; // Sequence path, with no gameplay behavior attached.
+    std::uint32_t instance{}; // Distinguishes repeated uses of the same sequence.
+    float position{}; // Seconds into the sequence at capture.
+    float play_rate{1.0f};
+    float clip_start{}; // Start of the authored montage segment in sequence seconds.
+    float clip_end{}; // Last pose in the segment, which can be shorter than the asset.
+    float blend_out{}; // Bounded time before the segment ends when native blend-out begins.
+    bool looping{};
+    // A fresh descriptor is sent only when playback state changes.
+    bool operator==(const ActionAnimation& other) const {
+        return asset == other.asset && instance == other.instance && position == other.position &&
+               play_rate == other.play_rate && clip_start == other.clip_start && clip_end == other.clip_end &&
+               blend_out == other.blend_out && looping == other.looping;
+    }
+};
+
+// Stock character particle systems can follow the body or its held-item visual.
+enum class EffectAnchor : std::uint8_t { body, held_item };
+
+// One cosmetic emitter captured on activation, with optional animation-trail sockets.
+struct CharacterEffect {
+    std::string asset; // Stock ParticleSystem object path.
+    std::string socket; // Empty attaches to the component origin.
+    std::string trail_start; // Both trail sockets are empty for an ordinary emitter.
+    std::string trail_end;
+    std::array<float, 3> location{}; // Attachment-relative XYZ in centimeters.
+    std::array<float, 3> rotation{}; // Attachment-relative pitch, yaw, and roll in degrees.
+    std::array<float, 3> scale{1, 1, 1};
+    std::uint32_t instance{}; // Changes only for a new activation.
+    EffectAnchor anchor{};
+    std::uint8_t trail_width_mode{};
+    float trail_width{1};
+    // A retained active effect does not need another message.
+    bool operator==(const CharacterEffect& other) const {
+        return asset == other.asset && socket == other.socket && trail_start == other.trail_start &&
+               trail_end == other.trail_end && location == other.location && rotation == other.rotation &&
+               scale == other.scale && instance == other.instance && anchor == other.anchor &&
+               trail_width_mode == other.trail_width_mode && trail_width == other.trail_width;
+    }
+};
+
+// The current small set of active cosmetic emitters for a player.
+struct CharacterEffects {
+    std::vector<CharacterEffect> active;
+    bool operator==(const CharacterEffects& other) const { return active == other.active; }
+};
+
+// Snapshot of the local controlled pawn.
+struct LocalPlayer {
+    MapId map{}; // Current playable map.
+    Pose pose{}; // Local pawn transform to publish.
+    std::uint32_t level{}; // Native travel destination, or zero for an unsupported map.
+    Campaign campaign{}; // Active game mode, used to scope checkpoint files.
+    std::shared_ptr<const CharacterAppearance> appearance_assets{}; // Cached local outfit.
+    std::shared_ptr<const HeldItemAppearance> held_item{}; // Current visual equipment.
+    std::shared_ptr<const ActionAnimation> action_animation{}; // Current action, if any.
+    std::shared_ptr<const CharacterEffects> effects{}; // Cached visual emitters.
+};
+
+// Durable player location. Velocity is cleared when capturing a checkpoint.
+struct PlayerCheckpoint {
+    MapId map{}; // Map identity expected after travel.
+    std::uint32_t level{}; // Native game destination.
+    Campaign campaign{}; // Mode that must be active before applying the location.
+    Pose pose{}; // Saved position and facing.
+};
+
+// Last presentation pose of a peer authorized for this map.
+struct RemotePlayer {
+    PeerId peer{}; // Stable identity used to retain the visual across snapshots.
+    MapId map{}; // Map authorized by the host for this visual.
+    Pose pose{}; // Target for the in-game visual.
+    std::uint32_t appearance{}; // Host-assigned generation for this map presence.
+    std::uint16_t sequence{}; // Latest accepted motion sample within that generation.
+    std::shared_ptr<const CharacterAppearance> appearance_assets{}; // The peer's stock outfit.
+    std::shared_ptr<const HeldItemAppearance> held_item{};
+    std::shared_ptr<const ActionAnimation> action_animation{};
+    std::shared_ptr<const CharacterEffects> effects{};
+};
+
+} // namespace abyss

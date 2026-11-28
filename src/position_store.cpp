@@ -18,7 +18,8 @@ namespace abyss {
 namespace {
 
 constexpr char Signature[] = "ABYSS_POSITION"; // Identifies this mod's position files.
-constexpr unsigned Version = 1; // First persistent record format.
+constexpr unsigned Version = 2; // Supports the optional native stats trailer.
+constexpr unsigned PositionOnlyVersion = 1; // The original position-only format.
 constexpr std::size_t MaxRecordBytes = 256; // Bounds parsing even if a file is damaged.
 constexpr auto MaxLevel = 1000u; // Rejects invalid native map identifiers.
 constexpr float CoordinateLimit = 10'000'000.0f; // Matches the session's world bounds.
@@ -40,7 +41,8 @@ bool valid(const PlayerCheckpoint& checkpoint) {
     return checkpoint.map && checkpoint.level && checkpoint.level <= MaxLevel &&
            campaign_folder(checkpoint.campaign) &&
            std::abs(pose.x) <= CoordinateLimit && std::abs(pose.y) <= CoordinateLimit &&
-           std::abs(pose.z) <= CoordinateLimit && std::abs(pose.yaw) <= YawLimit;
+           std::abs(pose.z) <= CoordinateLimit && std::abs(pose.yaw) <= YawLimit &&
+           (!checkpoint.vitals || valid_player_vitals(*checkpoint.vitals));
 }
 
 // A numeric Steam ID cannot escape the selected save directory.
@@ -98,7 +100,7 @@ std::optional<PlayerCheckpoint> PositionStore::load(PeerId player) const noexcep
         auto& pose = checkpoint.pose;
         if (!(input >> signature >> version >> map_token >> checkpoint.level >> campaign >>
               pose.x >> pose.y >> pose.z >> pose.yaw) ||
-            signature != Signature || version != Version ||
+            signature != Signature || (version != Version && version != PositionOnlyVersion) ||
             (campaign != static_cast<unsigned>(Campaign::hello) &&
              campaign != static_cast<unsigned>(Campaign::deep))) {
             return std::nullopt;
@@ -107,6 +109,14 @@ std::optional<PlayerCheckpoint> PositionStore::load(PeerId player) const noexcep
         const auto parsed = std::from_chars(map_token.data(), map_end, checkpoint.map);
         checkpoint.campaign = static_cast<Campaign>(campaign);
         input >> std::ws;
+        if (version == Version && !input.eof()) {
+            PlayerVitals vitals{};
+            if (!(input >> vitals.health >> vitals.satiety >> vitals.stamina)) {
+                return std::nullopt;
+            }
+            checkpoint.vitals = vitals;
+            input >> std::ws;
+        }
         if (parsed.ec != std::errc{} || parsed.ptr != map_end || !input.eof() || !valid(checkpoint)) {
             return std::nullopt;
         }
@@ -127,12 +137,21 @@ bool PositionStore::save(PeerId player, const PlayerCheckpoint& checkpoint) cons
             return false;
         }
         const auto& pose = checkpoint.pose;
+        auto vitals = checkpoint.vitals; // An unavailable sample must not erase saved stats.
+        if (!vitals) {
+            if (const auto previous = load(player); previous && previous->campaign == checkpoint.campaign) {
+                vitals = previous->vitals;
+            }
+        }
         std::ostringstream record;
         record.imbue(std::locale::classic());
         record << Signature << ' ' << Version << '\n' << checkpoint.map << ' ' << checkpoint.level << ' '
                << static_cast<unsigned>(checkpoint.campaign) << '\n'
                << std::setprecision(std::numeric_limits<float>::max_digits10)
                << pose.x << ' ' << pose.y << ' ' << pose.z << ' ' << pose.yaw << '\n';
+        if (vitals) {
+            record << vitals->health << ' ' << vitals->satiety << ' ' << vitals->stamina << '\n';
+        }
         return record && commit(record_path(directory_, player), record.str());
     } catch (...) {
         return false;

@@ -56,7 +56,7 @@ bool matches(const PlayerCheckpoint& left, const PlayerCheckpoint& right) {
     return left.map == right.map && left.level == right.level && left.campaign == right.campaign &&
            left.pose.x == right.pose.x && left.pose.y == right.pose.y && left.pose.z == right.pose.z &&
            left.pose.yaw == right.pose.yaw && !left.pose.velocity.x && !left.pose.velocity.y &&
-           !left.pose.velocity.z;
+           !left.pose.velocity.z && left.vitals == right.vitals;
 }
 
 // Writes one deliberately malformed record to the test file.
@@ -70,7 +70,8 @@ void corrupt(const fs::path& directory, const char* contents) {
 int main() {
     const ScratchDirectory scratch;
     const PositionStore store(scratch.path);
-    const PlayerCheckpoint first{Map, 1, Campaign::deep, {1234.5678f, -12.25f, 0.25f, 178.5f, {7, 8, 9}}};
+    const PlayerCheckpoint first{Map, 1, Campaign::deep, {1234.5678f, -12.25f, 0.25f, 178.5f, {7, 8, 9}},
+                                 PlayerVitals{233.5f, 80.75f, 64.25f}};
     const PlayerCheckpoint second{321, 60, Campaign::deep, {-34, 56, 78, -179, {}}};
     require(!store.load(FirstPlayer), "a first join must have no checkpoint");
     require(store.save(FirstPlayer, first) && store.save(SecondPlayer, second), "failed to save two players");
@@ -82,12 +83,19 @@ int main() {
     require(saved && matches(*saved, second), "players shared a record incorrectly");
 
     require(store.save(FirstPlayer, second), "atomic replacement failed");
+    auto with_retained_vitals = second;
+    with_retained_vitals.vitals = first.vitals;
     saved = reopened.load(FirstPlayer);
-    require(saved && matches(*saved, second), "reopened store could not read the replacement");
+    require(saved && matches(*saved, with_retained_vitals), "position-only replacement lost the preceding valid vitals");
 
     auto invalid = second;
     invalid.level = 1001;
     require(!store.save(FirstPlayer, invalid), "accepted an invalid level");
+    invalid = second;
+    invalid.vitals = PlayerVitals{0, 60, 60};
+    require(!store.save(FirstPlayer, invalid), "accepted a dead player's vitals");
+    invalid.vitals = PlayerVitals{100, std::numeric_limits<float>::infinity(), 60};
+    require(!store.save(FirstPlayer, invalid), "accepted non-finite vitals");
     invalid = second;
     invalid.pose.x = std::numeric_limits<float>::infinity();
     require(!store.save(FirstPlayer, invalid), "accepted a non-finite transform");
@@ -95,7 +103,7 @@ int main() {
     invalid.campaign = Campaign::unknown;
     require(!store.save(FirstPlayer, invalid) && !store.save(0, first), "accepted an invalid save key or campaign");
     saved = reopened.load(FirstPlayer);
-    require(saved && matches(*saved, second), "invalid save changed the previous checkpoint");
+    require(saved && matches(*saved, with_retained_vitals), "invalid save changed the previous checkpoint");
 
     // A reader that denies deletion prevents replacement on Windows.
     const auto live_record = record(scratch.path, FirstPlayer);
@@ -105,10 +113,17 @@ int main() {
     const bool replaced = store.save(FirstPlayer, first);
     CloseHandle(blocker);
     saved = reopened.load(FirstPlayer);
-    require(!replaced && saved && matches(*saved, second), "a blocked replacement damaged the existing record");
+    require(!replaced && saved && matches(*saved, with_retained_vitals), "a blocked replacement damaged the existing record");
 
-    corrupt(scratch.path, "ABYSS_POSITION 2\n321 60 2\n-34 56 78 -179\n");
+    corrupt(scratch.path, "ABYSS_POSITION 1\n321 60 2\n-34 56 78 -179\n");
+    saved = reopened.load(SecondPlayer);
+    require(saved && matches(*saved, second), "legacy position-only checkpoints still load without vitals");
+    corrupt(scratch.path, "ABYSS_POSITION 3\n321 60 2\n-34 56 78 -179\n");
     require(!store.load(SecondPlayer), "accepted an unsupported version");
+    corrupt(scratch.path, "ABYSS_POSITION 2\n321 60 2\n-34 56 78 -179\n200 50\n");
+    require(!store.load(SecondPlayer), "accepted a truncated vitals trailer");
+    corrupt(scratch.path, "ABYSS_POSITION 2\n321 60 2\n-34 56 78 -179\n200 50 10001\n");
+    require(!store.load(SecondPlayer), "accepted out-of-range saved stamina");
     corrupt(scratch.path, "ABYSS_POSITION 1\n-1 60 2\n-34 56 78 -179\n");
     require(!store.load(SecondPlayer), "accepted a negative map key");
     corrupt(scratch.path, "ABYSS_POSITION 1\n321 60 2\n-34 56\n");

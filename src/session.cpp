@@ -719,7 +719,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     if (enemy_authority_map() && !enemy_motion_fresh()) {
         for (auto& enemy : enemies_.enemies) {
             // A resumed pose heartbeat must not restart an old one-shot attack.
-            if (enemy.animation && !enemy.animation->looping) {
+            if (enemy.health.current > 0.0f && enemy.animation && !enemy.animation->looping) {
                 enemy.animation.reset();
             }
         }
@@ -1257,7 +1257,8 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
                 const auto previous = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& old) {
                     return old.id == enemy.id && old.mesh == enemy.mesh;
                 });
-                if (previous != enemies_.enemies.end()) {
+                if (previous != enemies_.enemies.end() &&
+                    (previous->health.current > 0.0f) == (enemy.health.current > 0.0f)) {
                     enemy.animation = previous->animation;
                 }
             }

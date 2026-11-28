@@ -1043,19 +1043,12 @@ struct ActionSample {
     bool looping{}; // The segment has another iteration after this one.
 };
 
-// Extracts the active stock segment generically, regardless of the montage's asset name.
-std::optional<ActionSample> capture_action(AActor* player) {
-    auto* mesh = object_field(player, L"Mesh");
-    auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
-    auto* montage = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-    if (!montage) {
-        return std::nullopt;
-    }
-    const auto phase = montage_value(anim, montage, L"/Script/Engine.AnimInstance:Montage_GetPosition");
-    const auto rate = montage_value(anim, montage, L"/Script/Engine.AnimInstance:Montage_GetPlayRate");
+// Extracts the stock sequence evaluated at a montage phase.
+std::optional<ActionSample> sample_montage(UObject* montage, float phase, float rate) {
+    if (!usable(montage)) return std::nullopt;
     const auto montage_scale = animation_field<float>({montage->GetClassPrivate(), montage}, L"RateScale", L"FloatProperty");
-    if (!phase || !rate || !montage_scale || *phase < 0.0f || *phase > 600.0f ||
-        *rate < 0.0f || !std::isfinite(*montage_scale) || *montage_scale < 0.0f) {
+    if (!std::isfinite(phase) || phase < 0.0f || phase > 600.0f || !std::isfinite(rate) ||
+        rate < 0.0f || !montage_scale || !std::isfinite(*montage_scale) || *montage_scale < 0.0f) {
         return std::nullopt;
     }
     const auto tracks = animation_rows({montage->GetClassPrivate(), montage}, L"SlotAnimTracks",
@@ -1077,7 +1070,7 @@ std::optional<ActionSample> capture_action(AActor* player) {
         for (std::int32_t index = 0; index < segments.count; ++index) {
             const auto row = segments.row(index);
             const auto start = animation_field<float>(row, L"StartPos", L"FloatProperty");
-            if (!start || !std::isfinite(*start) || *phase < *start) {
+            if (!start || !std::isfinite(*start) || phase < *start) {
                 continue;
             }
             const auto clip = animation_field<UObject*>(row, L"AnimReference", L"ObjectProperty");
@@ -1099,9 +1092,9 @@ std::optional<ActionSample> capture_action(AActor* player) {
                 continue;
             }
             const float effective_rate = segment_rate < 0.0001f ? 1.0f : segment_rate;
-            const float segment_time = (*phase - *start) * effective_rate;
+            const float segment_time = (phase - *start) * effective_rate;
             const float range = *end - *begin;
-            const float playback = *rate * *montage_scale * effective_rate;
+            const float playback = rate * *montage_scale * effective_rate;
             if (segment_time >= range * static_cast<float>(*loops) || !std::isfinite(playback) || playback > 16.0f) {
                 continue;
             }
@@ -1111,6 +1104,17 @@ std::optional<ActionSample> capture_action(AActor* player) {
         }
     }
     return std::nullopt;
+}
+
+// Extracts the active stock segment generically, regardless of the montage's asset name.
+std::optional<ActionSample> capture_action(AActor* player) {
+    auto* mesh = object_field(player, L"Mesh");
+    auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+    auto* montage = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+    if (!montage) return std::nullopt;
+    const auto phase = montage_value(anim, montage, L"/Script/Engine.AnimInstance:Montage_GetPosition");
+    const auto rate = montage_value(anim, montage, L"/Script/Engine.AnimInstance:Montage_GetPlayRate");
+    return phase && rate ? sample_montage(montage, *phase, *rate) : std::nullopt;
 }
 
 // Owns the seek binding for the one active track in a private Unreal montage slot.
@@ -3164,6 +3168,7 @@ class EnemyMirror {
         FWeakObjectPtr live; // Safe access between world censuses.
         std::uint32_t id{}; // Host identity survives roster and pose changes.
         AnimationSource animation; // Stock visual state for this native enemy.
+        ULONGLONG death_until{}; // Keeps the verified death pose in the roster after native cleanup.
     };
     struct Replica {
         std::string mesh; // The checked stock mesh bound to this owned actor.
@@ -3189,15 +3194,27 @@ public:
             Pose pose;
             PlayerHealth health;
         };
+        EnemyView view{map, {}};
+        view.enemies.reserve(MaxSharedEnemies);
+        if (captured_.map == map) {
+            for (auto& previous : captured_.enemies) {
+                const auto source = std::find_if(sources_.begin(), sources_.end(),
+                    [&](const Source& entry) { return entry.id == previous.id; });
+                if (source == sources_.end()) continue;
+                record_death(*source, previous, world, now);
+                if (source->death_until > now) view.enemies.push_back(previous);
+            }
+        }
+        const auto available = MaxSharedEnemies - view.enemies.size();
         std::vector<Candidate> nearest;
-        nearest.reserve(MaxSharedEnemies + 1);
-        // Keep the identity while a real actor lives, even when its view briefly drops out of range.
-        std::erase_if(sources_, [world](const Source& source) {
+        nearest.reserve(available + 1);
+        // Keep tracked deaths through the visual clip, even after the original has been destroyed.
+        std::erase_if(sources_, [world, now](const Source& source) {
             auto* actor = static_cast<AActor*>(source.live.Get());
-            return !usable(actor) || actor->GetWorld() != world;
+            return source.death_until <= now && (!usable(actor) || actor->GetWorld() != world);
         });
         const bool enumerated = for_each_enemy(player, world, [&](AActor* actor) {
-            if (!ordinary_enemy(actor, world)) {
+            if (!available || !ordinary_enemy(actor, world)) {
                 return;
             }
             const auto pose = actor_pose(actor);
@@ -3212,7 +3229,7 @@ public:
                 }
             }
             if (!std::isfinite(distance) || distance > Range * Range ||
-                (nearest.size() == MaxSharedEnemies && distance >= nearest.back().distance)) {
+                (nearest.size() == available && distance >= nearest.back().distance)) {
                 return;
             }
             auto* body = object_field(actor, L"Mesh");
@@ -3233,7 +3250,7 @@ public:
                 [](const Candidate& prior, float value) { return prior.distance < value; });
             nearest.insert(position, {actor, distance, asset, std::move(mesh),
                                       {point[0], point[1], point[2], rotation[1]}, {std::min(*health, *maximum), *maximum}});
-            if (nearest.size() > MaxSharedEnemies) {
+            if (nearest.size() > available) {
                 nearest.pop_back();
             }
         });
@@ -3242,8 +3259,6 @@ public:
             captured_ = {};
             return {};
         }
-        EnemyView view{map, {}};
-        view.enemies.reserve(nearest.size());
         for (auto& candidate : nearest) {
             auto source = std::find_if(sources_.begin(), sources_.end(),
                 [&](const Source& source) { return source.actor.matches(candidate.actor); });
@@ -3258,6 +3273,8 @@ public:
                 sources_.push_back({EffectIdentity(candidate.actor), identity, next_id_, {}});
                 source = std::prev(sources_.end());
             }
+            if (source->death_until > now) continue;
+            source->death_until = 0;
             sample_animation(candidate.actor, candidate.mesh_asset, candidate.mesh, source->animation);
             view.enemies.push_back({source->id, std::move(candidate.mesh), candidate.pose,
                                     candidate.health, source->animation.descriptor});
@@ -3275,6 +3292,7 @@ public:
         next_animation_sample_ = now + 50;
         bool changed = false; // Leave the published view alone when every descriptor remains stable.
         for (auto& source : sources_) {
+            if (source.death_until) continue;
             auto* actor = static_cast<AActor*>(source.live.Get());
             if (!usable(actor) || actor->GetWorld() != world) continue;
             const auto enemy = std::find_if(captured_.enemies.begin(), captured_.enemies.end(),
@@ -3294,7 +3312,7 @@ public:
     AActor* live_enemy(UWorld* world, std::uint32_t id) const {
         const auto found = std::find_if(sources_.begin(), sources_.end(),
             [id](const Source& source) { return source.id == id; });
-        if (found == sources_.end()) {
+        if (found == sources_.end() || found->death_until) {
             return nullptr;
         }
         auto* target = static_cast<AActor*>(found->live.Get()); // Weak handle rejects reused actor slots.
@@ -3340,6 +3358,7 @@ public:
         float nearest = reach * reach;
         std::uint32_t target{};
         for (const auto& [id, replica] : replicas_) {
+            if (replica.health.current <= 0.0f) continue;
             auto* body = static_cast<AActor*>(replica.actor.Get());
             if (!usable(body)) {
                 continue;
@@ -3360,7 +3379,7 @@ public:
     void show(UWorld* world, MapId map, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
         const auto& desired = view.enemies;
         const auto visible = [map, &view](const EnemyVisual& enemy) {
-            return map == view.map && enemy.health.current > 0.0f && finite(enemy.pose);
+            return map == view.map && finite(enemy.pose);
         };
         for (auto it = replicas_.begin(); it != replicas_.end();) {
             const auto found = std::find_if(desired.begin(), desired.end(),
@@ -3391,6 +3410,7 @@ public:
                 continue;
             }
             auto& replica = found->second;
+            const bool defeated = enemy.health.current <= 0.0f && replica.health.current > 0.0f;
             if (!(replica.health == enemy.health)) {
                 replica.health = enemy.health;
                 if (log) {
@@ -3405,6 +3425,7 @@ public:
             if (!usable(actor) || actor->GetWorld() != world) {
                 continue;
             }
+            if (defeated) actor->SetActorEnableCollision(false);
             present_animation(actor, replica, enemy.animation, now, log);
             const auto& current = replica.pose;
             const auto& target = replica.target;
@@ -3445,6 +3466,33 @@ public:
     }
 
 private:
+    // The stock death montage provides one reliable visual clip for this already-shared native enemy.
+    static void record_death(Source& source, EnemyVisual& previous, UWorld* world, ULONGLONG now) {
+        if (source.death_until || previous.health.current <= 0.0f) return;
+        auto* actor = static_cast<AActor*>(source.live.Get());
+        if (!usable(actor) || actor->GetWorld() != world) return;
+        const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        if (!health || *health > 0.0f) return;
+
+        auto* montage = animation_object(actor, L"/Script/MadeInAbyss.MIAEnemyBase:GetDeadMontage");
+        const auto sample = sample_montage(montage, 0.0f, 1.0f);
+        if (!sample || sample->looping || sample->rate <= 0.0f) return;
+        const auto mesh = object_field(object_field(actor, L"Mesh"), L"SkeletalMesh");
+        const auto skeleton = object_field(mesh, L"Skeleton");
+        const auto asset = item_name(sample->sequence->GetPathName());
+        const auto duration = (sample->clip_end - sample->clip_start) / sample->rate;
+        if (!skeleton || object_field(sample->sequence, L"Skeleton") != skeleton ||
+            !stock_enemy_animation(previous.mesh, asset) || !std::isfinite(duration) ||
+            duration <= 0.0f || duration > 15.0f) return;
+
+        if (++source.animation.instance == 0) ++source.animation.instance;
+        previous.health.current = 0.0f;
+        previous.animation = std::make_shared<ActionAnimation>(ActionAnimation{asset, source.animation.instance,
+            sample->clip_start, sample->rate, sample->clip_start, sample->clip_end, 0.0f, false});
+        // Leave time for the reliable action to arrive and enter its visual blend.
+        source.death_until = now + static_cast<ULONGLONG>(std::ceil(duration * 1000.0f)) + 400;
+    }
+
     // Selects a nearby authored BlendSpace sample for the stock enemy's current movement input.
     static std::optional<ActionSample> locomotion(AActor* actor, UObject* skeleton) {
         auto* body = object_field(actor, L"Mesh");
@@ -3671,7 +3719,7 @@ private:
                 if (!enemy.animation) bind_idle(body, mesh, enemy.mesh);
                 constexpr std::string_view ManToyer =
                     "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
-                if (enemy.mesh == ManToyer) {
+                if (enemy.health.current > 0.0f && enemy.mesh == ManToyer) {
                     const bool collision = bind_man_toyer_collision(actor, body, mesh);
                     if (log && !reported_collision_) {
                         reported_collision_ = true;

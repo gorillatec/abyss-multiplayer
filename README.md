@@ -10,7 +10,7 @@ This first milestone shows other players on the same playable Made in Abyss map.
 
 Steam names appear above nearby party members. The stock inventory and system menus keep the shared world running during multiplayer.
 
-Shared encounters show up to eight supported roaming enemies within 30 metres of the host to guests on the same map. Guests suspend their local copies after the game confirms the AI paused. Those copies resume on travel, disconnect, or leaving range. Scripted, raid, event, and QTE encounters use the stock local rules.
+Shared encounters show up to eight supported roaming enemies within 30 metres of the host to guests on the same map. This covers ordinary simple spawns and ordinary reinforcement spawns such as the Fuchiitachi in Map04. Guests suspend their local copies after the game confirms the AI paused. Those copies resume on travel, disconnect, or leaving range. Scripted, raid, event, and QTE encounters use the stock local rules.
 
 Starter pickaxes and hatchets can report melee contact to the host. The host validates the target and swing, applies damage to the native enemy, and shares its resulting health. The host's base damage comes from the stock item table. Native reactions and credit use the host's player.
 

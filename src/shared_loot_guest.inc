@@ -112,22 +112,28 @@ private:
 // Borrows the local player's shipped action prompt only while stock has no action selected.
 class SharedLootPrompt {
 public:
-    std::uint32_t update(AActor* player, UObject* controller, std::uint32_t item, LootKind kind) {
-        auto* interaction = object_field(player, L"GimmickInteraction");
+    void update(AActor* player, std::uint32_t item, LootKind kind, bool stock_interaction) {
         auto* help = action_help(player);
-        if (!item || !help || !interaction || object_field(interaction, L"CurrentGimmick") ||
-            stock_menu_flag(controller, L"bIsEventPlay")) {
+        if (!item || !help || stock_interaction) {
             clear();
-            return 0;
+            return;
         }
         if (item_ != item || owner_.Get() != player) {
             clear();
             const auto owner = enemy_identity(player);
-            if (owner.Get() != player || opened(help).value_or(true) || !show(help, kind)) return 0;
+            if (owner.Get() != player || opened(help).value_or(true) || !show(help, kind)) return;
             owner_ = owner;
             item_ = item;
         }
-        return pressed(controller) ? item_ : 0;
+    }
+
+    // Uses the actual stock action event, before the controller clears its one-frame input state.
+    std::uint32_t activation(UObject* receiver, UFunction* event) const {
+        if (!item_ || !receiver || !event || owner_.Get() != receiver) return 0;
+        static const FName left_face(L"OnPressedRL", FNAME_Add);
+        static const FName top_face(L"OnPressedRU", FNAME_Add);
+        const auto action = event->GetNamePrivate();
+        return action == left_face || action == top_face ? item_ : 0;
     }
 
     // A stock system can replace our prompt without our cleanup hiding its message.
@@ -172,20 +178,6 @@ private:
         if (!result) return std::nullopt;
         alignas(16) std::array<std::byte, 8> frame{};
         help->ProcessEvent(call, frame.data());
-        return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
-    }
-
-    // PAD_RL is the stock Activate button, including keyboard and gamepad remaps.
-    static bool pressed(UObject* controller) {
-        auto* call = function(L"/Script/MadeInAbyss.MIAPlayerController:IsButtonPressed", 2, 8);
-        if (!call || !controller->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
-        auto* assign = scalar(call, L"Assign", L"EnumProperty", 1, call->GetParmsSize());
-        if (!assign) assign = scalar(call, L"Assign", L"ByteProperty", 1, call->GetParmsSize());
-        auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
-        if (!assign || !result) return false;
-        alignas(16) std::array<std::byte, 8> frame{};
-        *assign->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 6;
-        controller->ProcessEvent(call, frame.data());
         return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
     }
 

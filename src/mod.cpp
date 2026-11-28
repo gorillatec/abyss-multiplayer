@@ -69,7 +69,7 @@ public:
     // Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.39");
+        ModVersion = STR("0.1.40");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         // Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -111,6 +111,7 @@ public:
 
         const bool host = pressed(VK_F6, host_down_);
         const bool loot = pressed(VK_F7, loot_down_);
+        const bool interact = pressed('E', interact_down_);
         const bool leave = pressed(VK_F8, leave_down_);
         if (!steam_ready_ && (host || now >= next_steam_attempt_)) {
             next_steam_attempt_ = now + 5000;
@@ -126,7 +127,10 @@ public:
             sync_role();
             receive_events();
         }
-        if (loot && role_ == SessionRole::guest) game_.request_loot();
+        if (role_ == SessionRole::guest) {
+            if (loot) game_.request_loot(false);
+            if (interact) game_.request_loot(true);
+        }
 
         const auto guest_contacts = game_.take_local_enemy_hits(); // Read contacts before the actor snapshot that produced them.
         auto local = game_.local_player();
@@ -168,8 +172,9 @@ public:
         }
         game_.queue_enemy_damage(session_.enemy_authority_map(), session_.take_enemy_damage());
         if (const auto stock = game_.local_loot()) session_.update_loot(*stock);
-        if (const auto claim = game_.take_local_loot_request(); claim && session_.submit_loot_claim(claim)) {
-            write_log("Guest asked the host to pick up shared loot.");
+        if (const auto claim = game_.take_local_loot_request()) {
+            write_log(session_.submit_loot_claim(claim) ? "Guest asked the host to pick up shared loot." :
+                                                         "Guest shared pickup is already pending or no longer available.");
         }
         game_.queue_loot_claims(session_.take_loot_claims());
         for (const auto& grant : game_.take_host_loot_grants()) {
@@ -404,6 +409,7 @@ private:
     bool steam_ready_{}; // Steam initialization completed.
     bool host_down_{}; // Previous state of the host key.
     bool loot_down_{}; // Previous state of the guest pickup key.
+    bool interact_down_{}; // Keyboard interaction edge while the guest window has focus.
     bool leave_down_{}; // Previous state of the leave key.
 };
 

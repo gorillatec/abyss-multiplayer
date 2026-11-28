@@ -23,11 +23,18 @@ class SharedLootNative {
         std::optional<std::vector<LootStack>> rolled; // A retry must not reroll corpse materials.
     };
 
+    struct BodyLease {
+        FWeakObjectPtr actor; // The exact dead enemy whose mesh powers carcass overlap.
+        bool hidden{};
+        bool collision{};
+    };
+
     struct VisibilityLease {
         FWeakObjectPtr actor;
         bool hidden{};
         bool collision{};
         bool interactable{};
+        std::optional<BodyLease> body;
     };
 
     struct Drop {
@@ -226,7 +233,7 @@ class SharedLootNative {
         if (!hidden || !field || identity.Get() != actor) return std::nullopt;
         auto* enabled = static_cast<FBoolProperty*>(field);
         const VisibilityLease prior{identity, *hidden, actor->GetActorEnableCollision(),
-                                    enabled->GetPropertyValueInContainer(actor)};
+                                    enabled->GetPropertyValueInContainer(actor), std::nullopt};
         enabled->SetPropertyValueInContainer(actor, false);
         actor->SetActorEnableCollision(false);
         actor->SetActorHiddenInGame(true);
@@ -241,12 +248,38 @@ class SharedLootNative {
 
     static void restore(const VisibilityLease& prior) {
         auto* actor = static_cast<AActor*>(prior.actor.Get());
-        if (!usable(actor)) return;
-        auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
-                             actor->GetClassPrivate()->GetPropertiesSize());
-        if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, prior.interactable);
-        actor->SetActorEnableCollision(prior.collision);
-        actor->SetActorHiddenInGame(prior.hidden);
+        if (usable(actor)) {
+            auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
+                                 actor->GetClassPrivate()->GetPropertiesSize());
+            if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, prior.interactable);
+            actor->SetActorEnableCollision(prior.collision);
+            actor->SetActorHiddenInGame(prior.hidden);
+        }
+        if (prior.body) restore_body(*prior.body);
+    }
+
+    static void restore_body(const BodyLease& prior) {
+        auto* body = static_cast<AActor*>(prior.actor.Get());
+        if (!usable(body)) return;
+        body->SetActorHiddenInGame(prior.hidden);
+        body->SetActorEnableCollision(prior.collision);
+    }
+
+    // Stock carcass prompts register on the enemy mesh, which remains separate from the gimmick actor.
+    static bool hide_body(AActor* body, std::optional<BodyLease>& saved) {
+        const auto hidden = enemy_flag(body, L"bHidden");
+        const auto identity = enemy_identity(body);
+        if (!hidden || identity.Get() != body || (saved && saved->actor.Get() != body)) return false;
+        const BodyLease prior{identity, *hidden, body->GetActorEnableCollision()};
+        if (prior.hidden && !prior.collision) return true; // Another lease may already have hidden it.
+        body->SetActorEnableCollision(false);
+        body->SetActorHiddenInGame(true);
+        if (!enemy_flag(body, L"bHidden").value_or(false) || body->GetActorEnableCollision()) {
+            restore_body(prior);
+            return false;
+        }
+        if (!saved) saved = prior;
+        return true;
     }
 
     static bool consume_ground(AActor* actor, const Drop& drop) {
@@ -285,16 +318,25 @@ class SharedLootNative {
     void suppress_actor(AActor* actor) {
         if (!usable(actor) || actor->GetWorld() != guest_world_) return;
         auto* dead = corpse_enemy(actor, guest_world_);
-        if (!ordinary_enemy(dead, guest_world_) && !ground(actor, guest_world_)) return;
         const auto state = std::find_if(hidden_.begin(), hidden_.end(), [actor](const auto& prior) {
             return prior.actor.Get() == actor;
         });
         if (state == hidden_.end()) {
-            if (auto prior = hide(actor)) hidden_.push_back(*prior);
-        } else if (!enemy_flag(actor, L"bHidden").value_or(false) || actor->GetActorEnableCollision() ||
-                   enemy_flag(actor, L"bInteractable").value_or(false)) {
-            hide(actor);
+            if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) : !ground(actor, guest_world_)) return;
+            auto prior = hide(actor, !dead);
+            if (!prior) return;
+            if (!dead || hide_body(dead, prior->body)) hidden_.push_back(std::move(*prior));
+            else restore(*prior);
+            return;
         }
+        if (state->body && state->body->actor.Get() != dead) {
+            restore(*state);
+            hidden_.erase(state);
+            return;
+        }
+        if (dead) hide_body(dead, state->body);
+        if (!enemy_flag(actor, L"bHidden").value_or(false) || actor->GetActorEnableCollision() ||
+            enemy_flag(actor, L"bInteractable").value_or(false)) hide(actor, !dead);
     }
 
 public:
@@ -413,8 +455,20 @@ public:
         }
         if (now < next_guest_sample_) return;
         next_guest_sample_ = now + SampleInterval;
-        std::erase_if(hidden_, [](const VisibilityLease& prior) { return !usable(prior.actor.Get()); });
+        std::erase_if(hidden_, [](const VisibilityLease& prior) {
+            if (usable(prior.actor.Get())) return false;
+            restore(prior);
+            return true;
+        });
         for_each_stock_actor(player, world, GimmickClass, [this](AActor* actor) { suppress_actor(actor); });
+    }
+
+    // Identifies a still-selected suppressed local pickup without claiming unrelated stock actions.
+    bool suppressed_loot(UObject* actor) const {
+        return guest_world_ && usable(actor) && actor->GetWorld() == guest_world_ &&
+               std::any_of(hidden_.begin(), hidden_.end(), [actor](const VisibilityLease& prior) {
+                   return prior.actor.Get() == actor;
+               });
     }
 
     // Stock BeginPlay may precede pickup-state registration, so the bounded census retries discovery.

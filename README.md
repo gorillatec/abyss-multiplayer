@@ -12,9 +12,9 @@ Steam names appear above nearby party members. The stock inventory and system me
 
 Shared encounters show up to 24 supported roaming enemies from the host world within 30 metres of a party member on the same map. The supported retail build blocks guest-local creation of ordinary roaming mobs as soon as the Steam host connects, including during map load and save restoration. This covers ordinary simple and reinforcement spawners plus the audited ambient raids in Map04 and Map07. Existing local enemies are suspended when a guest shares the host's map. Scripted, event, QTE, and other unaudited encounters follow the game's local rules.
 
-While hosting on the supported retail build, the stock game creates a queued roaming enemy only when a same-map guest enters its spawner's territory. Connect before either player enters the field to test load-time suppression. An ordinary Man-toyer in Map04 or Map07 can target one nearby guest through a hidden stock party pawn. The host forwards observed damage from that encounter. The guest's Man-toyer replica uses the game's physics asset for pawn movement collision.
+While hosting on the supported retail build, the stock game creates a queued roaming enemy only when a same-map guest enters its spawner's territory. Connect before either player enters the field to test load-time suppression. Ordinary Man-toyers and Vine-binders in Map04 or Map07 can target one nearby guest through a hidden stock party pawn. The host forwards confirmed damage to that guest. The guest's Man-toyer replica uses the game's physics asset for pawn movement collision.
 
-Starter pickaxes and hatchets can report melee contact to the host. The host validates the target and swing, applies damage to the native enemy, and shares its resulting health. The host's base damage comes from the stock item table. Native reactions and credit use the host's player.
+Supported stock pickaxes and hatchets can report normal melee contact to the host. The host validates the target and swing, applies stock item damage through that guest's hidden party pawn, and shares the enemy's resulting health.
 
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` in the Win64 directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 

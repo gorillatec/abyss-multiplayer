@@ -1112,14 +1112,20 @@ void validates_enemy_hit_intents() {
     require(host.take_enemy_hits().empty(), "forged senders, damage trailers and unreliable hit claims are ignored");
     deliver(host, A, hatchet);
     auto hits = host.take_enemy_hits();
+    const auto peers = host.visible_remotes();
     require(hits.size() == 1 && hits[0].peer == A && hits[0].map == First && hits[0].hit.enemy == 7 &&
-            hits[0].hit.attack == 1 && hits[0].damage == 25 && hits[0].attacker.x == 0,
-            "the host selects stock hatchet base offense across a same-world roster change");
+            hits[0].hit.attack == 1 && hits[0].damage == 25 && hits[0].attacker.x == 0 &&
+            peers.size() == 1 && hits[0].appearance && hits[0].appearance == peers.front().appearance,
+            "the host ties stock hatchet damage to the verified appearance across a roster change");
     deliver(host, A, hatchet);
     require(host.take_enemy_hits().empty(), "a reliable replay cannot apply a completed swing twice");
 
     host.update(sample(First), 500);
-    guest.update(melee_player(2, true), 500);
+    auto upgraded = melee_player(2, true);
+    auto upgraded_item = std::make_shared<HeldItemAppearance>(*upgraded.held_item);
+    upgraded_item->mesh = "/Game/MadeInAbyss/Items/4398Pickel/S_4398Pickel.S_4398Pickel";
+    upgraded.held_item = upgraded_item;
+    guest.update(upgraded, 500);
     host.update_enemies(view, 500);
     net.flush();
     require(guest.submit_enemy_hit({7, 2}), "a distinct stock pickax swing can submit again");
@@ -1132,8 +1138,8 @@ void validates_enemy_hit_intents() {
     deliver(host, A, pose);
     deliver(host, A, pickax);
     hits = host.take_enemy_hits();
-    require(hits.size() == 1 && hits[0].hit.attack == 2 && hits[0].damage == 30,
-            "the ordered pose refresh leaves the verified pickax action and stock base offense intact");
+    require(hits.size() == 1 && hits[0].hit.attack == 2 && hits[0].damage == 80,
+            "the ordered pose refresh keeps the verified upgrade's authored stock offense");
 
     host.update(sample(First), 550);
     guest.update(melee_player(3, true), 550);

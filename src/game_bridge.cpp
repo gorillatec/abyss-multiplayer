@@ -1198,12 +1198,26 @@ bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float
     return !playback.disabled;
 }
 
-// A one-shot audio cue read from the receiver's copy of the stock animation.
+// Chooses the shipped sword animation family used by the seeker's Machete.
+bool machete_action(std::string_view path) {
+    return path.starts_with("/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/");
+}
+
+// A one-shot audio cue held by path because UE4SS may see assets without a weak serial.
 struct ActionSound {
-    FWeakObjectPtr asset{}; // Stock SoundBase held by the animation or game.
+    std::string asset; // Stock wave or cue, resolved at playback.
     float at{}; // Cue time in sequence seconds.
     float volume{1.0f}; // Authored gain.
     float pitch{1.0f}; // Authored playback rate.
+    bool wave{}; // Use the package's exact Unreal sound class.
+};
+
+// A stock one-shot slash attached to the same body socket as the original notify.
+struct ActionSlash {
+    CharacterEffect effect; // Authored stock particle and relative transform.
+    float at{}; // Time in the stock swing sequence.
+    bool played{}; // Each action instance may spawn the slash once.
+    bool spawned{}; // Keeps the observed effect available if local spawning fails.
 };
 
 // Cached vanilla sequence seek for engines that cannot establish the private slot.
@@ -1217,6 +1231,7 @@ struct ActionPlayback {
     ULONGLONG started_at{}; // When we began presenting this descriptor.
     float start_position{}; // Predicted local phase when the descriptor or rate changed.
     std::array<ActionSound, 4> sounds{}; // Pending cues for this playback instance.
+    std::optional<ActionSlash> slash; // The unconditional visual from this stock Machete swing.
 };
 
 // Binds the plain sequence to the remote component without starting native animation events.
@@ -1376,9 +1391,19 @@ std::string item_name(std::wstring_view name) {
     return result;
 }
 
+// Converts a stock sequence notify to the time used by the local pose sampler.
+std::optional<float> action_notify_time(AnimRow event, float start, float end) {
+    const auto time = animation_field<float>(event, L"LinkValue", L"FloatProperty");
+    const auto link = animation_field<std::uint8_t>(event, L"CachedLinkMethod", L"ByteProperty");
+    if (link != 0 || !time || !std::isfinite(*time) || *time < start || *time > end) {
+        return std::nullopt;
+    }
+    const auto offset = animation_field<float>(event, L"TriggerTimeOffset", L"FloatProperty").value_or(0.0f);
+    return std::isfinite(offset) ? std::clamp(*time + offset, start, end) : *time;
+}
+
 // Reads audio cues without executing animation notifies on the remote actor.
 void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAnimation& action) {
-    constexpr std::string_view machete = "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/";
     constexpr auto weapon_sound = 4; // SDK EActionSeKind::ACTION_WEAPON.
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
     const auto end = action_clip_end(action, playback.length);
@@ -1386,10 +1411,8 @@ void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAni
     for (std::int32_t index = 0; index < rows.count && count < playback.sounds.size(); ++index) {
         const auto event = rows.row(index);
         auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
-        const auto time = animation_field<float>(event, L"LinkValue", L"FloatProperty");
-        const auto link = animation_field<std::uint8_t>(event, L"CachedLinkMethod", L"ByteProperty");
-        if (!usable(notify) || link != 0 || !time || !std::isfinite(*time) ||
-            *time < action.clip_start || *time > end) {
+        const auto time = action_notify_time(event, action.clip_start, end);
+        if (!usable(notify) || !time) {
             continue;
         }
         const AnimRow data{notify->GetClassPrivate(), notify};
@@ -1397,36 +1420,41 @@ void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAni
         ActionSound cue{};
         if (type == L"/Script/Engine.AnimNotify_PlaySound") {
             auto* sound = object_field(notify, L"Sound");
-            if (!sound || !sound->GetPathName().starts_with(L"/Game/MadeInAbyss/Sounds/")) {
+            const auto sound_type = sound ? sound->GetClassPrivate()->GetPathName() : std::wstring{};
+            if (sound_type != L"/Script/Engine.SoundWave" && sound_type != L"/Script/Engine.SoundCue") {
                 continue;
             }
-            cue.asset = sound;
+            cue.asset = item_name(sound->GetPathName());
+            if (!cue.asset.starts_with("/Game/MadeInAbyss/Sounds/")) {
+                continue;
+            }
+            cue.wave = sound_type == L"/Script/Engine.SoundWave";
             cue.volume = animation_field<float>(data, L"VolumeMultiplier", L"FloatProperty").value_or(1.0f);
             cue.pitch = animation_field<float>(data, L"PitchMultiplier", L"FloatProperty").value_or(1.0f);
-        } else if (type == L"/Script/MadeInAbyss.MIAAN_SeekerActionSe" && action.asset.starts_with(machete) &&
+        } else if (type == L"/Script/MadeInAbyss.MIAAN_SeekerActionSe" && machete_action(action.asset) &&
                    animation_field<std::uint8_t>(data, L"Kind", L"EnumProperty") == weapon_sound &&
                    animation_field<std::int32_t>(data, L"ID", L"IntProperty") == 2) {
             // The game's action cue chooses between these two shipped machete swishes.
-            const auto path = action.instance % 2 ?
+            cue.asset = action.instance % 2 ?
                 "/Game/MadeInAbyss/Sounds/SeAction/A_Action_Machete_Swing1.A_Action_Machete_Swing1" :
                 "/Game/MadeInAbyss/Sounds/SeAction/A_Action_Machete_Swing2.A_Action_Machete_Swing2";
-            cue.asset = load_typed_asset(path, L"/Script/Engine.SoundWave", L"SoundWave");
+            cue.wave = true;
         }
-        if (usable(cue.asset.Get()) && std::isfinite(cue.volume) && cue.volume > 0.0f && cue.volume <= 4.0f &&
+        if (!cue.asset.empty() && std::isfinite(cue.volume) && cue.volume > 0.0f && cue.volume <= 4.0f &&
             std::isfinite(cue.pitch) && cue.pitch > 0.0f && cue.pitch <= 4.0f) {
-            // Clamp the notify offset to the playable segment, including cues at time zero.
-            const auto offset = animation_field<float>(event, L"TriggerTimeOffset", L"FloatProperty").value_or(0.0f);
-            cue.at = std::isfinite(offset) ? std::clamp(*time + offset, action.clip_start, end) : *time;
-            playback.sounds[count++] = cue;
+            cue.at = *time;
+            playback.sounds[count++] = std::move(cue);
         }
     }
 }
 
 // Plays a stock sound from the replica's current position through Unreal's audio system.
-bool play_action_sound(AActor* actor, UObject* sound, const ActionSound& cue) {
+bool play_action_sound(AActor* actor, const ActionSound& cue) {
+    auto* sound = cue.wave ? load_typed_asset(cue.asset, L"/Script/Engine.SoundWave", L"SoundWave") :
+                            load_typed_asset(cue.asset, L"/Script/Engine.SoundCue", L"SoundCue");
     auto* play = function(L"/Script/Engine.GameplayStatics:PlaySoundAtLocation", 10, 96, true);
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
-    if (!play || !usable(library) || play->GetOuterPrivate() != library->GetClassPrivate()) {
+    if (!sound || !play || !usable(library) || play->GetOuterPrivate() != library->GetClassPrivate()) {
         return false;
     }
     const auto size = play->GetParmsSize();
@@ -1947,6 +1975,43 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     return true;
 }
 
+// Copies the unconditional flash. The retail blood trails depend on actual gameplay state.
+std::optional<ActionSlash> read_action_slash(UObject* clip, const ActionAnimation& action, float length) {
+    if (!machete_action(action.asset)) {
+        return std::nullopt;
+    }
+    constexpr std::wstring_view slash_path = L"/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash";
+    const auto end = action_clip_end(action, length);
+    const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
+    for (std::int32_t index = 0; index < rows.count; ++index) {
+        const auto event = rows.row(index);
+        auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
+        auto* particle = object_field(notify, L"PSTemplate");
+        if (!particle || particle->GetPathName() != slash_path) {
+            continue;
+        }
+        const AnimRow data{notify->GetClassPrivate(), notify};
+        const auto type = data.type->GetPathName();
+        const auto at = action_notify_time(event, action.clip_start, end);
+        if (!at || (type != L"/Script/MadeInAbyss.MIAAN_PlayParticleEffect" &&
+                    type != L"/Script/Engine.AnimNotify_PlayParticleEffect")) {
+            continue;
+        }
+        CharacterEffect effect{};
+        effect.asset = item_name(slash_path);
+        effect.instance = action.instance;
+        const auto socket = animation_field<FName>(data, L"SocketName", L"NameProperty").value_or(FName{});
+        effect.socket = socket == FName{} ? std::string{} : item_name(socket.ToString());
+        effect.location = animation_field<decltype(effect.location)>(data, L"LocationOffset", L"StructProperty").value_or(effect.location);
+        effect.rotation = animation_field<decltype(effect.rotation)>(data, L"RotationOffset", L"StructProperty").value_or(effect.rotation);
+        effect.scale = animation_field<decltype(effect.scale)>(data, L"Scale", L"StructProperty").value_or(effect.scale);
+        if (valid_remote_effect(effect)) {
+            return ActionSlash{std::move(effect), *at};
+        }
+    }
+    return std::nullopt;
+}
+
 // Lets the bridge report the first successful start without logging every effect.
 struct EffectStarts {
     bool particle{};
@@ -1964,14 +2029,19 @@ EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const Chara
         }
         return started;
     }
+    // The authored sword cue replaces the observed-emitter fallback for that asset.
+    const auto authored = [&](const CharacterEffect& effect) {
+        const auto& slash = proxy.playback.slash;
+        return slash && (!slash->played || slash->spawned) && slash->effect.asset == effect.asset;
+    };
     for (auto& slot : proxy.effects) {
         if (slot.instance && std::none_of(desired->active.begin(), desired->active.end(),
-                                         [&](const CharacterEffect& effect) { return effect.instance == slot.instance; })) {
+                                         [&](const CharacterEffect& effect) { return effect.instance == slot.instance && !authored(effect); })) {
             stop_remote_effect(slot);
         }
     }
     for (const auto& effect : desired->active) {
-        if (!effect.instance) {
+        if (!effect.instance || authored(effect)) {
             continue;
         }
         auto slot = std::find_if(proxy.effects.begin(), proxy.effects.end(),
@@ -2111,6 +2181,9 @@ NativeTrails active_trails(UObject* body) {
             continue;
         }
         const AnimRow notify{(*state)->GetClassPrivate(), *state};
+        if (notify.type->GetPathName() == L"/Script/MadeInAbyss.MIAANS_Seeker_Trail") {
+            continue; // Capture the actual child emitter for this stock blood-gated trail.
+        }
         const auto start = animation_field<FName>(notify, L"FirstSocketName", L"NameProperty");
         const auto end = animation_field<FName>(notify, L"SecondSocketName", L"NameProperty");
         const auto mode = animation_field<std::uint8_t>(notify, L"WidthScaleMode", L"ByteProperty");
@@ -2727,14 +2800,15 @@ struct GameBridge::Impl {
     std::shared_ptr<const std::string> locomotion_animation; // Reused until the stock locomotion loop changes.
     ULONGLONG next_locomotion_sample{}; // Bounds reflected locomotion lookups.
     std::shared_ptr<const ActionAnimation> captured_action; // Reused until an action transition.
-    FWeakObjectPtr capture_montage; // Distinguishes montages that share a stock sequence.
-    FWeakObjectPtr capture_sequence; // Selects the current active segment.
+    EffectIdentity capture_montage; // Distinguishes montages that share a stock sequence.
+    EffectIdentity capture_sequence; // Keeps one action instance even when a stock asset has no weak serial.
     float last_action_segment{}; // Start of the last observed montage segment.
     float last_action_elapsed{}; // Detects seeks and replays before folding time into a looping clip.
     ULONGLONG next_action_sample{}; // Bounds montage inspection to about 30 Hz.
     std::uint32_t action_instance{}; // Nonzero identity of the current action.
     bool logged_action{}; // Confirms the first remote stock action without per-action logging.
     bool logged_action_sound{}; // Confirms the first native remote audio call.
+    bool logged_sword_slash{}; // Confirms a timed slash was spawned from stock animation metadata.
     bool logged_remote_particle{}; // Confirms the first successful remote particle spawn.
     bool logged_remote_trail{}; // Confirms the first successful remote trail start.
     ULONGLONG next_held_sample{}; // Item checks run separately from the fast motion path.
@@ -2830,8 +2904,8 @@ struct GameBridge::Impl {
             captured_action.reset();
             return {};
         }
-        const bool restarted = !captured_action || capture_montage.Get() != current->montage ||
-            capture_sequence.Get() != current->sequence ||
+        const bool restarted = !captured_action || !capture_montage.matches(current->montage) ||
+            !capture_sequence.matches(current->sequence) ||
             last_action_segment != current->segment_start ||
             last_action_elapsed - current->segment_elapsed > 0.04f ||
             captured_action->clip_start != current->clip_start || captured_action->clip_end != current->clip_end;
@@ -2848,8 +2922,8 @@ struct GameBridge::Impl {
             if (restarted && ++action_instance == 0) {
                 ++action_instance;
             }
-            capture_montage = current->montage;
-            capture_sequence = current->sequence;
+            capture_montage = EffectIdentity(current->montage);
+            capture_sequence = EffectIdentity(current->sequence);
             auto action = std::make_shared<ActionAnimation>();
             action->asset = std::move(path);
             action->instance = action_instance;
@@ -3099,8 +3173,8 @@ struct GameBridge::Impl {
         captured_locomotion_clip = FWeakObjectPtr{};
         next_locomotion_sample = 0;
         captured_action.reset();
-        capture_montage = FWeakObjectPtr{};
-        capture_sequence = FWeakObjectPtr{};
+        capture_montage = {};
+        capture_sequence = {};
         next_action_sample = 0;
         held_item.reset();
         pending_grip.reset();
@@ -3307,6 +3381,7 @@ struct GameBridge::Impl {
                     proxy.playback.start_position = phase;
                     if (proxy.playback.length > 0.0f) {
                         read_action_sounds(proxy.playback, clip, *action);
+                        proxy.playback.slash = read_action_slash(clip, *action, *length);
                     }
                 }
                 if (proxy.playback.length > 0.0f && !logged_action && log) {
@@ -3322,13 +3397,22 @@ struct GameBridge::Impl {
                                                          seek_montage(proxy.montage, phase);
             if (sampled) {
                 for (auto& cue : proxy.playback.sounds) {
-                    if (auto* sound = cue.asset.Get(); phase >= cue.at && usable(sound)) {
-                        cue.asset = FWeakObjectPtr{}; // A rate update or pose seek cannot replay a consumed cue.
-                        if (phase - cue.at <= 0.18f && play_action_sound(actor, sound, cue) &&
+                    if (phase >= cue.at && !cue.asset.empty()) {
+                        if (phase - cue.at <= 0.18f && play_action_sound(actor, cue) &&
                             !logged_action_sound && log) {
                             logged_action_sound = true;
                             log("Remote player stock action sound dispatched.");
                         }
+                        cue.asset.clear(); // A pose correction cannot replay a consumed cue.
+                    }
+                }
+                if (auto& slash = proxy.playback.slash; slash && !slash->played && phase >= slash->at) {
+                    slash->played = true;
+                    RemoteEffectSlot particle{}; // Cascade auto-destroys this one-shot after it finishes.
+                    slash->spawned = phase - slash->at <= 0.18f && spawn_remote_effect(particle, actor, slash->effect);
+                    if (slash->spawned && log && !logged_sword_slash) {
+                        logged_sword_slash = true;
+                        log("Remote Machete slash spawned from the stock swing.");
                     }
                 }
                 return;
@@ -3499,15 +3583,6 @@ struct GameBridge::Impl {
                 continue;
             }
             sync_held_visual(proxy, world, actor, peer.held_item, now);
-            const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
-            if (log && effects_started.particle && !logged_remote_particle) {
-                logged_remote_particle = true;
-                log("Remote player stock particle started.");
-            }
-            if (log && effects_started.trail && !logged_remote_trail) {
-                logged_remote_trail = true;
-                log("Remote player stock trail started.");
-            }
             if (now - proxy.renewed >= 3000) {
                 renew(actor);
                 if (auto* item = static_cast<AActor*>(proxy.held_actor.Get()); usable(item)) {
@@ -3524,6 +3599,15 @@ struct GameBridge::Impl {
             proxy.motion.push(peer, now);
             const auto next = proxy.motion.sample(now);
             animate(proxy, actor, next.velocity, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
+            const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
+            if (log && effects_started.particle && !logged_remote_particle) {
+                logged_remote_particle = true;
+                log("Remote player stock particle started.");
+            }
+            if (log && effects_started.trail && !logged_remote_trail) {
+                logged_remote_trail = true;
+                log("Remote player stock trail started.");
+            }
             const float dx = next.x - proxy.pose.x;
             const float dy = next.y - proxy.pose.y;
             const float dz = next.z - proxy.pose.z;

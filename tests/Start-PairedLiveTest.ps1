@@ -59,7 +59,11 @@ function Stop-CopiedGame($Game) {
     $process = Get-Process -Id $Game.ProcessId -ErrorAction SilentlyContinue
     if ($process) {
         if ($process.CloseMainWindow() -and $process.WaitForExit(2500)) { return }
-        if (!$process.HasExited) { Stop-Process -InputObject $process }
+        try {
+            if (!$process.HasExited) { $process.Kill() }
+        } catch {
+            if (!$process.HasExited) { throw }
+        }
         if (!$process.WaitForExit(5000)) { throw "Test game did not exit: $($Game.ProcessId)" }
     }
 }

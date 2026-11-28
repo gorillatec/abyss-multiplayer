@@ -11,7 +11,9 @@ namespace abyss {
 namespace {
 
 // Packet opcodes are stable within the lobby protocol version.
-enum class Kind : std::uint8_t { map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health };
+enum class Kind : std::uint8_t {
+    map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, idle_animation
+};
 
 // Seven guests leaves room for the host in a party of eight.
 constexpr std::size_t MaxGuests = 7;
@@ -51,6 +53,17 @@ bool valid_stock_path(std::string_view path) {
            path.find("..") == std::string_view::npos && path.find('.') != std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==
                std::string_view::npos;
+}
+
+// A standing clip names an exact object in a stock character animation package.
+bool valid_idle_animation(std::string_view path) {
+    constexpr std::string_view Root = "/Game/MadeInAbyss/Characters/";
+    const auto slash = path.rfind('/');
+    const auto dot = path.find('.');
+    return valid_stock_path(path) && path.substr(0, Root.size()) == Root &&
+           path.find("/Animations/", Root.size() - 1) != std::string_view::npos &&
+           path.find("//") == std::string_view::npos && slash != std::string_view::npos && dot > slash + 1 &&
+           path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
 }
 
 // Outfits use only stock character and item folders.
@@ -239,7 +252,7 @@ std::vector<std::uint8_t> packet(Kind kind) {
 // Recognizes reliable state that can be superseded before the message is sent.
 bool replaceable_state_packet(const std::vector<std::uint8_t>& bytes) {
     const auto kind = static_cast<Kind>(bytes.front());
-    return kind == Kind::effects || kind == Kind::health;
+    return kind == Kind::effects || kind == Kind::health || kind == Kind::idle_animation;
 }
 
 // Reads little-endian packet fields with bounds checks before every field.
@@ -369,6 +382,21 @@ bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output)
         return false;
     }
     output = std::move(action);
+    return true;
+}
+
+// Replaces the standing clip only with one complete valid update or an explicit clear.
+bool read_idle_animation(Reader& reader, std::shared_ptr<const std::string>& output) {
+    if (reader.empty()) {
+        const bool changed = static_cast<bool>(output);
+        output.reset();
+        return changed;
+    }
+    std::string path; // Resolve the asset on the receiving game thread.
+    if (!reader.text(path) || !reader.empty() || !valid_idle_animation(path) || (output && *output == path)) {
+        return false;
+    }
+    output = std::make_shared<const std::string>(std::move(path));
     return true;
 }
 
@@ -633,6 +661,7 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     local_.held_item.reset();
     local_.action_animation.reset();
     local_.effects.reset();
+    local_.idle_animation.reset();
     pending_settlement_ = has_velocity(pose);
     if (role_ == SessionRole::host) {
         const auto prior_appearance = local_appearance_;
@@ -671,6 +700,9 @@ void Session::send_map() {
     }
     if (local_.map && local_.effects) {
         send_detail(host_peer_, local_.epoch, local_id_, local_, 0, Detail::effects);
+    }
+    if (local_.map && local_.idle_animation) {
+        send_detail(host_peer_, local_.epoch, local_id_, local_, 0, Detail::idle_animation);
     }
 }
 
@@ -729,6 +761,9 @@ void Session::send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subj
         if (presence.effects) {
             send_detail(viewer, viewer_epoch, subject, presence, appearance, Detail::effects);
         }
+        if (presence.idle_animation) {
+            send_detail(viewer, viewer_epoch, subject, presence, appearance, Detail::idle_animation);
+        }
     }
 }
 
@@ -772,7 +807,7 @@ void Session::publish_local_assets(const std::shared_ptr<const CharacterAppearan
 
 void Session::send_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
                           const Presence& presence, std::uint32_t appearance, Detail detail) {
-    constexpr std::array Kinds{Kind::held_item, Kind::action, Kind::effects}; // Matches the Detail declarations.
+    constexpr std::array Kinds{Kind::held_item, Kind::action, Kind::effects, Kind::idle_animation};
     auto bytes = packet(Kinds[static_cast<std::size_t>(detail)]);
     append(bytes, viewer_epoch);
     if (role_ == SessionRole::host) {
@@ -783,8 +818,14 @@ void Session::send_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subj
         case Detail::item: append_item(bytes, presence.held_item); break;
         case Detail::action: append_action(bytes, presence.action_animation); break;
         case Detail::effects: append_effects(bytes, presence.effects); break;
+        case Detail::idle_animation:
+            if (presence.idle_animation) {
+                append_text(bytes, *presence.idle_animation);
+            }
+            break;
     }
-    enqueue(viewer, true, std::move(bytes), detail == Detail::effects ? subject : 0);
+    const auto replaceable = replaceable_state_packet(bytes); // Keeps only the newest idle clip or effect set.
+    enqueue(viewer, true, std::move(bytes), replaceable ? subject : 0);
 }
 
 void Session::forward_detail(PeerId subject, const Presence& presence, std::uint32_t appearance, Detail detail) {
@@ -815,6 +856,11 @@ void Session::publish_local_details(const LocalPlayer& player) {
     if (changed_detail(local_.effects, effects) && (!effects || valid_effects(*effects))) {
         local_.effects = effects;
         forward_detail(local_id_, local_, local_appearance_, Detail::effects);
+    }
+    const auto idle = player.idle_animation && !player.idle_animation->empty() ? player.idle_animation : nullptr;
+    if (changed_detail(local_.idle_animation, idle) && (!idle || valid_idle_animation(*idle))) {
+        local_.idle_animation = idle;
+        forward_detail(local_id_, local_, local_appearance_, Detail::idle_animation);
     }
 }
 
@@ -937,6 +983,8 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             forward_detail(peer, guest.presence, guest.appearance, Detail::action);
         } else if (kind == Kind::effects && read_effects(reader, guest.presence.effects)) {
             forward_detail(peer, guest.presence, guest.appearance, Detail::effects);
+        } else if (kind == Kind::idle_animation && read_idle_animation(reader, guest.presence.idle_animation)) {
+            forward_detail(peer, guest.presence, guest.appearance, Detail::idle_animation);
         }
     }
 }
@@ -1007,14 +1055,16 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         }
         return;
     }
-    if (kind == Kind::held_item || kind == Kind::action || kind == Kind::effects) {
+    if (kind == Kind::held_item || kind == Kind::action || kind == Kind::effects || kind == Kind::idle_animation) {
         if (reliable && found != replicas_.end() && found->second.epoch == appearance) {
             if (kind == Kind::held_item) {
                 read_item(reader, found->second.held_item);
             } else if (kind == Kind::action) {
                 read_action(reader, found->second.action_animation);
-            } else {
+            } else if (kind == Kind::effects) {
                 read_effects(reader, found->second.effects);
+            } else {
+                read_idle_animation(reader, found->second.idle_animation);
             }
         }
         return;
@@ -1037,6 +1087,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         next.held_item = found->second.held_item;
         next.action_animation = found->second.action_animation;
         next.effects = found->second.effects;
+        next.idle_animation = found->second.idle_animation;
         found->second = std::move(next);
     }
 }
@@ -1090,13 +1141,14 @@ std::vector<RemotePlayer> Session::visible_remotes() const {
         if (guest.presence.map == local_.map) {
             players.push_back({peer, local_.map, guest.presence.pose, guest.appearance, guest.presence.sequence,
                                guest.presence.appearance_assets, guest.presence.held_item,
-                               guest.presence.action_animation, guest.presence.effects});
+                               guest.presence.action_animation, guest.presence.effects, guest.presence.idle_animation});
         }
     }
     for (const auto& [peer, presence] : replicas_) {
         if (presence.map == local_.map) {
             players.push_back({peer, local_.map, presence.pose, presence.epoch, presence.sequence,
-                               presence.appearance_assets, presence.held_item, presence.action_animation, presence.effects});
+                               presence.appearance_assets, presence.held_item, presence.action_animation,
+                               presence.effects, presence.idle_animation});
         }
     }
     return players;

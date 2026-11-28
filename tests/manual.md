@@ -18,3 +18,9 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | Cosmetic effects | Eat an item, swing a machete, and run on ground that produces stock footstep dust while the other player watches. Verify that the matching particles and trail appear and clear cleanly. |
 
 After the two-player test, repeat the movement, travel, and leave cases with multiple guests. Keep the host session active as one guest travels or disconnects. For later performance checks record player count, host frame time, and send queue growth.
+
+## Two games on one PC
+
+Build the separate `tests/frame-pacing` CMake project with the SDK paths from the main build. In the test kit, put its `main.dll` in `Mods/AbyssTestFramePacing/dlls` and put an empty `enabled.txt` in `Mods/AbyssTestFramePacing`. Add `-AbyssTestFramePacing` to each copied-profile launch, alongside `-SaveToUserDir`.
+
+Load a playable map on each client. This helper applies a 60 FPS cap through the game's settings, and `Mods/AbyssTestFramePacing/frame-pacing.log` reports game ticks while each window is focused or unfocused. To check rendered FPS, switch focus while both windows are visible and watch the FPS counter.

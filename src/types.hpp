@@ -96,7 +96,7 @@ struct ActionAnimation {
     float play_rate{1.0f};
     float clip_start{}; // Start of the authored montage segment in sequence seconds.
     float clip_end{}; // Last pose in the segment, which can be shorter than the asset.
-    float blend_out{}; // Bounded time before the segment ends when native blend-out begins.
+    float blend_out{}; // Authored duration for fading from this action into locomotion.
     bool looping{};
     // A fresh descriptor is sent only when playback state changes.
     bool operator==(const ActionAnimation& other) const {
@@ -166,6 +166,7 @@ struct LocalPlayer {
     std::shared_ptr<const ActionAnimation> action_animation{}; // Current action, if any.
     std::shared_ptr<const CharacterEffects> effects{}; // Cached visual emitters.
     std::optional<PlayerHealth> health{}; // Unknown until the game provides a valid sample.
+    std::shared_ptr<const std::string> idle_animation{}; // Exact stock standing animation path.
 };
 
 // Durable player location. Velocity is cleared when capturing a checkpoint.
@@ -187,6 +188,7 @@ struct RemotePlayer {
     std::shared_ptr<const HeldItemAppearance> held_item{};
     std::shared_ptr<const ActionAnimation> action_animation{};
     std::shared_ptr<const CharacterEffects> effects{};
+    std::shared_ptr<const std::string> idle_animation{}; // Current stock standing animation path.
 };
 
 } // namespace abyss

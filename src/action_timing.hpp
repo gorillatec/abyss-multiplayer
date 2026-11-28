@@ -7,6 +7,9 @@
 
 namespace abyss {
 
+// The fallback matches the regular cosmetic crossfade.
+inline constexpr std::uint64_t DefaultActionBlendMs = 110;
+
 // Advances a stock action from its received phase using local elapsed time.
 inline float action_seconds(const ActionAnimation& action, std::uint64_t elapsed_ms) {
     return action.position + static_cast<float>(elapsed_ms) * 0.001f * action.play_rate;
@@ -27,15 +30,13 @@ inline float action_pose_time(const ActionAnimation& action, float length, std::
         std::clamp(seconds, start, end);
 }
 
-// Finishes nearby end frames while keeping early cancellations, paused actions, and loops responsive.
-inline bool finish_action_tail(const ActionAnimation& action, float length, float presented,
-                               std::uint64_t elapsed_ms) {
-    constexpr float MaxTailSeconds = 0.5f; // A clear cannot leave an action on screen indefinitely.
-    constexpr float ObservationSlack = 0.032f; // Allows one montage sampling interval at the blend boundary.
-    const auto tail = std::clamp(action.blend_out + ObservationSlack, 0.0f, MaxTailSeconds);
-    const auto end = action_clip_end(action, length);
-    return !action.looping && action.play_rate > 0 && presented >= action.clip_start && presented < end &&
-           action_seconds(action, elapsed_ms) + tail * action.play_rate >= end;
+// Converts the stock fade duration to the same clock used to guard overlapping blends.
+inline std::uint64_t action_blend_ms(float seconds) {
+    constexpr float MaxBlendSeconds = 0.5f; // Bounds the time spent releasing a remote pose.
+    if (!std::isfinite(seconds) || seconds <= 0.0f) {
+        return DefaultActionBlendMs;
+    }
+    return static_cast<std::uint64_t>(std::max(1L, std::lround(std::min(seconds, MaxBlendSeconds) * 1000.0f)));
 }
 
 } // namespace abyss

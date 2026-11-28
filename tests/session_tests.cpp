@@ -297,6 +297,7 @@ void replicates_held_items_and_actions() {
     item->mesh = "/Game/MadeInAbyss/Items/Test/SM_Item.SM_Item";
     item->socket = "hand_r";
     item->location = {0, 1, 2};
+    item->stance = "Pickel/BS_Seeker_F_Pickel_IdleWalkRun_Bkpk"; // A combined stance remains valid.
     auto action = std::make_shared<ActionAnimation>();
     action->asset = "/Game/MadeInAbyss/Characters/Test/Animations/A_Action.A_Action";
     action->instance = 1;
@@ -332,7 +333,7 @@ void replicates_held_items_and_actions() {
     require(remote && remote->held_item && remote->action_animation, "motion preserves held item and action state");
 
     auto stance = std::make_shared<HeldItemAppearance>(*item); // Keep the same item and grip.
-    stance->stance = "Pickel/BS_Seeker_F_Pickel_IdleWalkRun_Bkpk";
+    stance->stance = "Pickel/BS_Seeker_F_Pickel_IdleWalk";
     player.held_item = stance;
     net.sessions[A].update(player, 45);
     const auto stance_change = take(net.sessions[A]);
@@ -357,6 +358,8 @@ void replicates_held_items_and_actions() {
     player.held_item = bad_stance;
     net.sessions[A].update(player, 55);
     require(!net.sessions[A].next_packet(), "a local stance cannot traverse the stock folder");
+    require(!valid_held_stance("Pickel/BS_Seeker_F_Pickel_IdleRun"),
+            "the run sibling is derived locally from a split stance");
     player.held_item = stance;
 
     auto repeated = std::make_shared<ActionAnimation>(*action);

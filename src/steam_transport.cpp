@@ -1,5 +1,6 @@
 #include "steam_transport.hpp"
 
+#include <Windows.h>
 #include <steam/steam_api.h>
 #include <steam/isteamnetworkingsockets.h>
 #include <steam/isteamnetworkingutils.h>
@@ -14,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -24,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "7"; // Adds session-wide health updates for the roster.
+constexpr char LobbyVersion[] = "8"; // Accepts the stock split idle/walk stance key.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 // Limit session fan-out and work per game update.
@@ -34,6 +36,8 @@ constexpr std::size_t MaxEvents = 256;
 constexpr int ReceiveBatch = 16;
 constexpr std::size_t CallbackCapacity = 128;
 constexpr auto MembershipGrace = std::chrono::milliseconds(2500);
+constexpr auto PersonaPollInterval = std::chrono::seconds(1);
+constexpr auto PersonaRequestInterval = std::chrono::seconds(5);
 using Clock = std::chrono::steady_clock;
 
 // A Steam operation stays pending until its call result arrives.
@@ -59,6 +63,32 @@ struct Connection {
     ConnectionPhase phase{};
     Clock::time_point admission_deadline{};
 };
+
+// Holds the immutable label shared with the HUD until Steam provides a new name.
+struct PersonaLabel {
+    std::shared_ptr<const std::wstring> name; // Empty while Steam loads account details.
+    Clock::time_point next_poll{}; // Cached Steam answers can refresh on rename.
+    Clock::time_point next_request{}; // Throttles unresolved requests to Steam.
+};
+
+// Copies Steam's UTF-8 display text into a bounded single-line Windows string.
+std::wstring decode_persona_name(const char* utf8) {
+    constexpr auto limit = static_cast<std::size_t>(k_cchPersonaNameMax);
+    const auto length = strnlen_s(utf8, limit + 1);
+    if (!length || length > limit || std::string_view(utf8, length) == "[unknown]") {
+        return {};
+    }
+    std::array<wchar_t, limit> buffer{};
+    const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, static_cast<int>(length),
+                                          buffer.data(), static_cast<int>(buffer.size()));
+    if (units <= 0) {
+        return {};
+    }
+    std::replace_if(buffer.begin(), buffer.begin() + units, [](wchar_t ch) {
+        return ch < L' ' || ch == L'\x7f' || ch == L'\u2028' || ch == L'\u2029';
+    }, L' ');
+    return std::wstring(buffer.data(), static_cast<std::size_t>(units));
+}
 
 } // namespace
 
@@ -308,6 +338,50 @@ struct SteamTransport::Impl {
                             [peer](const auto& entry) { return entry.second.peer == peer; });
     }
 
+    // Resolves members through the lobby, including guests without a direct socket here.
+    bool lobby_has_member(CSteamID account, int member_count) const {
+        for (int index = 0; index < member_count; ++index) {
+            if (matchmaking_->GetLobbyMemberByIndex(lobby_, index) == account) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Uses the local Steam cache and asynchronously requests a name only when needed.
+    std::shared_ptr<const std::wstring> display_name(PeerId peer) {
+        const CSteamID account(peer);
+        if (!friends_ || !lobby_.IsValid() || role_ == TransportRole::idle ||
+            peer == local_id_ || !account.IsValid() || !account.BIndividualAccount()) {
+            return {};
+        }
+        const auto now = Clock::now();
+        const auto cached = personas_.find(peer);
+        if (cached != personas_.end() && now < cached->second.next_poll) {
+            return cached->second.name;
+        }
+        if (!lobby_has_member(account, matchmaking_->GetNumLobbyMembers(lobby_))) {
+            personas_.erase(peer);
+            return {};
+        }
+        if (cached == personas_.end() && personas_.size() >= MaxPlayers - 1) {
+            return {};
+        }
+        auto& label = personas_[peer];
+        label.next_poll = now + PersonaPollInterval;
+        auto name = decode_persona_name(friends_->GetFriendPersonaName(account));
+        if (name.empty() && now >= label.next_request) {
+            label.next_request = now + PersonaRequestInterval;
+            if (!friends_->RequestUserInformation(account, true)) {
+                name = decode_persona_name(friends_->GetFriendPersonaName(account));
+            }
+        }
+        if (!name.empty() && (!label.name || *label.name != name)) {
+            label.name = std::make_shared<const std::wstring>(std::move(name));
+        }
+        return label.name;
+    }
+
     // Accepts only sockets on this listener and keeps future admission bounded.
     void incoming(const Signal& signal) {
         if (signal.id == 0 || signal.id == local_id_ ||
@@ -365,6 +439,7 @@ struct SteamTransport::Impl {
             if (signal.subject == local_id_) {
                 close_session();
             } else {
+                personas_.erase(signal.subject);
                 disconnect(signal.subject);
             }
         }
@@ -382,13 +457,7 @@ struct SteamTransport::Impl {
             if (connection.phase != ConnectionPhase::awaiting_membership) {
                 continue;
             }
-            bool authorized = false;
-            for (int i = 0; i < member_count; ++i) {
-                if (matchmaking_->GetLobbyMemberByIndex(lobby_, i).ConvertToUint64() == connection.peer) {
-                    authorized = true;
-                    break;
-                }
-            }
+            const bool authorized = lobby_has_member(CSteamID(connection.peer), member_count);
             if (authorized && sockets_->AcceptConnection(current->first) == k_EResultOK) {
                 connection.phase = ConnectionPhase::connecting;
             } else if (authorized || Clock::now() >= connection.admission_deadline) {
@@ -468,6 +537,7 @@ struct SteamTransport::Impl {
     // Closes one socket and reports departure only if it had established.
     void close_peer(std::map<HSteamNetConnection, Connection>::iterator entry) {
         sockets_->CloseConnection(entry->first, 0, nullptr, false);
+        personas_.erase(entry->second.peer);
         if (entry->second.phase == ConnectionPhase::ready) {
             const auto peer = entry->second.peer;
             // Remove buffered messages from the departing connection.
@@ -498,6 +568,7 @@ struct SteamTransport::Impl {
             sockets_->CloseConnection(entry.first, 0, nullptr, false);
         }
         connections_.clear();
+        personas_.clear();
         if (listener_ != k_HSteamListenSocket_Invalid) {
             sockets_->CloseListenSocket(listener_);
             listener_ = k_HSteamListenSocket_Invalid;
@@ -548,6 +619,7 @@ struct SteamTransport::Impl {
     Request request_{Request::none};
     bool cancelled_{};
     std::map<HSteamNetConnection, Connection> connections_;
+    std::map<PeerId, PersonaLabel> personas_; // Display text for at most seven lobby peers.
     std::deque<TransportEvent> events_;
 
     // Callback inbox may be written by Steam on another game thread.
@@ -571,6 +643,10 @@ void SteamTransport::leave() { impl_->leave(); }
 void SteamTransport::disconnect(PeerId peer) { impl_->disconnect(peer); }
 TransportRole SteamTransport::role() const { return impl_->role_; }
 PeerId SteamTransport::local_id() const { return impl_->local_id_; }
+
+std::shared_ptr<const std::wstring> SteamTransport::display_name(PeerId peer) {
+    return impl_->display_name(peer);
+}
 
 bool SteamTransport::send(PeerId peer, const std::uint8_t* bytes, std::size_t length, bool reliable) {
     return impl_->send(peer, bytes, length, reliable);

@@ -35,25 +35,6 @@ public:
         return false;
     }
 
-    // Rejects automatic stock spawn checks unless a same-map guest occupies this exact placement.
-    bool block(UObject* receiver, UFunction* event, void* frame) const {
-        if (!usable(receiver) || !event || !frame) return false;
-        static const FName condition(L"IsConditionMatch", FNAME_Add);
-        if (event->GetNamePrivate() != condition || event->GetNumParms() != 1 || event->GetParmsSize() > 8 ||
-            receiver->GetFunctionByNameInChain(L"IsConditionMatch") != event) return false;
-        auto* world = receiver->GetWorld();
-        if (!usable(world) || !world->GetPathName().starts_with(MapDirectory) ||
-            !ordinary_spawner(receiver, world)) return false;
-        if (guest_spawn_in_progress(static_cast<AActor*>(receiver))) return false;
-        if (world == world_ && std::any_of(allowed_.begin(), allowed_.end(),
-            [receiver](const auto& identity) { return identity.Get() == receiver; })) return false;
-        auto* result = static_cast<FBoolProperty*>(
-            scalar(event, L"ReturnValue", L"BoolProperty", 1, event->GetParmsSize()));
-        if (!result || !result->GetPropertyValueInContainer(frame)) return false;
-        result->SetPropertyValueInContainer(frame, false);
-        return true;
-    }
-
     // Releases the current scope without modifying the stock spawners' queued records.
     void clear() {
         allowed_.clear();

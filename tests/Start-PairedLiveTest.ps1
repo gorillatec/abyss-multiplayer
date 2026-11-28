@@ -231,8 +231,18 @@ try {
     if ((Get-FileDigest (Join-Path (Join-Path $hostBin 'Mods') $mainDll)) -ne $fileHashes[$mainDll]) {
         throw 'The running desktop test does not match the release archive.'
     }
-    & (Join-Path $Kit 'Start-Sandboxie-Guest.ps1') -Profile $guestProfile
-    Wait-TestCondition 'both copied Steam sessions and frame probes' 75 {
+    $guestLauncher = Join-Path $Kit 'Start-Sandboxie-Guest.ps1'
+    $guestLaunch = @{ Seen = $false; Retried = $false; RetryAt = [datetime]::UtcNow.AddSeconds(15) }
+    & $guestLauncher -Profile $guestProfile
+    Wait-TestCondition 'both copied Steam sessions and frame probes' 90 {
+        # Boxed Steam can drop the first request while clearing the previous game.
+        if (@(Get-AllGames | Where-Object { (Get-TestProfile $_) -eq $guestProfile }).Count) {
+            $guestLaunch.Seen = $true
+        }
+        if (!$guestLaunch.Seen -and !$guestLaunch.Retried -and [datetime]::UtcNow -ge $guestLaunch.RetryAt) {
+            $guestLaunch.Retried = $true
+            & $guestLauncher -Profile $guestProfile | Out-Null
+        }
         $active = @(Get-PairGames | ForEach-Object { Get-TestProfile $_ })
         $active.Count -eq 2 -and $guestProfile -in $active -and
         (Test-ReadyLog (Join-Path $guestMods $modLog) 'Steam transport ready') -and

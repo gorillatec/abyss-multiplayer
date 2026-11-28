@@ -19,6 +19,7 @@ constexpr std::array<UCHAR, 32> ImageSha{
 };
 
 thread_local AActor* running_spawner{}; // Only this explicit stock call may pass the host spawn condition.
+thread_local bool allow_one_spawn{}; // Consumed before entering the trampoline to reject nested automatic calls.
 
 // Ensures an address still belongs to the loaded executable's readable code.
 bool is_image_code(HMODULE image, const void* code, std::size_t bytes) {
@@ -149,6 +150,151 @@ const Executor& verified_executor() {
     return executor;
 }
 
+// Exact complete position-independent instructions before this retail routine's first RIP-relative load.
+constexpr std::array<std::uint8_t, 18> EntryPrefix{
+    0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xC8,
+    0x48, 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00
+};
+constexpr std::size_t AbsoluteJumpBytes = 14;
+constexpr unsigned HostRole = 1;
+constexpr unsigned GuestRole = 2;
+std::atomic<std::uint64_t> gate_policy{}; // Thread id and role in one network-pump publication.
+std::atomic<Execute> gate_original{}; // Trampoline lifetime extends until process exit.
+std::atomic<bool> gate_installed{};
+std::mutex gate_install_mutex; // Coordinates original-byte and owned-patch checks with installation.
+
+bool intercept_spawn(AActor* spawner, bool restore) noexcept;
+
+// An indirect RIP-relative jump preserves the original argument and scratch registers.
+void absolute_jump(std::uint8_t* destination, std::uintptr_t address) {
+    static_assert(sizeof(address) == 8);
+    constexpr std::array<std::uint8_t, 6> opcode{0xFF, 0x25, 0, 0, 0, 0};
+    std::memcpy(destination, opcode.data(), opcode.size());
+    std::memcpy(destination + opcode.size(), &address, sizeof(address));
+}
+
+// Matches only this mod's installed patch, plus the complete original body after it.
+bool owned_gate(const Executor& executor) {
+    if (!gate_original.load() || !executor.entry ||
+        !is_image_code(executor.image, executor.entry, executor.original.size())) return false;
+    std::array<std::uint8_t, EntryPrefix.size()> patch{};
+    patch.fill(0x90);
+    absolute_jump(patch.data(), reinterpret_cast<std::uintptr_t>(&intercept_spawn));
+    return std::memcmp(executor.entry, patch.data(), patch.size()) == 0 &&
+           std::memcmp(executor.entry + patch.size(), executor.original.data() + patch.size(),
+                       executor.original.size() - patch.size()) == 0;
+}
+
+// Describes only the four register pushes and stack allocation performed in the trampoline.
+struct Trampoline {
+    std::array<std::uint8_t, EntryPrefix.size() + AbsoluteJumpBytes> code{};
+    std::array<std::uint8_t, 16> unwind{
+        0x01, 0x12, 0x06, 0x00, 0x12, 0x01, 0x27, 0x00,
+        0x06, 0xD0, 0x04, 0x70, 0x03, 0x30, 0x02, 0x50
+    };
+    RUNTIME_FUNCTION function{};
+};
+
+// Publishes executable trampoline memory only after it can also be unwound by Win64.
+Trampoline* create_trampoline(const Executor& executor) {
+    auto* page = VirtualAlloc(nullptr, sizeof(Trampoline), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!page) return nullptr;
+    const auto base = reinterpret_cast<std::uintptr_t>(page);
+    auto* thunk = ::new (page) Trampoline{};
+    std::memcpy(thunk->code.data(), EntryPrefix.data(), EntryPrefix.size());
+    auto* tail = thunk->code.data() + EntryPrefix.size();
+    const auto resume = reinterpret_cast<std::uintptr_t>(executor.entry + EntryPrefix.size());
+    // The original resume instruction reloads RAX. A register jump avoids a false
+    // x64 unwind epilog at this point, where the copied prologue still owns the stack.
+    tail[0] = 0x48;
+    tail[1] = 0xB8;
+    std::memcpy(tail + 2, &resume, sizeof(resume));
+    tail[10] = 0xFF;
+    tail[11] = 0xE0;
+    tail[12] = tail[13] = 0x90;
+    thunk->function.BeginAddress = 0;
+    thunk->function.EndAddress = static_cast<DWORD>(thunk->code.size());
+    thunk->function.UnwindData = static_cast<DWORD>(offsetof(Trampoline, unwind));
+    DWORD old{};
+    if (!VirtualProtect(thunk, sizeof(*thunk), PAGE_EXECUTE_READ, &old) ||
+        !FlushInstructionCache(GetCurrentProcess(), thunk, thunk->code.size()) ||
+        !RtlAddFunctionTable(&thunk->function, 1, base)) {
+        VirtualFree(thunk, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    return thunk;
+}
+
+// Installs once from the verified game thread, when it cannot be inside the native spawn body.
+bool install_gate() {
+    const auto& executor = verified_executor();
+    constexpr std::array<std::uint8_t, 3> ReloadRax{0x48, 0x8B, 0x05};
+    if (!executor.unchanged() ||
+        std::memcmp(executor.original.data(), EntryPrefix.data(), EntryPrefix.size()) != 0 ||
+        std::memcmp(executor.original.data() + EntryPrefix.size(), ReloadRax.data(), ReloadRax.size()) != 0) return false;
+    auto* thunk = create_trampoline(executor);
+    if (!thunk) return false;
+    auto* entry = const_cast<std::byte*>(executor.entry);
+    DWORD old{};
+    if (!VirtualProtect(entry, EntryPrefix.size(), PAGE_READWRITE, &old)) {
+        RtlDeleteFunctionTable(&thunk->function);
+        VirtualFree(thunk, 0, MEM_RELEASE);
+        return false;
+    }
+    if (old != PAGE_EXECUTE_READ) {
+        DWORD ignored{};
+        VirtualProtect(entry, EntryPrefix.size(), old, &ignored);
+        RtlDeleteFunctionTable(&thunk->function);
+        VirtualFree(thunk, 0, MEM_RELEASE);
+        return false;
+    }
+    std::array<std::uint8_t, EntryPrefix.size()> patch{};
+    patch.fill(0x90);
+    absolute_jump(patch.data(), reinterpret_cast<std::uintptr_t>(&intercept_spawn));
+    gate_original.store(reinterpret_cast<Execute>(thunk->code.data()));
+    std::memcpy(entry, patch.data(), patch.size());
+    DWORD ignored{};
+    if (!FlushInstructionCache(GetCurrentProcess(), entry, patch.size()) ||
+        !VirtualProtect(entry, patch.size(), old, &ignored)) {
+        std::memcpy(entry, executor.original.data(), patch.size());
+        FlushInstructionCache(GetCurrentProcess(), entry, patch.size());
+        VirtualProtect(entry, patch.size(), old, &ignored);
+        gate_original.store(nullptr);
+        RtlDeleteFunctionTable(&thunk->function);
+        VirtualFree(thunk, 0, MEM_RELEASE);
+        return false;
+    }
+    const bool installed = owned_gate(executor);
+    gate_installed.store(installed);
+    return installed;
+}
+
+// Unknown callers and stock scripted spawners retain the original native behavior.
+bool intercept_spawn(AActor* spawner, bool restore) noexcept {
+    const auto original = gate_original.load();
+    const auto policy = gate_policy.load();
+    const unsigned role = static_cast<unsigned>(policy & 3);
+    if (!original) return false; // The native patch is never published before this pointer.
+    if (role && (policy >> 2) == GetCurrentThreadId()) {
+        if (role == HostRole && !restore && spawner && running_spawner == spawner && allow_one_spawn) {
+            allow_one_spawn = false;
+            return original(spawner, restore);
+        }
+        try {
+            auto* world = usable(spawner) ? spawner->GetWorld() : nullptr;
+            if (usable(world)) {
+                const auto name = world->GetPathName();
+                const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
+                if (package.starts_with(MapDirectory) && travel_level(package) &&
+                    ordinary_spawner(spawner, world)) return false;
+            }
+        } catch (...) {
+            // Missing reflection and unsupported worlds leave stock gameplay intact.
+        }
+    }
+    return original(spawner, restore);
+}
+
 // Confirms the reflected array matches the native field and SDK element layout.
 FScriptArray* stock_array(AActor* spawner, UObject* base, const wchar_t* name, std::size_t offset,
                          std::wstring_view kind, std::size_t stride, const wchar_t* structure = nullptr) {
@@ -208,19 +354,37 @@ struct ReadyLease {
     ~ReadyLease() {
         if (item->GetUObject() == spawner && identity.SerialNumbersMatch(item)) *readiness = previous;
         running_spawner = nullptr;
+        allow_one_spawn = false;
     }
 };
 
 } // namespace guest_spawn_native
 
-// May run on the network pump before enabling the stock host suppression policy.
-bool guest_spawn_executor_ready() {
-    return guest_spawn_native::verified_executor().unchanged();
+// Installs on the first known game-thread pump, before any network role is armed.
+bool install_guest_spawn_gate() {
+    using namespace guest_spawn_native;
+    const std::lock_guard<std::mutex> lock(gate_install_mutex);
+    static const bool installed = install_gate();
+    return installed && gate_installed.load() && owned_gate(verified_executor());
 }
 
-// Used by the host ProcessEvent post-hook to preserve the stock condition for this one call.
-bool guest_spawn_in_progress(AActor* spawner) {
-    return spawner && guest_spawn_native::running_spawner == spawner;
+// Publishes the current role without using Unreal APIs off the game thread.
+void set_guest_spawn_gate(bool hosting, bool guest, DWORD game_thread) {
+    using namespace guest_spawn_native;
+    const unsigned role = hosting == guest ? 0u : hosting ? HostRole : GuestRole;
+    gate_policy.store(gate_installed.load() && game_thread && role ?
+                      (static_cast<std::uint64_t>(game_thread) << 2) | role : 0);
+}
+
+// May run on the network pump before enabling the stock host suppression policy.
+bool guest_spawn_executor_ready() {
+    using namespace guest_spawn_native;
+    if (!gate_installed.load()) return false;
+    const std::lock_guard<std::mutex> lock(gate_install_mutex);
+    if (owned_gate(verified_executor())) return true;
+    gate_installed.store(false);
+    gate_policy.store(0);
+    return false;
 }
 
 // Reads only a current stock queue on the game thread; callers also enforce ordinary spawner scope.
@@ -232,9 +396,10 @@ bool has_queued_guest_spawn(AActor* spawner) {
 bool activate_guest_spawn(AActor* spawner) {
     using namespace guest_spawn_native;
     const auto& executor = verified_executor();
-    if (running_spawner || !executor.unchanged()) return false;
+    const auto host_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole;
+    if (running_spawner || gate_policy.load() != host_policy || !guest_spawn_executor_ready()) return false;
     const auto before = state(spawner);
-    if (!before.queue || before.spawned->Num() >= QueueLimit) return false;
+    if (!before.queue || before.spawned->Num() >= QueueLimit || !ordinary_spawner(spawner, before.world)) return false;
     auto* destroying = function(L"/Script/Engine.Actor:IsActorBeingDestroyed", 1, 8);
     auto* out = destroying ? scalar(destroying, L"ReturnValue", L"BoolProperty", 1, destroying->GetParmsSize()) : nullptr;
     if (!out) return false;
@@ -254,6 +419,7 @@ bool activate_guest_spawn(AActor* spawner) {
     {
         const ReadyLease restore{spawner, identity, item, readiness, *readiness};
         running_spawner = spawner;
+        allow_one_spawn = true;
         *readiness = 1;
         const auto execute = reinterpret_cast<Execute>(executor.entry);
         if (!execute(spawner, false)) return false;

@@ -35,8 +35,10 @@ public:
     void publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health);
     // Copies the host roster. A missed game sample is distinct from a cleared world.
     std::optional<EnemyView> local_enemies() const;
+    // Arms native spawn admission before an authenticated connection can request map travel.
+    void set_spawn_role(bool hosting, bool guest);
     // Sets enemy sharing and queues any view supplied by the authenticated host.
-    void publish_enemies(bool connected, bool hosting, bool capture, PeerId host, MapId authority_map,
+    void publish_enemies(bool connected, bool capture, PeerId host, MapId authority_map,
                          const EnemyView& view);
     // Drains the local guest's newly observed weapon contacts.
     std::vector<EnemyHit> take_local_enemy_hits();

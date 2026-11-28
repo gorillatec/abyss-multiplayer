@@ -5,6 +5,7 @@
 #include <Windows.h>
 #include <bcrypt.h>
 #include <Unreal/AActor.hpp>
+#include <Unreal/AGameModeBase.hpp>
 #include <Unreal/FProperty.hpp>
 #include <Unreal/FString.hpp>
 #include <Unreal/FText.hpp>
@@ -3645,9 +3646,13 @@ bool pin_callbacks() {
 
 // Owns engine handles on the game thread and exports only plain snapshots.
 struct GameBridge::Impl {
+    enum class SpawnRole { idle, host, guest };
     std::atomic<bool> session_running{false}; // Multiplayer menus keep this shared world running.
     std::atomic<bool> enemy_capture{false}; // The host only scans while a guest shares its map.
     std::atomic<bool> guest_triggers_host_spawns{false}; // Enabled only for the verified shipping executable.
+    SpawnRole spawn_role{SpawnRole::idle}; // Authenticated role, guarded by the mailbox.
+    bool spawn_gate_ready{}; // Checked native hook, guarded by the mailbox.
+    bool spawn_gate_attempted{}; // The game thread attempts installation once.
     EnemyView local_enemy_view; // Game-thread capture published through the mailbox.
     EnemyView desired_enemies; // Snapshot from the host, published through the mailbox.
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
@@ -3660,8 +3665,6 @@ struct GameBridge::Impl {
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
     MapId incoming_damage_map{}; // Each batch belongs to the world observed by the session.
-    bool logged_spawn_block{}; // One stock spawn-gate confirmation per map.
-    bool logged_host_spawn_block{}; // One automatic host spawn-gate confirmation per map.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
     ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
     std::uint32_t last_contact_attack{}; // One target per physical swing on the guest.
@@ -4091,8 +4094,6 @@ struct GameBridge::Impl {
         guest_spawn_authority.clear();
         native_enemy_receipt.reset();
         refill_guest_target = {};
-        logged_spawn_block = false;
-        logged_host_spawn_block = false;
         enemy_mirror.clear();
         next_enemy_capture = 0;
         last_contact_attack = 0;
@@ -4731,10 +4732,10 @@ struct GameBridge::Impl {
             return;
         }
         // A possessed local gameplay pawn ticks on Unreal's game thread.
-        DWORD unset = 0;
-        if (!game_thread.compare_exchange_strong(unset, thread) && unset != thread) {
+        if (!bind_game_thread(thread)) {
             return;
         }
+        prepare_spawn_gate();
         if (actor != pawn_hint || world != world_hint) {
             clear_world();
             pawn_hint = actor;
@@ -4944,23 +4945,48 @@ struct GameBridge::Impl {
         }
     }
 
-    // Rejects eligible guest spawn admissions on the native reflected stock condition.
-    void after_guest_spawn_condition(UObject* receiver, UFunction* event, void* frame) noexcept {
-        if (!active.load() || game_thread.load() != GetCurrentThreadId()) {
-            return;
-        }
+    // Binds the known game-thread hooks without moving retained engine handles across threads.
+    bool bind_game_thread(DWORD thread) {
+        DWORD unset{};
+        return game_thread.compare_exchange_strong(unset, thread) || unset == thread;
+    }
+
+    // Publishes creation authority without relying on a rendered pawn or enemy roster.
+    void apply_spawn_role_locked() {
+        const auto role = active.load() ? spawn_role : SpawnRole::idle;
+        const bool hosting = role == SpawnRole::host;
+        set_guest_spawn_gate(hosting, role == SpawnRole::guest, game_thread.load());
+        guest_triggers_host_spawns.store(hosting && spawn_gate_ready);
+    }
+
+    // Installs on a known game-thread hook and preserves stock behavior on unsupported builds.
+    void prepare_spawn_gate() {
+        if (!active.load() || spawn_gate_attempted) return;
+        spawn_gate_attempted = true;
+        bool ready{};
         try {
-            if (guest_triggers_host_spawns.load() && guest_spawn_authority.block(receiver, event, frame) &&
-                log && !logged_host_spawn_block) {
-                logged_host_spawn_block = true;
-                log("Host held an ordinary spawner until a guest occupied its territory.");
-            }
-            if (guest_enemy_view.block_spawn(receiver, event, frame) && log && !logged_spawn_block) {
-                logged_spawn_block = true;
-                log("Guest ordinary spawn blocked by the stock condition.");
+            ready = install_guest_spawn_gate();
+        } catch (...) {
+            // The native gate is optional on unverified game builds.
+        }
+        {
+            const std::lock_guard<std::mutex> lock(mailbox);
+            spawn_gate_ready = ready;
+            apply_spawn_role_locked();
+        }
+        if (log && active.load()) {
+            log(ready ? "Native ordinary spawn gate ready." : "Native ordinary spawn gate unavailable.");
+        }
+    }
+
+    // Title and gameplay initialization precede native spawner wake-up.
+    void on_init_game_state(AGameModeBase* mode) noexcept {
+        try {
+            if (active.load() && usable(mode) && bind_game_thread(GetCurrentThreadId())) {
+                prepare_spawn_gate();
             }
         } catch (...) {
-            // Preserve the stock result if the reflected call cannot be checked.
+            report("Could not prepare the native spawn gate during world initialization.");
         }
     }
 
@@ -5018,6 +5044,14 @@ void GameBridge::start() {
     Hook::RegisterAActorTickPostCallback([shared](AActor* actor, float) {
         shared->on_tick(actor);
     });
+    if (!Hook::StaticStorage::InitGameStateDetour && AGameModeBase::InitGameStateInternal.is_ready()) {
+        HookInitGameState();
+    }
+    if (Hook::StaticStorage::InitGameStateDetour) {
+        Hook::RegisterInitGameStatePreCallback([shared](AGameModeBase* mode) {
+            shared->on_init_game_state(mode);
+        });
+    }
     if (!Hook::StaticStorage::BeginPlayDetour && AActor::BeginPlayInternal.is_ready()) {
         HookBeginPlay();
     }
@@ -5040,7 +5074,6 @@ void GameBridge::start() {
             try { shared->watch_guest_target_damage(receiver, notify, frame, true); }
             catch (...) { shared->native_enemy_receipt.reset(); }
             shared->after_stock_menu(receiver, notify);
-            shared->after_guest_spawn_condition(receiver, notify, frame);
         });
         shared->footstep_hook = true;
     }
@@ -5055,8 +5088,9 @@ void GameBridge::stop() {
     impl_->active.store(false);
     impl_->session_running.store(false);
     impl_->enemy_capture.store(false);
-    impl_->guest_triggers_host_spawns.store(false);
     std::lock_guard<std::mutex> lock(impl_->mailbox);
+    impl_->spawn_role = Impl::SpawnRole::idle;
+    impl_->apply_spawn_role_locked();
     impl_->desired.clear();
     impl_->desired_health.clear();
     impl_->desired_enemies = {};
@@ -5135,14 +5169,21 @@ std::optional<EnemyView> GameBridge::local_enemies() const {
     return impl_->local_enemy_view;
 }
 
-void GameBridge::publish_enemies(bool connected, bool hosting, bool capture, PeerId host, MapId authority_map,
+void GameBridge::set_spawn_role(bool hosting, bool guest) {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (!impl_->active.load()) return;
+    impl_->spawn_role = hosting == guest ? Impl::SpawnRole::idle :
+        hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
+    impl_->apply_spawn_role_locked();
+}
+
+void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapId authority_map,
                                 const EnemyView& view) {
     if (!impl_->active.load()) {
         return;
     }
     impl_->session_running.store(connected);
     impl_->enemy_capture.store(capture);
-    impl_->guest_triggers_host_spawns.store(connected && hosting && guest_spawn_executor_ready());
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired_enemies = connected ? view : EnemyView{};
     impl_->enemy_host = connected ? host : 0;

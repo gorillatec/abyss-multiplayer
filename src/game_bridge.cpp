@@ -3373,7 +3373,7 @@ public:
             if (found == replicas_.end()) {
                 if (now >= next_spawn_) {
                     next_spawn_ = now + 150; // Spread cold asset loads across frames.
-                    if (spawn(world, enemy) && log && !reported_) {
+                    if (spawn(world, enemy, log) && log && !reported_) {
                         reported_ = true;
                         log("Host enemy visual created on the current map.");
                     }
@@ -3431,6 +3431,7 @@ public:
         next_spawn_ = shown_at_ = next_renew_ = 0;
         reported_ = false;
         reported_animation_ = reported_action_ = false;
+        reported_collision_ = false;
     }
 
 private:
@@ -3442,8 +3443,12 @@ private:
         if (!anim || !usable(ai) || !anim->IsA(ai)) return std::nullopt;
 
         const AnimRow state{anim->GetClassPrivate(), anim}; // Inherited stock AI graph inputs.
-        const auto speed = animation_field<float>(state, L"WalkSpeed", L"FloatProperty").value_or(0.0f);
-        const auto direction = animation_field<float>(state, L"WalkAimAngle", L"FloatProperty").value_or(0.0f);
+        static const FName bird_graph(L"ABP_EnemyBird_C", FNAME_Add);
+        const bool flying = state.type->GetNamePrivate() == bird_graph;
+        const auto speed = animation_field<float>(state, flying ? L"FlySpeed" : L"WalkSpeed",
+                                                  L"FloatProperty").value_or(0.0f);
+        const auto direction = flying ? 0.0f :
+            animation_field<float>(state, L"WalkAimAngle", L"FloatProperty").value_or(0.0f);
         if (!std::isfinite(speed) || !std::isfinite(direction)) return std::nullopt;
         auto* space = enemy_flag(anim, L"bIsDash").value_or(false) ? object_field(anim, L"IdleDash") : nullptr;
         if (!space) space = object_field(anim, L"IdleWalkRun");
@@ -3575,12 +3580,12 @@ private:
     // Seeds the model with a compatible stock idle pose when that family ships one.
     static void bind_idle(UObject* body, UObject* mesh, std::string_view path) {
         constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
-        const auto folder = path.find("/Meshes/");
-        if (folder < Root.size() + 4) {
+        const auto family = stock_enemy_animation_family(path);
+        if (family.size() < Root.size() + 4) {
             return;
         }
-        const auto object = "A_" + std::string(path.substr(Root.size(), 4)) + "_Idle";
-        const auto clip_path = std::string(path.substr(0, folder)) + "/Animations/" + object + "." + object;
+        const auto object = "A_" + std::string(family.substr(Root.size(), 4)) + "_Idle";
+        const auto clip_path = std::string(family) + "/Animations/" + object + "." + object;
         auto* clip = load_typed_asset(clip_path, L"/Script/Engine.AnimSequence", L"AnimSequence");
         const auto length = action_length(clip);
         if (length && object_field(clip, L"Skeleton") == object_field(mesh, L"Skeleton")) {
@@ -3589,8 +3594,56 @@ private:
         }
     }
 
-    // Loads a typed stock mesh and initializes one collision-free display actor.
-    bool spawn(UWorld* world, const EnemyVisual& enemy) {
+    // Configures the stock Man-toyer physics shapes to block pawn movement queries only.
+    static bool bind_man_toyer_collision(AActor* actor, UObject* body, UObject* mesh) {
+        if (!object_field(mesh, L"PhysicsAsset")) return false;
+        constexpr std::uint8_t Pawn = 2; // UE4.25 ECollisionChannel.
+        constexpr std::uint8_t Ignore = 0, Block = 2; // UE4.25 ECollisionResponse.
+        constexpr std::uint8_t QueryOnly = 1; // UE4.25 ECollisionEnabled, no simulated body.
+
+        // Stock collision enums may be reflected as an enum or as a byte carrying an enum.
+        const auto field = [](UFunction* call, const wchar_t* name) {
+            const auto size = call->GetParmsSize();
+            auto* result = scalar(call, name, L"EnumProperty", 1, size);
+            return result ? result : scalar(call, name, L"ByteProperty", 1, size);
+        };
+        const auto set = [&](const wchar_t* path, const wchar_t* name, std::uint8_t value) {
+            auto* call = function(path, 1, 8); // Single enum setter on PrimitiveComponent.
+            auto* input = call && body->IsA(static_cast<UClass*>(call->GetOuterPrivate())) ? field(call, name) : nullptr;
+            if (!input) return false;
+            alignas(16) std::array<std::byte, 8> frame{}; // Reflected call storage, including any padding.
+            *input->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = value;
+            body->ProcessEvent(call, frame.data());
+            return true;
+        };
+        if (!set(L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels", L"NewResponse", Ignore) ||
+            !set(L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", Pawn)) return false;
+
+        auto* response = function(L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel", 2, 8);
+        auto* channel = response && body->IsA(static_cast<UClass*>(response->GetOuterPrivate())) ?
+            field(response, L"Channel") : nullptr; // Affects player movement, leaving other queries ignored.
+        auto* change = channel ? field(response, L"NewResponse") : nullptr;
+        if (!change) return false;
+        alignas(16) std::array<std::byte, 8> frame{};
+        *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Pawn;
+        *change->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Block;
+        body->ProcessEvent(response, frame.data());
+        if (!set(L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled", L"NewType", QueryOnly)) return false;
+
+        auto* read = function(L"/Script/Engine.PrimitiveComponent:GetCollisionEnabled", 1, 8);
+        auto* result = read && body->IsA(static_cast<UClass*>(read->GetOuterPrivate())) ?
+            field(read, L"ReturnValue") : nullptr;
+        if (!result) return false;
+        actor->SetActorEnableCollision(true);
+        frame.fill(std::byte{});
+        body->ProcessEvent(read, frame.data());
+        const bool ready = *result->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) == QueryOnly;
+        if (!ready) actor->SetActorEnableCollision(false);
+        return ready;
+    }
+
+    // Loads a typed stock mesh without spawning an enemy brain or controller.
+    bool spawn(UWorld* world, const EnemyVisual& enemy, GameBridge::Log log) {
         auto* mesh = stock_enemy_mesh(enemy.mesh) ?
             load_typed_asset(enemy.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") : nullptr;
         auto* type = static_cast<UClass*>(find(MeshActorClass));
@@ -3606,6 +3659,16 @@ private:
             replica.actor = actor;
             if (replica.actor.Get() == actor) {
                 if (!enemy.animation) bind_idle(body, mesh, enemy.mesh);
+                constexpr std::string_view ManToyer =
+                    "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
+                if (enemy.mesh == ManToyer) {
+                    const bool collision = bind_man_toyer_collision(actor, body, mesh);
+                    if (log && !reported_collision_) {
+                        reported_collision_ = true;
+                        log(collision ? "Host Man-toyer visual pawn collision enabled." :
+                                        "Host Man-toyer visual pawn collision unavailable.");
+                    }
+                }
                 replicas_.emplace(enemy.id, std::move(replica));
                 return true;
             }
@@ -3617,6 +3680,7 @@ private:
     // Never touches actors belonging to the local game or the host's AI.
     static void retire(Replica& replica) {
         if (auto* actor = static_cast<AActor*>(replica.actor.Get()); usable(actor)) {
+            actor->SetActorEnableCollision(false);
             actor->SetActorHiddenInGame(true);
             actor->K2_DestroyActor();
         }
@@ -3633,6 +3697,7 @@ private:
     bool reported_animation_{}; // One successful authoritative visual binding per map.
     bool reported_action_{}; // One successful one-shot action binding per map.
     bool reported_{}; // One spawn confirmation per visited map.
+    bool reported_collision_{}; // One physics-query configuration confirmation per map.
 };
 
 // Protects callback addresses for the pinned UE4SS version's non-removable hooks.

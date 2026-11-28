@@ -470,9 +470,12 @@ public:
             return;
         }
         auto* controller = object_field(host, L"Controller");
-        const bool playable = controller && usable(world) && host->GetWorld() == world && map &&
-            !stock_menu_flag(controller, L"bIsEventPlay") &&
-            world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/04/");
+        const bool local_gameplay = controller && usable(world) && host->GetWorld() == world && map &&
+            !stock_menu_flag(controller, L"bIsEventPlay");
+        // Limit this path to the two fields with audited ordinary Man-toyer placements.
+        const auto world_path = local_gameplay ? world->GetPathName() : std::wstring{};
+        const bool playable = world_path.starts_with(L"/Game/MadeInAbyss/Maps/04/") ||
+                              world_path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
         const auto permitted = [map](const RemotePlayer& peer) {
             return peer.peer && peer.map == map && peer.appearance && finite(peer.pose);
         };

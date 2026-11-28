@@ -12,10 +12,10 @@ bool ambient_raid_spawner(UObject* spawner) {
     return std::find(std::begin(placements), std::end(placements), path) != std::end(placements);
 }
 
-// Admits ordinary roaming spawners whose gameplay can be held during a shared map.
-bool ordinary_spawner(UObject* spawner, UWorld* world) {
+// Classifies the stock placement from its serialized encounter settings.
+bool ordinary_spawner_definition(UObject* spawner) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
-    if (!usable(type) || spawner->GetWorld() != world ||
+    if (!usable(type) ||
         enemy_flag(spawner, L"bInvokeEvent").value_or(true) ||
         enemy_flag(spawner, L"bEventBattle").value_or(true)) {
         return false;
@@ -53,23 +53,49 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
     return count == 0 || std::all_of(entries, entries + count, [](const auto* entry) { return entry == nullptr; });
 }
 
-// Identifies the exact stock Vine-binder, excluding variants with different behavior trees.
-bool stock_vine_binder(AActor* actor) {
-    return usable(actor) && actor->GetClassPrivate()->GetPathName() ==
-        L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C";
+// Only a placement belonging to this gameplay world may join the live ambient roster.
+bool ordinary_spawner(UObject* spawner, UWorld* world) {
+    return ordinary_spawner_definition(spawner) && spawner->GetWorld() == world;
 }
 
-// Recovers stock provenance from the three cooked Map04 placements when the actor's back-reference is absent.
-bool map04_vine_spawn(AActor* candidate, UWorld* world) {
-    if (!usable(world) || !stock_vine_binder(candidate) ||
-        world->GetPathName() != L"/Game/MadeInAbyss/Maps/04/Map04.Map04") {
-        return false;
+constexpr std::wstring_view VineBinderClass =
+    L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C";
+constexpr std::wstring_view TallVineBinderClass =
+    L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1410Tsurufurisou.BP_1410Tsurufurisou_C";
+
+// Binds each exact stock plant to its own passive sleep montage.
+const wchar_t* stock_vine_sleep(AActor* actor) {
+    const auto type = actor->GetClassPrivate()->GetPathName();
+    if (type == VineBinderClass) {
+        return L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/Montages/AM_1400_Sleep.AM_1400_Sleep";
     }
-    for (const auto* path : {
-        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri1",
-        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri2",
-        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri3"}) {
-        auto* spawner = find(path);
+    return type == TallVineBinderClass ?
+        L"/Game/MadeInAbyss/Enemies/1410Tsurufurisou/Montages/AM_1410_Sleep.AM_1410_Sleep" : nullptr;
+}
+
+// Recovers provenance only when the exact cooked placement actually tracks this live plant.
+bool placed_vine_spawn(AActor* candidate, UWorld* world) {
+    constexpr std::wstring_view map04 = L"/Game/MadeInAbyss/Maps/04/Map04.Map04";
+    constexpr std::wstring_view map07 = L"/Game/MadeInAbyss/Maps/07/Map07.Map07";
+    struct Placement {
+        std::wstring_view world;
+        std::wstring_view enemy_class;
+        const wchar_t* spawner;
+    };
+    constexpr Placement placements[] = {
+        {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri1"},
+        {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri2"},
+        {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri3"},
+        {map07, TallVineBinderClass, L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.Spawn_TsurufuriTate_A"},
+        {map07, VineBinderClass, L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.Spawn_TsurufuriTate_B"},
+    };
+    if (!usable(world)) return false;
+    const auto type = candidate->GetClassPrivate()->GetPathName();
+    if (type != VineBinderClass && type != TallVineBinderClass) return false;
+    const auto world_path = world->GetPathName();
+    for (const auto& placement : placements) {
+        if (placement.world != world_path || placement.enemy_class != type) continue;
+        auto* spawner = find(placement.spawner);
         if (!usable(spawner) || !ordinary_spawner(spawner, world)) continue;
         auto* field = scalar(spawner, L"SpawnedList", L"ArrayProperty", sizeof(FScriptArray),
                              spawner->GetClassPrivate()->GetPropertiesSize());
@@ -89,7 +115,7 @@ bool ordinary_enemy(AActor* candidate, UWorld* world) {
         return false;
     }
     auto* owner = object_field(candidate, L"OwnerSpawner");
-    return owner ? ordinary_spawner(owner, world) : map04_vine_spawn(candidate, world);
+    return owner ? ordinary_spawner(owner, world) : placed_vine_spawn(candidate, world);
 }
 
 // Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
@@ -245,15 +271,14 @@ class GuestEnemyView {
         }
     }
 
-    // The exact stock Vine-binder sleep montage and its sequence have no gameplay notifies.
-    static bool safe_pose(const Api& api, bool vine, UObject* anim) {
+    // A verified stock plant may be asleep, provided no active notify is still running.
+    static bool safe_pose(const Api& api, const wchar_t* sleep, UObject* anim) {
         if (!api.montage(anim).value_or(true)) {
             return true;
         }
-        if (!vine || !usable(anim)) return false;
+        if (!sleep || !usable(anim)) return false;
         auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-        if (!active || active->GetPathName() !=
-            L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/Montages/AM_1400_Sleep.AM_1400_Sleep") return false;
+        if (!active || active->GetPathName() != sleep) return false;
         // A combat notify from a preceding blended-out montage must already have ended.
         auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
                                anim->GetClassPrivate()->GetPropertiesSize());
@@ -271,11 +296,12 @@ class GuestEnemyView {
         saved.controller = controller;
         saved.brain = object_field(controller, L"BrainComponent");
         saved.components = components_of(actor, controller);
-        saved.vine = stock_vine_binder(actor);
+        const auto* sleep = stock_vine_sleep(actor);
+        saved.vine = sleep != nullptr;
         auto* anim = animation_object(saved.components[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto collision = api.collision(actor);
-        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, saved.vine, anim) ||
+        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, sleep, anim) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         const auto running = api.running(saved.brain);

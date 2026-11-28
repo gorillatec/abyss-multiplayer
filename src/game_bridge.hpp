@@ -51,7 +51,7 @@ public:
     // Moves stock loot through the game thread and reliable session independently of combat motion.
     std::optional<LootView> local_loot() const;
     void publish_loot(const LootView& view);
-    void request_loot();
+    void request_loot(bool interaction_key);
     std::uint32_t take_local_loot_request();
     void queue_loot_claims(std::vector<GuestLootClaim> claims);
     std::vector<LootGrant> take_host_loot_grants();

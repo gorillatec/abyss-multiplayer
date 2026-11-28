@@ -3906,7 +3906,8 @@ struct GameBridge::Impl {
     SharedLootNative loot_native; // Real host stocks and reversible local pickup suppression.
     SharedLootDisplay loot_display; // Guest mirrors do not run stock native pickup code.
     SharedLootPrompt loot_prompt; // Existing stock interaction UI on the guest pawn.
-    std::atomic<bool> loot_button{}; // One edge request from the session pump.
+    std::atomic<unsigned> loot_button{}; // Latched pickup shortcut and keyboard interaction edges.
+    std::uint32_t stock_loot_request{}; // Exact prompted ID from a stock action on the game thread.
     std::optional<LootView> host_loot; // Mailbox snapshot from the latest checked world scan.
     std::shared_ptr<const LootView> desired_loot; // Mailbox snapshot from the authenticated host.
     std::uint32_t local_loot_request{}; // Chosen on the game thread from the current host view.
@@ -4348,6 +4349,7 @@ struct GameBridge::Impl {
         loot_prompt.clear();
         next_loot_inventory = 0;
         reported_loot_ = false;
+        stock_loot_request = 0;
         native_enemy_receipt.reset();
         refill_guest_target = {};
         enemy_mirror.clear();
@@ -5150,7 +5152,10 @@ struct GameBridge::Impl {
             claims.swap(accepted_loot_claims);
             incoming.swap(incoming_loot_grants);
         }
-        const bool requested = loot_button.exchange(false);
+        const unsigned input = loot_button.exchange(0);
+        const bool shortcut = (input & 1u) != 0;
+        const bool interact_key = (input & 2u) != 0;
+        const auto prompted = std::exchange(stock_loot_request, 0);
         for (auto& grant : incoming) pending_loot_inventory.push_back(std::move(grant));
         if (!pending_loot_inventory.empty() && now >= next_loot_inventory) {
             next_loot_inventory = now + 300;
@@ -5194,7 +5199,7 @@ struct GameBridge::Impl {
         if (!authoritative) {
             loot_display.clear();
             loot_prompt.clear();
-            if (requested && log) log("Host loot is unavailable on the guest's current map.");
+            if (input && log) log("Host loot is unavailable on the guest's current map.");
         }
         else {
             if (!view->items.empty() && log && !reported_loot_) {
@@ -5204,21 +5209,26 @@ struct GameBridge::Impl {
             loot_display.show(world, map, *view, enemy_mirror, now);
             auto* controller = object_field(player, L"Controller");
             if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
-                !stock_menu_flag(controller, L"bOpenedSystemMenu")) {
+                !stock_menu_flag(controller, L"bOpenedSystemMenu") && !stock_menu_flag(controller, L"bIsEventPlay")) {
                 const auto nearby = loot_display.nearest(*view, map, pose);
                 const auto item = std::find_if(view->items.begin(), view->items.end(),
                     [nearby](const LootVisual& row) { return row.id == nearby; });
-                const auto normal = loot_prompt.update(player, controller, nearby,
-                    item == view->items.end() ? LootKind::ground : item->kind);
-                const auto claim = requested ? nearby : normal;
+                auto* interaction = object_field(player, L"GimmickInteraction");
+                auto* current = object_field(interaction, L"CurrentGimmick");
+                const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
+                loot_prompt.update(player, nearby, item == view->items.end() ? LootKind::ground : item->kind, stock);
+                const bool selected_prompt = prompted && prompted == nearby;
+                const auto claim = shortcut || (!stock && (interact_key || selected_prompt)) ? nearby : 0;
                 if (claim) {
                     const std::lock_guard<std::mutex> lock(mailbox);
                     local_loot_request = claim;
-                } else if (requested && log) {
-                    log("No shared loot within reach.");
+                } else if (input && log) {
+                    log(stock && !shortcut ? "Guest deferred shared pickup to the current stock interaction." :
+                                             "No shared loot within reach.");
                 }
             } else {
                 loot_prompt.clear();
+                if (input && log) log("Guest pickup input was blocked by a stock menu or event.");
             }
         }
     }
@@ -5496,6 +5506,9 @@ void GameBridge::start() {
         Hook::RegisterProcessEventPreCallback([shared](UObject* receiver, UFunction* notify, void* frame) {
             if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
                 shared->loot_prompt.stock_event(receiver, notify);
+                if (const auto source = shared->loot_prompt.activation(receiver, notify)) {
+                    shared->stock_loot_request = source;
+                }
             }
             shared->on_footstep(notify, frame, false);
             try { shared->watch_guest_target_damage(receiver, notify, frame, false); }
@@ -5689,8 +5702,8 @@ void GameBridge::publish_loot(const LootView& view) {
     }
 }
 
-void GameBridge::request_loot() {
-    impl_->loot_button.store(true);
+void GameBridge::request_loot(bool interaction_key) {
+    impl_->loot_button.fetch_or(interaction_key ? 2u : 1u);
 }
 
 std::uint32_t GameBridge::take_local_loot_request() {

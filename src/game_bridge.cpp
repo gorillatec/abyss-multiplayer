@@ -2136,11 +2136,12 @@ EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const Chara
         }
         return started;
     }
-    // The authored cue replaces the observed-emitter fallback for that asset.
+    // Authored swing bursts never use the fallback, even if their action has already ended.
     const auto authored = [&](const CharacterEffect& effect) {
-        return std::any_of(proxy.playback.particles.begin(), proxy.playback.particles.end(), [&](const auto& cue) {
+        return effect.trail_start.empty() && (authored_swing_burst(effect.asset) ||
+            std::any_of(proxy.playback.particles.begin(), proxy.playback.particles.end(), [&](const auto& cue) {
             return (!cue.played || cue.spawned) && cue.effect.asset == effect.asset;
-        });
+        }));
     };
     for (auto& slot : proxy.effects) {
         if (slot.instance && std::none_of(desired->active.begin(), desired->active.end(),
@@ -2489,6 +2490,9 @@ void collect_effects(UObject* root, UObject* anchor, UObject* exclude, EffectAnc
         std::string new_path; // Retained effects already have a validated asset name.
         const auto& path = old != previous.active.begin() + previous.count ? old->details->asset :
                            (new_path = item_name(asset->GetPathName()));
+        if (authored_swing_burst(path)) {
+            continue; // The reliable action already carries this one-shot's timing.
+        }
         const bool blade_forward = path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_1.PS_Slash_Trail_1";
         const bool blade_reverse = path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_2.PS_Slash_Trail_2";
         if (old != previous.active.begin() + previous.count) {

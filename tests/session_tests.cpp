@@ -528,6 +528,22 @@ std::shared_ptr<CharacterEffects> sample_effects() {
     return effects;
 }
 
+// The action channel owns the bursts that otherwise replay after the swing ends.
+void routes_authored_swing_bursts_only_through_actions() {
+    require(authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash"),
+            "the stock Machete arc is owned by the action");
+    require(authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick_Combo_01.PS_Stick_Combo_01"),
+            "the stock first pickaxe arc is owned by the action");
+    require(authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick_Combo_02_Wind.PS_Stick_Combo_02_Wind"),
+            "a separate authored wind layer also has one playback route");
+    require(!authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_1.PS_Slash_Trail_1") &&
+            !authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Particle.PS_Slash_Particle"),
+            "stock hit particles and conditional blade trails remain observable");
+    require(!authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.Other") &&
+            !authored_swing_burst("/Game/MadeInAbyss/Effects/Test/PS_Slash.PS_Slash"),
+            "the route matches only the exact stock package and object");
+}
+
 // Stock item bursts and audited blood particles can attach to the stock root socket.
 void replicates_stock_root_socket() {
     Network net{A, B};
@@ -934,6 +950,7 @@ int main() {
     replicates_outfit_once();
     replicates_held_items_and_actions();
     replicates_cosmetic_effects();
+    routes_authored_swing_bursts_only_through_actions();
     replicates_stock_root_socket();
     coalesces_cosmetic_backlog();
     replicates_session_health();

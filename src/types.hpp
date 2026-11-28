@@ -133,6 +133,32 @@ struct CharacterEffect {
 
 inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; // Shipped item particle packages.
 
+// These stock bursts are authored by attack notifies. The action owns their playback.
+inline bool authored_swing_burst(std::string_view path) {
+    constexpr std::array<std::string_view, 11> assets{
+        "Machete/PS_QTE_Slash", "Machete/PS_Slash", "Stick/PS_Pickel_Combo_Charge_05_Smoke",
+        "Stick/PS_QTE_Stick_Trail", "Stick/PS_QTE_Stick_Wind_01", "Stick/PS_QTE_Stick_Wind_02",
+        "Stick/PS_Stick_Combo_01", "Stick/PS_Stick_Combo_02", "Stick/PS_Stick_Combo_02_Wind",
+        "Stick/PS_Stick_Combo_03", "Stick/PS_Stick_Combo_Charge_05"
+    };
+    if (path.substr(0, StockItemEffects.size()) != StockItemEffects) {
+        return false;
+    }
+    path.remove_prefix(StockItemEffects.size());
+    const auto dot = path.find('.');
+    const auto slash = path.rfind('/', dot);
+    if (dot == std::string_view::npos || slash == std::string_view::npos ||
+        path.substr(slash + 1, dot - slash - 1) != path.substr(dot + 1)) {
+        return false;
+    }
+    for (const auto asset : assets) {
+        if (path.substr(0, dot) == asset) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Stock item bursts and audited hit particles can use the human @00 root bone.
 inline bool uses_stock_root_socket(const CharacterEffect& effect) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Effects/Common/Blood/";

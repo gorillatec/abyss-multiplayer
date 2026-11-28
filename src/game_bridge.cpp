@@ -892,19 +892,28 @@ std::optional<float> action_length(UObject* clip) {
                    *length > 0.0f && *length <= 600.0f ? length : std::nullopt;
 }
 
-// Checks the dash state in the shipped Seeker graph's single locomotion state machine.
-bool seeker_dashing(UObject* anim) {
-    auto* query = function(L"/Script/Engine.AnimInstance:GetCurrentStateName", 2, 24);
-    const auto capacity = query ? query->GetParmsSize() : 0;
-    auto* machine = query ? scalar(query, L"MachineIndex", L"IntProperty", sizeof(std::int32_t), capacity) : nullptr;
-    auto* result = query ? scalar(query, L"ReturnValue", L"NameProperty", sizeof(FName), capacity) : nullptr;
-    if (!machine || !result) {
+// Reads the same gameplay tag the stock Seeker graph uses to enter dash.
+bool seeker_dashing(AnimRow state) {
+    auto* field = state.type->GetPropertyByNameInChain(L"GameplayTags");
+    if (!field || field->GetClass().GetFName().ToString() != L"StructProperty") {
         return false;
     }
-    alignas(16) std::array<std::byte, 24> frame{}; // The Seeker's locomotion machine is index zero.
-    anim->ProcessEvent(query, frame.data());
-    static const FName dash(std::wstring(L"Dash"), FNAME_Add);
-    return *result->ContainerPtrToValuePtr<FName>(frame.data()) == dash;
+    auto* type = static_cast<FStructProperty*>(field)->GetStruct();
+    if (!usable(type) || type->GetPathName() != L"/Script/GameplayTags.GameplayTagContainer" ||
+        type->GetStructureSize() <= 0 || !scalar(state.type, L"GameplayTags", L"StructProperty",
+                                                type->GetStructureSize(), state.type->GetStructureSize())) {
+        return false;
+    }
+    const AnimRow container{type, field->ContainerPtrToValuePtr<void>(state.data)};
+    const auto tags = animation_rows(container, L"GameplayTags", L"/Script/GameplayTags.GameplayTag", 128);
+    static const FName dash(std::wstring(L"Flag.Player.Dashing"), FNAME_Add);
+    for (std::int32_t index = 0; index < tags.count; ++index) {
+        const auto name = animation_field<FName>(tags.row(index), L"TagName", L"NameProperty");
+        if (name && *name == dash) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Chooses the stock loop from the same BlendSpace and speed input as the local Seeker graph.
@@ -923,7 +932,7 @@ UObject* capture_locomotion_clip(AActor* player) {
     }
     const auto weight = animation_field<float>(state, L"Normal_IdleWalkRunWeight", L"FloatProperty");
     const auto normal = weight && *weight >= 0.5f ? L"Normal_IdleWalk_B" : L"Normal_IdleWalk_A";
-    const auto source = seeker_dashing(anim) ? L"Dash_IdleRun" : normal;
+    const auto source = seeker_dashing(state) ? L"Dash_IdleRun" : normal;
     const auto samples = stance_samples(object_field(anim, source), skeleton);
     if (!samples || samples->front().first != 0.0f) {
         return nullptr;

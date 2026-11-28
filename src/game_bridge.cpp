@@ -3048,10 +3048,10 @@ bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, Player
            matches(read_gauge(status, SubGauge::stamina), saved.stamina);
 }
 
-// Visits live enemies in the current world and releases the engine's reflected output array.
+// Visits actors of a stock class in the current world and releases the engine's output array.
 template<class Visit>
-bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
-    auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+bool for_each_stock_actor(AActor* player, UWorld* world, const wchar_t* class_path, Visit visit) {
+    auto* type = static_cast<UClass*>(find(class_path));
     auto* query = function(L"/Script/Engine.GameplayStatics:GetAllActorsOfClass", 3, 48, true);
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
     if (!usable(type) || !usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) {
@@ -3080,6 +3080,12 @@ bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
         }
     }
     return true;
+}
+
+// Visits live native enemies in the current world.
+template<class Visit>
+bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
+    return for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIAEnemyBase", visit);
 }
 
 #include "enemy_damage.inc"
@@ -3133,9 +3139,10 @@ class EnemyMirror {
         PlayerHealth health{}; // Last applied authoritative health change.
     };
 public:
-    // Queries only the current playable world and captures its closest stock enemies.
-    EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin) {
-        constexpr float Range = 3000.0f; // Share only the host's local encounter, in centimeters.
+    // Shares stock enemies already in the host world near any party member on that map.
+    EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
+                      const std::vector<RemotePlayer>& observers) {
+        constexpr float Range = 3000.0f; // Same-map player interest range, in centimeters.
         struct Candidate { AActor* actor; float distance; };
         std::vector<Candidate> nearest;
         nearest.reserve(MaxSharedEnemies + 1);
@@ -3144,8 +3151,16 @@ public:
                 return;
             }
             const auto pose = actor_pose(actor);
-            const float x = pose.x - origin.x, y = pose.y - origin.y, z = pose.z - origin.z;
-            const float distance = x * x + y * y + z * z;
+            const auto distance_from = [pose](const Pose& observer) {
+                const float x = pose.x - observer.x, y = pose.y - observer.y, z = pose.z - observer.z;
+                return x * x + y * y + z * z;
+            };
+            auto distance = distance_from(origin);
+            for (const auto& peer : observers) {
+                if (peer.map == map) {
+                    distance = std::min(distance, distance_from(peer.pose));
+                }
+            }
             if (!std::isfinite(distance) || distance > Range * Range ||
                 (nearest.size() == MaxSharedEnemies && distance >= nearest.back().distance)) {
                 return;
@@ -3416,6 +3431,7 @@ struct GameBridge::Impl {
     std::vector<EnemyHit> local_hits; // Contacts from the guest's live stock weapon.
     std::vector<GuestEnemyHit> accepted_hits; // Network-validated intents for the host game thread.
     GuestEnemyView guest_enemy_view; // Suspends local ordinary enemies in the shared encounter.
+    bool logged_spawn_block{}; // One stock spawn-gate confirmation per map.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
     ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
     std::uint32_t last_contact_attack{}; // One target per physical swing on the guest.
@@ -3830,6 +3846,7 @@ struct GameBridge::Impl {
         next_menu_pause_check = 0;
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
+        logged_spawn_block = false;
         enemy_mirror.clear();
         next_enemy_capture = 0;
         last_contact_attack = 0;
@@ -4473,6 +4490,7 @@ struct GameBridge::Impl {
         last_frame = now;
         sync_stock_menu_pause(actor, now);
         if (!map || restore_player(actor, world, now)) {
+            guest_enemy_view.clear();
             return;
         }
         Pose pose = actor_pose(actor);
@@ -4481,6 +4499,7 @@ struct GameBridge::Impl {
             pose.velocity = {velocity[0], velocity[1], velocity[2]};
         }
         if (!finite(pose)) {
+            guest_enemy_view.clear();
             return;
         }
         auto look = local_appearance(actor, pose, now); // Read engine fields before publishing the copy.
@@ -4513,7 +4532,12 @@ struct GameBridge::Impl {
         }
         if (hosting && now >= next_enemy_capture) {
             next_enemy_capture = now + 200;
-            enemies_sample = enemy_mirror.capture(actor, world, map, pose);
+            std::vector<RemotePlayer> observers;
+            {
+                const std::lock_guard<std::mutex> lock(mailbox);
+                observers = desired;
+            }
+            enemies_sample = enemy_mirror.capture(actor, world, map, pose, observers);
         }
         EnemyView enemies;
         PeerId host{};
@@ -4546,15 +4570,21 @@ struct GameBridge::Impl {
         enemy_mirror.show(world, map, enemies, now, log);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
-        const Pose* host_origin = host_player == remotes.end() ? nullptr : &host_player->pose;
+        const bool shared_world = host_player != remotes.end();
         const auto previous_local_enemies = guest_enemy_view.count();
-        guest_enemy_view.update(actor, world, host_origin, now);
+        const auto previous_spawners = guest_enemy_view.spawner_count();
+        guest_enemy_view.update(actor, world, shared_world, now);
+        if (log && guest_enemy_view.spawner_count() != previous_spawners) {
+            char line[80];
+            std::snprintf(line, sizeof(line), "Guest ordinary spawners paused: %zu", guest_enemy_view.spawner_count());
+            log(line);
+        }
         if (log && guest_enemy_view.count() != previous_local_enemies) {
             char line[80];
             std::snprintf(line, sizeof(line), "Guest local enemies suspended: %zu", guest_enemy_view.count());
             log(line);
         }
-        if (host_origin && attack && attack != last_contact_attack) {
+        if (shared_world && attack && attack != last_contact_attack) {
             if (const auto target = enemy_mirror.melee_contact(actor)) {
                 last_contact_attack = attack;
                 const std::lock_guard<std::mutex> lock(mailbox);
@@ -4566,6 +4596,34 @@ struct GameBridge::Impl {
                 }
             }
         }
+    }
+
+    // Rejects eligible guest spawn admissions on the native reflected stock condition.
+    void after_guest_spawn_condition(UObject* receiver, UFunction* event, void* frame) noexcept {
+        if (!active.load() || game_thread.load() != GetCurrentThreadId()) {
+            return;
+        }
+        try {
+            if (guest_enemy_view.block_spawn(receiver, event, frame) && log && !logged_spawn_block) {
+                logged_spawn_block = true;
+                log("Guest ordinary spawn blocked by the stock condition.");
+            }
+        } catch (...) {
+            // Preserve the stock result if the reflected call cannot be checked.
+        }
+    }
+
+    // Handles new guest-owned stock actors before their first presented world frame where possible.
+    void on_begin_play(AActor* actor) noexcept {
+        if (!active.load() || game_thread.load() != GetCurrentThreadId() || busy.test_and_set()) {
+            return;
+        }
+        try {
+            guest_enemy_view.actor_started(actor);
+        } catch (...) {
+            // The next game-thread pawn tick retries discovery through the ordinary world scan.
+        }
+        busy.clear();
     }
 
     // Contains bridge exceptions within the UE4SS lifecycle callback.
@@ -4609,6 +4667,14 @@ void GameBridge::start() {
     Hook::RegisterAActorTickPostCallback([shared](AActor* actor, float) {
         shared->on_tick(actor);
     });
+    if (!Hook::StaticStorage::BeginPlayDetour && AActor::BeginPlayInternal.is_ready()) {
+        HookBeginPlay();
+    }
+    if (Hook::StaticStorage::BeginPlayDetour) {
+        Hook::RegisterBeginPlayPostCallback([shared](AActor* actor) {
+            shared->on_begin_play(actor);
+        });
+    }
     if (!Hook::StaticStorage::ProcessEventDetour && UObject::ProcessEventInternal.is_ready()) {
         HookProcessEvent();
     }
@@ -4619,6 +4685,7 @@ void GameBridge::start() {
         Hook::RegisterProcessEventPostCallback([shared](UObject* receiver, UFunction* notify, void* frame) {
             shared->on_footstep(notify, frame, true);
             shared->after_stock_menu(receiver, notify);
+            shared->after_guest_spawn_condition(receiver, notify, frame);
         });
         shared->footstep_hook = true;
     }

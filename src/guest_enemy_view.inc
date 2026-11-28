@@ -1,10 +1,7 @@
-// Matches ordinary roaming enemies to the two audited stock spawner families.
-bool ordinary_enemy(AActor* candidate, UWorld* world) {
-    if (!usable(candidate) || candidate->GetWorld() != world) return false;
-    auto* spawner = object_field(candidate, L"OwnerSpawner");
+// Admits the stock spawners whose ordinary gameplay can be held during a shared map.
+bool ordinary_spawner(UObject* spawner, UWorld* world) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
     if (!usable(type) || spawner->GetWorld() != world ||
-        enemy_flag(candidate, L"bSpawnSequence").value_or(true) ||
         enemy_flag(spawner, L"bInvokeEvent").value_or(true) ||
         enemy_flag(spawner, L"bEventBattle").value_or(true)) {
         return false;
@@ -30,6 +27,13 @@ bool ordinary_enemy(AActor* candidate, UWorld* world) {
     }
     auto* supporters = scalar(spawner, L"QTE_SupporterLocations", L"ArrayProperty", sizeof(FScriptArray), size);
     return supporters && supporters->ContainerPtrToValuePtr<FScriptArray>(spawner)->Num() == 0;
+}
+
+// Matches an existing enemy to a current ordinary spawner rather than its species alone.
+bool ordinary_enemy(AActor* candidate, UWorld* world) {
+    return usable(candidate) && candidate->GetWorld() == world &&
+           !enemy_flag(candidate, L"bSpawnSequence").value_or(true) &&
+           ordinary_spawner(object_field(candidate, L"OwnerSpawner"), world);
 }
 
 // Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
@@ -103,17 +107,25 @@ class GuestEnemyView {
         FWeakObjectPtr actor; // Rejects recycled actor slots on restore.
         UObject* controller{}; // Saved identity compared with the actor's current controller.
         UObject* brain{}; // Saved identity compared with the live controller's current brain.
-        std::array<UObject*, 3> components{}; // Mesh, character movement and path following identities.
-        std::array<bool, 3> ticks{}; // Original component tick states.
+        std::array<UObject*, 5> components{}; // Mesh, movement, path following, engine brain and game tree.
+        std::array<bool, 5> ticks{}; // Original component tick states.
         bool actor_tick{}; // Original enemy actor tick state.
         bool controller_tick{}; // Original enemy controller tick state.
         bool collision{}; // Original actor collision flag. The admitted actor was visible.
     };
 
+    // Retains the exact native spawner and its pre-session ticking state.
+    struct SavedSpawner {
+        FWeakObjectPtr actor;
+        bool tick{};
+    };
+
     // Reads component links again so no retained raw UObject pointer is dereferenced.
-    static std::array<UObject*, 3> components_of(AActor* actor, UObject* controller) {
+    static std::array<UObject*, 5> components_of(AActor* actor, UObject* controller) {
+        auto* brain = object_field(controller, L"BrainComponent");
+        auto* behavior = object_field(controller, L"BehaviorTreeComponent");
         return {object_field(actor, L"Mesh"), object_field(actor, L"CharacterMovement"),
-                object_field(controller, L"PathFollowingComponent")};
+                object_field(controller, L"PathFollowingComponent"), brain, behavior != brain ? behavior : nullptr};
     }
 
     // Checks the retained stock possession before unlocking logic or restoring a controller flag.
@@ -130,7 +142,7 @@ class GuestEnemyView {
         const bool same = same_controller(saved, actor, controller);
         const auto current = components_of(actor, same ? controller : nullptr);
         for (std::size_t index = 0; index < current.size(); ++index) {
-            if (current[index] == saved.components[index] && saved.ticks[index]) {
+            if (current[index] && current[index] == saved.components[index] && saved.ticks[index]) {
                 api.set_tick(current[index], true);
             }
         }
@@ -173,42 +185,111 @@ class GuestEnemyView {
         saved.controller_tick = static_cast<AActor*>(controller)->IsActorTickEnabled();
         saved.collision = *collision;
         for (std::size_t index = 0; index < saved.components.size(); ++index) {
+            if (index == saved.components.size() - 1 && !saved.components[index]) {
+                continue; // The game tree can alias the engine brain.
+            }
             const auto enabled = api.tick(saved.components[index]); // Reject unknown tick state.
             if (!enabled) return;
             saved.ticks[index] = *enabled;
         }
 
+        saved_.push_back(saved); // Keep a restore record before changing any native state.
         api.lock(api.library, anim);
         if (!api.paused(saved.brain).value_or(false)) {
             api.unlock(api.library, anim);
+            saved_.pop_back();
             return;
         }
-        for (auto* component : saved.components) api.set_tick(component, false);
+        for (auto* component : saved.components) {
+            if (component) {
+                api.set_tick(component, false);
+            }
+        }
         static_cast<AActor*>(controller)->SetActorTickEnabled(false);
         actor->SetActorTickEnabled(false);
         if (actor->IsActorTickEnabled() || static_cast<AActor*>(controller)->IsActorTickEnabled() ||
             std::any_of(saved.components.begin(), saved.components.end(), [&](UObject* component) {
-                return api.tick(component).value_or(true);
+                return component && api.tick(component).value_or(true);
             })) {
             restore(api, saved);
+            saved_.pop_back();
             return;
         }
         actor->SetActorEnableCollision(false);
         actor->SetActorHiddenInGame(true);
-        saved_.push_back(std::move(saved));
     }
 
-    // The host publishes the encounter within 30 meters of their current location.
-    static bool in_encounter(AActor* actor, const Pose& host) {
-        const auto pose = actor_pose(actor); // Compare the original native actor position with the host's position.
-        const auto dx = pose.x - host.x, dy = pose.y - host.y, dz = pose.z - host.z;
-        return dx * dx + dy * dy + dz * dz <= 3000.0f * 3000.0f;
+    // Releases the tick lease for a live spawner without changing its spawn stack or timers.
+    static void restore_spawner(const SavedSpawner& saved) {
+        if (auto* actor = static_cast<AActor*>(saved.actor.Get()); usable(actor)) {
+            actor->SetActorTickEnabled(saved.tick);
+        }
+    }
+
+    // Stops ordinary spawners before inspecting any local enemies they already created.
+    bool update_spawners(AActor* player, UWorld* world) {
+        std::erase_if(spawners_, [world](const SavedSpawner& saved) {
+            auto* actor = static_cast<AActor*>(saved.actor.Get());
+            if (usable(actor) && ordinary_spawner(actor, world)) {
+                if (actor->IsActorTickEnabled()) {
+                    actor->SetActorTickEnabled(false);
+                }
+                return false;
+            }
+            restore_spawner(saved);
+            return true;
+        });
+        return for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* actor) {
+            if (!ordinary_spawner(actor, world) || std::any_of(spawners_.begin(), spawners_.end(),
+                [actor](const SavedSpawner& saved) { return saved.actor.Get() == actor; })) {
+                return;
+            }
+            const auto identity = enemy_identity(actor); // Uses the stock weak reference allocator.
+            if (identity.Get() == actor) {
+                spawners_.push_back({identity, actor->IsActorTickEnabled()});
+                actor->SetActorTickEnabled(false);
+            }
+        });
     }
 
 public:
-    // Runs only after the guest has a fresh same-map host roster and a host position.
-    void update(AActor* player, UWorld* world, const Pose* host_origin, ULONGLONG now) {
-        if (!host_origin || !usable(player) || !usable(world)) {
+    // The stock executor checks this result before consuming a queued ambient spawn.
+    bool block_spawn(UObject* spawner, UFunction* event, void* frame) const {
+        if (!world_ || !event || !frame) {
+            return false;
+        }
+        static const FName match(L"IsConditionMatch", FNAME_Add);
+        if (event->GetNamePrivate() != match || !usable(spawner) || event->GetNumParms() != 1 ||
+            event->GetParmsSize() > 8 || !ordinary_spawner(spawner, world_) ||
+            spawner->GetFunctionByNameInChain(L"IsConditionMatch") != event) {
+            return false;
+        }
+        auto* result = static_cast<FBoolProperty*>(scalar(event, L"ReturnValue", L"BoolProperty", 1, event->GetParmsSize()));
+        if (!result || !result->GetPropertyValueInContainer(frame)) {
+            return false;
+        }
+        result->SetPropertyValueInContainer(frame, false);
+        return true;
+    }
+
+    // A native BeginPlay can come from a queued spawn timer even with the spawner's tick held.
+    void actor_started(AActor* actor) {
+        if (!world_ || !usable(actor) || actor->GetWorld() != world_) {
+            return;
+        }
+        auto* enemy = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+        if (usable(enemy) && actor->IsA(enemy) && ordinary_enemy(actor, world_)) {
+            next_scan_ = 0; // Retry on the next pawn tick if its controller is still initializing.
+            const Api api;
+            suppress(api, actor);
+        } else if (ordinary_spawner(actor, world_)) {
+            next_scan_ = 0;
+        }
+    }
+
+    // Holds ordinary local AI and spawners only during a fresh, authenticated same-map host view.
+    void update(AActor* player, UWorld* world, bool shared_world, ULONGLONG now) {
+        if (!shared_world || !usable(player) || !usable(world)) {
             clear();
             return;
         }
@@ -216,19 +297,22 @@ public:
         if (now < next_scan_) return;
         world_ = world;
         next_scan_ = now + 250;
+        if (!update_spawners(player, world)) {
+            clear();
+            return;
+        }
         const Api api; // Reflection remains bounded by the low-rate encounter scan.
         std::erase_if(saved_, [&](const Saved& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
-            if (usable(actor) && actor->GetWorld() == world && in_encounter(actor, *host_origin) &&
+            if (usable(actor) && actor->GetWorld() == world &&
                 ordinary_enemy(actor, world) && same_controller(saved, actor, object_field(actor, L"Controller")) &&
                 api.paused(saved.brain).value_or(false)) return false;
             restore(api, saved);
             return true;
         });
 
-        saved_.reserve(MaxSharedEnemies); // No allocation occurs after taking an AI lock.
         if (!for_each_enemy(player, world, [&](AActor* actor) {
-            if (saved_.size() < MaxSharedEnemies && in_encounter(actor, *host_origin) && ordinary_enemy(actor, world) &&
+            if (ordinary_enemy(actor, world) &&
                 std::none_of(saved_.begin(), saved_.end(), [&](const Saved& saved) { return saved.actor.Get() == actor; })) {
                 suppress(api, actor);
             }
@@ -242,15 +326,21 @@ public:
             for (const auto& saved : saved_) restore(api, saved);
             saved_.clear();
         }
+        for (const auto& saved : spawners_) {
+            restore_spawner(saved);
+        }
+        spawners_.clear();
         world_ = nullptr;
         next_scan_ = 0;
     }
 
-    // Counts actual native suspension leases.
+    // Counts actual native suspension leases and checked stock spawners.
     std::size_t count() const { return saved_.size(); }
+    std::size_t spawner_count() const { return spawners_.size(); }
 
 private:
-    std::vector<Saved> saved_; // Bounded by the stock enemy roster limit.
+    std::vector<Saved> saved_; // One restore record per admitted local enemy, independent of the wire roster.
+    std::vector<SavedSpawner> spawners_; // One restore record per supported loaded spawner.
     UWorld* world_{}; // Compared by address only when the caller supplies the current world.
     ULONGLONG next_scan_{}; // Next native world scan in monotonic milliseconds.
 };

@@ -1,24 +1,29 @@
-// Reads a checked stock flag without modifying gameplay state.
-std::optional<bool> enemy_flag(UObject* object, const wchar_t* name) {
-    auto* field = scalar(object, name, L"BoolProperty", 1, object->GetClassPrivate()->GetPropertiesSize());
-    return field ? std::optional<bool>(static_cast<FBoolProperty*>(field)->GetPropertyValueInContainer(object)) :
-                   std::nullopt;
-}
-
-// Matches ordinary roaming enemies to their known stock spawner. QTE markers can also use this class.
+// Matches ordinary roaming enemies to the two audited stock spawner families.
 bool ordinary_enemy(AActor* candidate, UWorld* world) {
     if (!usable(candidate) || candidate->GetWorld() != world) return false;
     auto* spawner = object_field(candidate, L"OwnerSpawner");
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
     if (!usable(type) || spawner->GetWorld() != world ||
-        type->GetPathName() != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" ||
-        type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple") ||
         enemy_flag(candidate, L"bSpawnSequence").value_or(true) ||
         enemy_flag(spawner, L"bInvokeEvent").value_or(true) ||
         enemy_flag(spawner, L"bEventBattle").value_or(true)) {
         return false;
     }
-    const auto size = type->GetPropertiesSize(); // All three QTE actor pointers must be present and unset.
+    const auto path = type->GetPathName();
+    const auto size = type->GetPropertiesSize();
+    if (path == L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnReinforce.BP_SpawnReinforce_C" &&
+        type->GetSuperClass() == find(L"/Script/MadeInAbyss.MIASpawnReinforce")) {
+        // Ordinary reinforcement placements have no scripted refill condition or quota.
+        auto* condition = scalar(spawner, L"RefillConditions", L"IntProperty", sizeof(std::int32_t), size);
+        auto* count = scalar(spawner, L"RefillNum", L"IntProperty", sizeof(std::int32_t), size);
+        return condition && count && *condition->ContainerPtrToValuePtr<std::int32_t>(spawner) == 0 &&
+               *count->ContainerPtrToValuePtr<std::int32_t>(spawner) == 0;
+    }
+    if (path != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" ||
+        type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple")) {
+        return false;
+    }
+    // All three QTE actor pointers on the simple spawner must be present and unset.
     for (const auto* name : {L"QTE_PlayLocation", L"QTE_PlayerLocation", L"QTE_EnemyLocation"}) {
         auto* field = scalar(spawner, name, L"ObjectProperty", sizeof(UObject*), size);
         if (!field || *field->ContainerPtrToValuePtr<UObject*>(spawner)) return false;

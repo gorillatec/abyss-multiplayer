@@ -1,5 +1,5 @@
 // Reads an enemy or spawner flag without assuming a native object offset.
-std::optional<bool> enemy_damage_flag(UObject* object, const wchar_t* name) {
+std::optional<bool> enemy_flag(UObject* object, const wchar_t* name) {
     const auto size = object->GetClassPrivate()->GetPropertiesSize();
     auto* flag = scalar(object, name, L"BoolProperty", 1, size);
     if (!flag) {
@@ -13,8 +13,8 @@ std::optional<bool> enemy_damage_flag(UObject* object, const wchar_t* name) {
 bool ordinary_enemy_damage_target(AActor* enemy) {
     auto* type = enemy->GetClassPrivate();
     if (!type->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/") ||
-        !enemy_damage_flag(enemy, L"bCanBeDamaged").value_or(false) ||
-        enemy_damage_flag(enemy, L"bSpawnSequence").value_or(true)) {
+        !enemy_flag(enemy, L"bCanBeDamaged").value_or(false) ||
+        enemy_flag(enemy, L"bSpawnSequence").value_or(true)) {
         return false;
     }
     // Native subclasses can implement their own phase and damage rules.
@@ -25,8 +25,8 @@ bool ordinary_enemy_damage_target(AActor* enemy) {
                 return false;
             }
             auto* spawner = object_field(enemy, L"OwnerSpawner");
-            return !spawner || (!enemy_damage_flag(spawner, L"bInvokeEvent").value_or(true) &&
-                                !enemy_damage_flag(spawner, L"bEventBattle").value_or(true));
+            return !spawner || (!enemy_flag(spawner, L"bInvokeEvent").value_or(true) &&
+                                !enemy_flag(spawner, L"bEventBattle").value_or(true));
         }
         type = static_cast<UClass*>(type->GetSuperStruct());
     }

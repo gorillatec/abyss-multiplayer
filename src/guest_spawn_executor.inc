@@ -269,6 +269,24 @@ bool install_gate() {
     return installed;
 }
 
+// Recover the scope of stock enemy sublevels while the spawner's world is still linking.
+bool ordinary_cooked_spawner(AActor* spawner) {
+    constexpr auto rejected = static_cast<EObjectFlags>(RF_NeedLoad | RF_BeginDestroyed | RF_FinishDestroyed |
+                                                        RF_ClassDefaultObject | RF_ArchetypeObject);
+    auto* item = spawner ? spawner->GetObjectItem() : nullptr;
+    if (!item || item->GetUObject() != spawner || !UObjectArray::IsValid(item, false) ||
+        !spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(rejected)) return false;
+
+    const auto path = spawner->GetPathName();
+    if (!std::wstring_view(path).starts_with(MapDirectory)) return false;
+    const auto relative = std::wstring_view(path).substr(MapDirectory.size());
+    if (relative.size() < 3 || !relative.substr(2).starts_with(L"/Enemies/") ||
+        relative.find(L":PersistentLevel.") == std::wstring_view::npos ||
+        relative[0] < L'0' || relative[0] > L'9' || relative[1] < L'0' || relative[1] > L'9') return false;
+    const auto level = static_cast<std::uint32_t>((relative[0] - L'0') * 10 + relative[1] - L'0');
+    return level <= 50 && supported_level(level) && ordinary_spawner_definition(spawner);
+}
+
 // Unknown callers and stock scripted spawners retain the original native behavior.
 bool intercept_spawn(AActor* spawner, bool restore) noexcept {
     const auto original = gate_original.load();
@@ -288,6 +306,7 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
                 if (package.starts_with(MapDirectory) && travel_level(package) &&
                     ordinary_spawner(spawner, world)) return false;
             }
+            if (role == GuestRole && ordinary_cooked_spawner(spawner)) return false;
         } catch (...) {
             // Missing reflection and unsupported worlds leave stock gameplay intact.
         }

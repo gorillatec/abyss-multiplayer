@@ -1179,20 +1179,22 @@ void replicates_enemy_actions() {
     net.sessions[B].update(sample(Second), 0);
     net.flush();
     const std::string mesh = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    const std::string hammerbeak = "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
     auto action = std::make_shared<ActionAnimation>();
     action->asset = "/Game/MadeInAbyss/Enemies/1040Oryx/Animations/A_1040_Idle.A_1040_Idle";
     action->instance = 31;
     action->clip_end = 1;
     auto other_action = std::make_shared<ActionAnimation>(*action);
+    other_action->asset = "/Game/MadeInAbyss/Enemies/1160Onituchibashi/Animations/A_1160_Attack_Beak_Attack.A_1160_Attack_Beak_Attack";
     other_action->instance = 32;
     EnemyView view{First, {}};
     view.enemies.push_back({7, mesh, sample(First, 30).pose, {70, 100}, action});
-    view.enemies.push_back({8, mesh, sample(First, 60).pose, {60, 100}, other_action});
+    view.enemies.push_back({8, hammerbeak, sample(First, 60).pose, {60, 100}, other_action});
     host.update_enemies(view, 0);
     const auto roster = take(host);
     const auto first = take(host);
     const auto second = take(host);
-    require(roster.reliable && roster.peer == A && roster.bytes.size() == 20 + 2 * (41 + mesh.size()) &&
+    require(roster.reliable && roster.peer == A && roster.bytes.size() == 20 + 2 * 41 + mesh.size() + hammerbeak.size() &&
             first.reliable && first.peer == A && second.reliable && second.peer == A && !host.next_packet(),
             "first roster sends each enemy's action separately to its same-map viewer");
     deliver(guest, Host, first);
@@ -1209,11 +1211,16 @@ void replicates_enemy_actions() {
     deliver(guest, Host, wrong_map);
     require(!guest.visible_enemies().enemies[0].animation,
             "pre-roster, non-host, cross-folder and wrong-map actions are ignored");
+    auto wrong_species = first; // Keep an authentic Oryx action but target the Hammerbeak roster row.
+    wrong_species.bytes[17] = 8; // Opcode, viewer epoch, roster revision, and map precede the enemy ID.
+    deliver(guest, Host, wrong_species);
+    require(!guest.visible_enemies().enemies[1].animation, "an unrelated stock enemy action cannot animate the Hammerbeak");
     deliver(guest, Host, first);
     deliver(guest, Host, second);
     require(guest.visible_enemies().enemies[0].animation && guest.visible_enemies().enemies[0].animation->instance == 31 &&
-            guest.visible_enemies().enemies[1].animation && guest.visible_enemies().enemies[1].animation->instance == 32,
-            "coalescing preserves independent action state for both enemies");
+            guest.visible_enemies().enemies[1].animation && guest.visible_enemies().enemies[1].animation->instance == 32 &&
+            guest.visible_enemies().enemies[1].animation->asset == other_action->asset,
+            "coalescing preserves the Oryx action and the Hammerbeak's inherited 1160 action");
 
     auto phase = std::make_shared<ActionAnimation>(*action);
     phase->position = 0.2f;

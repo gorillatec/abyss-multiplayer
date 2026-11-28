@@ -283,13 +283,22 @@ inline bool stock_enemy_mesh(std::string_view path) {
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
 }
 
-// Enemy playback stays in the audited mesh family's cooked animation folder.
+// Resolves the authored animation family for the stock enemy mesh.
+inline std::string_view stock_enemy_animation_family(std::string_view mesh) {
+    constexpr std::string_view Hammerbeak =
+        "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
+    // BP_1050Tuchibashi replaces the body but inherits the 1160 animation assets.
+    if (mesh == Hammerbeak) return "/Game/MadeInAbyss/Enemies/1160Onituchibashi";
+    return stock_enemy_mesh(mesh) ? mesh.substr(0, mesh.find("/Meshes/")) : std::string_view{};
+}
+
+// Enemy playback stays within the audited stock animation family.
 inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) {
     constexpr std::string_view Animations = "/Animations/";
-    if (!stock_enemy_mesh(mesh) || clip.size() > 192) {
+    const auto root = stock_enemy_animation_family(mesh);
+    if (root.empty() || clip.size() > 192) {
         return false;
     }
-    const auto root = mesh.substr(0, mesh.find("/Meshes/"));
     const auto slash = clip.rfind('/');
     const auto dot = clip.find('.');
     return clip.substr(0, root.size()) == root && clip.substr(root.size(), Animations.size()) == Animations &&

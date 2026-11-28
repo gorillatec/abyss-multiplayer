@@ -105,7 +105,7 @@ class SharedLootNative {
         auto* call = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:IsImportantItem", 2, 8, true);
         auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
         if (id <= 0 || !call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return false;
-        auto* item = scalar(call, L"ID", L"IntProperty", sizeof(id), call->GetParmsSize());
+        auto* item = scalar(call, L"Id", L"IntProperty", sizeof(id), call->GetParmsSize());
         auto* important = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
         if (!item || !important) return false;
         alignas(16) std::array<std::byte, 8> frame{};
@@ -194,13 +194,13 @@ class SharedLootNative {
             call->GetOuterPrivate() != corpse->GetClassPrivate()) return std::nullopt;
         auto* out = scalar(call, L"OutItems", L"ArrayProperty", sizeof(FScriptArray), call->GetParmsSize());
         auto* inner = out ? static_cast<FArrayProperty*>(out)->GetInner() : nullptr;
+        constexpr std::size_t stride = 16; // Retail FMIAItem includes four bytes of unreflected storage.
         if (!inner || inner->GetClass().GetFName().ToString() != L"StructProperty" ||
-            inner->GetElementSize() != 3 * sizeof(std::int32_t)) return std::nullopt;
+            inner->GetElementSize() != stride) return std::nullopt;
         auto* type = static_cast<FStructProperty*>(inner)->GetStruct();
         if (!usable(type) || type->GetPathName() != L"/Script/MadeInAbyss.MIAItem" ||
-            type->GetStructureSize() != 3 * sizeof(std::int32_t)) return std::nullopt;
-        constexpr auto stride = 3 * sizeof(std::int32_t);
-        auto* id = scalar(type, L"ID", L"IntProperty", sizeof(std::int32_t), stride);
+            type->GetStructureSize() != stride) return std::nullopt;
+        auto* id = scalar(type, L"Id", L"IntProperty", sizeof(std::int32_t), stride);
         auto* num = scalar(type, L"Num", L"IntProperty", sizeof(std::int32_t), stride);
         auto* work = scalar(type, L"Work", L"IntProperty", sizeof(std::int32_t), stride);
         if (!id || !num || !work) return std::nullopt;
@@ -218,7 +218,8 @@ class SharedLootNative {
             const auto item = *id->ContainerPtrToValuePtr<std::int32_t>(entry);
             const auto count = *num->ContainerPtrToValuePtr<std::int32_t>(entry);
             const auto value = *work->ContainerPtrToValuePtr<std::int32_t>(entry);
-            if (item <= 0 || count != 1 || value != -1 || !ordinary_item(item)) return std::nullopt;
+            // Stock MakeMIAItem resolves a -1 work parameter to the database default when present.
+            if (item <= 0 || count != 1 || value < -1 || !ordinary_item(item)) return std::nullopt;
             result.push_back({static_cast<std::uint32_t>(item), static_cast<std::uint32_t>(count), value});
         }
         return result;
@@ -414,34 +415,47 @@ public:
         return view;
     }
 
-    std::optional<LootGrant> claim(AActor* player, UWorld* world, const GuestLootClaim& claim) {
+    std::optional<LootGrant> claim(AActor* player, UWorld* world, const GuestLootClaim& claim,
+                                   void (*report)(const char*) = nullptr) {
+        const auto decline = [report](const char* reason) -> std::optional<LootGrant> {
+            if (report) report(reason);
+            return std::nullopt;
+        };
         if (!usable(player) || player->GetWorld() != world || world != host_world_ || !claim.peer ||
-            claim.map != map_ || !claim.id || !claim.appearance || !finite(claim.claimant)) return std::nullopt;
+            claim.map != map_ || !claim.id || !claim.appearance || !finite(claim.claimant)) {
+            return decline("Host declined shared loot because the current map or claimant changed.");
+        }
         const auto source = std::find_if(sources_.begin(), sources_.end(), [&](const Source& entry) {
             return entry.id == claim.id && !entry.consumed;
         });
-        if (source == sources_.end()) return std::nullopt;
+        if (source == sources_.end()) return decline("Host declined shared loot because its source had expired.");
         auto* actor = static_cast<AActor*>(source->actor.Get());
-        if (!usable(actor) || actor->GetWorld() != world) return std::nullopt;
+        if (!usable(actor) || actor->GetWorld() != world) {
+            return decline("Host declined shared loot because its native actor was unavailable.");
+        }
         const auto pose = actor_pose(actor);
-        if (!finite(pose) || distance_squared(pose, claim.claimant) > ClaimRange * ClaimRange) return std::nullopt;
+        if (!finite(pose) || distance_squared(pose, claim.claimant) > ClaimRange * ClaimRange) {
+            return decline("Host declined shared loot because the native source was out of reach.");
+        }
         if (auto* enemy = corpse_enemy(actor, world)) {
-            if (source->corpse.Get() != enemy || !corpse_ready(actor) || !stock_idle(actor)) return std::nullopt;
+            if (source->corpse.Get() != enemy || !corpse_ready(actor) || !stock_idle(actor)) {
+                return decline("Host declined shared loot because the native carcass was unavailable for cutting.");
+            }
             if (!source->rolled) source->rolled = corpse_items(actor);
-            if (!source->rolled) return std::nullopt;
+            if (!source->rolled) return decline("Host declined shared loot because the stock carcass items could not be read.");
             LootGrant grant{claim.peer, claim.map, claim.id, *source->rolled};
-            if (!consume_corpse(actor, enemy)) return std::nullopt;
+            if (!consume_corpse(actor, enemy)) return decline("Host could not finalize the stock carcass.");
             source->consumed = true;
             return grant;
         }
         if (const auto drop = ground(actor, world)) {
-            if (!interactable(actor)) return std::nullopt;
+            if (!interactable(actor)) return decline("Host declined shared loot because the stock drop was busy.");
             LootGrant grant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(drop->item), 1, -1}}};
-            if (!consume_ground(actor, *drop)) return std::nullopt;
+            if (!consume_ground(actor, *drop)) return decline("Host could not remove the stock drop.");
             source->consumed = true;
             return grant;
         }
-        return std::nullopt;
+        return decline("Host declined shared loot because its stock pickup state changed.");
     }
 
     void suppress(AActor* player, UWorld* world, bool shared, ULONGLONG now) {

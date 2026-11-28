@@ -132,9 +132,12 @@ struct CharacterEffect {
 };
 
 inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; // Shipped item particle packages.
+inline constexpr std::string_view StockAssaultParticle =
+    "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Assault_01.PS_Chr0001_Assault_01"; // Authored pickaxe and machete movement burst.
 
 // These stock bursts are authored by attack notifies. The action owns their playback.
 inline bool authored_swing_burst(std::string_view path) {
+    if (path == StockAssaultParticle) return true;
     constexpr std::array<std::string_view, 11> assets{
         "Machete/PS_QTE_Slash", "Machete/PS_Slash", "Stick/PS_Pickel_Combo_Charge_05_Smoke",
         "Stick/PS_QTE_Stick_Trail", "Stick/PS_QTE_Stick_Wind_01", "Stick/PS_QTE_Stick_Wind_02",
@@ -167,7 +170,7 @@ inline bool uses_stock_root_socket(const CharacterEffect& effect) {
         !effect.trail_end.empty()) {
         return false;
     }
-    if (path.substr(0, StockItemEffects.size()) == StockItemEffects) {
+    if (path.substr(0, StockItemEffects.size()) == StockItemEffects || path == StockAssaultParticle) {
         return true;
     }
     if (path.substr(0, Root.size()) != Root) return false;

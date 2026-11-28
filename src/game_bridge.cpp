@@ -2299,7 +2299,7 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
         }
         CharacterEffect effect{};
         effect.asset = item_name(particle->GetPathName());
-        if (!std::string_view(effect.asset).starts_with(StockItemEffects)) {
+        if (!std::string_view(effect.asset).starts_with(StockItemEffects) && effect.asset != StockAssaultParticle) {
             continue;
         }
         effect.instance = action.instance;
@@ -4621,7 +4621,8 @@ struct GameBridge::Impl {
                     }
                     cue.played = true;
                     RemoteEffectSlot particle{}; // Cascade auto-destroys this one-shot after it finishes.
-                    cue.spawned = phase - cue.at <= 0.18f && spawn_remote_effect(particle, actor, cue.effect, cue.detached);
+                    const auto cue_grace = 0.18f * std::max(1.0f, action->play_rate); // Keep the same grace at faster montage rates.
+                    cue.spawned = phase - cue.at <= cue_grace && spawn_remote_effect(particle, actor, cue.effect, cue.detached);
                     if (cue.spawned && log && logged_action_particles < 4) {
                         ++logged_action_particles;
                         log(("Remote stock action particle: " + cue.effect.asset).c_str());
@@ -5174,7 +5175,7 @@ struct GameBridge::Impl {
                 if (claim.map != map || std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
                     return peer.peer == claim.peer && peer.map == map && peer.appearance == claim.appearance;
                 })) continue;
-                if (auto grant = loot_native.claim(player, world, claim)) {
+                if (auto grant = loot_native.claim(player, world, claim, log)) {
                     grants.push_back(std::move(*grant));
                     if (log) log("Host committed one shared loot claim.");
                 } else {

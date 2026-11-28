@@ -61,6 +61,7 @@ constexpr ULONGLONG RestoreTimeout = 30000; // Bound the wait for a playable paw
 constexpr ULONGLONG RestorePawnReady = 250; // Give the newly possessed pawn time to finish setup.
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxPendingEnemyHits = 8; // A few accepted contacts can wait for the next game tick.
+constexpr ULONGLONG GuestStrikeLifetime = 750; // Allow one proxy admission pass before a strike expires.
 constexpr float DegreesToRadians = 0.01745329251994329577f;
 constexpr float ProxyLife = 15.0f;
 
@@ -3276,19 +3277,14 @@ public:
     }
 
     // Revalidates a host roster identity against the current world before any native damage call.
-    AActor* live_enemy(AActor* player, UWorld* world, std::uint32_t id) const {
+    AActor* live_enemy(UWorld* world, std::uint32_t id) const {
         const auto found = std::find_if(sources_.begin(), sources_.end(),
             [id](const Source& source) { return source.id == id; });
         if (found == sources_.end()) {
             return nullptr;
         }
-        AActor* target = nullptr;
-        for_each_enemy(player, world, [&](AActor* actor) {
-            if (found->actor.matches(actor) && ordinary_enemy(actor, world)) {
-                target = actor;
-            }
-        });
-        return target;
+        auto* target = static_cast<AActor*>(found->live.Get()); // Weak handle rejects reused actor slots.
+        return ordinary_enemy(target, world) && found->actor.matches(target) ? target : nullptr;
     }
 
     // Uses the current host roster identity for damage caused by its native enemy.
@@ -3723,7 +3719,12 @@ struct GameBridge::Impl {
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
     MapId enemy_authority_map{}; // Reliable world lease, independent of render heartbeat freshness.
     std::vector<EnemyHit> local_hits; // Contacts from the guest's live stock weapon.
-    std::vector<GuestEnemyHit> accepted_hits; // Network-validated intents for the host game thread.
+    struct PendingGuestStrike {
+        GuestEnemyHit hit; // Session-validated contact, weapon damage and guest appearance.
+        ULONGLONG expires{}; // The game thread can wait briefly for a native proxy slot.
+    };
+    std::vector<PendingGuestStrike> accepted_hits; // Network-validated intents for the host game thread.
+    std::vector<PendingGuestStrike> pending_proxy_hits; // Game-thread-only strikes awaiting their matching pawn.
     GuestEnemyView guest_enemy_view; // Suspends local ordinary enemies in the shared encounter.
     EnemyGuestTargets guest_targets; // Host owns the native AI target and the stock party lease.
     GuestSpawnAuthority guest_spawn_authority; // Current same-map permissions for real stock host spawners.
@@ -4157,6 +4158,7 @@ struct GameBridge::Impl {
         guest_enemy_view.clear();
         guest_targets.clear();
         guest_spawn_authority.clear();
+        pending_proxy_hits.clear();
         native_enemy_receipt.reset();
         refill_guest_target = {};
         enemy_mirror.clear();
@@ -4853,22 +4855,7 @@ struct GameBridge::Impl {
             guest_spawn_authority.clear();
         }
         const bool hosting = enemy_capture.load();
-        if (hosting) {
-            std::vector<GuestEnemyHit> hits;
-            {
-                const std::lock_guard<std::mutex> lock(mailbox);
-                hits.swap(accepted_hits);
-            }
-            for (const auto& hit : hits) {
-                auto* enemy = hit.map == map ? enemy_mirror.live_enemy(actor, world, hit.hit.enemy) : nullptr;
-                if (enemy && reachable_enemy(actor, enemy, hit.attacker) && apply_enemy_hit(enemy, actor, hit)) {
-                    next_enemy_capture = 0;
-                    if (log) {
-                        log("Host applied a guest melee hit to a native enemy.");
-                    }
-                }
-            }
-        }
+        update_guest_combat(actor, world, remotes, now, hosting);
         if (hosting && now >= next_enemy_capture) {
             next_enemy_capture = now + 200;
             enemies_sample = enemy_mirror.capture(actor, world, map, pose, remotes, now);
@@ -4909,20 +4896,24 @@ struct GameBridge::Impl {
         }
         present(actor, world, pose, remotes, now);
         enemy_mirror.show(world, map, enemies, now, log);
-        if (hosting) {
-            restore_guest_target_health();
-            guest_targets.update(actor, world, map, remotes, now, log);
-        } else {
-            guest_targets.update(actor, world, map, {}, now, log);
-        }
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();
         if (shared_world) {
+            constexpr auto health_path = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
             for (const auto& damage : damage_for_guest) {
+                const auto before = log ? native_float(actor, health_path) : std::nullopt;
                 if (apply_shared_enemy_damage(actor, enemy_mirror.visual_enemy(damage.enemy, world), damage.amount)) {
                     next_health_sample = 0;
-                    if (log) log("Guest native health changed from a confirmed host enemy hit.");
+                    if (log) {
+                        const auto after = native_float(actor, health_path);
+                        if (before && after) {
+                            char line[115]; // Actual HP may differ from the stock proxy's loss.
+                            std::snprintf(line, sizeof(line), "Guest native HP %.2f -> %.2f from a confirmed host enemy hit.",
+                                          *before, *after);
+                            log(line);
+                        }
+                    }
                 }
             }
         }
@@ -4953,6 +4944,60 @@ struct GameBridge::Impl {
         }
     }
 
+    // Uses one native pawn for both directions, and expires a strike if its matching pawn cannot be leased.
+    void update_guest_combat(AActor* host, UWorld* world, const std::vector<RemotePlayer>& remotes,
+                             ULONGLONG now, bool hosting) {
+        if (!hosting) {
+            pending_proxy_hits.clear();
+            guest_targets.update(host, world, map, {}, now, log);
+            return;
+        }
+
+        const auto current = [&](const PendingGuestStrike& strike) {
+            const auto& hit = strike.hit;
+            return now < strike.expires && hit.map == map && hit.appearance &&
+                   std::any_of(remotes.begin(), remotes.end(), [&](const RemotePlayer& peer) {
+                       return peer.peer == hit.peer && peer.map == map && peer.appearance == hit.appearance;
+                   }) && enemy_mirror.live_enemy(world, hit.hit.enemy);
+        };
+        std::erase_if(pending_proxy_hits, [&](const auto& strike) { return !current(strike); });
+        std::vector<PendingGuestStrike> received; // Hold the mailbox only while moving the pending snapshot.
+        {
+            const std::lock_guard<std::mutex> lock(mailbox);
+            received.swap(accepted_hits);
+        }
+        for (const auto& strike : received) {
+            if (pending_proxy_hits.size() >= MaxPendingEnemyHits) break;
+            if (current(strike)) pending_proxy_hits.push_back(strike);
+        }
+
+        restore_guest_target_health();
+        PeerId melee_peer{}; // Prioritize a ready proxy's strikes before requesting an empty slot.
+        if (!pending_proxy_hits.empty()) {
+            const auto prior = guest_targets.active_target();
+            const auto requested = std::find_if(pending_proxy_hits.begin(), pending_proxy_hits.end(),
+                [&](const auto& strike) { return !prior || prior->peer == strike.hit.peer; });
+            if (requested != pending_proxy_hits.end()) melee_peer = requested->hit.peer;
+        }
+        guest_targets.update(host, world, map, remotes, now, log, melee_peer);
+        if (pending_proxy_hits.empty() || !enemy_capture.load()) return;
+        const auto target = guest_targets.active_target();
+        if (!target || target->map != map) return;
+
+        std::erase_if(pending_proxy_hits, [&](const auto& strike) {
+            const auto& hit = strike.hit;
+            if (hit.peer != target->peer) return false;
+            auto* enemy = enemy_mirror.live_enemy(world, hit.hit.enemy);
+            const auto origin = actor_pose(target->pawn); // The actual proxy position supplies the native attack ray.
+            if (enemy && finite(origin) && reachable_enemy(host, enemy, origin) &&
+                apply_enemy_hit(enemy, target->pawn, hit)) {
+                next_enemy_capture = 0;
+                if (log) log("Host applied a guest melee hit through its combat proxy.");
+            }
+            return true;
+        });
+    }
+
     // Restores only the host's invisible combat target after it accounted for actual native HP loss.
     void restore_guest_target_health() {
         auto* pawn = static_cast<AActor*>(refill_guest_target.Get());
@@ -4972,7 +5017,7 @@ struct GameBridge::Impl {
         status->ProcessEvent(recovery, frame.data());
     }
 
-    // Observes only native ordinary Man-toyer damage against the currently leased guest pawn.
+    // Observes audited stock enemies damaging the currently leased guest pawn.
     void watch_guest_target_damage(UObject* receiver, UFunction* event, void* frame, bool finished) {
         if (!active.load() || !enemy_capture.load() || game_thread.load() != GetCurrentThreadId() ||
             !receiver || !event || !frame) return;
@@ -4990,13 +5035,16 @@ struct GameBridge::Impl {
             const std::lock_guard<std::mutex> lock(mailbox);
             if (host_enemy_damage.size() < MaxPendingEnemyHits) {
                 host_enemy_damage.push_back({receipt->peer, receipt->map, receipt->enemy, amount});
-                if (log) log("Host observed native Man-toyer damage to the guest target.");
+                if (log) {
+                    char line[104]; // Reports the proxy's stock health before and after the confirmed hit.
+                    std::snprintf(line, sizeof(line), "Host observed native enemy damage to the guest target (HP %.1f to %.1f).",
+                                  receipt->before, *after);
+                    log(line);
+                }
             }
             return;
         }
-        if (native_enemy_receipt || !usable(receiver) || event->GetNumParms() != 5 ||
-            receiver->GetClassPrivate()->GetPathName() !=
-                L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C") return;
+        if (native_enemy_receipt || event->GetNumParms() != 5 || guest_target_range(receiver) <= 0.0f) return;
         const auto target = guest_targets.active_target();
         if (!target || target->map != map) return;
         auto* damaged = scalar(event, L"DamagedActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
@@ -5275,11 +5323,12 @@ void GameBridge::queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits) {
         return;
     }
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    const auto expires = game_time_ms() + GuestStrikeLifetime;
     for (const auto& hit : hits) {
         if (impl_->accepted_hits.size() >= MaxPendingEnemyHits) {
             break;
         }
-        impl_->accepted_hits.push_back(hit);
+        impl_->accepted_hits.push_back({hit, expires});
     }
 }
 

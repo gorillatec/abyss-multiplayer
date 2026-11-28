@@ -116,22 +116,34 @@ bool same_enemy_action(const std::shared_ptr<const ActionAnimation>& first,
            first->blend_out == second->blend_out && first->looping == second->looping);
 }
 
-// The shipped DT_ItemInfomation base offense values for the four starter melee meshes.
-// The first pass applies base offense only. It does not emulate hitzones or combo multipliers.
-float starter_melee_damage(const ActionAnimation* action, const HeldItemAppearance* item) {
+// Validates a stock Pickel or Machete swing against the authored held mesh and base offense.
+float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance* item) {
     if (!action || !item || item->skeletal || action->looping || action->play_rate <= 0.0f) {
         return 0.0f;
     }
-    constexpr std::array<std::string_view, 2> Pickaxes{
-        "/Game/MadeInAbyss/Items/4396Pickel/S_4396Pickel.S_4396Pickel",
-        "/Game/MadeInAbyss/Items/4397Pickel/S_4397Pickel.S_4397Pickel"
+    // Effective retail DT_ItemInfomation, Item_4396 through Item_4409.
+    constexpr std::array<float, 14> BaseOffense{
+        30, 30, 80, 80, 140, 220, 330, // Pickel
+        25, 25, 65, 65, 115, 175, 265  // Machete
     };
-    constexpr std::array<std::string_view, 2> Hatchets{
-        "/Game/MadeInAbyss/Items/4403Machete/S_4403Machete.S_4403Machete",
-        "/Game/MadeInAbyss/Items/4404Machete/S_4404Machete.S_4404Machete"
-    };
-    const bool pickax = std::find(Pickaxes.begin(), Pickaxes.end(), item->mesh) != Pickaxes.end();
-    if (!pickax && std::find(Hatchets.begin(), Hatchets.end(), item->mesh) == Hatchets.end()) {
+    constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
+    std::string_view asset = item->mesh;
+    if (asset.substr(0, Items.size()) != Items) return 0.0f;
+    asset.remove_prefix(Items.size());
+    const auto slash = asset.find('/');
+    if (slash == std::string_view::npos || slash <= 4) return 0.0f;
+    const auto folder = asset.substr(0, slash);
+    unsigned item_id = 0;
+    for (const char digit : folder.substr(0, 4)) {
+        if (digit < '0' || digit > '9') return 0.0f;
+        item_id = item_id * 10 + static_cast<unsigned>(digit - '0');
+    }
+    const bool pickax = item_id < 4403;
+    const auto object = asset.substr(slash + 1);
+    const auto separator = object.find('.');
+    if (item_id < 4396 || item_id > 4409 || folder.substr(4) != (pickax ? "Pickel" : "Machete") ||
+        object.substr(0, 2) != "S_" || separator != folder.size() + 2 ||
+        object.substr(2, folder.size()) != folder || object.substr(0, separator) != object.substr(separator + 1)) {
         return 0.0f;
     }
     const std::string_view path = action->asset;
@@ -150,7 +162,7 @@ float starter_melee_damage(const ActionAnimation* action, const HeldItemAppearan
         (stage != "_Swing" && stage != "_Move" && !(stage == "_Bkpk" && combo <= (pickax ? '3' : '4')))) {
         return 0.0f;
     }
-    return pickax ? 30.0f : 25.0f;
+    return BaseOffense[item_id - 4396];
 }
 
 // Coarse host-side admission before the native visibility and contact check.
@@ -1328,7 +1340,7 @@ bool Session::submit_enemy_hit(EnemyHit hit) {
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !local_.map || !latest_local_pose_ ||
         !hit.enemy || !newer_epoch(hit.attack, submitted_enemy_attack_) || !local_.action_animation ||
         local_.action_animation->instance != hit.attack ||
-        !starter_melee_damage(local_.action_animation.get(), local_.held_item.get())) {
+        !stock_melee_damage(local_.action_animation.get(), local_.held_item.get())) {
         return false;
     }
     const auto& view = visible_enemies();
@@ -1375,14 +1387,14 @@ void Session::receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* b
         !guest.presence.action_animation || guest.presence.action_animation->instance != hit.attack) {
         return;
     }
-    const auto damage = starter_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get());
+    const auto damage = stock_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get());
     const auto enemy = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(),
                                     [&](const EnemyVisual& candidate) { return candidate.id == hit.enemy; });
     if (!damage || enemy == enemies_.enemies.end() || enemy->health.current <= 0.0f ||
         !enemy_in_melee_reach(guest.presence.pose, enemy->pose)) {
         return;
     }
-    enemy_hits_.push_back({peer, local_.map, hit, guest.presence.pose, damage});
+    enemy_hits_.push_back({peer, local_.map, hit, guest.presence.pose, damage, guest.appearance});
     guest.last_enemy_attack = hit.attack;
     guest.enemy_hit_at = now_ms_;
 }

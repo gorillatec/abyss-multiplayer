@@ -164,15 +164,16 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     return after && *after < *before;
 }
 
-// Guest melee affects an ordinary enemy on the host through its verified local controller.
-bool apply_enemy_hit(AActor* enemy, AActor* host_player, const GuestEnemyHit& hit) {
-    auto* world = usable(host_player) ? host_player->GetWorld() : nullptr;
-    auto* player_class = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAPlayerBase"));
-    auto* controller = object_field(host_player, L"Controller");
-    return world && usable(enemy) && enemy != host_player && enemy->GetWorld() == world &&
-           usable(player_class) && host_player->IsA(player_class) && controller &&
-           object_field(controller, L"Pawn") == host_player && ordinary_enemy_damage_target(enemy) &&
-           apply_stock_point_damage(enemy, host_player, controller, hit.attacker, hit.damage);
+// Keeps native damage attribution on the guest's matched host-owned companion.
+bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit) {
+    constexpr auto CompanionClass =
+        L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
+    auto* world = usable(companion) ? companion->GetWorld() : nullptr;
+    return usable(world) && usable(enemy) && enemy != companion && enemy->GetWorld() == world &&
+           companion->GetClassPrivate()->GetPathName() == CompanionClass &&
+           !enemy_flag(companion, L"bPlayableCharacter").value_or(true) &&
+           !object_field(companion, L"Controller") && ordinary_enemy_damage_target(enemy) &&
+           apply_stock_point_damage(enemy, companion, nullptr, actor_pose(companion), hit.damage);
 }
 
 // The stock generic damage path handles a valid hit even if its visual source retired before arrival.

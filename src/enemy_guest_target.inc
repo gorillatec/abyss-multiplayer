@@ -5,13 +5,24 @@ struct EnemyGuestTarget {
     MapId map{};
 };
 
+// Limits guest combat to stock enemies that select an actor from the native Party.
+float guest_target_range(UObject* enemy) {
+    if (!usable(enemy)) return 0.0f;
+    const auto type = enemy->GetClassPrivate()->GetPathName(); // Compare the live class, including its cooked package.
+    if (type == L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C") {
+        return 650.0f; // Stock acquisition is 500 cm, with a short attack margin.
+    }
+    // The plants retain their own authored cones and attack ranges inside this admission bound.
+    return type == VineBinderClass || type == TallVineBinderClass ? 2000.0f : 0.0f;
+}
+
 // Gives one admitted guest an invisible native target while preserving the real local pawn.
 class EnemyGuestTargets {
     static constexpr auto SequenceClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
-    static constexpr auto FuchiClass = L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C";
     static constexpr auto GameModeClass = L"/Script/MadeInAbyss.MIAGameModeBase";
     static constexpr ULONGLONG MoveInterval = 50; // The independent cosmetic proxy handles rendering at frame rate.
-    static constexpr ULONGLONG CensusInterval = 500; // Native Party and enemy scans run only for admission or retirement.
+    static constexpr ULONGLONG CensusInterval = 500; // Limits native scans for threat discovery and safe retirement.
+    static constexpr ULONGLONG LeaseGrace = 1000; // Preserve the target through a short lunge or a second melee strike.
 
     enum class State { empty, active, retiring, destroying };
 
@@ -21,7 +32,7 @@ class EnemyGuestTargets {
     FWeakObjectPtr rope_; // Native teardown owns these independent stock helpers.
     FWeakObjectPtr swing_;
     UObject* host_capsule_{}; // Compared against the original live host's current field before use.
-    FWeakObjectPtr threat_; // Live ordinary Man-toyer near the guest.
+    FWeakObjectPtr threat_; // Live ordinary enemy using stock Party targeting near the guest.
     FUObjectItem* pawn_item_{}; // Releases the exact Party occupant even if it is pending kill.
     bool began_spawn_{}; // Distinguishes a blocked placement from an unsafe partial construction.
     float minimum_health_{}; // Stops exposing a damaged dummy to the native death path.
@@ -36,6 +47,7 @@ class EnemyGuestTargets {
     bool movement_ignored_{}; // An ignore pair added only for the real host's capsule.
     ULONGLONG next_move_{};
     ULONGLONG next_census_{};
+    ULONGLONG lease_until_{}; // Last valid nearby threat or authenticated melee request, plus grace.
     GameBridge::Log log_{};
 
     // Returns the exact host map mode through its native world-context getter.
@@ -286,23 +298,22 @@ class EnemyGuestTargets {
 
     // Tests the current stock encounter without touching the enemy's targeting logic.
     static bool nearby_threat(AActor* enemy, UWorld* world, Pose guest_pose) {
-        constexpr float Range = 650.0f; // Stock acquisition is 500 cm, with a short attack margin.
-        if (!usable(enemy) || enemy->GetWorld() != world || enemy->GetClassPrivate()->GetPathName() != FuchiClass ||
+        const auto range = guest_target_range(enemy);
+        if (range <= 0.0f || enemy->GetWorld() != world ||
             !ordinary_enemy(enemy, world) || enemy_flag(enemy, L"bHidden").value_or(true)) return false;
         const auto pose = actor_pose(enemy);
         const auto dx = pose.x - guest_pose.x;
         const auto dy = pose.y - guest_pose.y;
         const auto dz = pose.z - guest_pose.z;
-        if (dx * dx + dy * dy + dz * dz > Range * Range) return false;
+        if (dx * dx + dy * dy + dz * dz > range * range) return false;
         const auto hp = native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         return hp && *hp > 0.0f;
     }
 
-    // Finds a live ordinary Man-toyer near the guest. This never wakes a dormant spawner.
+    // Finds a supported live threat with one native class census and no spawner writes.
     bool find_threat(AActor* host, UWorld* world, Pose pose) {
-        if (nearby_threat(static_cast<AActor*>(threat_.Get()), world, pose)) return true;
         threat_ = FWeakObjectPtr{};
-        for_each_stock_actor(host, world, FuchiClass, [&](AActor* enemy) {
+        for_each_enemy(host, world, [&](AActor* enemy) {
             if (!threat_.Get() && nearby_threat(enemy, world, pose)) threat_ = enemy_identity(enemy);
         });
         return threat_.Get() != nullptr;
@@ -360,6 +371,7 @@ class EnemyGuestTargets {
         appearance_ = 0;
         slot_ = -1;
         movement_ignored_ = false;
+        lease_until_ = 0;
         state_ = State::empty;
     }
 
@@ -432,7 +444,7 @@ class EnemyGuestTargets {
                 movement_ignored_ = true;
                 if (move_ignore(capsule, target, true) && exchange_slot(mode, host, slot_, nullptr, target)) {
                     state_ = State::active;
-                    if (log_) log_("Host admitted one invisible guest target for native Man-toyer attacks.");
+                    if (log_) log_("Host admitted one invisible guest target for native combat.");
                     return;
                 }
             }
@@ -461,9 +473,9 @@ public:
                                                             std::nullopt;
     }
 
-    // Drives one native pawn from authorized same-map poses on the host game thread.
+    // Drives one native pawn from authorized same-map poses, with an optional validated melee request.
     void update(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
-                ULONGLONG now, GameBridge::Log log) {
+                ULONGLONG now, GameBridge::Log log, PeerId melee_peer = {}) {
         log_ = log;
         if (state_ == State::retiring || state_ == State::destroying) {
             retire(now);
@@ -472,7 +484,7 @@ public:
         auto* controller = object_field(host, L"Controller");
         const bool local_gameplay = controller && usable(world) && host->GetWorld() == world && map &&
             !stock_menu_flag(controller, L"bIsEventPlay");
-        // Limit this path to the two fields with audited ordinary Man-toyer placements.
+        // Limit this path to the two fields with audited ordinary combat encounters.
         const auto world_path = local_gameplay ? world->GetPathName() : std::wstring{};
         const bool playable = world_path.starts_with(L"/Game/MadeInAbyss/Maps/04/") ||
                               world_path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
@@ -496,7 +508,14 @@ public:
                 clear();
                 return;
             }
-            if (!find_threat(host, world, peer->pose)) { clear(); return; }
+            // Prefer a recent verified threat and limit rediscovery while an attack finishes.
+            auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
+            if (!threat_nearby && now >= next_census_) {
+                next_census_ = now + CensusInterval;
+                threat_nearby = find_threat(host, world, peer->pose);
+            }
+            if (threat_nearby || peer->peer == melee_peer) lease_until_ = now + LeaseGrace;
+            if (now >= lease_until_) { clear(); return; }
             if (!set_pose(target->pawn, peer->pose)) { refuse_presence(); clear(); }
             return;
         }
@@ -505,8 +524,10 @@ public:
         for (const auto& peer : peers) {
             const bool refused = peer.peer == rejected_peer_ && peer.map == rejected_map_ &&
                                  peer.appearance == rejected_appearance_;
-            if (!refused && permitted(peer) && find_threat(host, world, peer.pose)) {
+            if (!refused && permitted(peer) &&
+                (melee_peer ? peer.peer == melee_peer : find_threat(host, world, peer.pose))) {
                 admit(host, world, peer);
+                if (state_ == State::active) lease_until_ = now + LeaseGrace;
                 return;
             }
         }

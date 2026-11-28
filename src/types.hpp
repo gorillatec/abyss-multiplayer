@@ -252,6 +252,7 @@ struct GuestEnemyHit {
     EnemyHit hit;
     Pose attacker; // Authenticated guest presence used for the world-space check.
     float damage{}; // Base offense selected on the host from the supported stock weapon.
+    std::uint32_t appearance{}; // Host-issued lifetime of this guest's current appearance.
 };
 
 // One confirmed stock enemy hit, routed only to its target by the host.

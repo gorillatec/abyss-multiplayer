@@ -220,6 +220,36 @@ struct PeerHealth {
     std::shared_ptr<const std::wstring> display_name{}; // Resolved locally through Steam for the HUD.
 };
 
+inline constexpr std::size_t MaxSharedEnemies = 8; // Keeps a full reliable roster within one Steam message.
+
+// A display snapshot of an enemy simulated by the host.
+struct EnemyVisual {
+    std::uint32_t id{}; // Lifetime identity allocated by the host.
+    std::string mesh; // Exact cooked SkeletalMesh object path.
+    Pose pose{}; // World transform of the visible mesh.
+    PlayerHealth health{}; // Stock health read on the host's game thread.
+};
+
+// A roster applies only to one playable map. Zero clears the roster.
+struct EnemyView {
+    MapId map{};
+    std::vector<EnemyVisual> enemies;
+};
+
+// Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
+inline bool stock_enemy_mesh(std::string_view path) {
+    constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
+    const auto slash = path.rfind('/');
+    const auto dot = path.find('.');
+    return path.size() <= 192 && path.substr(0, Root.size()) == Root &&
+           path.find("/Meshes/", Root.size() - 1) != std::string_view::npos &&
+           path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
+           path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==
+               std::string_view::npos &&
+           slash != std::string_view::npos && dot != std::string_view::npos && dot > slash + 1 &&
+           path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+}
+
 // Snapshot of the local controlled pawn.
 struct LocalPlayer {
     MapId map{}; // Current playable map.

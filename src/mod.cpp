@@ -69,7 +69,7 @@ public:
     // Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.31");
+        ModVersion = STR("0.1.32");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         // Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -177,8 +177,7 @@ public:
         send_packets(now);
 
         auto remotes = session_.visible_remotes();
-        game_.publish_enemies(role_ != SessionRole::idle, role_ == SessionRole::host,
-                              role_ == SessionRole::host && !remotes.empty(),
+        game_.publish_enemies(role_ != SessionRole::idle, role_ == SessionRole::host && !remotes.empty(),
                               session_.host_id(), session_.enemy_authority_map(), session_.visible_enemies());
         if (remotes.size() != visible_count_) {
             visible_count_ = remotes.size();
@@ -264,6 +263,8 @@ private:
     void sync_role() {
         const auto role = session_role(transport_.role());
         if (role != role_) {
+            // A host can hold spawns in an empty lobby. Guests wait for the authenticated socket.
+            game_.set_spawn_role(role == SessionRole::host, false);
             save_locations();
             game_.cancel_restore();
             restoring_ = false;
@@ -293,12 +294,16 @@ private:
                     }
                 } else {
                     session_.on_peer_joined(event.peer);
+                    if (role_ == SessionRole::guest && session_.host_id() == event.peer) {
+                        game_.set_spawn_role(false, true);
+                    }
                 }
                 break;
             case TransportEventKind::peer_left:
                 save_locations();
                 pending_joins_.erase(std::remove(pending_joins_.begin(), pending_joins_.end(), event.peer), pending_joins_.end());
                 if (role_ == SessionRole::guest) {
+                    game_.set_spawn_role(false, false);
                     game_.cancel_restore();
                     restoring_ = false;
                 }
@@ -311,6 +316,7 @@ private:
                 session_.on_message(event.peer, event.bytes.data(), event.bytes.size(), event.reliable);
                 break;
             case TransportEventKind::session_ended:
+                game_.set_spawn_role(role_ == SessionRole::host, false);
                 save_locations();
                 game_.cancel_restore();
                 restoring_ = false;

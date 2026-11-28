@@ -1,4 +1,18 @@
-// Admits the stock spawners whose ordinary gameplay can be held during a shared map.
+// Recognizes the roaming raids audited in the stock Map04 and Map07 enemy sublevels.
+bool ambient_raid_spawner(UObject* spawner) {
+    constexpr std::wstring_view placements[] = {
+        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.SpawnRaid_ChouW",
+        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.SpawnRaid_FuchiitachiG",
+        L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.SpawnRaid_ChouW",
+        L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.SpawnRaid_HachidoriG",
+    };
+    auto* raid = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnRaidEnemy"));
+    if (!usable(raid) || !spawner->IsA(raid)) return false;
+    const auto path = spawner->GetPathName(); // Compare the authored placement, not just the enemy species.
+    return std::find(std::begin(placements), std::end(placements), path) != std::end(placements);
+}
+
+// Admits ordinary roaming spawners whose gameplay can be held during a shared map.
 bool ordinary_spawner(UObject* spawner, UWorld* world) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
     if (!usable(type) || spawner->GetWorld() != world ||
@@ -18,7 +32,7 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
     }
     if (path != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" ||
         type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple")) {
-        return false;
+        return ambient_raid_spawner(spawner);
     }
     // All three QTE actor pointers on the simple spawner must be present and unset.
     for (const auto* name : {L"QTE_PlayLocation", L"QTE_PlayerLocation", L"QTE_EnemyLocation"}) {
@@ -355,25 +369,6 @@ class GuestEnemyView {
     }
 
 public:
-    // The stock executor checks this result before consuming a queued ambient spawn.
-    bool block_spawn(UObject* spawner, UFunction* event, void* frame) const {
-        if (!world_ || !event || !frame) {
-            return false;
-        }
-        static const FName match(L"IsConditionMatch", FNAME_Add);
-        if (event->GetNamePrivate() != match || !usable(spawner) || event->GetNumParms() != 1 ||
-            event->GetParmsSize() > 8 || !ordinary_spawner(spawner, world_) ||
-            spawner->GetFunctionByNameInChain(L"IsConditionMatch") != event) {
-            return false;
-        }
-        auto* result = static_cast<FBoolProperty*>(scalar(event, L"ReturnValue", L"BoolProperty", 1, event->GetParmsSize()));
-        if (!result || !result->GetPropertyValueInContainer(frame)) {
-            return false;
-        }
-        result->SetPropertyValueInContainer(frame, false);
-        return true;
-    }
-
     // A native BeginPlay can come from a queued spawn timer even with the spawner's tick held.
     void actor_started(AActor* actor) {
         if (!world_ || !usable(actor) || actor->GetWorld() != world_) {

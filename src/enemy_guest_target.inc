@@ -35,6 +35,7 @@ class EnemyGuestTargets {
     FWeakObjectPtr threat_; // Live ordinary enemy using stock Party targeting near the guest.
     FUObjectItem* pawn_item_{}; // Releases the exact Party occupant even if it is pending kill.
     bool began_spawn_{}; // Distinguishes a blocked placement from an unsafe partial construction.
+    bool warned_hidden_tick_{}; // Reports a missing optional animation binding once per game.
     float minimum_health_{}; // Stops exposing a damaged dummy to the native death path.
     float target_health_{}; // Last measured native HP of the active companion.
     PeerId rejected_peer_{};
@@ -165,6 +166,25 @@ class EnemyGuestTargets {
             static_cast<UClass*>(type) : nullptr;
     }
 
+    // Lets stock damage reaction montages finish on this hidden pawn.
+    static bool tick_hidden_mesh(AActor* target) {
+        auto* mesh = object_field(target, L"Mesh");
+        auto* type = find(MeshComponentClass);
+        if (!usable(type) || !usable(mesh) || mesh->GetClassPrivate() != type || mesh->GetOuterPrivate() != target) {
+            return false;
+        }
+        // The sequence pawn inherits OnlyTickPoseWhenRendered from the stock player mesh.
+        auto* option = scalar(mesh, L"VisibilityBasedAnimTickOption", L"EnumProperty", sizeof(std::uint8_t),
+                              mesh->GetClassPrivate()->GetPropertiesSize());
+        if (!option || !FProperty::VTableLayoutMap.contains(L"ImportText_Internal")) return false;
+        constexpr std::wstring_view label = L"EVisibilityBasedAnimTickOption::AlwaysTickPose";
+        std::uint8_t mode{}; // AlwaysTickPose is 1 on UE4.25 and does not refresh hidden bones.
+        const auto* end = option->ImportText(label.data(), &mode, 0, mesh, nullptr);
+        if (end != label.data() + label.size() || mode != 1) return false;
+        *option->ContainerPtrToValuePtr<std::uint8_t>(mesh) = mode;
+        return true;
+    }
+
     // Hides the companion's owned visuals independently of the sequence Blueprint's SetVisibility calls.
     static bool hide_visuals(AActor* target) {
         auto* mesh = object_field(target, L"Mesh");
@@ -254,6 +274,10 @@ class EnemyGuestTargets {
         const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
             !hp || !std::isfinite(*hp) || *hp <= 0.0f || !hide_visuals(target)) return nullptr;
+        if (!tick_hidden_mesh(target) && !warned_hidden_tick_) {
+            warned_hidden_tick_ = true;
+            if (log_) log_("Could not keep the hidden guest combat proxy's stock animation ticking.");
+        }
         target_health_ = *hp;
         minimum_health_ = std::max(1.0f, *hp * 0.35f);
         return target;
@@ -561,6 +585,7 @@ public:
         if (state_ == State::active) {
             state_ = State::retiring;
             next_census_ = 0;
+            if (log_) log_("Host began retiring the guest combat proxy.");
         }
         retire(game_time_ms());
     }

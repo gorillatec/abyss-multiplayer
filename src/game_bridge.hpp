@@ -31,8 +31,8 @@ public:
     void cancel_restore();
     // Consumes a finished or timed-out restore result once.
     std::optional<bool> take_restore_result();
-    // Replaces the desired peers with the current network session's views.
-    void publish_remotes(std::vector<RemotePlayer> players);
+    // Replaces the session's visible actors and connected health-bar entries together.
+    void publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health);
 
     GameBridge(const GameBridge&) = delete;
     GameBridge& operator=(const GameBridge&) = delete;

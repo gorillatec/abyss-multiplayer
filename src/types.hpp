@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -136,6 +137,23 @@ struct CharacterEffects {
     bool operator==(const CharacterEffects& other) const { return active == other.active; }
 };
 
+// Health displayed for one session participant.
+struct PlayerHealth {
+    float current{}; // Latest reported health, including zero.
+    float maximum{}; // Active maximum health.
+
+    // A repeated sample does not require another message.
+    bool operator==(const PlayerHealth& other) const {
+        return current == other.current && maximum == other.maximum;
+    }
+};
+
+// An authenticated remote participant's latest health.
+struct PeerHealth {
+    PeerId peer{}; // Stable Steam identity, independent of map.
+    PlayerHealth health{}; // Read-only health for display.
+};
+
 // Snapshot of the local controlled pawn.
 struct LocalPlayer {
     MapId map{}; // Current playable map.
@@ -146,6 +164,7 @@ struct LocalPlayer {
     std::shared_ptr<const HeldItemAppearance> held_item{}; // Current visual equipment.
     std::shared_ptr<const ActionAnimation> action_animation{}; // Current action, if any.
     std::shared_ptr<const CharacterEffects> effects{}; // Cached visual emitters.
+    std::optional<PlayerHealth> health{}; // Unknown until the game provides a valid sample.
 };
 
 // Durable player location. Velocity is cleared when capturing a checkpoint.

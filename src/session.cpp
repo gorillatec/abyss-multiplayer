@@ -11,7 +11,7 @@ namespace abyss {
 namespace {
 
 // Packet opcodes are stable within the lobby protocol version.
-enum class Kind : std::uint8_t { map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects };
+enum class Kind : std::uint8_t { map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health };
 
 // Seven guests leaves room for the host in a party of eight.
 constexpr std::size_t MaxGuests = 7;
@@ -28,6 +28,7 @@ constexpr std::uint64_t SettleIntervalMs = 200;
 constexpr float CoordinateLimit = 10'000'000.0f;
 constexpr float VelocityLimit = 1'000'000.0f;
 constexpr float YawLimit = 1'000'000.0f;
+constexpr float HealthLimit = 1'000'000.0f; // Caps HUD input well above stock health.
 
 static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559,
               "The motion protocol requires IEEE binary32 floats.");
@@ -35,6 +36,12 @@ static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<floa
 // Verifies a scalar before it participates in later game or interpolation math.
 bool valid_scalar(float value, float limit) {
     return std::isfinite(value) && std::abs(value) <= limit;
+}
+
+// Health is a display value with a finite, positive maximum.
+bool valid_health(PlayerHealth health) {
+    return health.maximum > 0.0f && health.maximum <= HealthLimit &&
+           health.current >= 0.0f && health.current <= health.maximum;
 }
 
 // Accept bounded stock object paths, with a type check in the game bridge before use.
@@ -229,9 +236,10 @@ std::vector<std::uint8_t> packet(Kind kind) {
     return {static_cast<std::uint8_t>(kind)};
 }
 
-// Recognizes a replaceable active effect state in the outbox.
-bool effect_packet(const std::vector<std::uint8_t>& bytes) {
-    return bytes.front() == static_cast<std::uint8_t>(Kind::effects);
+// Recognizes reliable state that can be superseded before the message is sent.
+bool replaceable_state_packet(const std::vector<std::uint8_t>& bytes) {
+    const auto kind = static_cast<Kind>(bytes.front());
+    return kind == Kind::effects || kind == Kind::health;
 }
 
 // Reads little-endian packet fields with bounds checks before every field.
@@ -294,6 +302,12 @@ private:
     const std::uint8_t* bytes_;
     std::size_t size_;
 };
+
+// Decodes a complete display sample before changing the roster.
+bool read_health(Reader& reader, PlayerHealth& health) {
+    return reader.scalar(health.current, HealthLimit) && reader.scalar(health.maximum, HealthLimit) &&
+           reader.empty() && valid_health(health);
+}
 
 // Rejects incomplete outfits and messages with extra data.
 std::shared_ptr<const CharacterAppearance> read_assets(Reader& reader) {
@@ -441,6 +455,12 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
             append_pose(bytes, checkpoint->pose);
         }
         enqueue(peer, true, std::move(bytes));
+        if (local_health_) {
+            send_health(peer, local_id_, local_health_);
+        }
+        for (const auto& [subject, health] : peer_health_) {
+            send_health(peer, subject, health);
+        }
     } else if (role_ == SessionRole::guest && !host_peer_) {
         host_peer_ = peer;
         local_.sequence = 0;
@@ -453,7 +473,7 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 void Session::on_peer_left(PeerId peer) {
     outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
         return pending.packet.peer == peer || (pending.subject == peer &&
-               (!pending.packet.reliable || effect_packet(pending.packet.bytes)));
+               (!pending.packet.reliable || replaceable_state_packet(pending.packet.bytes)));
     }), outbox_.end());
     if (role_ == SessionRole::host) {
         const auto found = guests_.find(peer);
@@ -461,9 +481,14 @@ void Session::on_peer_left(PeerId peer) {
             const Guest departed = found->second;
             guests_.erase(found);
             refresh_visibility(peer, departed.presence.map, departed.appearance, {}, 0);
+            if (peer_health_.erase(peer)) {
+                forward_health(peer, std::nullopt);
+            }
         }
     } else if (peer == host_peer_) {
         replicas_.clear();
+        peer_health_.clear();
+        local_health_.reset();
         host_peer_ = 0;
         restore_.reset();
         received_join_ = admitted_ = false;
@@ -483,6 +508,9 @@ void Session::complete_restore() {
     local_.appearance_assets.reset();
     replicas_.clear();
     admitted_ = true;
+    if (local_health_) {
+        send_health(host_peer_, local_id_, local_health_);
+    }
 }
 
 std::vector<std::pair<PeerId, PlayerCheckpoint>> Session::checkpoints() const {
@@ -537,6 +565,9 @@ bool Session::changed(const Pose& old_pose, const Pose& new_pose) {
 void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     if (role_ == SessionRole::idle) {
         return;
+    }
+    if (player) {
+        publish_health(player->health);
     }
     if (!player || !player->map) {
         if (local_.map) {
@@ -787,6 +818,38 @@ void Session::publish_local_details(const LocalPlayer& player) {
     }
 }
 
+void Session::publish_health(std::optional<PlayerHealth> health) {
+    if (!health || !valid_health(*health) || health == local_health_) {
+        return;
+    }
+    local_health_ = health;
+    if (role_ == SessionRole::host) {
+        forward_health(local_id_, health);
+    } else if (host_peer_ && admitted_) {
+        send_health(host_peer_, local_id_, health);
+    }
+}
+
+void Session::send_health(PeerId viewer, PeerId subject, std::optional<PlayerHealth> health) {
+    auto bytes = packet(Kind::health);
+    if (role_ == SessionRole::host) {
+        append(bytes, subject);
+    }
+    if (health) {
+        append_scalar(bytes, health->current);
+        append_scalar(bytes, health->maximum);
+    }
+    enqueue(viewer, true, std::move(bytes), subject);
+}
+
+void Session::forward_health(PeerId subject, std::optional<PlayerHealth> health) {
+    for (const auto& guest : guests_) {
+        if (guest.first != subject) {
+            send_health(guest.first, subject, health);
+        }
+    }
+}
+
 void Session::hide_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, std::uint32_t appearance) {
     auto bytes = packet(Kind::hide);
     append(bytes, viewer_epoch);
@@ -810,11 +873,22 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     }
     auto& guest = found->second;
     Reader reader(bytes + 1, size - 1);
+    const auto kind = static_cast<Kind>(bytes[0]);
+    if (kind == Kind::health) {
+        PlayerHealth health{};
+        if (reliable && read_health(reader, health)) {
+            const auto current = peer_health_.find(peer);
+            if (current == peer_health_.end() || !(current->second == health)) {
+                peer_health_.insert_or_assign(peer, health);
+                forward_health(peer, health);
+            }
+        }
+        return;
+    }
     std::uint32_t epoch{};
     if (!reader.read(epoch) || !epoch) {
         return;
     }
-    const auto kind = static_cast<Kind>(bytes[0]);
     if (kind == Kind::map) {
         Presence next{};
         next.epoch = epoch;
@@ -874,6 +948,9 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         if (reader.empty()) {
             admitted_ = received_join_ = true;
             send_map();
+            if (local_health_) {
+                send_health(host_peer_, local_id_, local_health_);
+            }
         } else {
             PlayerCheckpoint checkpoint{};
             std::uint8_t campaign{};
@@ -885,6 +962,21 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
                     restore_ = checkpoint;
                     received_join_ = true;
                 }
+            }
+        }
+        return;
+    }
+    if (kind == Kind::health) {
+        PeerId subject{};
+        if (!reliable || !received_join_ || !reader.read(subject) || !subject || subject == local_id_) {
+            return;
+        }
+        if (reader.empty()) {
+            peer_health_.erase(subject);
+        } else {
+            PlayerHealth health{};
+            if (read_health(reader, health) && (peer_health_.size() < MaxGuests || peer_health_.count(subject))) {
+                peer_health_.insert_or_assign(subject, health);
             }
         }
         return;
@@ -954,10 +1046,11 @@ void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
         return;
     }
     if (subject) {
-        const bool cosmetic = effect_packet(bytes); // Coalesce independently of the pose stream.
-        const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [peer, subject, cosmetic](const Pending& pending) {
+        const bool state = replaceable_state_packet(bytes); // Each reliable state has its own queue entry.
+        const auto opcode = bytes.front();
+        const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [peer, subject, state, opcode](const Pending& pending) {
             return pending.packet.peer == peer && pending.subject == subject &&
-                   (cosmetic ? effect_packet(pending.packet.bytes) : !pending.packet.reliable);
+                   (state ? pending.packet.bytes.front() == opcode : !pending.packet.reliable);
         });
         if (matching != outbox_.end()) {
             outbox_.erase(matching);
@@ -977,6 +1070,15 @@ void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
         outbox_.erase(optional);
     }
     outbox_.push_back({{peer, reliable, std::move(bytes)}, subject});
+}
+
+std::vector<PeerHealth> Session::peer_health() const {
+    std::vector<PeerHealth> players;
+    players.reserve(peer_health_.size());
+    for (const auto& [peer, health] : peer_health_) {
+        players.push_back({peer, health});
+    }
+    return players;
 }
 
 std::vector<RemotePlayer> Session::visible_remotes() const {

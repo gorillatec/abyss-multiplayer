@@ -1275,6 +1275,48 @@ void replicates_enemy_actions() {
     require(!guest.enemy_authority_map(), "actual host departure releases the map's spawn authority");
 }
 
+// Starts a stock death clip on the same actor ID and keeps it until reliable removal.
+void replicates_enemy_death() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+
+    auto attack = std::make_shared<ActionAnimation>();
+    attack->asset = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/A_1180_Charge_Attack.A_1180_Charge_Attack";
+    attack->instance = 1;
+    attack->clip_end = 1;
+    EnemyView view{First, {{7, "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body",
+                            sample(First).pose, {15, 50}, attack}}};
+    host.update_enemies(view, 0);
+    net.flush();
+
+    auto death = std::make_shared<ActionAnimation>(*attack);
+    death->asset = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/A_1180_Die.A_1180_Die";
+    death->instance = 2;
+    death->clip_end = 2.1666667f;
+    view.enemies[0].health.current = 0;
+    view.enemies[0].animation = death;
+    host.update_enemies(view, 100);
+    const auto roster = take(host);
+    const auto action = take(host);
+    require(roster.reliable && action.reliable, "zero health and the death action travel reliably");
+    deliver(guest, Host, roster);
+    require(guest.visible_enemies().enemies.size() == 1 && guest.visible_enemies().enemies[0].id == 7 &&
+            guest.visible_enemies().enemies[0].health.current == 0 && !guest.visible_enemies().enemies[0].animation,
+            "the corpse keeps its identity and drops the preceding attack before the death clip arrives");
+    deliver(guest, Host, action);
+    guest.update(sample(First), 900);
+    require(!guest.enemy_motion_fresh() && guest.visible_enemies().enemies[0].animation &&
+            guest.visible_enemies().enemies[0].animation->asset == death->asset,
+            "a pose update gap keeps the reliably received stock death clip");
+    host.update_enemies({First, {}}, 2800);
+    net.flush();
+    require(guest.visible_enemies().enemies.empty(), "reliable roster removal retires the corpse");
+}
+
 // Delivers every native damage event once, within its authenticated map visit.
 void replicates_enemy_damage() {
     Network net{A, B, C};
@@ -1428,6 +1470,7 @@ int main() {
     shared_enemies();
     validates_enemy_hit_intents();
     replicates_enemy_actions();
+    replicates_enemy_death();
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");

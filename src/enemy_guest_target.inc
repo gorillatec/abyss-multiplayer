@@ -35,7 +35,6 @@ class EnemyGuestTargets {
     FWeakObjectPtr threat_; // Live ordinary enemy using stock Party targeting near the guest.
     FUObjectItem* pawn_item_{}; // Releases the exact Party occupant even if it is pending kill.
     bool began_spawn_{}; // Distinguishes a blocked placement from an unsafe partial construction.
-    bool warned_hidden_tick_{}; // Reports a missing optional animation binding once per game.
     float minimum_health_{}; // Stops exposing a damaged dummy to the native death path.
     float target_health_{}; // Last measured native HP of the active companion.
     PeerId rejected_peer_{};
@@ -166,13 +165,30 @@ class EnemyGuestTargets {
             static_cast<UClass*>(type) : nullptr;
     }
 
-    // Lets stock damage reaction montages finish on this hidden pawn.
-    static bool tick_hidden_mesh(AActor* target) {
+    // Returns only the stock character mesh belonging to this pawn.
+    static UObject* stock_player_mesh(AActor* target) {
         auto* mesh = object_field(target, L"Mesh");
         auto* type = find(MeshComponentClass);
-        if (!usable(type) || !usable(mesh) || mesh->GetClassPrivate() != type || mesh->GetOuterPrivate() != target) {
-            return false;
-        }
+        return usable(type) && mesh && mesh->GetClassPrivate() == type && mesh->GetOuterPrivate() == target ? mesh : nullptr;
+    }
+
+    // Uses the active host's normal Seeker animation class, excluding cinematic or modded alternatives.
+    static UObject* stock_player_animation(AActor* host) {
+        auto* mesh = stock_player_mesh(host);
+        auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        auto* seeker = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAnimSeekerBase"));
+        auto* skeleton = object_field(object_field(mesh, L"SkeletalMesh"), L"Skeleton");
+        if (!anim || !usable(seeker) || !anim->IsA(seeker) || !skeleton ||
+            anim->GetClassPrivate()->GetPathName() != L"/Game/MadeInAbyss/Core/Characters/Player/ABP_Player.ABP_Player_C" ||
+            object_field(anim->GetClassPrivate(), L"TargetSkeleton") != skeleton ||
+            object_field(anim, L"CurrentSkeleton") != skeleton ||
+            animation_object(anim, L"/Script/Engine.AnimInstance:GetOwningComponent") != mesh ||
+            animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != host) return nullptr;
+        return anim;
+    }
+
+    // Lets stock damage reaction montages finish on the hidden stock mesh.
+    static bool tick_hidden_mesh(UObject* mesh) {
         // The sequence pawn inherits OnlyTickPoseWhenRendered from the stock player mesh.
         auto* option = scalar(mesh, L"VisibilityBasedAnimTickOption", L"EnumProperty", sizeof(std::uint8_t),
                               mesh->GetClassPrivate()->GetPropertiesSize());
@@ -182,7 +198,28 @@ class EnemyGuestTargets {
         const auto* end = option->ImportText(label.data(), &mode, 0, mesh, nullptr);
         if (end != label.data() + label.size() || mode != 1) return false;
         *option->ContainerPtrToValuePtr<std::uint8_t>(mesh) = mode;
-        return true;
+        return *option->ContainerPtrToValuePtr<std::uint8_t>(mesh) == mode;
+    }
+
+    // Native mantle ticks require MIAAnimSeekerBase rather than the sequence pawn's cinema instance.
+    static bool bind_stock_animation(AActor* target, UObject* source) {
+        auto* mesh = stock_player_mesh(target);
+        auto* skeleton = object_field(source, L"CurrentSkeleton");
+        if (!mesh || !skeleton || object_field(object_field(mesh, L"SkeletalMesh"), L"Skeleton") != skeleton) return false;
+        auto* call = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimInstanceClass", 1, 8);
+        if (!call) call = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimClass", 1, 8);
+        auto* value = call && call->GetOuterPrivate() == mesh->GetClassPrivate() ?
+            scalar(call, L"NewClass", L"ClassProperty", sizeof(UClass*), call->GetParmsSize()) : nullptr;
+        if (!value) return false;
+        auto* type = source->GetClassPrivate(); // Checked against the live Seeker class before construction.
+        alignas(16) std::array<std::byte, 8> frame{};
+        *value->ContainerPtrToValuePtr<UClass*>(frame.data()) = type;
+        mesh->ProcessEvent(call, frame.data());
+        auto* bound = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        return bound && bound != source && bound->GetClassPrivate() == type &&
+               object_field(bound, L"CurrentSkeleton") == skeleton &&
+               animation_object(bound, L"/Script/Engine.AnimInstance:GetOwningComponent") == mesh &&
+               animation_object(bound, L"/Script/Engine.AnimInstance:TryGetPawnOwner") == target && tick_hidden_mesh(mesh);
     }
 
     // Hides the companion's owned visuals independently of the sequence Blueprint's SetVisibility calls.
@@ -226,6 +263,8 @@ class EnemyGuestTargets {
 
     // Uses one exact deferred stock construction and rejects occupied placement.
     AActor* spawn(AActor* host, UWorld* world, Pose pose) {
+        auto* source_animation = stock_player_animation(host); // Wait for live gameplay animation before constructing a proxy.
+        if (!source_animation) return nullptr;
         auto* type = sequence_type();
         auto* base = static_cast<UClass*>(find(PlayerClass));
         auto* library = find(L"/Script/Engine.Default__GameplayStatics");
@@ -273,11 +312,8 @@ class EnemyGuestTargets {
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return nullptr;
         const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
-            !hp || !std::isfinite(*hp) || *hp <= 0.0f || !hide_visuals(target)) return nullptr;
-        if (!tick_hidden_mesh(target) && !warned_hidden_tick_) {
-            warned_hidden_tick_ = true;
-            if (log_) log_("Could not keep the hidden guest combat proxy's stock animation ticking.");
-        }
+            !hp || !std::isfinite(*hp) || *hp <= 0.0f || !hide_visuals(target) ||
+            !bind_stock_animation(target, source_animation) || !hide_visuals(target)) return nullptr;
         target_health_ = *hp;
         minimum_health_ = std::max(1.0f, *hp * 0.35f);
         return target;

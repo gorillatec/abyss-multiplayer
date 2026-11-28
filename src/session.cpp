@@ -18,8 +18,8 @@ enum class Kind : std::uint8_t {
 
 // Seven guests leaves room for the host in a party of eight.
 constexpr std::size_t MaxGuests = 7;
-constexpr std::size_t MaxOutbox = 128;
-constexpr std::size_t MaxPacket = 2048;
+constexpr std::size_t MaxOutbox = 256; // Fits a new enemy roster and clip state for all seven guests.
+constexpr std::size_t MaxPacket = MaxSessionPayload;
 constexpr std::size_t MaxAssetPath = 192;
 constexpr std::size_t MaxSocketName = 64;
 constexpr std::size_t MaxEffects = 4; // Keeps a complete cosmetic update within one message.
@@ -41,7 +41,7 @@ constexpr float HealthLimit = 1'000'000.0f; // Caps HUD input well above stock h
 
 static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559,
               "The motion protocol requires IEEE binary32 floats.");
-static_assert(20 + MaxSharedEnemies * (5 + MaxAssetPath + 9 * sizeof(float)) <= MaxPacket,
+static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float)) <= MaxPacket,
               "A complete enemy roster must fit in one Steam message.");
 
 // Verifies a scalar before it participates in later game or interpolation math.
@@ -1221,7 +1221,7 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         std::uint32_t previous_id{}; // Strictly increasing IDs reject duplicate rows.
         for (std::uint8_t index = 0; index < count; ++index) {
             EnemyVisual enemy{};
-            if (!reader.read(enemy.id) || enemy.id <= previous_id || !reader.text(enemy.mesh) ||
+            if (!reader.read(enemy.id) || enemy.id <= previous_id || !reader.text(enemy.mesh, MaxEnemyMeshPath) ||
                 !stock_enemy_mesh(enemy.mesh) || !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health)) {
                 return;
             }
@@ -1295,6 +1295,10 @@ void Session::receive_enemy_action(const std::uint8_t* bytes, std::size_t size, 
 const EnemyView& Session::visible_enemies() const {
     static const EnemyView empty; // Retain the roster internally so a late heartbeat can restore it.
     return role_ == SessionRole::guest && now_ms_ - enemy_received_at_ < EnemyTimeoutMs ? enemies_ : empty;
+}
+
+MapId Session::enemy_authority_map() const {
+    return role_ == SessionRole::guest && admitted_ ? enemies_.map : 0;
 }
 
 bool Session::submit_enemy_hit(EnemyHit hit) {

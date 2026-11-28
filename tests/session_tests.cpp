@@ -910,7 +910,7 @@ void bounded_outbox() {
         guest.finish_packet();
         ++count;
     }
-    require(count == 128, "outbox has a hard limit");
+    require(count == 256, "outbox has a hard limit");
     guest.reset(SessionRole::idle, 0);
     require(!guest.overflowed() && !guest.next_packet(), "reset clears backpressure state");
 }
@@ -936,6 +936,29 @@ void full_party() {
     const auto latest_remote = visible(net.sessions[B], A);
     require(latest_remote && latest_remote->pose.x == 160 && latest_remote->sequence == 16,
             "latest pose and sequence survive a backlog");
+}
+
+// A busy native map can carry more than eight live enemies without splitting its reliable roster.
+void large_enemy_roster() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    const std::string man_toyer = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
+    const std::string vine_binder = "/Game/MadeInAbyss/Enemies/1400Tsurufurisou/Meshes/SK_1400_Body.SK_1400_Body";
+    EnemyView view{First, {}};
+    for (std::uint32_t id = 1; id <= MaxSharedEnemies; ++id) {
+        view.enemies.push_back({id, id % 2 ? man_toyer : vine_binder, sample(First).pose, {50, 50}});
+    }
+    host.update_enemies(view, 0);
+    const auto roster = take(host);
+    require(roster.reliable && roster.bytes.size() > 2048 && roster.bytes.size() <= MaxSessionPayload &&
+            !host.next_packet(), "a large roster is one bounded reliable update");
+    deliver(guest, Host, roster);
+    require(guest.visible_enemies().enemies.size() == MaxSharedEnemies &&
+            guest.visible_enemies().enemies.back().mesh == vine_binder, "the guest receives the full mixed enemy roster");
 }
 
 // Exercises authoritative enemy metadata, compact poses, and both kinds of map change.
@@ -1219,10 +1242,13 @@ void replicates_enemy_actions() {
 
     guest.update(sample(First), 751);
     require(!guest.visible_enemies().map, "stale host view expires");
+    require(guest.enemy_authority_map() == First, "a motion gap must not re-enable guest spawns");
     host.update_enemies(view, 800);
     net.flush();
     require(guest.visible_enemies().map == First && !guest.visible_enemies().enemies[1].animation,
             "a resumed pose heartbeat does not replay a stale one-shot animation");
+    guest.on_peer_left(Host);
+    require(!guest.enemy_authority_map(), "actual host departure releases the map's spawn authority");
 }
 
 } // namespace
@@ -1246,6 +1272,7 @@ int main() {
     invalid_inputs();
     bounded_outbox();
     full_party();
+    large_enemy_roster();
     shared_enemies();
     validates_enemy_hit_intents();
     replicates_enemy_actions();

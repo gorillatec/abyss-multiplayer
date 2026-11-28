@@ -159,7 +159,21 @@ class GuestEnemyView {
         }
     }
 
-    // Waits for a live, idle enemy and confirms its brain paused before making it disappear.
+    // The exact stock Vine-binder sleep montage and its sequence have no gameplay notifies.
+    static bool safe_pose(const Api& api, AActor* actor, UObject* anim) {
+        if (!api.montage(anim).value_or(true)) {
+            return true;
+        }
+        if (actor->GetClassPrivate()->GetPathName() !=
+            L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C") {
+            return false;
+        }
+        auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+        return active && active->GetPathName() ==
+            L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/Montages/AM_1400_Sleep.AM_1400_Sleep";
+    }
+
+    // Waits for an idle or passive stock sleep pose and verifies that native AI paused.
     void suppress(const Api& api, AActor* actor) {
         auto* controller = object_field(actor, L"Controller");
         auto* controller_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyAIController"));
@@ -176,7 +190,7 @@ class GuestEnemyView {
         if (!health || *health <= 0.0f || !collision ||
             !api.lock.ready(api.library) || !api.unlock.ready(api.library) || !api.set_tick.field ||
             !api.running(saved.brain).value_or(false) || api.paused(saved.brain).value_or(true) ||
-            api.montage(anim).value_or(true) ||
+            !safe_pose(api, actor, anim) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         saved.actor = enemy_identity(actor);
@@ -287,7 +301,7 @@ public:
         }
     }
 
-    // Holds ordinary local AI and spawners only during a fresh, authenticated same-map host view.
+    // Holds ordinary local AI and spawners during the authenticated same-map host lease.
     void update(AActor* player, UWorld* world, bool shared_world, ULONGLONG now) {
         if (!shared_world || !usable(player) || !usable(world)) {
             clear();

@@ -220,7 +220,9 @@ struct PeerHealth {
     std::shared_ptr<const std::wstring> display_name{}; // Resolved locally through Steam for the HUD.
 };
 
-inline constexpr std::size_t MaxSharedEnemies = 8; // Keeps a full reliable roster within one Steam message.
+inline constexpr std::size_t MaxSharedEnemies = 24; // One bounded roster for the party's active encounters.
+inline constexpr std::size_t MaxEnemyMeshPath = 128; // Stock enemy mesh packages fit in one roster row.
+inline constexpr std::size_t MaxSessionPayload = 4096; // Fits a complete reliable roster without fragmentation in the mod.
 
 // A display snapshot of an enemy simulated by the host.
 struct EnemyVisual {
@@ -257,7 +259,7 @@ inline bool stock_enemy_mesh(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
     const auto slash = path.rfind('/');
     const auto dot = path.find('.');
-    return path.size() <= 192 && path.substr(0, Root.size()) == Root &&
+    return path.size() <= MaxEnemyMeshPath && path.substr(0, Root.size()) == Root &&
            path.find("/Meshes/", Root.size() - 1) != std::string_view::npos &&
            path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==

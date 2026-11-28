@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -57,6 +58,7 @@ constexpr ULONGLONG PawnRecheckInterval = 250; // Avoid reflection on every unre
 constexpr ULONGLONG RestoreTimeout = 30000; // Bound the wait for a playable pawn and map travel.
 constexpr ULONGLONG RestorePawnReady = 250; // Give the newly possessed pawn time to finish setup.
 constexpr std::size_t MaxGuests = 7;
+constexpr std::size_t MaxPendingEnemyHits = 8; // A few accepted contacts can wait for the next game tick.
 constexpr float DegreesToRadians = 0.01745329251994329577f;
 constexpr float ProxyLife = 15.0f;
 
@@ -3159,9 +3161,21 @@ public:
                       const std::vector<RemotePlayer>& observers, ULONGLONG now) {
         next_animation_sample_ = now + 50;
         constexpr float Range = 3000.0f; // Same-map player interest range, in centimeters.
-        struct Candidate { AActor* actor; float distance; };
+        struct Candidate {
+            AActor* actor;
+            float distance;
+            UObject* mesh_asset;
+            std::string mesh;
+            Pose pose;
+            PlayerHealth health;
+        };
         std::vector<Candidate> nearest;
         nearest.reserve(MaxSharedEnemies + 1);
+        // Keep the identity while a real actor lives, even when its view briefly drops out of range.
+        std::erase_if(sources_, [world](const Source& source) {
+            auto* actor = static_cast<AActor*>(source.live.Get());
+            return !usable(actor) || actor->GetWorld() != world;
+        });
         const bool enumerated = for_each_enemy(player, world, [&](AActor* actor) {
             if (!ordinary_enemy(actor, world)) {
                 return;
@@ -3181,9 +3195,24 @@ public:
                 (nearest.size() == MaxSharedEnemies && distance >= nearest.back().distance)) {
                 return;
             }
+            auto* body = object_field(actor, L"Mesh");
+            auto* asset = object_field(body, L"SkeletalMesh");
+            auto mesh = asset ? item_name(asset->GetPathName()) : std::string{};
+            if (!stock_enemy_mesh(mesh) || enemy_flag(actor, L"bHidden").value_or(false) || !visible_part(body)) {
+                return;
+            }
+            const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+            const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+            std::array<float, 3> point{}, rotation{};
+            if (!health || !maximum || *health <= 0.0f || *maximum <= 0.0f ||
+                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
+                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) {
+                return;
+            }
             const auto position = std::lower_bound(nearest.begin(), nearest.end(), distance,
                 [](const Candidate& prior, float value) { return prior.distance < value; });
-            nearest.insert(position, {actor, distance});
+            nearest.insert(position, {actor, distance, asset, std::move(mesh),
+                                      {point[0], point[1], point[2], rotation[1]}, {std::min(*health, *maximum), *maximum}});
             if (nearest.size() > MaxSharedEnemies) {
                 nearest.pop_back();
             }
@@ -3194,42 +3223,25 @@ public:
             return {};
         }
         EnemyView view{map, {}};
-        std::vector<Source> sources;
         view.enemies.reserve(nearest.size());
-        sources.reserve(nearest.size());
-        for (const auto& candidate : nearest) {
-            auto* body = object_field(candidate.actor, L"Mesh");
-            auto* asset = object_field(body, L"SkeletalMesh");
-            const auto mesh = asset ? item_name(asset->GetPathName()) : std::string{};
-            auto* hidden_flag = scalar(candidate.actor, L"bHidden", L"BoolProperty", 1,
-                                       candidate.actor->GetClassPrivate()->GetPropertiesSize());
-            const bool hidden = hidden_flag &&
-                static_cast<FBoolProperty*>(hidden_flag)->GetPropertyValueInContainer(candidate.actor);
-            if (!stock_enemy_mesh(mesh) || hidden || !visible_part(body)) {
-                continue;
-            }
-            const auto health = native_float(candidate.actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-            const auto maximum = native_float(candidate.actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
-            std::array<float, 3> point{}, rotation{};
-            if (!health || !maximum || *maximum <= 0.0f ||
-                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
-                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) {
-                continue;
-            }
-            const auto prior = std::find_if(sources_.begin(), sources_.end(),
+        for (auto& candidate : nearest) {
+            auto source = std::find_if(sources_.begin(), sources_.end(),
                 [&](const Source& source) { return source.actor.matches(candidate.actor); });
-            const auto id = prior == sources_.end() ? ++next_id_ : prior->id;
-            if (!id) {
-                continue;
+            if (source == sources_.end()) {
+                const auto identity = enemy_identity(candidate.actor);
+                if (identity.Get() != candidate.actor) {
+                    continue;
+                }
+                if (++next_id_ == 0) {
+                    ++next_id_;
+                }
+                sources_.push_back({EffectIdentity(candidate.actor), identity, next_id_, {}});
+                source = std::prev(sources_.end());
             }
-            auto source = prior == sources_.end() ?
-                Source{EffectIdentity(candidate.actor), enemy_identity(candidate.actor), id, {}} : *prior;
-            sample_animation(candidate.actor, asset, mesh, source.animation);
-            view.enemies.push_back({id, mesh, {point[0], point[1], point[2], rotation[1]},
-                                    {std::clamp(*health, 0.0f, *maximum), *maximum}, source.animation.descriptor});
-            sources.push_back(std::move(source));
+            sample_animation(candidate.actor, candidate.mesh_asset, candidate.mesh, source->animation);
+            view.enemies.push_back({source->id, std::move(candidate.mesh), candidate.pose,
+                                    candidate.health, source->animation.descriptor});
         }
-        sources_ = std::move(sources);
         std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         captured_ = view;
         return view;
@@ -3619,6 +3631,7 @@ struct GameBridge::Impl {
     EnemyView local_enemy_view; // Game-thread capture published through the mailbox.
     EnemyView desired_enemies; // Snapshot from the host, published through the mailbox.
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
+    MapId enemy_authority_map{}; // Reliable world lease, independent of render heartbeat freshness.
     std::vector<EnemyHit> local_hits; // Contacts from the guest's live stock weapon.
     std::vector<GuestEnemyHit> accepted_hits; // Network-validated intents for the host game thread.
     GuestEnemyView guest_enemy_view; // Suspends local ordinary enemies in the shared encounter.
@@ -4746,9 +4759,11 @@ struct GameBridge::Impl {
             if (enemies_sample) {
                 local_enemy_view = std::move(*enemies_sample);
             }
+            if (enemy_authority_map == map) {
+                host = enemy_host;
+            }
             if (desired_enemies.map == map) {
                 enemies = desired_enemies;
-                host = enemy_host;
             }
             if (refresh_health_hud) {
                 party_health = desired_health;
@@ -4781,7 +4796,7 @@ struct GameBridge::Impl {
             if (const auto target = enemy_mirror.melee_contact(actor)) {
                 last_contact_attack = attack;
                 const std::lock_guard<std::mutex> lock(mailbox);
-                if (local_hits.size() < MaxSharedEnemies) {
+                if (local_hits.size() < MaxPendingEnemyHits) {
                     local_hits.push_back({target, attack});
                     if (log) {
                         log("Guest melee touched a host enemy visual.");
@@ -4964,7 +4979,7 @@ EnemyView GameBridge::local_enemies() const {
         impl_->local_enemy_view : EnemyView{};
 }
 
-void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, const EnemyView& view) {
+void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapId authority_map, const EnemyView& view) {
     if (!impl_->active.load()) {
         return;
     }
@@ -4973,6 +4988,7 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, cons
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired_enemies = connected ? view : EnemyView{};
     impl_->enemy_host = connected ? host : 0;
+    impl_->enemy_authority_map = connected ? authority_map : 0;
     if (!capture) {
         impl_->local_enemy_view = {};
         impl_->accepted_hits.clear();
@@ -4993,7 +5009,7 @@ void GameBridge::queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits) {
     }
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     for (const auto& hit : hits) {
-        if (impl_->accepted_hits.size() >= MaxSharedEnemies) {
+        if (impl_->accepted_hits.size() >= MaxPendingEnemyHits) {
             break;
         }
         impl_->accepted_hits.push_back(hit);

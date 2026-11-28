@@ -1,0 +1,659 @@
+#include "session.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+#include <limits>
+#include <map>
+#include <utility>
+
+using namespace abyss;
+
+namespace {
+
+// Stable peer IDs and two unrelated map IDs for deterministic local tests.
+constexpr PeerId Host = 1, A = 2, B = 3, C = 4;
+constexpr MapId First = 111, Second = 222;
+
+// These assertions also stay active in Release builds.
+void require(bool condition, const char* description) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", description);
+        std::exit(1);
+    }
+}
+
+// Creates a position snapshot using only the coordinates varied in these cases.
+LocalPlayer sample(MapId map, float x = 0, Velocity velocity = {}) {
+    return {map, {x, 12, -47, 90, velocity}};
+}
+
+// Moves one outgoing message into the test network.
+SessionPacket take(Session& session) {
+    const auto* pending = session.next_packet();
+    require(pending, "outbound message is queued");
+    auto result = *pending;
+    session.finish_packet();
+    return result;
+}
+
+// Represents one authenticated transport delivery.
+void deliver(Session& session, PeerId from, const SessionPacket& packet) {
+    session.on_message(from, packet.bytes.data(), packet.bytes.size(), packet.reliable);
+}
+
+// Facilitates protocol tests without a Steam library or game process.
+class Network {
+public:
+    // Opens one host and the requested number of guest sessions.
+    explicit Network(std::initializer_list<PeerId> peers) {
+        sessions[Host].reset(SessionRole::host, Host);
+        for (auto peer : peers) {
+            sessions[peer].reset(SessionRole::guest, peer);
+            sessions[peer].on_peer_joined(Host);
+            sessions[Host].on_peer_joined(peer);
+        }
+    }
+
+    // Drains each endpoint until routing no longer generates additional messages.
+    void flush() {
+        bool sent;
+        do {
+            sent = false;
+            for (auto& [from, session] : sessions) {
+                while (session.next_packet()) {
+                    const auto outgoing = take(session);
+                    auto target = sessions.find(outgoing.peer);
+                    require(target != sessions.end(), "all recipients are known");
+                    deliver(target->second, from, outgoing);
+                    sent = true;
+                }
+            }
+        } while (sent);
+    }
+
+    // One endpoint per synthetic Steam identity.
+    std::map<PeerId, Session> sessions;
+};
+
+// Returns a copy of one visible peer for exact state assertions.
+std::optional<RemotePlayer> visible(const Session& session, PeerId peer) {
+    for (const auto& remote : session.visible_remotes()) {
+        if (remote.peer == peer) {
+            return remote;
+        }
+    }
+    return std::nullopt;
+}
+
+// Reads one visible peer's position with a useful missing-peer failure.
+Pose peer_pose(const Session& session, PeerId peer) {
+    const auto remote = visible(session, peer);
+    require(remote.has_value(), "peer is visible before reading position");
+    return remote->pose;
+}
+
+// Exercises matching maps, bandwidth, repair, unreliable ordering, and travel.
+void visibility_and_movement() {
+    Network net{A, B, C};
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(sample(First, 40), 0);
+    net.sessions[B].update(sample(First, 60), 0);
+    net.sessions[C].update(sample(Second, 90), 0);
+    net.flush();
+    require(net.sessions[Host].visible_remotes().size() == 2, "host sees only its map");
+    require(net.sessions[A].visible_remotes().size() == 2, "guest sees same-map host and peer");
+    require(net.sessions[C].visible_remotes().empty(), "distinct map sees no peers");
+
+    net.sessions[A].update(sample(First, 45), 16);
+    require(!net.sessions[A].next_packet(), "movement obeys the send interval");
+    net.sessions[A].update(sample(First, 45.125f, {119.25f, -41.125f, 200.5f}), 17);
+    const auto motion = take(net.sessions[A]);
+    require(!motion.reliable && motion.bytes.size() == 35, "guest motion is 35 unreliable bytes");
+    deliver(net.sessions[Host], A, motion);
+    const auto forwarded = take(net.sessions[Host]);
+    require(forwarded.peer == B && !forwarded.reliable && forwarded.bytes.size() == 47,
+            "host forwards only to the same-map guest");
+    require(!net.sessions[Host].next_packet(), "guest does not receive an echo");
+    const auto host_pose = peer_pose(net.sessions[Host], A);
+    require(host_pose.x == 45.125f, "host preserves raw position precision");
+    require(host_pose.velocity.x == 119.25f && host_pose.velocity.y == -41.125f &&
+            host_pose.velocity.z == 200.5f, "host preserves raw signed velocity");
+    const auto remote = visible(net.sessions[Host], A);
+    require(remote && remote->appearance != 0 && remote->sequence == 1,
+            "renderer sees the appearance and latest motion sequence");
+
+    net.sessions[A].update(sample(First, 53, {160, -60, 400}), 134);
+    deliver(net.sessions[Host], A, take(net.sessions[A]));
+    take(net.sessions[Host]); // Drop the latest motion snapshot.
+    net.sessions[A].update(sample(First, 53, {160, -60, 400}), 334);
+    const auto settled = take(net.sessions[A]);
+    require(settled.reliable, "settlement uses one reliable message");
+    deliver(net.sessions[Host], A, settled);
+    net.flush();
+    const auto final_pose = peer_pose(net.sessions[B], A);
+    require(final_pose.x == 53, "reliable settlement heals a lost final snapshot");
+    require(final_pose.velocity.x == 0 && final_pose.velocity.y == 0 && final_pose.velocity.z == 0,
+            "settlement clears momentum");
+    deliver(net.sessions[B], Host, forwarded);
+    require(peer_pose(net.sessions[B], A).x == 53, "late unreliable snapshot leaves a settled pose intact");
+    net.sessions[A].update(sample(First, 53, {160, -60, 400}), 10'000);
+    require(!net.sessions[A].next_packet(), "idle sends no recurring state");
+
+    net.sessions[A].update(sample(Second, 19), 10'100);
+    require(net.sessions[A].visible_remotes().empty(), "travel clears the guest view immediately");
+    net.flush();
+    require(!visible(net.sessions[Host], A) && !visible(net.sessions[B], A), "departure hides both old-map replicas");
+    require(visible(net.sessions[A], C).has_value() && peer_pose(net.sessions[C], A).x == 19,
+            "host relays visibility between matching guests on a map the host is not in");
+    deliver(net.sessions[B], Host, forwarded);
+    require(!visible(net.sessions[B], A), "late snapshots cannot respawn a departed player");
+    net.sessions[A].update(std::nullopt, 10'200);
+    net.flush();
+    require(!visible(net.sessions[C], A), "unloaded gameplay retires the previous appearance");
+}
+
+// A stop takes the next send slot even if its final position has changed.
+void sends_a_prompt_stop() {
+    Network net{A, B};
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(sample(First), 0);
+    net.sessions[B].update(sample(First), 0);
+    net.flush();
+
+    net.sessions[A].update(sample(First, 10, {200, 0, 0}), 17);
+    net.flush();
+    require(peer_pose(net.sessions[B], A).velocity.x == 200, "forwarded motion carries velocity");
+
+    net.sessions[A].update(sample(First, 16), 33);
+    require(!net.sessions[A].next_packet(), "stop still obeys the send limit");
+    net.sessions[A].update(sample(First, 16), 34);
+    const auto stop = take(net.sessions[A]);
+    require(stop.reliable, "stop takes the next send slot reliably");
+    deliver(net.sessions[Host], A, stop);
+    net.flush();
+    const auto final_pose = peer_pose(net.sessions[B], A);
+    require(final_pose.x == 16 && final_pose.velocity.x == 0, "peer sees stopped authoritative pose");
+
+    net.sessions[A].update(sample(First, 16), 400);
+    require(!net.sessions[A].next_packet(), "stop does not repeat while idle");
+}
+
+// A full second of available motion uses 60 slots without accumulating rounding drift.
+void sends_sixty_movement_updates_per_second() {
+    Network net{A};
+    net.sessions[A].update(sample(First), 0);
+    net.flush();
+
+    int updates = 0;
+    for (std::uint64_t now_ms = 1; now_ms <= 1000; ++now_ms) {
+        net.sessions[A].update(sample(First, static_cast<float>(now_ms)), now_ms);
+        if (net.sessions[A].next_packet()) {
+            require(!take(net.sessions[A]).reliable, "continuous motion uses unreliable updates");
+            ++updates;
+        }
+    }
+    require(updates == 60, "continuous motion sends 60 updates per second without drift");
+}
+
+// Travel keeps the last playable checkpoint. Rejoin publishes only after restoration.
+void restores_last_playable_location() {
+    Network net{A};
+    auto destination = sample(Second, 130, {300, 0, 0});
+    destination.level = 4;
+    destination.campaign = Campaign::deep;
+    net.sessions[A].update(destination, 0);
+    net.flush();
+    net.sessions[A].update(std::nullopt, 20);
+    net.flush();
+
+    const auto saved = net.sessions[Host].checkpoints();
+    require(saved.size() == 1 && saved[0].first == A, "host associates a checkpoint with the authenticated guest");
+    const auto checkpoint = saved[0].second;
+    require(checkpoint.map == Second && checkpoint.level == 4 && checkpoint.campaign == Campaign::deep &&
+            checkpoint.pose.x == 130 && checkpoint.pose.velocity.x == 0,
+            "leaving the map preserves the last playable location without velocity");
+
+    net.sessions[Host].on_peer_left(A);
+    net.sessions[A].reset(SessionRole::guest, A);
+    net.sessions[A].on_peer_joined(Host);
+    net.sessions[Host].on_peer_joined(A, checkpoint);
+    net.sessions[A].update(sample(First, 2), 30);
+    require(!net.sessions[A].next_packet(), "guest waits for host admission");
+    net.flush();
+    const auto restore = net.sessions[A].take_restore();
+    require(restore && restore->map == Second && restore->pose.x == 130, "host sends the saved location on rejoin");
+    net.sessions[A].update(sample(First, 12), 60);
+    require(!net.sessions[A].next_packet(), "pre-restore gameplay cannot replace the checkpoint");
+    require(net.sessions[Host].checkpoints().empty(), "host waits for the actual restored map");
+    net.sessions[A].complete_restore();
+    net.sessions[A].update(destination, 80);
+    net.flush();
+    require(net.sessions[Host].checkpoints().size() == 1 &&
+            net.sessions[Host].checkpoints()[0].second.map == Second, "restored map is published after completion");
+}
+
+// Stock outfit paths follow one reliable presence and survive unreliable pose updates.
+void replicates_outfit_once() {
+    Network net{A, B};
+    auto player = sample(First, 15);
+    auto assets = std::make_shared<CharacterAppearance>();
+    assets->meshes[0] = "/Game/MadeInAbyss/Characters/Test/SK_Body.SK_Body";
+    const auto backpack = static_cast<std::size_t>(MeshSlot::backpack);
+    assets->meshes[backpack] = "/Game/MadeInAbyss/Items/Test/SK_Backpack.SK_Backpack";
+    player.appearance_assets = assets;
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(player, 0);
+    net.sessions[B].update(sample(First), 0);
+    net.flush();
+    auto peer = visible(net.sessions[B], A);
+    require(peer && peer->appearance_assets && *peer->appearance_assets == *assets,
+            "host supplies the guest's outfit to a same-map viewer");
+    player.appearance_assets = std::make_shared<CharacterAppearance>(*assets);
+    net.sessions[A].update(player, 20);
+    require(!net.sessions[A].next_packet(), "unchanged outfit does not resend");
+    player.pose.x = 45;
+    net.sessions[A].update(player, 40);
+    require(net.sessions[A].next_packet() && !net.sessions[A].next_packet()->reliable,
+            "moving still sends only the unreliable pose");
+    net.flush();
+    peer = visible(net.sessions[B], A);
+    require(peer && peer->pose.x == 45 && peer->appearance_assets && *peer->appearance_assets == *assets,
+            "a pose update keeps the existing outfit");
+
+    auto new_pack = std::make_shared<CharacterAppearance>(*assets);
+    new_pack->meshes[backpack] = "/Game/MadeInAbyss/Items/Test/SK_OtherPack.SK_OtherPack";
+    player.appearance_assets = new_pack;
+    net.sessions[A].update(player, 60);
+    require(net.sessions[A].next_packet() && net.sessions[A].next_packet()->reliable,
+            "an equipment change uses the reliable channel");
+    net.flush();
+    peer = visible(net.sessions[B], A);
+    require(peer && peer->appearance_assets && *peer->appearance_assets == *new_pack,
+            "a backpack change replaces the old outfit record");
+
+    auto invalid = std::make_shared<CharacterAppearance>(*new_pack);
+    invalid->meshes[0] = "/Game/MadeInAbyss/Characters/../SK_Body.SK_Body";
+    player.appearance_assets = invalid;
+    net.sessions[A].update(player, 80);
+    require(!net.sessions[A].next_packet(), "asset paths cannot traverse through the stock directory");
+}
+
+// Equipment and action state reach late viewers without changing movement packets.
+void replicates_held_items_and_actions() {
+    Network net{A};
+    auto player = sample(First, 15);
+    auto item = std::make_shared<HeldItemAppearance>();
+    item->mesh = "/Game/MadeInAbyss/Items/Test/SM_Item.SM_Item";
+    item->socket = "hand_r";
+    item->location = {0, 1, 2};
+    auto action = std::make_shared<ActionAnimation>();
+    action->asset = "/Game/MadeInAbyss/Characters/Test/Animations/A_Action.A_Action";
+    action->instance = 1;
+    action->position = 0.5f;
+    action->clip_start = 0.25f;
+    action->clip_end = 1.25f;
+    action->blend_out = 0.2f;
+    player.held_item = item;
+    player.action_animation = action;
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(player, 0);
+    net.flush();
+
+    net.sessions[B].reset(SessionRole::guest, B);
+    net.sessions[B].on_peer_joined(Host);
+    net.sessions[Host].on_peer_joined(B);
+    net.sessions[B].update(sample(First), 0);
+    net.flush();
+    auto remote = visible(net.sessions[B], A);
+    require(remote && remote->held_item && *remote->held_item == *item &&
+            remote->action_animation && *remote->action_animation == *action,
+            "late same-map viewers receive current held equipment and action");
+
+    net.sessions[A].update(player, 20);
+    require(!net.sessions[A].next_packet(), "unchanged presentation state does not resend");
+    player.pose.x += 10;
+    net.sessions[A].update(player, 40);
+    const auto motion = take(net.sessions[A]);
+    require(!motion.reliable && motion.bytes.size() == 35, "motion still has its original wire format");
+    deliver(net.sessions[Host], A, motion);
+    net.flush();
+    remote = visible(net.sessions[B], A);
+    require(remote && remote->held_item && remote->action_animation, "motion preserves held item and action state");
+
+    auto stance = std::make_shared<HeldItemAppearance>(*item); // Keep the same item and grip.
+    stance->stance = "Pickel/BS_Seeker_F_Pickel_IdleWalkRun_Bkpk";
+    player.held_item = stance;
+    net.sessions[A].update(player, 45);
+    const auto stance_change = take(net.sessions[A]);
+    require(stance_change.reliable && !net.sessions[A].next_packet(), "stance alone sends one reliable item update");
+
+    auto invalid = stance_change; // The last byte belongs to the stance name.
+    invalid.bytes.back() = '.';
+    deliver(net.sessions[Host], A, invalid);
+    remote = visible(net.sessions[Host], A);
+    require(remote && remote->held_item && *remote->held_item == *item && !net.sessions[Host].next_packet(),
+            "invalid stance preserves the last valid item");
+
+    deliver(net.sessions[Host], A, stance_change);
+    net.flush();
+    remote = visible(net.sessions[B], A);
+    require(remote && remote->held_item && *remote->held_item == *stance, "viewer receives the stance-only change");
+    player.held_item = std::make_shared<HeldItemAppearance>(*stance);
+    net.sessions[A].update(player, 50);
+    require(!net.sessions[A].next_packet(), "equal item and stance data do not resend");
+    auto bad_stance = std::make_shared<HeldItemAppearance>(*stance);
+    bad_stance->stance = "Pickel/../BS_Seeker_F_Pickel_IdleWalkRun";
+    player.held_item = bad_stance;
+    net.sessions[A].update(player, 55);
+    require(!net.sessions[A].next_packet(), "a local stance cannot traverse the stock folder");
+    player.held_item = stance;
+
+    auto repeated = std::make_shared<ActionAnimation>(*action);
+    ++repeated->instance;
+    player.action_animation = repeated;
+    net.sessions[A].update(player, 60);
+    require(net.sessions[A].next_packet() && net.sessions[A].next_packet()->reliable,
+            "replaying the same sequence sends a new action instance");
+    const auto replay = take(net.sessions[A]);
+    deliver(net.sessions[Host], A, replay);
+    net.flush();
+    deliver(net.sessions[Host], A, replay);
+    require(!net.sessions[Host].next_packet(), "the host does not rebroadcast an identical action");
+    remote = visible(net.sessions[B], A);
+    require(remote && remote->action_animation && remote->action_animation->instance == repeated->instance,
+            "viewers can restart the same action");
+
+    player.held_item.reset();
+    player.action_animation.reset();
+    net.sessions[A].update(player, 80);
+    const auto clear_item = take(net.sessions[A]);
+    const auto clear_action = take(net.sessions[A]);
+    require(clear_item.reliable && clear_action.reliable && !net.sessions[A].next_packet(),
+            "each clear sends exactly one reliable control message");
+    deliver(net.sessions[Host], A, clear_item);
+    deliver(net.sessions[Host], A, clear_action);
+    net.flush();
+    deliver(net.sessions[Host], A, clear_item);
+    deliver(net.sessions[Host], A, clear_action);
+    require(!net.sessions[Host].next_packet(), "the host does not rebroadcast redundant clears");
+    remote = visible(net.sessions[B], A);
+    require(remote && !remote->held_item && !remote->action_animation, "clears remove both visual states");
+}
+
+// Provides one body emitter and one held-weapon trail in a single active set.
+std::shared_ptr<CharacterEffects> sample_effects() {
+    auto effects = std::make_shared<CharacterEffects>();
+    CharacterEffect eating{}; // An emitter attached directly to the character.
+    eating.asset = "/Game/MadeInAbyss/Effects/Test/PS_Eating.PS_Eating";
+    eating.socket = "head";
+    eating.location = {0, 1, 2};
+    eating.instance = 1;
+    CharacterEffect swing{}; // A trail attached to the held equipment.
+    swing.asset = "/Game/MadeInAbyss/Effects/Test/PS_Swing.PS_Swing";
+    swing.trail_start = "TrailStart";
+    swing.trail_end = "TrailEnd";
+    swing.anchor = EffectAnchor::held_item;
+    swing.trail_width_mode = 2;
+    swing.trail_width = 1.5f;
+    swing.instance = 2;
+    effects->active = {eating, swing};
+    return effects;
+}
+
+// Confirms that effects follow presence through reliable, change-only messages.
+void replicates_cosmetic_effects() {
+    Network net{A, C};
+    auto player = sample(First);
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(player, 0);
+    net.sessions[C].update(sample(Second), 0);
+    net.flush();
+
+    const auto effects = sample_effects();
+    player.effects = effects;
+    net.sessions[A].update(player, 10);
+    const auto activation = take(net.sessions[A]);
+    require(activation.reliable && !net.sessions[A].next_packet(), "one reliable message starts the active set");
+    deliver(net.sessions[Host], A, activation);
+    auto remote = visible(net.sessions[Host], A);
+    require(remote && remote->effects && *remote->effects == *effects, "host keeps each emitter and trail field");
+    require(!net.sessions[Host].next_packet(), "effects stay on the same map and are not echoed");
+
+    net.sessions[B].reset(SessionRole::guest, B);
+    net.sessions[B].on_peer_joined(Host);
+    net.sessions[Host].on_peer_joined(B);
+    net.sessions[B].update(sample(First), 0);
+    net.flush();
+    remote = visible(net.sessions[B], A);
+    require(remote && remote->effects && *remote->effects == *effects, "late viewers get the current active effects");
+
+    player.effects = std::make_shared<CharacterEffects>(*effects);
+    net.sessions[A].update(player, 20);
+    require(!net.sessions[A].next_packet(), "unchanged effect content is not resent");
+    player.pose.x = 8;
+    net.sessions[A].update(player, 40);
+    const auto motion = take(net.sessions[A]);
+    require(!motion.reliable && motion.bytes.size() == 35, "guest movement still carries only the pose");
+    deliver(net.sessions[Host], A, motion);
+    const auto forwarded_motion = take(net.sessions[Host]);
+    require(!forwarded_motion.reliable && forwarded_motion.bytes.size() == 47, "forwarded pose carries no effects");
+    deliver(net.sessions[B], Host, forwarded_motion);
+    remote = visible(net.sessions[B], A);
+    require(remote && remote->effects && *remote->effects == *effects, "received motion retains the active effects");
+
+    auto changed = std::make_shared<CharacterEffects>(*effects);
+    changed->active.pop_back();
+    player.effects = changed;
+    net.sessions[A].update(player, 60);
+    const auto change = take(net.sessions[A]);
+    auto malformed = change;
+    malformed.bytes[5] = 5; // Count exceeds the four-component limit.
+    deliver(net.sessions[Host], A, malformed);
+    malformed = change;
+    malformed.bytes[7] = 'X'; // The first asset no longer has a stock object path.
+    deliver(net.sessions[Host], A, malformed);
+    malformed = change;
+    malformed.bytes.pop_back();
+    deliver(net.sessions[Host], A, malformed);
+    malformed = change;
+    malformed.reliable = false;
+    deliver(net.sessions[Host], A, malformed);
+    deliver(net.sessions[Host], 100, change);
+    remote = visible(net.sessions[Host], A);
+    require(remote && remote->effects && *remote->effects == *effects && !net.sessions[Host].next_packet(),
+            "invalid, unreliable, or unauthenticated changes preserve the last good effects");
+
+    deliver(net.sessions[Host], A, change);
+    deliver(net.sessions[Host], A, change);
+    const auto stale = take(net.sessions[Host]);
+    require(stale.peer == B && stale.reliable && !net.sessions[Host].next_packet(),
+            "one reliable change goes to the matching guest even if repeated upstream");
+    deliver(net.sessions[B], Host, stale);
+    remote = visible(net.sessions[B], A);
+    require(remote && remote->effects && *remote->effects == *changed, "the stop removes only the ended trail");
+
+    player.effects.reset();
+    net.sessions[A].update(player, 80);
+    const auto clear = take(net.sessions[A]);
+    require(clear.reliable && clear.bytes.size() == 5 && !net.sessions[A].next_packet(), "clear is one empty RPC");
+    deliver(net.sessions[Host], A, clear);
+    net.flush();
+    remote = visible(net.sessions[B], A);
+    require(remote && !remote->effects, "clear retires the last effect");
+
+    net.sessions[A].update(sample(Second), 100);
+    net.flush();
+    require(!visible(net.sessions[B], A), "travel retires the previous appearance and effects");
+    net.sessions[A].update(sample(First), 120);
+    net.flush();
+    deliver(net.sessions[Host], A, activation); // Stale owner map generation.
+    deliver(net.sessions[B], Host, stale); // Stale subject appearance generation.
+    remote = visible(net.sessions[B], A);
+    const auto host_remote = visible(net.sessions[Host], A);
+    require(remote && !remote->effects && host_remote && !host_remote->effects,
+            "previous map generations cannot restore old effects");
+
+    auto host_player = sample(First);
+    host_player.effects = effects;
+    net.sessions[Host].update(host_player, 140);
+    net.flush();
+    remote = visible(net.sessions[B], Host);
+    require(remote && remote->effects && *remote->effects == *effects, "host-owned effects use the same viewer path");
+}
+
+// Unsent changes collapse to one pending state within the reliable outbox.
+void coalesces_cosmetic_backlog() {
+    Network net{A};
+    auto player = sample(First);
+    net.sessions[A].update(player, 0);
+    net.flush();
+    for (std::uint32_t instance = 3; instance < 150; ++instance) {
+        auto effects = sample_effects();
+        effects->active[0].instance = instance;
+        player.effects = effects;
+        net.sessions[A].update(player, instance);
+    }
+    const auto latest = take(net.sessions[A]);
+    require(latest.reliable && !net.sessions[A].next_packet() && !net.sessions[A].overflowed(),
+            "cosmetic backlog retains one reliable message instead of ending the session");
+    net.sessions[Host].update(sample(First), 150);
+    deliver(net.sessions[Host], A, latest);
+    const auto remote = visible(net.sessions[Host], A);
+    require(remote && remote->effects && *remote->effects == *player.effects, "backlog includes the latest effects");
+}
+
+// A reconnect with the same ID must reject old data and preserve departure controls.
+void reconnect_and_departure() {
+    Network net{A, B, C};
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[A].update(sample(First, 1), 0);
+    net.sessions[B].update(sample(First, 2), 0);
+    net.sessions[C].update(sample(Second, 3), 0);
+    net.flush();
+    net.sessions[A].update(sample(First, 20), 68);
+    deliver(net.sessions[Host], A, take(net.sessions[A]));
+    const auto stale = take(net.sessions[Host]);
+
+    // This queues the departure from B's map before the host sees a disconnect.
+    net.sessions[A].update(sample(Second, 5), 80);
+    deliver(net.sessions[Host], A, take(net.sessions[A]));
+    net.sessions[Host].on_peer_left(A);
+    net.flush();
+    require(!visible(net.sessions[B], A) && !visible(net.sessions[C], A),
+            "queued departures survive a subsequent disconnect");
+
+    net.sessions[A].reset(SessionRole::guest, A);
+    net.sessions[A].on_peer_joined(Host);
+    net.sessions[Host].on_peer_joined(A);
+    net.sessions[A].update(sample(First, 55), 0);
+    net.flush();
+    require(peer_pose(net.sessions[B], A).x == 55, "reconnecting peer appears in its new session");
+    deliver(net.sessions[B], Host, stale);
+    require(peer_pose(net.sessions[B], A).x == 55, "old incarnation cannot overwrite a reconnect");
+}
+
+// Invalid control and malformed data must leave visible state consistent.
+void invalid_inputs() {
+    Network net{A};
+    net.sessions[Host].update(sample(First), 0);
+    deliver(net.sessions[A], Host, take(net.sessions[Host])); // Admit the guest before sampling a map.
+    net.sessions[A].update(sample(First, -810.25f, {std::numeric_limits<float>::max(),
+                          -std::numeric_limits<float>::max(), std::numeric_limits<float>::quiet_NaN()}), 0);
+    auto arrival = take(net.sessions[A]);
+    require(arrival.reliable && arrival.bytes.size() == 46, "map RPC includes its travel ID, campaign and pose");
+    auto unreliable = arrival;
+    unreliable.reliable = false;
+    deliver(net.sessions[Host], A, unreliable);
+    auto long_message = arrival;
+    long_message.bytes.push_back(0);
+    deliver(net.sessions[Host], A, long_message);
+    auto bad_position = arrival;
+    const std::uint8_t ieee_nan[]{0x00, 0x00, 0xc0, 0x7f};
+    std::copy_n(ieee_nan, 4, bad_position.bytes.begin() + 18);
+    deliver(net.sessions[Host], A, bad_position);
+    for (std::size_t bytes = 0; bytes < arrival.bytes.size(); ++bytes) {
+        net.sessions[Host].on_message(A, arrival.bytes.data(), bytes, true);
+    }
+    deliver(net.sessions[Host], B, arrival);
+    require(net.sessions[Host].visible_remotes().empty(), "truncated, forged, and unreliable control is rejected");
+    deliver(net.sessions[Host], A, arrival);
+    net.flush();
+    const auto decoded = peer_pose(net.sessions[Host], A);
+    require(decoded.x == -810.25f, "negative fractional coordinate decoded correctly");
+    require(decoded.velocity.x == 0 && decoded.velocity.y == 0 && decoded.velocity.z == 0,
+            "invalid local velocity is cleared before sending");
+
+    // Retain the last good sample on a brief numeric failure in the same world.
+    net.sessions[A].update(sample(First, std::numeric_limits<float>::quiet_NaN()), 100);
+    require(!net.sessions[A].next_packet(), "bad pose in current map retains last valid presence");
+    net.sessions[A].update(sample(Second, std::numeric_limits<float>::infinity()), 200);
+    net.flush();
+    require(net.sessions[Host].visible_remotes().empty(), "invalid pose during travel removes old visibility");
+}
+
+// The outbox stays bounded when reliable messages cannot make progress.
+void bounded_outbox() {
+    Session guest;
+    Session host;
+    host.reset(SessionRole::host, Host);
+    host.on_peer_joined(A);
+    guest.reset(SessionRole::guest, A);
+    guest.on_peer_joined(Host);
+    deliver(guest, Host, take(host));
+    for (std::uint64_t index = 0; index < 1'000; ++index) {
+        guest.update(sample(index % 2 == 0 ? First : Second), index);
+    }
+    require(guest.overflowed(), "reliable backpressure fails explicitly");
+    std::size_t count{};
+    while (guest.next_packet()) {
+        guest.finish_packet();
+        ++count;
+    }
+    require(count == 128, "outbox has a hard limit");
+    guest.reset(SessionRole::idle, 0);
+    require(!guest.overflowed() && !guest.next_packet(), "reset clears backpressure state");
+}
+
+// Verifies the room cap and latest-state coalescing during a burst.
+void full_party() {
+    Network net{2, 3, 4, 5, 6, 7, 8, 9};
+    for (auto& [peer, session] : net.sessions) {
+        session.update(sample(First, static_cast<float>(peer)), 0);
+    }
+    net.flush();
+    for (PeerId peer = Host; peer <= 8; ++peer) {
+        require(net.sessions[peer].visible_remotes().size() == 7, "each member sees the seven admitted peers");
+    }
+    require(net.sessions[9].visible_remotes().empty(), "extra peer is outside the room cap");
+    for (std::uint64_t tick = 1; tick <= 16; ++tick) {
+        net.sessions[A].update(sample(First, static_cast<float>(10 * tick)), 70 * tick);
+    }
+    const auto latest = take(net.sessions[A]);
+    require(!latest.reliable && !net.sessions[A].next_packet(), "backlog coalesces unsent snapshots");
+    deliver(net.sessions[Host], A, latest);
+    net.flush();
+    const auto latest_remote = visible(net.sessions[B], A);
+    require(latest_remote && latest_remote->pose.x == 160 && latest_remote->sequence == 16,
+            "latest pose and sequence survive a backlog");
+}
+
+} // namespace
+
+// Runs the focused multiplayer protocol and routing checks.
+int main() {
+    visibility_and_movement();
+    sends_a_prompt_stop();
+    sends_sixty_movement_updates_per_second();
+    restores_last_playable_location();
+    replicates_outfit_once();
+    replicates_held_items_and_actions();
+    replicates_cosmetic_effects();
+    coalesces_cosmetic_backlog();
+    reconnect_and_departure();
+    invalid_inputs();
+    bounded_outbox();
+    full_party();
+    std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
+}

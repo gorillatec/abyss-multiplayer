@@ -1,0 +1,167 @@
+#pragma once
+
+#include "types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace abyss {
+
+// Gameplay role of this endpoint, independent of transport and Unreal.
+enum class SessionRole { idle, host, guest };
+
+// One outbound message and its requested delivery guarantee.
+struct SessionPacket {
+    PeerId peer{};
+    bool reliable{};
+    std::vector<std::uint8_t> bytes;
+};
+
+// Routes presence and movement through the host. All methods run on the session pump.
+class Session {
+public:
+    // Starts an empty session and clears any unsent messages.
+    void reset(SessionRole role, PeerId local_id);
+
+    // Registers an authenticated transport peer with the current session.
+    void on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkpoint = std::nullopt);
+
+    // Clears a peer and sends reliable disappearance notices where applicable.
+    void on_peer_left(PeerId peer);
+
+    // Validates one message from an authenticated transport peer.
+    void on_message(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
+
+    // Samples the local player at a monotonic millisecond timestamp.
+    void update(std::optional<LocalPlayer> player, std::uint64_t now_ms);
+
+    // Hands a guest the host's reliable restore request once.
+    std::optional<PlayerCheckpoint> take_restore();
+    // Releases guest publication after the game has completed or declined the restore.
+    void complete_restore();
+    // Returns last playable positions, including peers currently between maps.
+    std::vector<std::pair<PeerId, PlayerCheckpoint>> checkpoints() const;
+
+    // Copies the players currently visible in the local map.
+    std::vector<RemotePlayer> visible_remotes() const;
+
+    // Borrows the oldest pending message until the next mutating call.
+    const SessionPacket* next_packet() const;
+
+    // Removes the borrowed message after it is sent or intentionally dropped.
+    void finish_packet();
+
+    // Signals that reliable state can no longer be queued and the session must end.
+    bool overflowed() const;
+
+private:
+    // Map generation and motion sequence describe the last valid pose.
+    struct Presence {
+        MapId map{};
+        std::uint32_t epoch{};
+        std::uint16_t sequence{};
+        Pose pose{};
+        std::uint32_t level{}; // Native map number, when travel is supported.
+        Campaign campaign{};
+        std::shared_ptr<const CharacterAppearance> appearance_assets{};
+        std::shared_ptr<const HeldItemAppearance> held_item{};
+        std::shared_ptr<const ActionAnimation> action_animation{};
+        std::shared_ptr<const CharacterEffects> effects{}; // Active cosmetic components for this map presence.
+    };
+
+    // A host-assigned appearance ID distinguishes reconnects and map re-entry.
+    struct Guest {
+        Presence presence{};
+        std::uint32_t appearance{};
+        std::optional<PlayerCheckpoint> checkpoint{};
+    };
+
+    // The subject allows unsent motion and effect snapshots to be coalesced independently.
+    struct Pending {
+        SessionPacket packet;
+        PeerId subject{};
+    };
+
+    // Validates a sample while preserving raw finite position and velocity values.
+    static std::optional<Pose> valid_sample(Pose pose);
+
+    // Detects display-worthy translation or rotation since the last sent pose.
+    static bool changed(const Pose& old_pose, const Pose& new_pose);
+
+    // Bounds the outbox and retains each latest replaceable snapshot per peer and subject.
+    void enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0);
+
+    // Handles the controlled pawn entering a different map or leaving gameplay.
+    void change_map(MapId map, const Pose& pose, std::uint32_t level = 0,
+                    Campaign campaign = Campaign::unknown);
+
+    // Sends the guest's current map and initial pose to the host reliably.
+    void send_map();
+
+    // Sends a movement sample or a reliable final pose after movement stops.
+    void send_local_pose(const Pose& pose, bool reliable);
+
+    // Updates visibility when an authoritative host-side presence changes maps.
+    void refresh_visibility(PeerId subject, MapId old_map, std::uint32_t old_appearance,
+                            const Presence& presence, std::uint32_t appearance);
+
+    // Sends an appearance or movement sample tagged with both map generations.
+    void send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
+                     const Presence& presence, std::uint32_t appearance, bool entering, bool reliable);
+
+    // Removes a specific appearance from a viewer.
+    void hide_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, std::uint32_t appearance);
+
+    // Fans a valid sample out to connected guests in the subject's map.
+    void forward_pose(PeerId subject, const Presence& presence, std::uint32_t appearance, bool reliable);
+    // Sends a stock outfit only to players who can currently see the subject.
+    void send_assets(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
+                     const Presence& presence, std::uint32_t appearance);
+    void forward_assets(PeerId subject, const Presence& presence, std::uint32_t appearance);
+    void publish_local_assets(const std::shared_ptr<const CharacterAppearance>& assets);
+    // Handles independent cosmetic state changes outside the motion stream.
+    enum class Detail { item, action, effects };
+    void send_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
+                     const Presence& presence, std::uint32_t appearance, Detail detail);
+    void forward_detail(PeerId subject, const Presence& presence, std::uint32_t appearance, Detail detail);
+    void publish_local_details(const LocalPlayer& player);
+
+    // Validates guest-authored map and movement messages using transport identity.
+    void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
+
+    // Validates the host's visibility and movement messages for the active local map.
+    void receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable);
+
+    // Session identity and the one host connection on guests.
+    SessionRole role_{SessionRole::idle};
+    PeerId local_id_{};
+    PeerId host_peer_{};
+    bool admitted_{}; // The guest may publish a map only after host admission or restore.
+    bool received_join_{}; // A second join message cannot replace an in-flight checkpoint.
+    std::optional<PlayerCheckpoint> restore_{};
+
+    // One local presence, host-side guests, and rendered remote presences on guests.
+    Presence local_{};
+    std::map<PeerId, Guest> guests_;
+    std::map<PeerId, Presence> replicas_;
+    std::optional<PlayerCheckpoint> local_checkpoint_{};
+
+    // Appearance sequence is assigned by the host and is independent of guest epochs.
+    std::uint32_t appearance_counter_{};
+    std::uint32_t local_appearance_{};
+
+    // Timing is local to each sender. A reliable settlement repairs any dropped tail packet.
+    std::uint64_t last_motion_ms_{};
+    bool pending_settlement_{};
+
+    // Bounded FIFO with a terminal flag for reliable backpressure.
+    std::deque<Pending> outbox_;
+    bool overflowed_{};
+};
+
+} // namespace abyss

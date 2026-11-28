@@ -1,0 +1,69 @@
+#pragma once
+
+#include "types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace abyss {
+
+// Role in the currently joined Steam lobby.
+enum class TransportRole { idle, host, guest };
+
+// Events from an authenticated, connection-oriented transport.
+enum class TransportEventKind { peer_joined, peer_left, message, session_ended };
+
+// A transport event. Incoming messages are attributed to their socket's peer.
+struct TransportEvent {
+    TransportEventKind kind{};
+    PeerId peer{};
+    std::vector<std::uint8_t> bytes;
+    bool reliable{};
+};
+
+// Owns the private Steam lobby and its star of peer connections.
+// The caller uses this object on one thread. Steam callbacks only post to an inbox.
+class SteamTransport {
+public:
+    // Uses the optional writer for transport status and local troubleshooting.
+    explicit SteamTransport(void (*log)(const char*) = nullptr);
+
+    // Leaves the lobby and releases callback registrations and sockets.
+    ~SteamTransport();
+
+    // Initializes Steam in the base game's app context. Safe to retry.
+    bool initialize();
+
+    // Pumps Steam callbacks, updates membership and polls connected sockets.
+    void tick();
+
+    // Creates a private lobby or reopens the current host's invite dialog.
+    void host_or_invite();
+
+    // Ends this client's participation in the current session.
+    void leave();
+
+    // Ends one guest connection, or leaves the session if the host is lost.
+    void disconnect(PeerId peer);
+
+    // Returns the client's established lobby role.
+    TransportRole role() const;
+
+    // Returns the local authenticated Steam identity, or zero before startup.
+    PeerId local_id() const;
+
+    // Sends one bounded application message to an established peer.
+    bool send(PeerId peer, const std::uint8_t* bytes, std::size_t length, bool reliable);
+
+    // Retrieves one queued event, preserving transport arrival order.
+    bool next_event(TransportEvent& event);
+
+private:
+    // Keeps SDK types and callback state out of the shared transport interface.
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace abyss

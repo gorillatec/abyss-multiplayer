@@ -13,7 +13,7 @@ namespace {
 // Packet opcodes are stable within the lobby protocol version.
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
-    vitals, enemy_roster, enemy_motion, enemy_hit
+    vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action
 };
 
 // Seven guests leaves room for the host in a party of eight.
@@ -103,6 +103,15 @@ bool valid_action(const ActionAnimation& action) {
            action.clip_end > action.clip_start && action.clip_end <= 600 &&
            action.position >= action.clip_start && action.position <= action.clip_end &&
            action.play_rate >= 0 && action.play_rate <= 16 && action.blend_out >= 0 && action.blend_out <= 0.5f;
+}
+
+// Compare playback controls independently of the continuously changing sequence position.
+bool same_enemy_action(const std::shared_ptr<const ActionAnimation>& first,
+                       const std::shared_ptr<const ActionAnimation>& second) {
+    return first == second || (first && second && first->asset == second->asset &&
+           first->instance == second->instance && first->play_rate == second->play_rate &&
+           first->clip_start == second->clip_start && first->clip_end == second->clip_end &&
+           first->blend_out == second->blend_out && first->looping == second->looping);
 }
 
 // The shipped DT_ItemInfomation base offense values for the four starter melee meshes.
@@ -320,7 +329,7 @@ std::vector<std::uint8_t> packet(Kind kind) {
 
 // Identifies packets that can only originate from the host.
 bool enemy_packet(Kind kind) {
-    return kind == Kind::enemy_roster || kind == Kind::enemy_motion;
+    return kind == Kind::enemy_roster || kind == Kind::enemy_motion || kind == Kind::enemy_action;
 }
 
 // Recognizes reliable state that can be superseded before the message is sent.
@@ -692,6 +701,14 @@ bool Session::changed(const Pose& old_pose, const Pose& new_pose) {
 void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     now_ms_ = now_ms;
     latest_local_pose_.reset();
+    if (role_ == SessionRole::guest && enemies_.map && now_ms - enemy_received_at_ >= EnemyTimeoutMs) {
+        for (auto& enemy : enemies_.enemies) {
+            // A resumed pose heartbeat must not restart an old one-shot attack.
+            if (enemy.animation && !enemy.animation->looping) {
+                enemy.animation.reset();
+            }
+        }
+    }
     if (role_ == SessionRole::idle) {
         return;
     }
@@ -1060,10 +1077,21 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                 [&](const EnemyVisual& added) { return added.id == enemy.id; })) {
             continue;
         }
-        next.enemies.push_back({enemy.id, enemy.mesh, *pose, enemy.health});
+        const auto& animation = enemy.animation;
+        next.enemies.push_back({enemy.id, enemy.mesh, *pose, enemy.health,
+            animation && valid_action(*animation) && stock_enemy_animation(enemy.mesh, animation->asset) ? animation : nullptr});
     }
     std::sort(next.enemies.begin(), next.enemies.end(),
               [](const EnemyVisual& first, const EnemyVisual& second) { return first.id < second.id; });
+    std::array<bool, MaxSharedEnemies> changed_action{}; // One entry per sorted roster row.
+    for (std::size_t index = 0; index < next.enemies.size(); ++index) {
+        const auto& enemy = next.enemies[index];
+        const auto previous = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& old) {
+            return old.id == enemy.id && old.mesh == enemy.mesh;
+        });
+        changed_action[index] = previous == enemies_.enemies.end() ? static_cast<bool>(enemy.animation) :
+            !same_enemy_action(previous->animation, enemy.animation);
+    }
     const bool same_roster = next.map == enemies_.map &&
         std::equal(next.enemies.begin(), next.enemies.end(), enemies_.enemies.begin(), enemies_.enemies.end(),
             [](const EnemyVisual& first, const EnemyVisual& second) {
@@ -1082,6 +1110,17 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
         }
         const bool roster = guest.enemy_revision != enemy_revision_;
         send_enemies(peer, guest.presence.epoch, roster);
+        for (std::size_t index = 0; index < enemies_.enemies.size(); ++index) {
+            const auto& enemy = enemies_.enemies[index];
+            // Rebind unsent updates (including clears) if this viewer's roster revision changed.
+            const bool rebind = roster && std::any_of(outbox_.begin(), outbox_.end(), [&](const Pending& pending) {
+                return pending.packet.peer == peer && pending.enemy == enemy.id && pending.packet.bytes.front() ==
+                    static_cast<std::uint8_t>(Kind::enemy_action);
+            });
+            if (changed_action[index] || rebind || (!guest.enemy_revision && enemy.animation)) {
+                send_enemy_action(peer, guest.presence.epoch, enemy);
+            }
+        }
         if (!guest.first_enemy_revision) {
             guest.first_enemy_revision = enemy_revision_;
         }
@@ -1091,11 +1130,18 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
 
 void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster) {
     if (roster) {
-        // Poses under an older revision can no longer help this viewer.
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [viewer](const Pending& pending) {
-            return pending.packet.peer == viewer && pending.packet.bytes.front() ==
-                   static_cast<std::uint8_t>(Kind::enemy_motion);
-        }), outbox_.end());
+        // Drop superseded poses and updates for actors removed from this viewer's roster.
+        const auto stale = [&](const Pending& pending) {
+            if (pending.packet.peer != viewer) {
+                return false;
+            }
+            const auto kind = static_cast<Kind>(pending.packet.bytes.front());
+            return kind == Kind::enemy_motion || (kind == Kind::enemy_action &&
+                std::none_of(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& enemy) {
+                    return enemy.id == pending.enemy;
+                }));
+        };
+        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), stale), outbox_.end());
     }
     auto bytes = packet(roster ? Kind::enemy_roster : Kind::enemy_motion);
     append(bytes, viewer_epoch);
@@ -1115,6 +1161,16 @@ void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roste
         }
     }
     enqueue(viewer, roster, std::move(bytes));
+}
+
+void Session::send_enemy_action(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy) {
+    auto bytes = packet(Kind::enemy_action);
+    append(bytes, viewer_epoch);
+    append(bytes, enemy_revision_);
+    append(bytes, enemies_.map);
+    append(bytes, enemy.id);
+    append_action(bytes, enemy.animation);
+    enqueue(viewer, true, std::move(bytes), 0, enemy.id);
 }
 
 void Session::clear_enemies() {
@@ -1169,6 +1225,14 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
                 !stock_enemy_mesh(enemy.mesh) || !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health)) {
                 return;
             }
+            if (map == enemies_.map) {
+                const auto previous = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& old) {
+                    return old.id == enemy.id && old.mesh == enemy.mesh;
+                });
+                if (previous != enemies_.enemies.end()) {
+                    enemy.animation = previous->animation;
+                }
+            }
             previous_id = enemy.id;
             next.enemies.push_back(std::move(enemy));
         }
@@ -1200,6 +1264,32 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         enemy_sequence_ = sequence;
     }
     enemy_received_at_ = now_ms_;
+}
+
+void Session::receive_enemy_action(const std::uint8_t* bytes, std::size_t size, bool reliable) {
+    if (!reliable || !local_.map || enemies_.map != local_.map) {
+        return;
+    }
+    Reader reader(bytes + 1, size - 1);
+    std::uint32_t viewer_epoch{}, revision{}, id{};
+    MapId map{};
+    if (!reader.read(viewer_epoch) || viewer_epoch != local_.epoch || !reader.read(revision) ||
+        revision != enemy_revision_ || !reader.read(map) || map != enemies_.map || !reader.read(id) || !id) {
+        return;
+    }
+    const auto enemy = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(),
+                                    [id](const EnemyVisual& candidate) { return candidate.id == id; });
+    if (enemy == enemies_.enemies.end()) {
+        return;
+    }
+    if (reader.empty()) {
+        enemy->animation.reset();
+        return;
+    }
+    std::shared_ptr<const ActionAnimation> animation;
+    if (read_action(reader, animation) && stock_enemy_animation(enemy->mesh, animation->asset)) {
+        enemy->animation = std::move(animation);
+    }
 }
 
 const EnemyView& Session::visible_enemies() const {
@@ -1434,6 +1524,10 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
     if (!admitted_) {
         return;
     }
+    if (kind == Kind::enemy_action) {
+        receive_enemy_action(bytes, size, reliable);
+        return;
+    }
     if (enemy_packet(kind)) {
         receive_enemies(bytes, size, reliable);
         return;
@@ -1498,16 +1592,16 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
     }
 }
 
-void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject) {
+void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject, std::uint32_t enemy) {
     if (overflowed_) {
         return;
     }
     const auto opcode = bytes.front();
     if (subject || enemy_packet(static_cast<Kind>(opcode))) {
         const bool state = replaceable_state_packet(bytes); // Enemy batches use subject zero to keep motion independent.
-        const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [peer, subject, state, opcode](const Pending& pending) {
+        const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [peer, subject, enemy, state, opcode](const Pending& pending) {
             return pending.packet.peer == peer && pending.subject == subject &&
-                   (state ? pending.packet.bytes.front() == opcode : !pending.packet.reliable);
+                   (state ? pending.packet.bytes.front() == opcode && pending.enemy == enemy : !pending.packet.reliable);
         });
         if (matching != outbox_.end()) {
             outbox_.erase(matching);
@@ -1526,7 +1620,7 @@ void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
         }
         outbox_.erase(optional);
     }
-    outbox_.push_back({{peer, reliable, std::move(bytes)}, subject});
+    outbox_.push_back({{peer, reliable, std::move(bytes)}, subject, enemy});
 }
 
 std::vector<PeerHealth> Session::peer_health() const {

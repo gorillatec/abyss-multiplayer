@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -3127,9 +3128,20 @@ bool reachable_enemy(AActor* player, AActor* enemy, Pose attacker) {
 
 // Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
+    // Keeps the host clip identity and uses the stock montage playhead only when a transition changes.
+    struct AnimationSource {
+        EffectIdentity montage; // Null identifies an ordinary locomotion loop.
+        EffectIdentity clip; // Checked against the current stock sequence.
+        std::shared_ptr<const ActionAnimation> descriptor; // The last reliable visual transition.
+        std::uint32_t instance{}; // Distinguishes consecutive uses of one clip.
+        float segment{}; // Montage segment offset.
+        float elapsed{}; // Previous unwrapped montage phase.
+    };
     struct Source {
         EffectIdentity actor; // Compared only against live actors returned by this world's query.
+        FWeakObjectPtr live; // Safe access between world censuses.
         std::uint32_t id{}; // Host identity survives roster and pose changes.
+        AnimationSource animation; // Stock visual state for this native enemy.
     };
     struct Replica {
         std::string mesh; // The checked stock mesh bound to this owned actor.
@@ -3137,11 +3149,15 @@ class EnemyMirror {
         Pose pose{}; // The current visual pose.
         Pose target{}; // The most recent accepted host pose.
         PlayerHealth health{}; // Last applied authoritative health change.
+        std::shared_ptr<const ActionAnimation> animation{}; // The authoritative descriptor currently presented.
+        MontagePlayback montage{}; // Paused native slot for visual crossfades.
+        ActionPlayback playback{}; // Local phase clock and notify-free sequence fallback.
     };
 public:
     // Shares stock enemies already in the host world near any party member on that map.
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
-                      const std::vector<RemotePlayer>& observers) {
+                      const std::vector<RemotePlayer>& observers, ULONGLONG now) {
+        next_animation_sample_ = now + 50;
         constexpr float Range = 3000.0f; // Same-map player interest range, in centimeters.
         struct Candidate { AActor* actor; float distance; };
         std::vector<Candidate> nearest;
@@ -3174,6 +3190,7 @@ public:
         });
         if (!enumerated) {
             sources_.clear();
+            captured_ = {};
             return {};
         }
         EnemyView view{map, {}};
@@ -3205,12 +3222,40 @@ public:
             if (!id) {
                 continue;
             }
-            sources.push_back({EffectIdentity(candidate.actor), id});
-            view.enemies.push_back({id, mesh, {point[0], point[1], point[2], rotation[1]}, {std::clamp(*health, 0.0f, *maximum), *maximum}});
+            auto source = prior == sources_.end() ?
+                Source{EffectIdentity(candidate.actor), enemy_identity(candidate.actor), id, {}} : *prior;
+            sample_animation(candidate.actor, asset, mesh, source.animation);
+            view.enemies.push_back({id, mesh, {point[0], point[1], point[2], rotation[1]},
+                                    {std::clamp(*health, 0.0f, *maximum), *maximum}, source.animation.descriptor});
+            sources.push_back(std::move(source));
         }
         sources_ = std::move(sources);
         std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        captured_ = view;
         return view;
+    }
+
+    // Catches short combat transitions between the slower world and transform censuses.
+    std::optional<EnemyView> refresh_animations(UWorld* world, ULONGLONG now) {
+        if (sources_.empty() || now < next_animation_sample_) {
+            return std::nullopt;
+        }
+        next_animation_sample_ = now + 50;
+        bool changed = false; // Leave the published view alone when every descriptor remains stable.
+        for (auto& source : sources_) {
+            auto* actor = static_cast<AActor*>(source.live.Get());
+            if (!usable(actor) || actor->GetWorld() != world) continue;
+            const auto enemy = std::find_if(captured_.enemies.begin(), captured_.enemies.end(),
+                [&](const EnemyVisual& visual) { return visual.id == source.id; });
+            if (enemy == captured_.enemies.end()) continue;
+            auto* mesh = object_field(object_field(actor, L"Mesh"), L"SkeletalMesh");
+            sample_animation(actor, mesh, enemy->mesh, source.animation);
+            if (enemy->animation != source.animation.descriptor) {
+                enemy->animation = source.animation.descriptor;
+                changed = true;
+            }
+        }
+        return changed ? std::optional<EnemyView>(captured_) : std::nullopt;
     }
 
     // Revalidates a host roster identity against the current world before any native damage call.
@@ -3318,6 +3363,7 @@ public:
             if (!usable(actor) || actor->GetWorld() != world) {
                 continue;
             }
+            present_animation(actor, replica, enemy.animation, now, log);
             const auto& current = replica.pose;
             const auto& target = replica.target;
             const auto yaw = std::remainder(target.yaw - current.yaw, 360.0f);
@@ -3348,11 +3394,152 @@ public:
         }
         replicas_.clear();
         sources_.clear();
+        captured_ = {};
+        next_animation_sample_ = 0;
         next_spawn_ = shown_at_ = next_renew_ = 0;
         reported_ = false;
+        reported_animation_ = reported_action_ = false;
     }
 
 private:
+    // Selects a nearby authored BlendSpace sample for the stock enemy's current movement input.
+    static std::optional<ActionSample> locomotion(AActor* actor, UObject* skeleton) {
+        auto* body = object_field(actor, L"Mesh");
+        auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        auto* ai = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAnimAIBase"));
+        if (!anim || !usable(ai) || !anim->IsA(ai)) return std::nullopt;
+
+        const AnimRow state{anim->GetClassPrivate(), anim}; // Inherited stock AI graph inputs.
+        const auto speed = animation_field<float>(state, L"WalkSpeed", L"FloatProperty").value_or(0.0f);
+        const auto direction = animation_field<float>(state, L"WalkAimAngle", L"FloatProperty").value_or(0.0f);
+        if (!std::isfinite(speed) || !std::isfinite(direction)) return std::nullopt;
+        auto* space = enemy_flag(anim, L"bIsDash").value_or(false) ? object_field(anim, L"IdleDash") : nullptr;
+        if (!space) space = object_field(anim, L"IdleWalkRun");
+        if (!space) space = object_field(actor, L"IdleWalkRunAsset");
+        if (!space || object_field(space, L"Skeleton") != skeleton) return std::nullopt;
+
+        const auto rows = animation_rows({space->GetClassPrivate(), space}, L"SampleData",
+                                         L"/Script/Engine.BlendSample", 16);
+        const float axis = std::clamp(std::abs(speed), 0.0f, 1.0f); // Stock enemy Speed axis is normalized.
+        const float angle = axis > 0.05f ? std::remainder(direction, 360.0f) / 90.0f : 0.0f;
+        float nearest = std::numeric_limits<float>::infinity();
+        std::optional<ActionSample> selected;
+        for (std::int32_t index = 0; index < rows.count; ++index) {
+            const auto row = rows.row(index);
+            const auto value = animation_field<std::array<float, 3>>(row, L"SampleValue", L"StructProperty");
+            if (!value || !std::isfinite((*value)[0]) || !std::isfinite((*value)[1])) continue;
+            const float dx = (*value)[0] - axis, dy = (*value)[1] / 90.0f - angle;
+            const float distance = dx * dx + dy * dy;
+            if (distance >= nearest) continue;
+            auto* clip = animation_field<UObject*>(row, L"Animation", L"ObjectProperty").value_or(nullptr);
+            const auto length = action_length(clip);
+            if (!length || object_field(clip, L"Skeleton") != skeleton) continue;
+            const auto scale = animation_field<float>({clip->GetClassPrivate(), clip}, L"RateScale", L"FloatProperty");
+            const auto sample_scale = animation_field<float>(row, L"RateScale", L"FloatProperty");
+            const float rate = scale.value_or(1.0f) * sample_scale.value_or(1.0f);
+            if (!std::isfinite(rate) || rate < 0.0f || rate > 16.0f) continue;
+            nearest = distance;
+            selected = ActionSample{nullptr, clip, 0.0f, 0.0f, 0.0f, rate, 0.0f, *length, true};
+        }
+        return selected;
+    }
+
+    // Observes hostile actor poses on the host. The receiver will never run these stock animation events.
+    static void sample_animation(AActor* actor, UObject* asset, std::string_view mesh, AnimationSource& source) {
+        auto* skeleton = object_field(asset, L"Skeleton");
+        auto sample = skeleton ? capture_action(actor) : std::nullopt;
+        std::string path; // Filled only for a new stock asset or a changed descriptor.
+        if (sample && object_field(sample->sequence, L"Skeleton") != skeleton) sample.reset();
+        if (sample && (!source.descriptor || !source.clip.matches(sample->sequence))) {
+            path = item_name(sample->sequence->GetPathName());
+            if (!stock_enemy_animation(mesh, path)) {
+                path.clear();
+                sample.reset();
+            }
+        }
+        if (!sample && skeleton) sample = locomotion(actor, skeleton);
+        if (!sample) {
+            source.descriptor.reset();
+            return;
+        }
+        const bool same_montage = sample->montage ? source.montage.matches(sample->montage) : !source.montage.address;
+        const bool started = !source.descriptor || !same_montage || !source.clip.matches(sample->sequence) ||
+            source.segment != sample->segment_start || source.elapsed - sample->segment_elapsed > 0.04f ||
+            source.descriptor->clip_start != sample->clip_start || source.descriptor->clip_end != sample->clip_end;
+        source.segment = sample->segment_start;
+        source.elapsed = sample->segment_elapsed;
+        if (!started && std::abs(source.descriptor->play_rate - sample->rate) <= 0.05f &&
+            source.descriptor->looping == sample->looping) return;
+
+        if (path.empty()) {
+            path = source.descriptor && source.clip.matches(sample->sequence) ? source.descriptor->asset :
+                item_name(sample->sequence->GetPathName());
+        }
+        if (!stock_enemy_animation(mesh, path)) {
+            source.descriptor.reset();
+            return;
+        }
+        if (started && ++source.instance == 0) ++source.instance;
+        source.montage = sample->montage ? EffectIdentity(sample->montage) : EffectIdentity{};
+        source.clip = EffectIdentity(sample->sequence);
+        const float fade = sample->montage ? montage_blend_out(sample->montage) : 0.0f;
+        source.descriptor = std::make_shared<ActionAnimation>(ActionAnimation{std::move(path), source.instance,
+            sample->position, sample->rate, sample->clip_start, sample->clip_end, fade, sample->looping});
+    }
+
+    // Advances host-selected sequences on the inert mesh using the existing paused visual samplers.
+    void present_animation(AActor* actor, Replica& replica, const std::shared_ptr<const ActionAnimation>& incoming,
+                           ULONGLONG now, GameBridge::Log log) {
+        const auto phase_at = [&] {
+            return action_pose_time(presentation_timing(replica.playback, *replica.animation), replica.playback.length,
+                                    now - replica.playback.started_at);
+        };
+        if (incoming != replica.animation && (replica.montage.disabled || now >= replica.montage.blend_until)) {
+            const auto prior = replica.animation;
+            const bool retime = incoming && prior && incoming->instance == prior->instance && incoming->asset == prior->asset &&
+                                replica.playback.length > 0.0f;
+            const float retained = retime ? phase_at() : 0.0f;
+            replica.animation = incoming;
+            if (retime) {
+                replica.playback.start_position = retained;
+                replica.playback.started_at = now;
+            } else {
+                replica.playback = {};
+                auto* body = object_field(actor, L"SkeletalMeshComponent");
+                auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
+                auto* clip = incoming && stock_enemy_animation(replica.mesh, incoming->asset) ?
+                    load_typed_asset(incoming->asset, L"/Script/Engine.AnimSequence", L"AnimSequence") : nullptr;
+                const auto length = action_length(clip);
+                if (length && body && skeleton && object_field(clip, L"Skeleton") == skeleton &&
+                    incoming->clip_start < action_clip_end(*incoming, *length)) {
+                    const float phase = action_pose_time(*incoming, *length, 0);
+                    const auto blend = prior ? action_blend_ms(prior->blend_out) : DefaultActionBlendMs;
+                    if (play_montage(body, replica.montage, clip, *length, phase, now, blend)) {
+                        replica.playback.length = *length;
+                        replica.playback.started_at = now;
+                    } else {
+                        replica.montage.disabled = true;
+                        replica.playback = prepare_action(body, clip, *length, now);
+                    }
+                    replica.playback.start_position = phase;
+                }
+            }
+        }
+        if (!replica.animation || replica.playback.length <= 0.0f) return;
+        const float phase = phase_at();
+        const bool displayed = replica.montage.disabled ? seek_sequence(replica.playback, phase) : seek_montage(replica.montage, phase);
+        if (displayed && log) {
+            if (!reported_animation_) {
+                reported_animation_ = true;
+                log(("Host enemy stock animation presented: " + replica.animation->asset).c_str());
+            }
+            if (!replica.animation->looping && !reported_action_) {
+                reported_action_ = true;
+                log(("Host enemy stock action presented: " + replica.animation->asset).c_str());
+            }
+        }
+    }
+
     // Seeds the model with a compatible stock idle pose when that family ships one.
     static void bind_idle(UObject* body, UObject* mesh, std::string_view path) {
         constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
@@ -3386,7 +3573,7 @@ private:
             Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose, enemy.health};
             replica.actor = actor;
             if (replica.actor.Get() == actor) {
-                bind_idle(body, mesh, enemy.mesh);
+                if (!enemy.animation) bind_idle(body, mesh, enemy.mesh);
                 replicas_.emplace(enemy.id, std::move(replica));
                 return true;
             }
@@ -3405,10 +3592,14 @@ private:
 
     std::vector<Source> sources_; // Bounded current capture identities.
     std::unordered_map<std::uint32_t, Replica> replicas_; // Owned guest visual actors.
+    EnemyView captured_; // Last roster and transforms to attach animation-only changes to.
     std::uint32_t next_id_{}; // Avoids reusing previous world identities.
+    ULONGLONG next_animation_sample_{}; // Rate limit short active-stock-montage checks.
     ULONGLONG next_spawn_{}; // Limits synchronous stock asset loading.
     ULONGLONG next_renew_{}; // Keeps only currently visible proxies alive.
     ULONGLONG shown_at_{}; // Last visual frame for interpolation.
+    bool reported_animation_{}; // One successful authoritative visual binding per map.
+    bool reported_action_{}; // One successful one-shot action binding per map.
     bool reported_{}; // One spawn confirmation per visited map.
 };
 
@@ -4537,7 +4728,9 @@ struct GameBridge::Impl {
                 const std::lock_guard<std::mutex> lock(mailbox);
                 observers = desired;
             }
-            enemies_sample = enemy_mirror.capture(actor, world, map, pose, observers);
+            enemies_sample = enemy_mirror.capture(actor, world, map, pose, observers, now);
+        } else if (hosting) {
+            enemies_sample = enemy_mirror.refresh_animations(world, now);
         }
         EnemyView enemies;
         PeerId host{};

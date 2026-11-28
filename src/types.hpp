@@ -228,6 +228,7 @@ struct EnemyVisual {
     std::string mesh; // Exact cooked SkeletalMesh object path.
     Pose pose{}; // World transform of the visible mesh.
     PlayerHealth health{}; // Stock health read on the host's game thread.
+    std::shared_ptr<const ActionAnimation> animation{}; // Current host playback segment, shared only on change.
 };
 
 // A roster applies only to one playable map. Zero clears the roster.
@@ -263,6 +264,23 @@ inline bool stock_enemy_mesh(std::string_view path) {
                std::string_view::npos &&
            slash != std::string_view::npos && dot != std::string_view::npos && dot > slash + 1 &&
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+}
+
+// Enemy playback stays in the audited mesh family's cooked animation folder.
+inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) {
+    constexpr std::string_view Animations = "/Animations/";
+    if (!stock_enemy_mesh(mesh) || clip.size() > 192) {
+        return false;
+    }
+    const auto root = mesh.substr(0, mesh.find("/Meshes/"));
+    const auto slash = clip.rfind('/');
+    const auto dot = clip.find('.');
+    return clip.substr(0, root.size()) == root && clip.substr(root.size(), Animations.size()) == Animations &&
+           clip.find("//") == std::string_view::npos && clip.find("..") == std::string_view::npos &&
+           clip.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==
+               std::string_view::npos &&
+           slash != std::string_view::npos && dot != std::string_view::npos && dot > slash + 1 &&
+           clip.substr(slash + 1, dot - slash - 1) == clip.substr(dot + 1);
 }
 
 // Snapshot of the local controlled pawn.

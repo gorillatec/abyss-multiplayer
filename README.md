@@ -12,6 +12,8 @@ Steam names appear above nearby party members. The stock inventory and system me
 
 Shared encounters show up to 24 supported roaming enemies from the host world within 30 metres of a party member on the same map. This covers ordinary simple spawns and ordinary reinforcement spawns such as Man-toyer and Vine-binder in Map04. The guest holds ordinary spawners while the host owns that map and suspends local copies after their AI pauses. Short gaps in enemy movement updates preserve that ownership. The mod restores local state on travel or disconnect. Scripted, raid, event, and QTE encounters use the stock local rules.
 
+While hosting on the supported retail build, an ordinary queued spawner opens when a same-map guest enters its territory. The stock game still creates the enemy on the host. An ordinary Map04 Man-toyer can target one nearby guest through a hidden stock party pawn with collision enabled. The host forwards observed damage from that encounter to the guest.
+
 Starter pickaxes and hatchets can report melee contact to the host. The host validates the target and swing, applies damage to the native enemy, and shares its resulting health. The host's base damage comes from the stock item table. Native reactions and credit use the host's player.
 
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` in the Win64 directory. Use the [live verification checklist](tests/manual.md) for the first group test.

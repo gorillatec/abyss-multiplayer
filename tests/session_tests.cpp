@@ -1251,6 +1251,133 @@ void replicates_enemy_actions() {
     require(!guest.enemy_authority_map(), "actual host departure releases the map's spawn authority");
 }
 
+// Delivers every native damage event once, within its authenticated map visit.
+void replicates_enemy_damage() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto local = sample(First);
+    local.campaign = Campaign::deep;
+    host.update(local, 0);
+    guest.update(local, 0);
+    auto elsewhere = local;
+    elsewhere.map = Second;
+    net.sessions[B].update(elsewhere, 0);
+    auto other_campaign = local;
+    other_campaign.campaign = Campaign::hello;
+    net.sessions[C].update(other_campaign, 0);
+    net.flush();
+
+    EnemyView enemies{First, {}};
+    enemies.enemies.push_back({7, "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body",
+                              sample(First).pose, {50, 50}});
+    require(!host.send_enemy_damage(A, First, 7, 12), "damage waits for a known host enemy roster");
+    host.update_enemies(enemies, 0);
+    require(!host.send_enemy_damage(B, First, 7, 12) && !host.send_enemy_damage(C, First, 7, 12) &&
+            !guest.send_enemy_damage(Host, First, 7, 12) && !host.send_enemy_damage(A, First, 8, 12),
+            "enemy damage can go only from the host to an eligible same-map and campaign guest with a known source");
+    require(!host.send_enemy_damage(A, First, 7, 0) && !host.send_enemy_damage(A, First, 7, 1001) &&
+            !host.send_enemy_damage(A, First, 7, std::numeric_limits<float>::quiet_NaN()),
+            "host refuses invalid damage amounts");
+    require(host.send_enemy_damage(A, First, 7, 12.5f) && host.send_enemy_damage(A, First, 7, 6),
+            "two separate stock hits remain separate events");
+
+    // A changed host roster may replace an earlier unsent one, but it still precedes damage.
+    enemies.enemies[0].health.current = 0;
+    host.update_enemies(enemies, 100);
+    deliver(guest, Host, take(host));
+    require(guest.enemy_authority_map() == First, "replacement roster still grants authority first");
+    const auto first = take(host);
+    const auto second = take(host);
+    require(first.peer == A && second.peer == A && first.reliable && second.reliable &&
+            first.bytes.size() == 25 && second.bytes.size() == 25 && !host.next_packet(),
+            "damage wire stays reliable and contains only map, epoch, serial, source and amount");
+
+    auto invalid = first;
+    invalid.bytes.push_back(0);
+    deliver(guest, Host, invalid);
+    invalid = first;
+    invalid.reliable = false;
+    deliver(guest, Host, invalid);
+    invalid = first;
+    invalid.bytes[5] = static_cast<std::uint8_t>(Second);
+    deliver(guest, Host, invalid);
+    invalid = first;
+    const std::uint8_t ieee_nan[]{0x00, 0x00, 0xc0, 0x7f};
+    std::copy_n(ieee_nan, 4, invalid.bytes.end() - 4);
+    deliver(guest, Host, invalid);
+    deliver(guest, B, first);
+    deliver(host, A, first);
+    require(guest.take_enemy_damage().empty() && host.take_enemy_damage().empty(),
+            "malformed, untrusted, nonreliable and wrong-map damage is ignored");
+
+    guest.update(local, 751); // Motion has expired, but the reliable host lease remains.
+    require(!guest.visible_enemies().map && guest.enemy_authority_map() == First, "render freshness is separate from host authority");
+    deliver(guest, Host, first);
+    deliver(guest, Host, second);
+    deliver(guest, Host, first);
+    deliver(guest, Host, second);
+    const auto received = guest.take_enemy_damage();
+    require(received.size() == 2 && received[0].serial == 1 && received[0].enemy == 7 && received[0].amount == 12.5f &&
+            received[1].serial == 2 && received[1].enemy == 7 && received[1].amount == 6,
+            "valid native events apply once, in serial order, even if the source visual is stale or dead");
+
+    require(host.send_enemy_damage(A, First, 7, 8) && host.send_enemy_damage(A, First, 7, 9),
+            "another native receipt can follow previous damage");
+    deliver(guest, Host, take(host));
+    const auto old_map = take(host);
+    guest.update(elsewhere, 800);
+    net.flush();
+    require(guest.take_enemy_damage().empty(), "guest travel clears undrained damage");
+    guest.update(local, 900);
+    net.flush();
+    host.update_enemies(enemies, 900);
+    net.flush();
+    deliver(guest, Host, old_map);
+    require(guest.take_enemy_damage().empty(), "a delayed hit from a previous visit cannot cross the viewer epoch");
+
+    require(host.send_enemy_damage(A, First, 7, 7), "host can send on the new map visit");
+    deliver(guest, Host, take(host));
+    require(host.send_enemy_damage(A, First, 7, 9), "pending outgoing damage is tracked separately");
+    host.update(elsewhere, 1'000);
+    while (host.next_packet()) {
+        const auto packet = take(host);
+        require(packet.bytes.front() != first.bytes.front(), "host travel cancels queued damage");
+        deliver(net.sessions[packet.peer], Host, packet);
+    }
+    require(guest.take_enemy_damage().empty(), "host leaving the map clears damage that has not been applied");
+}
+
+// Limits reliable damage bursts without tripping the whole session's backpressure guard.
+void bounds_enemy_damage_backlog() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    EnemyView enemies{First, {}};
+    enemies.enemies.push_back({7, "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body",
+                              sample(First).pose, {50, 50}});
+    host.update_enemies(enemies, 0);
+    net.flush();
+    for (int index = 0; index < 16; ++index) {
+        require(host.send_enemy_damage(A, First, 7, 3), "bounded damage event queued");
+    }
+    require(!host.send_enemy_damage(A, First, 7, 3) && !host.overflowed(), "outgoing damage backlog stops at sixteen");
+    net.flush();
+    require(host.send_enemy_damage(A, First, 7, 4), "a later burst can enter the drained transport queue");
+    const auto excess = take(host);
+    deliver(guest, Host, excess);
+    require(guest.take_enemy_damage().size() == 16, "incoming damage backlog stops at sixteen");
+    deliver(guest, Host, excess);
+    require(guest.take_enemy_damage().empty(), "a discarded excess event is still deduplicated later");
+    require(host.send_enemy_damage(A, First, 7, 4), "fresh damage resumes after the guest consumes older events");
+    net.flush();
+    guest.on_peer_left(Host);
+    require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
+}
+
 } // namespace
 
 // Runs the focused multiplayer protocol and routing checks.
@@ -1276,5 +1403,7 @@ int main() {
     shared_enemies();
     validates_enemy_hit_intents();
     replicates_enemy_actions();
+    replicates_enemy_damage();
+    bounds_enemy_damage_backlog();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

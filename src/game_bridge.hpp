@@ -36,11 +36,16 @@ public:
     // Copies the latest host-side enemy roster, sampled on the game thread.
     EnemyView local_enemies() const;
     // Sets enemy sharing and queues any view supplied by the authenticated host.
-    void publish_enemies(bool connected, bool capture, PeerId host, MapId authority_map, const EnemyView& view);
+    void publish_enemies(bool connected, bool hosting, bool capture, PeerId host, MapId authority_map,
+                         const EnemyView& view);
     // Drains the local guest's newly observed weapon contacts.
     std::vector<EnemyHit> take_local_enemy_hits();
     // Queues the host's validated hit requests for the game thread.
     void queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits);
+    // Drains the native enemy hits observed against a host-owned guest target.
+    std::vector<HostEnemyDamage> take_host_enemy_damage();
+    // Schedules authenticated incoming enemy damage on the local game thread.
+    void queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage);
 
     GameBridge(const GameBridge&) = delete;
     GameBridge& operator=(const GameBridge&) = delete;

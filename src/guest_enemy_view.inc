@@ -29,11 +29,43 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
     return supporters && supporters->ContainerPtrToValuePtr<FScriptArray>(spawner)->Num() == 0;
 }
 
-// Matches an existing enemy to a current ordinary spawner rather than its species alone.
+// Identifies the exact stock Vine-binder, excluding variants with different behavior trees.
+bool stock_vine_binder(AActor* actor) {
+    return usable(actor) && actor->GetClassPrivate()->GetPathName() ==
+        L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C";
+}
+
+// Recovers stock provenance from the three cooked Map04 placements when the actor's back-reference is absent.
+bool map04_vine_spawn(AActor* candidate, UWorld* world) {
+    if (!usable(world) || !stock_vine_binder(candidate) ||
+        world->GetPathName() != L"/Game/MadeInAbyss/Maps/04/Map04.Map04") {
+        return false;
+    }
+    for (const auto* path : {
+        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri1",
+        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri2",
+        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri3"}) {
+        auto* spawner = find(path);
+        if (!usable(spawner) || !ordinary_spawner(spawner, world)) continue;
+        auto* field = scalar(spawner, L"SpawnedList", L"ArrayProperty", sizeof(FScriptArray),
+                             spawner->GetClassPrivate()->GetPropertiesSize());
+        auto* item = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+        if (!item || item->GetElementSize() != sizeof(UObject*) || item->GetClass().GetFName().ToString() != L"ObjectProperty") continue;
+        auto* spawned = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
+        auto* entries = static_cast<UObject**>(spawned->GetData());
+        const auto count = spawned->Num(); // The authored Vine-binder placements each have a single stock spawn target.
+        if (entries && count > 0 && count <= 8 && std::find(entries, entries + count, candidate) != entries + count) return true;
+    }
+    return false;
+}
+
+// A non-ordinary explicit owner remains authoritative and cannot be replaced by a fallback.
 bool ordinary_enemy(AActor* candidate, UWorld* world) {
-    return usable(candidate) && candidate->GetWorld() == world &&
-           !enemy_flag(candidate, L"bSpawnSequence").value_or(true) &&
-           ordinary_spawner(object_field(candidate, L"OwnerSpawner"), world);
+    if (!usable(candidate) || candidate->GetWorld() != world || enemy_flag(candidate, L"bSpawnSequence").value_or(true)) {
+        return false;
+    }
+    auto* owner = object_field(candidate, L"OwnerSpawner");
+    return owner ? ordinary_spawner(owner, world) : map04_vine_spawn(candidate, world);
 }
 
 // Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
@@ -112,6 +144,8 @@ class GuestEnemyView {
         bool actor_tick{}; // Original enemy actor tick state.
         bool controller_tick{}; // Original enemy controller tick state.
         bool collision{}; // Original actor collision flag. The admitted actor was visible.
+        bool brain_locked{}; // Only the engine lock this view acquired may be released.
+        bool vine{}; // This admitted plant can have a dormant or game-owned tree.
     };
 
     // Retains the exact native spawner and its pre-session ticking state.
@@ -134,6 +168,33 @@ class GuestEnemyView {
                object_field(controller, L"BrainComponent") == saved.brain;
     }
 
+    // A native tick can report enabled even when its class never registers it for execution.
+    static bool can_tick(UObject* object, const wchar_t* field_name, std::wstring_view struct_name) {
+        auto* field = object->GetPropertyByNameInChain(field_name);
+        if (!field || field->GetClass().GetFName().ToString() != L"StructProperty" || field->GetElementSize() <= 0) return true;
+        auto* type = static_cast<FStructProperty*>(field)->GetStruct();
+        const auto width = static_cast<std::size_t>(field->GetElementSize());
+        if (!usable(type) || type->GetPathName() != struct_name || type->GetStructureSize() != field->GetElementSize() ||
+            !scalar(object, field_name, L"StructProperty", width, object->GetClassPrivate()->GetPropertiesSize())) return true;
+        auto* eligible = scalar(type, L"bCanEverTick", L"BoolProperty", 1, width);
+        if (!eligible) eligible = scalar(type, L"bCanEverTick", L"BoolProperty", sizeof(std::uint32_t), width);
+        return !eligible || static_cast<FBoolProperty*>(eligible)->GetPropertyValueInContainer(
+                                field->ContainerPtrToValuePtr<void>(object));
+    }
+
+    // Confirms that neither AI nor a movement or skeletal tick can run while the replica owns this view.
+    static bool ticks_stopped(const Api& api, const Saved& saved, AActor* actor, AActor* controller) {
+        const auto stopped = [&](AActor* entry) {
+            return !entry->IsActorTickEnabled() ||
+                   (saved.vine && !can_tick(entry, L"PrimaryActorTick", L"/Script/Engine.ActorTickFunction"));
+        };
+        return stopped(actor) && stopped(controller) && std::all_of(saved.components.begin(), saved.components.end(),
+            [&](UObject* component) {
+                return !component || !api.tick(component).value_or(true) ||
+                       (saved.vine && !can_tick(component, L"PrimaryComponentTick", L"/Script/Engine.ActorComponentTickFunction"));
+            });
+    }
+
     // Restores visibility and gameplay flags before allowing the original AI to resume.
     static void restore(const Api& api, const Saved& saved) {
         auto* actor = static_cast<AActor*>(saved.actor.Get());
@@ -151,7 +212,8 @@ class GuestEnemyView {
         actor->SetActorTickEnabled(saved.actor_tick);
         if (same) {
             static_cast<AActor*>(controller)->SetActorTickEnabled(saved.controller_tick);
-            auto* instance = animation_object(current[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+            auto* instance = saved.brain_locked ?
+                animation_object(current[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance") : nullptr;
             if (instance && api.unlock.ready(api.library) &&
                 animation_object(instance, L"/Script/Engine.AnimInstance:TryGetPawnOwner") == actor) {
                 api.unlock(api.library, instance);
@@ -160,17 +222,18 @@ class GuestEnemyView {
     }
 
     // The exact stock Vine-binder sleep montage and its sequence have no gameplay notifies.
-    static bool safe_pose(const Api& api, AActor* actor, UObject* anim) {
+    static bool safe_pose(const Api& api, bool vine, UObject* anim) {
         if (!api.montage(anim).value_or(true)) {
             return true;
         }
-        if (actor->GetClassPrivate()->GetPathName() !=
-            L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C") {
-            return false;
-        }
+        if (!vine || !usable(anim)) return false;
         auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-        return active && active->GetPathName() ==
-            L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/Montages/AM_1400_Sleep.AM_1400_Sleep";
+        if (!active || active->GetPathName() !=
+            L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/Montages/AM_1400_Sleep.AM_1400_Sleep") return false;
+        // A combat notify from a preceding blended-out montage must already have ended.
+        auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
+                               anim->GetClassPrivate()->GetPropertiesSize());
+        return notifies && notifies->ContainerPtrToValuePtr<FScriptArray>(anim)->Num() == 0;
     }
 
     // Waits for an idle or passive stock sleep pose and verifies that native AI paused.
@@ -184,14 +247,25 @@ class GuestEnemyView {
         saved.controller = controller;
         saved.brain = object_field(controller, L"BrainComponent");
         saved.components = components_of(actor, controller);
+        saved.vine = stock_vine_binder(actor);
         auto* anim = animation_object(saved.components[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto collision = api.collision(actor);
-        if (!health || *health <= 0.0f || !collision ||
-            !api.lock.ready(api.library) || !api.unlock.ready(api.library) || !api.set_tick.field ||
-            !api.running(saved.brain).value_or(false) || api.paused(saved.brain).value_or(true) ||
-            !safe_pose(api, actor, anim) ||
+        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, saved.vine, anim) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
+
+        const auto running = api.running(saved.brain);
+        const auto paused = api.paused(saved.brain);
+        saved.brain_locked = running.value_or(false) && !paused.value_or(true);
+        if (saved.brain_locked) {
+            if (!api.lock.ready(api.library) || !api.unlock.ready(api.library)) return;
+        } else {
+            // The checked plant may sleep with only its game-owned tree or with an already dormant engine brain.
+            auto* tree = saved.components[4] ? saved.components[4] : saved.brain;
+            auto* type = static_cast<UClass*>(find(L"/Script/AIModule.BehaviorTreeComponent"));
+            if (!saved.vine || !usable(type) || !tree || !tree->IsA(type) ||
+                (saved.brain && (!running || !paused || *running))) return;
+        }
 
         saved.actor = enemy_identity(actor);
         if (saved.actor.Get() != actor) return;
@@ -199,8 +273,8 @@ class GuestEnemyView {
         saved.controller_tick = static_cast<AActor*>(controller)->IsActorTickEnabled();
         saved.collision = *collision;
         for (std::size_t index = 0; index < saved.components.size(); ++index) {
-            if (index == saved.components.size() - 1 && !saved.components[index]) {
-                continue; // The game tree can alias the engine brain.
+            if (!saved.components[index] && (index == 4 || (index == 3 && saved.vine))) {
+                continue; // The game tree can alias or replace the engine brain.
             }
             const auto enabled = api.tick(saved.components[index]); // Reject unknown tick state.
             if (!enabled) return;
@@ -208,11 +282,13 @@ class GuestEnemyView {
         }
 
         saved_.push_back(saved); // Keep a restore record before changing any native state.
-        api.lock(api.library, anim);
-        if (!api.paused(saved.brain).value_or(false)) {
-            api.unlock(api.library, anim);
-            saved_.pop_back();
-            return;
+        if (saved.brain_locked) {
+            api.lock(api.library, anim);
+            if (!api.paused(saved.brain).value_or(false)) {
+                api.unlock(api.library, anim);
+                saved_.pop_back();
+                return;
+            }
         }
         for (auto* component : saved.components) {
             if (component) {
@@ -221,15 +297,17 @@ class GuestEnemyView {
         }
         static_cast<AActor*>(controller)->SetActorTickEnabled(false);
         actor->SetActorTickEnabled(false);
-        if (actor->IsActorTickEnabled() || static_cast<AActor*>(controller)->IsActorTickEnabled() ||
-            std::any_of(saved.components.begin(), saved.components.end(), [&](UObject* component) {
-                return component && api.tick(component).value_or(true);
-            })) {
+        if (!ticks_stopped(api, saved, actor, static_cast<AActor*>(controller))) {
             restore(api, saved);
             saved_.pop_back();
             return;
         }
         actor->SetActorEnableCollision(false);
+        if (saved.vine && api.collision(actor).value_or(true)) {
+            restore(api, saved);
+            saved_.pop_back();
+            return;
+        }
         actor->SetActorHiddenInGame(true);
     }
 
@@ -318,9 +396,13 @@ public:
         const Api api; // Reflection remains bounded by the low-rate encounter scan.
         std::erase_if(saved_, [&](const Saved& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
+            auto* controller = object_field(actor, L"Controller");
             if (usable(actor) && actor->GetWorld() == world &&
-                ordinary_enemy(actor, world) && same_controller(saved, actor, object_field(actor, L"Controller")) &&
-                api.paused(saved.brain).value_or(false)) return false;
+                ordinary_enemy(actor, world) && same_controller(saved, actor, controller) &&
+                (!saved.brain_locked || api.paused(saved.brain).value_or(false)) &&
+                (!saved.vine || (components_of(actor, controller) == saved.components &&
+                    ticks_stopped(api, saved, actor, static_cast<AActor*>(controller)) &&
+                    enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true)))) return false;
             restore(api, saved);
             return true;
         });

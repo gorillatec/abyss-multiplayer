@@ -13,12 +13,14 @@ namespace {
 // Packet opcodes are stable within the lobby protocol version.
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
-    vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action
+    vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage
 };
 
 // Seven guests leaves room for the host in a party of eight.
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxOutbox = 256; // Fits a new enemy roster and clip state for all seven guests.
+constexpr std::size_t MaxPendingEnemyDamage = 16; // Damage events are bounded independently of pose and roster state.
+constexpr float MaxEnemyDamage = 1'000.0f; // Bounds one native hit notification.
 constexpr std::size_t MaxPacket = MaxSessionPayload;
 constexpr std::size_t MaxAssetPath = 192;
 constexpr std::size_t MaxSocketName = 64;
@@ -619,6 +621,7 @@ void Session::on_peer_left(PeerId peer) {
     } else if (peer == host_peer_) {
         replicas_.clear();
         clear_enemies();
+        received_damage_serial_ = 0;
         peer_health_.clear();
         local_health_.reset();
         reported_vitals_.reset();
@@ -1129,6 +1132,9 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
 }
 
 void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster) {
+    const bool replaces_roster = roster && std::any_of(outbox_.begin(), outbox_.end(), [viewer](const Pending& pending) {
+        return pending.packet.peer == viewer && pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_roster);
+    });
     if (roster) {
         // Drop superseded poses and updates for actors removed from this viewer's roster.
         const auto stale = [&](const Pending& pending) {
@@ -1161,6 +1167,12 @@ void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roste
         }
     }
     enqueue(viewer, roster, std::move(bytes));
+    if (replaces_roster) {
+        // A coalesced roster must still establish authority before pending damage is delivered.
+        std::stable_partition(outbox_.begin(), outbox_.end(), [viewer](const Pending& pending) {
+            return pending.packet.peer != viewer || pending.packet.bytes.front() != static_cast<std::uint8_t>(Kind::enemy_damage);
+        });
+    }
 }
 
 void Session::send_enemy_action(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy) {
@@ -1177,6 +1189,7 @@ void Session::clear_enemies() {
     const bool had_view = enemies_.map != 0;
     enemies_ = {};
     enemy_hits_.clear();
+    enemy_damage_.clear();
     enemy_sequence_ = 0;
     next_enemy_update_ = 0;
     enemy_received_at_ = 0;
@@ -1186,6 +1199,9 @@ void Session::clear_enemies() {
         return;
     }
     if (had_view) {
+        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+            return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_damage);
+        }), outbox_.end());
         advance(enemy_revision_);
         for (auto& [peer, guest] : guests_) {
             if (guest.enemy_revision) {
@@ -1238,6 +1254,9 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         }
         if (!reader.empty()) {
             return;
+        }
+        if (map != enemies_.map) {
+            enemy_damage_.clear();
         }
         enemies_ = std::move(next);
         enemy_revision_ = revision;
@@ -1367,6 +1386,40 @@ std::vector<GuestEnemyHit> Session::take_enemy_hits() {
     return std::exchange(enemy_hits_, {});
 }
 
+bool Session::send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount) {
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= MaxOutbox || !map || !enemy ||
+        map != local_.map || map != enemies_.map || amount <= 0.0f || !valid_scalar(amount, MaxEnemyDamage)) {
+        return false;
+    }
+    const auto found = guests_.find(peer);
+    if (found == guests_.end() || found->second.presence.map != map ||
+        found->second.presence.campaign != local_.campaign || !found->second.enemy_revision ||
+        std::none_of(enemies_.enemies.begin(), enemies_.enemies.end(), [enemy](const EnemyVisual& entry) {
+            return entry.id == enemy;
+        })) {
+        return false;
+    }
+    const auto pending = std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& message) {
+        return message.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_damage);
+    });
+    if (static_cast<std::size_t>(pending) >= MaxPendingEnemyDamage) {
+        return false;
+    }
+    auto& guest = found->second;
+    auto bytes = packet(Kind::enemy_damage);
+    append(bytes, guest.presence.epoch);
+    append(bytes, map);
+    append(bytes, advance(guest.damage_serial));
+    append(bytes, enemy);
+    append_scalar(bytes, amount);
+    enqueue(peer, true, std::move(bytes));
+    return true;
+}
+
+std::vector<EnemyDamage> Session::take_enemy_damage() {
+    return std::exchange(enemy_damage_, {});
+}
+
 void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable) {
     const auto found = guests_.find(peer);
     if (found == guests_.end()) {
@@ -1375,7 +1428,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     auto& guest = found->second;
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
-    if (enemy_packet(kind)) {
+    if (enemy_packet(kind) || kind == Kind::enemy_damage) {
         return;
     }
     if (kind == Kind::enemy_hit) {
@@ -1424,6 +1477,9 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         const auto prior_appearance = guest.appearance;
         enemy_hits_.erase(std::remove_if(enemy_hits_.begin(), enemy_hits_.end(),
             [peer](const GuestEnemyHit& pending) { return pending.peer == peer; }), enemy_hits_.end());
+        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
+            return pending.packet.peer == peer && pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_damage);
+        }), outbox_.end());
         guest.presence = next;
         guest.appearance = next.map ? advance(appearance_counter_) : 0;
         guest.enemy_revision = 0;
@@ -1526,6 +1582,22 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         return;
     }
     if (!admitted_) {
+        return;
+    }
+    if (kind == Kind::enemy_damage) {
+        std::uint32_t viewer_epoch{};
+        MapId map{};
+        EnemyDamage damage{};
+        if (reliable && local_.map && enemy_authority_map() == local_.map && reader.read(viewer_epoch) &&
+            viewer_epoch == local_.epoch && reader.read(map) && map == local_.map &&
+            reader.read(damage.serial) && newer_epoch(damage.serial, received_damage_serial_) &&
+            reader.read(damage.enemy) && damage.enemy && reader.scalar(damage.amount, MaxEnemyDamage) &&
+            damage.amount > 0.0f && reader.empty()) {
+            received_damage_serial_ = damage.serial;
+            if (enemy_damage_.size() < MaxPendingEnemyDamage) {
+                enemy_damage_.push_back(damage);
+            }
+        }
         return;
     }
     if (kind == Kind::enemy_action) {

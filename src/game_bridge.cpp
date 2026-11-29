@@ -3152,6 +3152,19 @@ bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) 
     return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
+// Selects the compatible terminal pose, including the stock Stinger's three-part death.
+UObject* stock_corpse_sequence(UObject* mesh, std::string_view path) {
+    constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
+    const auto family = stock_enemy_animation_family(path);
+    if (family.size() < Root.size() + 4) return nullptr;
+    const auto name = "A_" + std::string(family.substr(Root.size(), 4)) +
+        (family == "/Game/MadeInAbyss/Enemies/1210Hachidori" ? "_Die_End" : "_Die");
+    const auto asset = std::string(family) + "/Animations/" + name + "." + name;
+    auto* clip = load_typed_asset(asset, L"/Script/Engine.AnimSequence", L"AnimSequence");
+    auto* skeleton = object_field(mesh, L"Skeleton");
+    return skeleton && object_field(clip, L"Skeleton") == skeleton ? clip : nullptr;
+}
+
 // Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
     // Keeps the host clip identity and uses the stock montage playhead only when a transition changes.
@@ -3187,6 +3200,8 @@ class EnemyMirror {
         std::array<SoundMark, 12> sound_marks{}; // The current sequence's authored one-shots.
         std::size_t sound_count{};
         float sound_phase{-1.0f}; // Last phase considered for audio.
+        std::shared_ptr<const ActionAnimation> corpse_animation; // Terminal pose if the death used multiple clips.
+        bool corpse_checked{}; // Resolve the terminal clip once when ownership passes to loot.
     };
 public:
     // Shares stock enemies already in the host world near any party member on that map.
@@ -3390,35 +3405,55 @@ public:
     }
 
     // Draws only inert stock meshes for the enemy view supplied by the host.
-    void show(UWorld* world, MapId map, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
+    void show(UWorld* world, MapId map, const EnemyView& view, const LootView* loot,
+              ULONGLONG now, GameBridge::Log log) {
         const auto& desired = view.enemies;
         const auto visible = [map, &view](const EnemyVisual& enemy) {
             return map == view.map && finite(enemy.pose);
         };
-        for (auto it = replicas_.begin(); it != replicas_.end();) {
-            const auto found = std::find_if(desired.begin(), desired.end(),
-                [&](const auto& enemy) { return enemy.id == it->first && enemy.mesh == it->second.mesh && visible(enemy); });
-            if (!usable(it->second.actor.Get()) || found == desired.end()) {
-                retire(it->second);
-                it = replicas_.erase(it);
-            } else {
-                ++it;
-            }
-        }
         const auto elapsed = shown_at_ ? now - shown_at_ : 0;
         shown_at_ = now;
         const auto blend = std::min(1.0f, static_cast<float>(elapsed) / 65.0f);
+        for (auto it = replicas_.begin(); it != replicas_.end();) {
+            auto& replica = it->second;
+            auto* actor = static_cast<AActor*>(replica.actor.Get());
+            const auto found = std::find_if(desired.begin(), desired.end(),
+                [&](const auto& enemy) { return enemy.id == it->first && enemy.mesh == replica.mesh && visible(enemy); });
+            const LootVisual* corpse{}; // Only the host's matching corpse can keep a dead replica alive.
+            if (found == desired.end() && loot && map && loot->map == map && replica.health.current <= 0.0f) {
+                const auto item = std::find_if(loot->items.begin(), loot->items.end(), [&](const auto& row) {
+                    return row.kind == LootKind::corpse && row.enemy == it->first && row.mesh == replica.mesh;
+                });
+                if (item != loot->items.end()) corpse = &*item;
+            }
+            if (!usable(actor) || actor->GetWorld() != world || (found == desired.end() && !corpse)) {
+                retire(replica);
+                it = replicas_.erase(it);
+            } else {
+                if (corpse) present_corpse(actor, replica, *corpse, blend, now, log);
+                ++it;
+            }
+        }
+        std::erase_if(spawn_retries_, [&](const auto& retry) {
+            return std::none_of(desired.begin(), desired.end(), [&](const auto& enemy) { return enemy.id == retry.first; });
+        });
         for (const auto& enemy : desired) {
             if (!visible(enemy)) {
                 continue;
             }
             auto found = replicas_.find(enemy.id);
             if (found == replicas_.end()) {
-                if (now >= next_spawn_) {
+                const auto retry = spawn_retries_.find(enemy.id);
+                if (now >= next_spawn_ && (retry == spawn_retries_.end() || now >= retry->second)) {
                     next_spawn_ = now + 150; // Spread cold asset loads across frames.
-                    if (spawn(world, enemy, log) && log && !reported_) {
-                        reported_ = true;
-                        log("Host enemy visual created on the current map.");
+                    if (spawn(world, enemy, log)) {
+                        spawn_retries_.erase(enemy.id);
+                        if (log && !reported_) {
+                            reported_ = true;
+                            log("Host enemy visual created on the current map.");
+                        }
+                    } else {
+                        spawn_retries_[enemy.id] = now + 2000; // Let other roster entries spawn before retrying.
                     }
                 }
                 continue;
@@ -3470,6 +3505,7 @@ public:
             retire(replica);
         }
         replicas_.clear();
+        spawn_retries_.clear();
         sources_.clear();
         captured_ = {};
         next_animation_sample_ = 0;
@@ -3481,6 +3517,45 @@ public:
     }
 
 private:
+    // Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
+    void present_corpse(AActor* actor, Replica& replica, const LootVisual& corpse,
+                        float blend, ULONGLONG now, GameBridge::Log log) {
+        if (!replica.corpse_checked) {
+            replica.corpse_checked = true;
+            auto* mesh = object_field(object_field(actor, L"SkeletalMeshComponent"), L"SkeletalMesh");
+            if (auto* clip = stock_corpse_sequence(mesh, replica.mesh); clip) {
+                const auto asset = item_name(clip->GetPathName());
+                const auto length = action_length(clip);
+                if (length && (!replica.animation || replica.animation->asset != asset || replica.animation->looping)) {
+                    const auto instance = replica.animation && replica.animation->instance != UINT32_MAX ?
+                        replica.animation->instance + 1 : 1; // Distinct from any active loop of the same clip.
+                    replica.corpse_animation = std::make_shared<ActionAnimation>(ActionAnimation{asset, instance,
+                        std::max(0.0f, *length - 0.015f), 0.0f, 0.0f, *length, 0.0f, false});
+                }
+            }
+        }
+        const auto& animation = replica.corpse_animation ? replica.corpse_animation : replica.animation;
+        if (animation && !animation->looping) present_animation(actor, replica, animation, now, log);
+        if (!corpse.body || blend <= 0.0f) return;
+
+        const auto& [point, target_angles] = *corpse.body; // Native mesh coordinates, separate from pickup reach.
+        const auto rotation = actor->K2_GetActorRotation();
+        const std::array<float, 3> angles{static_cast<float>(rotation.GetPitch()),
+            static_cast<float>(rotation.GetYaw()), static_cast<float>(rotation.GetRoll())};
+        const std::array<float, 3> delta{std::remainder(target_angles[0] - angles[0], 360.0f),
+            std::remainder(target_angles[1] - angles[1], 360.0f), std::remainder(target_angles[2] - angles[2], 360.0f)};
+        const auto& prior = replica.pose;
+        if (std::hypot(point[0] - prior.x, point[1] - prior.y, point[2] - prior.z) < 0.1f &&
+            std::max({std::abs(delta[0]), std::abs(delta[1]), std::abs(delta[2])}) < 0.1f) return;
+        const Pose next{std::lerp(prior.x, point[0], blend), std::lerp(prior.y, point[1], blend),
+                        std::lerp(prior.z, point[2], blend), angles[1] + delta[1] * blend};
+        FHitResult hit{};
+        if (actor->K2_SetActorLocationAndRotation({next.x, next.y, next.z},
+            {angles[0] + delta[0] * blend, next.yaw, angles[2] + delta[2] * blend}, false, hit, true)) {
+            replica.pose = next;
+        }
+    }
+
     // Stock creature CDOs generally name their cue bank after the cooked mesh family.
     static std::string enemy_sound_bank(std::string_view mesh) {
         constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
@@ -3851,6 +3926,7 @@ private:
 
     std::vector<Source> sources_; // Bounded current capture identities.
     std::unordered_map<std::uint32_t, Replica> replicas_; // Owned guest visual actors.
+    std::unordered_map<std::uint32_t, ULONGLONG> spawn_retries_; // A failing asset must not starve the rest of the current roster.
     EnemyView captured_; // Last roster and transforms to attach animation-only changes to.
     std::uint32_t next_id_{}; // Avoids reusing previous world identities.
     ULONGLONG next_animation_sample_{}; // Rate limit short active-stock-montage checks.
@@ -5067,6 +5143,7 @@ struct GameBridge::Impl {
             enemies_sample = enemy_mirror.refresh_animations(world, now);
         }
         EnemyView enemies;
+        std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;
         PeerId host{};
         {
@@ -5089,6 +5166,7 @@ struct GameBridge::Impl {
             if (desired_enemies.map == map) {
                 enemies = desired_enemies;
             }
+            corpse_view = desired_loot;
             if (refresh_health_hud) {
                 party_health = desired_health;
             }
@@ -5099,7 +5177,7 @@ struct GameBridge::Impl {
             name_roster = std::move(party_health);
         }
         present(actor, world, pose, remotes, now);
-        enemy_mirror.show(world, map, enemies, now, log);
+        enemy_mirror.show(world, map, enemies, corpse_view.get(), now, log);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();

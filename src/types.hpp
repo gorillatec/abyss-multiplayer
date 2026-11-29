@@ -279,15 +279,25 @@ inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
 enum class LootKind : std::uint8_t { ground = 1, corpse = 2 };
 
+// Carries the dead skeletal mesh's pose independently of its stock interaction actor.
+struct LootBodyTransform {
+    std::array<float, 3> position{};
+    std::array<float, 3> rotation{}; // Pitch, yaw and roll in the stock component's world space.
+    bool operator==(const LootBodyTransform& other) const {
+        return position == other.position && rotation == other.rotation;
+    }
+};
+
 // A display-only copy of a stock loot source on the host's map.
 struct LootVisual {
     std::uint32_t id{}; // Never reused within the host instance.
     LootKind kind{};
     std::uint32_t enemy{}; // Links a corpse to an existing death visual when available.
     std::string mesh; // Canonical stock static or skeletal mesh.
-    Pose pose{}; // Individual stock pickups are presented without motion prediction.
+    Pose pose{}; // Authoritative stock interaction anchor.
+    std::optional<LootBodyTransform> body{}; // Present only for the visual pose of a carcass.
     bool operator==(const LootVisual& other) const {
-        return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh &&
+        return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
                pose.x == other.pose.x && pose.y == other.pose.y && pose.z == other.pose.z && pose.yaw == other.pose.yaw;
     }
 };

@@ -49,7 +49,7 @@ static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<floa
               "The motion protocol requires IEEE binary32 floats.");
 static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float)) <= MaxPacket,
               "A complete enemy roster must fit in one Steam message.");
-static_assert(18 + MaxSharedLoot * (10 + MaxLootMeshPath + 4 * sizeof(float)) <= MaxPacket,
+static_assert(18 + MaxSharedLoot * (11 + MaxLootMeshPath + 10 * sizeof(float)) <= MaxPacket,
               "A complete loot roster must fit in one Steam message.");
 
 // Verifies a scalar before it participates in later game or interpolation math.
@@ -76,6 +76,10 @@ bool valid_stock_path(std::string_view path) {
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath) return false;
     if (item.kind == LootKind::corpse) {
+        if (item.body) {
+            for (const auto value : item.body->position) if (!valid_scalar(value, CoordinateLimit)) return false;
+            for (const auto angle : item.body->rotation) if (!valid_scalar(angle, 360.0f)) return false;
+        }
         return item.mesh.empty() ? item.enemy != 0 : stock_enemy_mesh(item.mesh);
     }
     const std::string_view mesh = item.mesh;
@@ -83,7 +87,7 @@ bool valid_loot_visual(const LootVisual& item) {
     constexpr std::string_view Placeables = "/Game/MadeInAbyss/Placeables/";
     const auto slash = mesh.rfind('/');
     const auto dot = mesh.rfind('.');
-    return item.kind == LootKind::ground && !item.enemy && valid_stock_path(mesh) &&
+    return item.kind == LootKind::ground && !item.enemy && !item.body && valid_stock_path(mesh) &&
            (mesh.substr(0, Items.size()) == Items || mesh.substr(0, Placeables.size()) == Placeables) &&
            mesh.find("//") == std::string_view::npos && dot > slash + 1 &&
            mesh.substr(slash + 1, dot - slash - 1) == mesh.substr(dot + 1);
@@ -1497,7 +1501,7 @@ void Session::update_loot(const LootView& view) {
         const auto pose = valid_sample(item.pose);
         if (!pose || !valid_loot_visual(item) || committed_loot_.count(item.id) ||
             std::any_of(next.items.begin(), next.items.end(), [&](const auto& copy) { return copy.id == item.id; })) continue;
-        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose});
+        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body});
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
     std::sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) { return first.id < second.id; });
@@ -1505,7 +1509,7 @@ void Session::update_loot(const LootView& view) {
         std::equal(next.items.begin(), next.items.end(), loot_.items.begin(), loot_.items.end(),
             [](const LootVisual& first, const LootVisual& second) {
                 return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy &&
-                       first.mesh == second.mesh && !changed(first.pose, second.pose);
+                       first.mesh == second.mesh && first.body == second.body && !changed(first.pose, second.pose);
             });
     if (!unchanged) {
         loot_ = std::move(next);
@@ -1532,6 +1536,13 @@ void Session::send_loot(PeerId peer, Guest& guest) {
         append_scalar(bytes, item.pose.y);
         append_scalar(bytes, item.pose.z);
         append_scalar(bytes, item.pose.yaw);
+        if (item.kind == LootKind::corpse) {
+            append(bytes, static_cast<std::uint8_t>(item.body.has_value()));
+            if (item.body) {
+                for (const auto value : item.body->position) append_scalar(bytes, value);
+                for (const auto angle : item.body->rotation) append_scalar(bytes, angle);
+            }
+        }
     }
     enqueue(peer, true, std::move(bytes));
     guest.loot_revision = loot_.map ? loot_revision_ : 0;
@@ -1576,6 +1587,15 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||
             !reader.scalar(item.pose.yaw, YawLimit)) return;
         item.kind = static_cast<LootKind>(kind);
+        if (item.kind == LootKind::corpse) {
+            std::uint8_t has_body{};
+            if (!reader.read(has_body) || has_body > 1) return;
+            if (has_body) {
+                auto& body = item.body.emplace();
+                for (auto& value : body.position) if (!reader.scalar(value, CoordinateLimit)) return;
+                for (auto& angle : body.rotation) if (!reader.scalar(angle, 360.0f)) return;
+            }
+        }
         if (!valid_loot_visual(item)) return;
         previous_id = item.id;
         if (!committed_loot_.count(item.id)) next.items.push_back(std::move(item));

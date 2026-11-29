@@ -28,9 +28,14 @@ public:
         const auto wanted = [&](std::uint32_t id) {
             return std::any_of(view.items.begin(), view.items.end(), [&](const auto& item) { return item.id == id; });
         };
+        const auto mirrored = [&](const LootVisual& item) {
+            return item.enemy && enemies.visual_enemy(item.enemy, world);
+        };
         std::erase_if(display_, [&](const auto& entry) {
             auto* actor = static_cast<AActor*>(entry.second.Get());
-            if (wanted(entry.first) && usable(actor) && actor->GetWorld() == world) return false;
+            const auto item = std::find_if(view.items.begin(), view.items.end(),
+                [&](const LootVisual& row) { return row.id == entry.first; });
+            if (item != view.items.end() && !mirrored(*item) && usable(actor) && actor->GetWorld() == world) return false;
             if (usable(actor)) actor->K2_DestroyActor();
             return true;
         });
@@ -44,7 +49,7 @@ public:
         if (now < spawn_at_) return;
         for (const auto& item : view.items) {
             if (display_.contains(item.id) || std::find(unavailable_.begin(), unavailable_.end(), item.id) != unavailable_.end() ||
-                (item.enemy && enemies.visual_enemy(item.enemy, world))) continue;
+                mirrored(item)) continue;
             spawn_at_ = now + 100; // Avoid loading all the meshes on a single frame.
             if (auto* actor = spawn(world, item); usable(actor)) {
                 const auto identity = enemy_identity(actor);
@@ -77,10 +82,24 @@ private:
         auto* mesh = corpse ? load_typed_asset(item.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") :
                               load_typed_asset(item.mesh, L"/Script/Engine.StaticMesh", L"StaticMesh");
         auto* type = static_cast<UClass*>(find(corpse ? MeshActorClass : L"/Script/Engine.StaticMeshActor"));
-        auto* actor = mesh && usable(type) ? spawn_actor(world, type, item.pose) : nullptr;
+        auto pose = item.pose; // Ground pickups still render at their stock interaction anchor.
+        if (corpse && item.body) {
+            const auto& [point, rotation] = *item.body;
+            pose = {point[0], point[1], point[2], rotation[1]};
+        }
+        auto* actor = mesh && usable(type) ? spawn_actor(world, type, pose) : nullptr;
         if (!usable(actor)) return nullptr;
         actor->SetActorEnableCollision(false);
         actor->SetActorTickEnabled(false);
+        if (corpse && item.body) {
+            const auto& rotation = item.body->rotation;
+            FHitResult hit{};
+            if (!actor->K2_SetActorLocationAndRotation({pose.x, pose.y, pose.z},
+                    {rotation[0], rotation[1], rotation[2]}, false, hit, true)) {
+                actor->K2_DestroyActor();
+                return nullptr;
+            }
+        }
         auto* component = object_field(actor, corpse ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
         const bool ready = component && (corpse ? bind_mesh(component, mesh) && corpse_pose(component, mesh, item.mesh) :
                                                   bind_item_static_mesh(component, mesh));
@@ -91,14 +110,9 @@ private:
 
     // The normal stock death clips have a pose at their last frame.
     static bool corpse_pose(UObject* component, UObject* mesh, std::string_view path) {
-        constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
-        const auto family = stock_enemy_animation_family(path);
-        if (family.size() < Root.size() + 4) return false;
-        const auto name = "A_" + std::string(family.substr(Root.size(), 4)) + "_Die";
-        const auto asset = std::string(family) + "/Animations/" + name + "." + name;
-        auto* sequence = load_typed_asset(asset, L"/Script/Engine.AnimSequence", L"AnimSequence");
+        auto* sequence = stock_corpse_sequence(mesh, path);
         const auto duration = action_length(sequence);
-        if (!duration || object_field(sequence, L"Skeleton") != object_field(mesh, L"Skeleton")) return false;
+        if (!duration) return false;
         auto playback = prepare_action(component, sequence, *duration, 0);
         return seek_sequence(playback, std::max(0.0f, *duration - 0.015f));
     }

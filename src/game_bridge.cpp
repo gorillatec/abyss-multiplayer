@@ -2916,10 +2916,20 @@ class PeerHealthHud {
         }
     }
 
+    /// Keeps the peer rows off a possessed pawn that has already entered stock death.
+    static bool living(AActor* player) {
+        auto* query = function(L"/Script/MadeInAbyss.MIACharacterBase:GetIsDead", 1, 8);
+        auto* result = query ? scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize()) : nullptr;
+        if (!result || !usable(player) || !player->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return false;
+        alignas(8) std::array<std::byte, 8> frame{};
+        player->ProcessEvent(query, frame.data());
+        return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    }
+
 public:
     /// Reconciles the display with the latest authenticated peer health on the game thread.
-    void sync(AActor* player, const std::vector<PeerHealth>& peers, ULONGLONG now) {
-        if (peers.empty()) {
+    void sync(AActor* player, const std::vector<PeerHealth>& peers, ULONGLONG now, bool hidden) {
+        if (hidden || peers.empty()) {
             clear();
             return;
         }
@@ -2927,6 +2937,10 @@ public:
             return;
         }
         next_update_ = now + 125; // Allow a regular HUD rebuild without per-frame reflection.
+        if (!living(player)) {
+            clear();
+            return;
+        }
         auto* controller = object_field(player, L"Controller");
         auto* panel = panel_for(controller);
         if (!panel || !panel_.matches(panel)) {
@@ -4387,6 +4401,7 @@ struct GameBridge::Impl {
     ULONGLONG next_held_sample{}; // Item checks run separately from the fast motion path.
     std::shared_ptr<const HeldItemAppearance> held_item; // Reused until the visible grip changes.
     PeerHealthHud health_hud; // Owns only the multiplayer widgets appended to the stock panel.
+    bool stock_hud_hidden{}; // Follows the current local HUD's explicit hide/show events.
     std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
     std::optional<PlayerVitals> sampled_vitals; // Last complete checkpoint snapshot of the local gauges.
@@ -4765,6 +4780,7 @@ struct GameBridge::Impl {
         melee_contacts = {};
         next_melee_contact = 0;
         health_hud.clear();
+        stock_hud_hidden = false;
         name_roster.clear();
         sampled_health.reset();
         sampled_vitals.reset();
@@ -5552,7 +5568,7 @@ struct GameBridge::Impl {
         }
         if (refresh_health_hud) {
             next_health_hud = now + 100;
-            health_hud.sync(actor, party_health, now);
+            health_hud.sync(actor, party_health, now, stock_hud_hidden);
             name_roster = std::move(party_health);
         }
         present(actor, world, pose, remotes, now);
@@ -6025,17 +6041,48 @@ struct GameBridge::Impl {
         }
     }
 
-    /// The sequence pawn inherits death events intended to end the local player's run.
-    bool blocks_proxy_death(UObject* receiver, UFunction* event) const {
+    /// Clears the local rows at death and cancels the same event on the owned combat proxy.
+    bool handle_stock_player_death(UObject* receiver, UFunction* event) {
         if (!active.load() || game_thread.load() != GetCurrentThreadId() || !receiver || !event) return false;
         static const FName died(L"BP_OnDied", FNAME_Add);
         static const FName dead(L"BP_OnDead", FNAME_Add);
         const auto name = event->GetNamePrivate();
-        if ((name != died && name != dead) || event->GetNumParms() != 0 || !guest_targets.owns_pawn(receiver)) return false;
+        if ((name != died && name != dead) || event->GetNumParms() != 0) return false;
         constexpr auto PlayerLogic = L"/Game/MadeInAbyss/Core/Characters/Player/BP_PlayerLogic.BP_PlayerLogic_C";
         if (event->GetOuterPrivate() != find(PlayerLogic)) return false;
-        if (log && name == died) log("Host isolated the combat proxy's stock death event.");
-        return true;
+        if (guest_targets.owns_pawn(receiver)) {
+            if (log && name == died) log("Host isolated the combat proxy's stock death event.");
+            return true;
+        }
+        if (receiver == pawn_hint && receiver == pawn_identity.Get()) {
+            stock_hud_hidden = true;
+            health_hud.clear();
+        }
+        return false;
+    }
+
+    /// The stock directing animation targets a fixed widget array; follow it for the extra peer rows.
+    void after_stock_hud(UObject* receiver, UFunction* event) {
+        if (!active.load() || game_thread.load() != GetCurrentThreadId() || !receiver || !event) return;
+        static const FName hide(L"HideHUD", FNAME_Add), show(L"ShowHUD", FNAME_Add);
+        static const FName out(L"AnimeOut", FNAME_Add), in(L"AnimeIn", FNAME_Add);
+        static const FName skip_in(L"AnimeSkipIn", FNAME_Add), force_hide(L"ForceHideProcess", FNAME_Add);
+        const auto name = event->GetNamePrivate();
+        const bool controller_event = name == hide || name == show;
+        const bool hidden = name == hide || name == out || name == force_hide;
+        if (!controller_event && !hidden && name != in && name != skip_in) return;
+        auto* player = pawn_identity.Get();
+        auto* controller = object_field(player, L"Controller");
+        if (!controller || object_field(controller, L"Pawn") != player || !locally_controlled(controller)) return;
+        if (controller_event) {
+            constexpr auto Stock = L"/Game/MadeInAbyss/Core/GameModes/BP_AbyssPlayerController.BP_AbyssPlayerController_C";
+            if (receiver != controller || event->GetOuterPrivate() != find(Stock)) return;
+        } else {
+            constexpr auto Stock = L"/Game/MadeInAbyss/UI/HUD/WBP_HUDLayout.WBP_HUDLayout_C";
+            if (receiver != object_field(controller, L"WBP_HUDLayout") || event->GetOuterPrivate() != find(Stock)) return;
+        }
+        stock_hud_hidden = hidden;
+        if (hidden) health_hud.clear();
     }
 
     /// Binds the known game-thread hooks without moving retained engine handles across threads.
@@ -6211,7 +6258,7 @@ void GameBridge::start() {
     }
     if (UObject::ProcessEventInternal.is_ready()) {
         event_pre = Hook::RegisterProcessEventPreCallback([shared](auto& hook, UObject* receiver, UFunction* notify, void* frame) {
-            if (shared->blocks_proxy_death(receiver, notify)) {
+            if (shared->handle_stock_player_death(receiver, notify)) {
                 hook.PreventOriginalFunctionCall();
                 return;
             }
@@ -6234,6 +6281,7 @@ void GameBridge::start() {
                 try { shared->watch_guest_target_damage(receiver, notify, frame, true); }
                 catch (...) { shared->native_enemy_receipt.reset(); }
                 shared->after_stock_menu(receiver, notify);
+                shared->after_stock_hud(receiver, notify);
             }, options(L"Observe stock events after dispatch"));
             if (event_post == Hook::ERROR_ID) Hook::UnregisterCallback(std::exchange(event_pre, Hook::ERROR_ID));
         }

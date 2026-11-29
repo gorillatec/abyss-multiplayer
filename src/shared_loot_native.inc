@@ -288,7 +288,7 @@ private:
             auto* mesh = object_field(candidate.actor, L"AppleMesh");
             const auto path = mesh_path(mesh, L"SkeletalMesh");
             const auto body = corpse_body(candidate.actor, mesh);
-            if (path != StockAppleMesh || !body || !visible_part(mesh)) return std::nullopt;
+            if (path != StockAppleMesh || !body) return std::nullopt;
             return LootVisual{0, LootKind::ground_skeletal, 0, path, candidate.pose, body};
         }
         const bool gathering = candidate.kind == SourceKind::gather;
@@ -555,8 +555,9 @@ public:
             const bool gathering = parent && (parent == gather_type || parent == bait_type);
             if (!carcass) {
                 if (!fishing && !gathering && type != apple_type && !physical_pickup_class(type->GetPathName())) return;
-                if (enemy_flag(actor, L"bHidden").value_or(true) ||
-                    !enemy_flag(actor, L"bInteractable").value_or(false)) return;
+                if (!enemy_flag(actor, L"bInteractable").value_or(false)) return;
+                // Gathering and tree fruit availability comes from the host's stock records.
+                if (!gathering && type != apple_type && enemy_flag(actor, L"bHidden").value_or(true)) return;
             }
             const auto pose = actor_pose(actor);
             if (!finite(pose)) return;

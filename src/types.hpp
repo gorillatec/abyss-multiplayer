@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace abyss {
@@ -291,6 +292,34 @@ struct HostEnemyDamage {
     float amount{};
 };
 
+inline constexpr std::size_t MaxStockProjectiles = 16; ///< Active stock effects in one host world.
+inline constexpr std::uint16_t MaxStockProjectileLifetimeMs = 3000; ///< Native Vine-stopper seed lifetime.
+
+/// Identifies an approved stock visual without a network-provided asset or class path.
+enum class StockProjectileKind : std::uint8_t { vine_seed = 1 };
+enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
+
+/// Starts a stock visual from the host's measured motion; gameplay stays on the host.
+struct StockProjectileSpawn {
+    std::uint32_t id{}; ///< Monotone host ID in this world appearance.
+    StockProjectileKind kind{}; ///< Approved stock effect.
+    Pose pose; ///< World-space launch point, heading and velocity.
+    std::uint16_t lifetime_ms{}; ///< Bounded remaining display lifetime.
+};
+
+/// Ends an earlier launch at the host's last known world point.
+struct StockProjectileStop {
+    std::uint32_t id{}; ///< Exact ID sent at launch.
+    StockProjectileEnd kind{}; ///< Quiet removal when neither stock end effect was observed.
+    std::array<float, 3> position{}; ///< Final X, Y and Z in centimeters.
+};
+
+/// Delivers start and stop in the order received in this map visit.
+struct StockProjectileEvent {
+    MapId map{}; ///< Authenticated host encounter map.
+    std::variant<StockProjectileSpawn, StockProjectileStop> event;
+};
+
 /// A reliable guest detection event, authenticated before reaching the host game thread.
 struct GuestSpawnRequest {
     PeerId peer{};
@@ -424,6 +453,16 @@ inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) 
                std::string_view::npos &&
            slash != std::string_view::npos && dot != std::string_view::npos && dot > slash + 1 &&
            clip.substr(slash + 1, dot - slash - 1) == clip.substr(dot + 1);
+}
+
+/// Only the stock Hammerbeak death flight continues using live enemy motion at zero HP.
+inline bool stock_airborne_enemy_death(const EnemyVisual& enemy) {
+    constexpr std::string_view Bird = "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
+    constexpr std::string_view Giant = "/Game/MadeInAbyss/Enemies/1160Onituchibashi/Meshes/SK_1160_Body.SK_1160_Body";
+    constexpr std::string_view FallStart = "/Game/MadeInAbyss/Enemies/1160Onituchibashi/Animations/A_1160_Die_Start.A_1160_Die_Start";
+    constexpr std::string_view FallLoop = "/Game/MadeInAbyss/Enemies/1160Onituchibashi/Animations/A_1160_Die_Loop.A_1160_Die_Loop";
+    return enemy.health.current == 0.0f && enemy.animation && (enemy.mesh == Bird || enemy.mesh == Giant) &&
+           enemy.animation->asset == (enemy.animation->looping ? FallLoop : FallStart);
 }
 
 /// Snapshot of the local controlled pawn.

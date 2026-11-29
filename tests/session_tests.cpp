@@ -1385,6 +1385,61 @@ void replicates_enemy_death() {
     require(guest.visible_enemies().enemies.empty(), "reliable roster removal retires the corpse");
 }
 
+// Only a Hammerbeak airborne death can continue moving after a zero-HP roster.
+void replicates_airborne_enemy_death() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    const std::string bird = "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
+    const std::string family = "/Game/MadeInAbyss/Enemies/1160Onituchibashi/Animations/";
+    auto die = std::make_shared<ActionAnimation>();
+    die->asset = family + "A_1160_Die_Start.A_1160_Die_Start";
+    die->instance = 1;
+    die->clip_end = 1;
+    EnemyView view{First, {{1, bird, sample(First).pose, {0, 10}, die},
+        {2, "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body", sample(First).pose, {0, 10}}}};
+    host.update_enemies(view, 0);
+    net.flush();
+
+    view.enemies[0].pose.z = -70;
+    view.enemies[1].pose.z = -300;
+    host.update_enemies(view, 50);
+    require(host.next_packet() && !host.next_packet()->reliable, "airborne zero-HP movement uses existing unreliable motion");
+    net.flush();
+    require(guest.visible_enemies().enemies[0].pose.z == -70 && guest.visible_enemies().enemies[1].pose.z == -47,
+            "falling Hammerbeak moves while an unrelated corpse stays settled");
+
+    auto falling = std::make_shared<ActionAnimation>(*die);
+    falling->asset = family + "A_1160_Die_Loop.A_1160_Die_Loop";
+    falling->instance = 2;
+    falling->looping = true;
+    view.enemies[0].animation = falling;
+    host.update_enemies(view, 100);
+    net.flush();
+    view.enemies[0].pose.z = -110;
+    host.update_enemies(view, 150);
+    net.flush();
+    require(guest.visible_enemies().enemies[0].pose.z == -110, "the exact stock death loop remains airborne");
+    view.enemies[0].pose.z = -125;
+    host.update_enemies(view, 175);
+    const auto late_fall = take(host);
+
+    auto ending = std::make_shared<ActionAnimation>(*die);
+    ending->asset = family + "A_1160_Die_End.A_1160_Die_End";
+    ending->instance = 3;
+    view.enemies[0].animation = ending;
+    view.enemies[0].pose.z = -140;
+    host.update_enemies(view, 200);
+    net.flush();
+    deliver(guest, Host, late_fall);
+    require(guest.visible_enemies().enemies[0].pose.z == -110 &&
+            guest.visible_enemies().enemies[0].animation->asset == ending->asset,
+            "stock touchdown and delayed airborne packets do not move the settled corpse");
+}
+
 // Delivers every native damage event once, within its authenticated map visit.
 void replicates_enemy_damage() {
     Network net{A, B, C};
@@ -1751,6 +1806,125 @@ void shares_loot_with_one_winner() {
     require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");
 }
 
+// Projectile visuals use small reliable events and stay within one authenticated world appearance.
+void replicates_stock_projectiles() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& viewer = net.sessions[A];
+    auto& late = net.sessions[B];
+    auto& campaign = net.sessions[C];
+    auto here = sample(First, 15, {600, 0, 0});
+    here.campaign = Campaign::deep;
+    auto away = sample(Second);
+    away.campaign = Campaign::deep;
+    auto different = here;
+    different.campaign = Campaign::hello;
+    host.update(here, 0);
+    viewer.update(here, 0);
+    late.update(away, 0);
+    campaign.update(different, 0);
+    net.flush();
+
+    StockProjectileSpawn spawn{1, StockProjectileKind::vine_seed, here.pose, 3000};
+    StockProjectileStop stop{1, StockProjectileEnd::impact, {40, 12, -47}};
+    require(!host.publish_projectile_spawn(First, spawn), "projectiles await the reliable host world baseline");
+    host.update_enemies({First, {}}, 0);
+    net.flush();
+    auto invalid = spawn;
+    invalid.lifetime_ms = 3001;
+    require(!host.publish_projectile_spawn(First, invalid) && !viewer.publish_projectile_spawn(First, spawn) &&
+            !host.publish_projectile_stop(First, stop), "invalid lifetime, guest origin and orphan stop are refused");
+    require(host.publish_projectile_spawn(First, spawn) && !host.publish_projectile_spawn(First, spawn) &&
+            host.publish_projectile_stop(First, stop) && !host.publish_projectile_stop(First, stop),
+            "host queues each phase once for its current viewers");
+    const auto start_packet = take(host);
+    const auto end_packet = take(host);
+    require(start_packet.peer == A && start_packet.reliable && start_packet.bytes.size() == 52 &&
+            end_packet.peer == A && end_packet.reliable && end_packet.bytes.size() == 34 && !host.next_packet(),
+            "compact reliable start and stop go only to the viewer in the same map and campaign");
+
+    deliver(host, A, start_packet);
+    deliver(host, A, end_packet);
+    deliver(viewer, B, start_packet);
+    deliver(viewer, Host, end_packet);
+    deliver(campaign, Host, start_packet);
+    for (const std::size_t offset : {1u, 5u, 9u, 21u}) {
+        auto malformed = start_packet;
+        malformed.bytes[offset] ^= 0x80;
+        deliver(viewer, Host, malformed);
+    }
+    auto malformed = start_packet;
+    malformed.reliable = false;
+    deliver(viewer, Host, malformed);
+    malformed = start_packet;
+    malformed.bytes.push_back(0);
+    deliver(viewer, Host, malformed);
+    require(host.take_projectile_events().empty() && viewer.take_projectile_events().empty() &&
+            campaign.take_projectile_events().empty(), "stale epochs, unauthenticated launches and malformed data are ignored");
+
+    deliver(viewer, Host, start_packet);
+    deliver(viewer, Host, start_packet);
+    deliver(viewer, Host, end_packet);
+    deliver(viewer, Host, end_packet);
+    deliver(viewer, Host, start_packet);
+    auto events = viewer.take_projectile_events();
+    const auto* actual_start = events.size() == 2 ? std::get_if<StockProjectileSpawn>(&events[0].event) : nullptr;
+    const auto* actual_stop = events.size() == 2 ? std::get_if<StockProjectileStop>(&events[1].event) : nullptr;
+    require(actual_start && actual_stop && events[0].map == First && actual_start->id == 1 &&
+            actual_start->pose.velocity.x == 600 && actual_start->lifetime_ms == 3000 &&
+            actual_stop->kind == StockProjectileEnd::impact && actual_stop->position == stop.position,
+            "spawn and impact arrive in order once with the host's measured trajectory and end point");
+
+    spawn.id = stop.id = 2;
+    stop.kind = StockProjectileEnd::vanish;
+    require(host.publish_projectile_spawn(First, spawn), "a new launch starts independently");
+    net.flush();
+    late.update(here, 100);
+    net.flush(); // Register the new same-map viewer before the host samples its view.
+    host.update_enemies({First, {}}, 100);
+    net.flush();
+    require(host.publish_projectile_stop(First, stop), "a live viewer receives the stock vanish");
+    net.flush();
+    events = viewer.take_projectile_events();
+    require(events.size() == 2 && std::get<StockProjectileStop>(events[1].event).kind == StockProjectileEnd::vanish &&
+            late.take_projectile_events().empty(), "joining mid-flight does not create an orphan effect or stop");
+
+    for (std::uint32_t id = 3; id < 3 + MaxStockProjectiles; ++id) {
+        spawn.id = id;
+        require(host.publish_projectile_spawn(First, spawn), "host admits each launch up to the active limit");
+    }
+    spawn.id = 60;
+    require(!host.publish_projectile_spawn(First, spawn), "host rejects excess active launches without overflowing");
+    for (std::uint32_t id = 3; id < 3 + MaxStockProjectiles; ++id) {
+        stop.id = id;
+        stop.kind = StockProjectileEnd::remove;
+        require(host.publish_projectile_stop(First, stop), "queued visuals have room for all quiet removals");
+    }
+    net.flush();
+    events = viewer.take_projectile_events();
+    require(events.size() == MaxStockProjectiles * 2 && late.take_projectile_events().size() == events.size() &&
+            std::get<StockProjectileStop>(events.back().event).kind == StockProjectileEnd::remove && !host.overflowed(),
+            "the party can drain two events per active effect without consuming general session capacity");
+
+    require(host.publish_projectile_spawn(First, spawn), "travel test starts a fresh effect");
+    const auto old_world_packet = take(host);
+    deliver(viewer, Host, old_world_packet);
+    net.flush();
+    host.update(away, 200);
+    net.flush();
+    require(viewer.take_projectile_events().empty(), "host travel clears unconsumed events and active effects");
+    host.update(here, 300);
+    host.update_enemies({First, {}}, 300);
+    net.flush();
+    deliver(viewer, Host, old_world_packet);
+    spawn.id = 1;
+    require(host.publish_projectile_spawn(First, spawn), "new host appearance restarts the projectile ID stream");
+    net.flush();
+    events = viewer.take_projectile_events();
+    require(events.size() == 1 && std::get<StockProjectileSpawn>(events[0].event).id == 1,
+            "same-map reentry rejects old projectile packets while accepting new ones");
+}
+
 // A natural guest detection is a bounded same-world request carrying only a placement key.
 void requests_stock_spawns() {
     Network net{A, B, C};
@@ -1869,11 +2043,13 @@ int main() {
     validates_enemy_hit_intents();
     replicates_enemy_actions();
     replicates_enemy_death();
+    replicates_airborne_enemy_death();
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
     shares_loot_with_one_winner();
     large_loot_window();
     replicates_loot_deltas();
+    replicates_stock_projectiles();
     requests_stock_spawns();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

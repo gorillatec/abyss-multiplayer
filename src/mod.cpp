@@ -69,7 +69,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.53");
+        ModVersion = STR("0.1.54");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -155,6 +155,13 @@ public:
         if (const auto enemies = game_.local_enemies()) {
             session_.update_enemies(*enemies, now);
         }
+        for (const auto& row : game_.take_host_projectiles()) {
+            if (const auto* launch = std::get_if<StockProjectileSpawn>(&row.event)) {
+                session_.publish_projectile_spawn(row.map, *launch);
+            } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
+                session_.publish_projectile_stop(row.map, *stop);
+            }
+        }
         for (const auto& notice : game_.take_spawn_notices()) {
             if (local && notice.map == local->map && session_.submit_spawn_request(notice.placement)) {
                 write_log("Guest requested a stock encounter spawn on the host.");
@@ -214,7 +221,7 @@ public:
         for (auto& peer : health) {
             peer.display_name = transport_.display_name(peer.peer);
         }
-        game_.publish_remotes(std::move(remotes), std::move(health));
+        game_.publish_remotes(std::move(remotes), std::move(health), session_.take_projectile_events());
     }
 
 private:

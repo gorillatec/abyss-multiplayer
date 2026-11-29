@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "26"; // Adds reliable stock encounter spawn requests.
+constexpr char LobbyVersion[] = "27"; // Adds reliable stock projectile launches and stops.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.

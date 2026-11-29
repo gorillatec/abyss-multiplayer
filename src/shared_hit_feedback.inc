@@ -52,13 +52,13 @@ struct GuestMeleeContact {
     ULONGLONG expires{};
 };
 
-/// Calls the stock detached emitter API with world coordinates and Unreal-managed lifetime.
-bool spawn_stock_impact(AActor* context, std::string_view path, const std::array<float, 3>& point,
-                        const std::array<float, 3>& rotation) {
+/// Creates a stock world-space Cascade emitter with engine-managed cleanup.
+UObject* spawn_stock_particle(AActor* context, std::string_view path, const std::array<float, 3>& point,
+                              const std::array<float, 3>& rotation) {
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
     auto* spawn = function(L"/Script/Engine.GameplayStatics:SpawnEmitterAtLocation", 9, 96, true);
     auto* asset = load_typed_asset(path, L"/Script/Engine.ParticleSystem", L"ParticleSystem");
-    if (!asset || !spawn || !usable(library) || spawn->GetOuterPrivate() != library->GetClassPrivate()) return false;
+    if (!asset || !spawn || !usable(library) || spawn->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
     const auto size = spawn->GetParmsSize();
     auto* world = scalar(spawn, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
     auto* emitter = scalar(spawn, L"EmitterTemplate", L"ObjectProperty", sizeof(UObject*), size);
@@ -70,7 +70,7 @@ bool spawn_stock_impact(AActor* context, std::string_view path, const std::array
     auto* result = scalar(spawn, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
     if (!world || !emitter || !location || !rotator || !scale || !cleanup || !activate || !result ||
         (!scalar(spawn, L"PoolingMethod", L"EnumProperty", 1, size) &&
-         !scalar(spawn, L"PoolingMethod", L"ByteProperty", 1, size))) return false;
+         !scalar(spawn, L"PoolingMethod", L"ByteProperty", 1, size))) return nullptr;
     alignas(16) std::array<std::byte, 96> frame{}; // An all-zero pooling policy is stock None.
     *world->ContainerPtrToValuePtr<UObject*>(frame.data()) = context;
     *emitter->ContainerPtrToValuePtr<UObject*>(frame.data()) = asset;
@@ -80,14 +80,15 @@ bool spawn_stock_impact(AActor* context, std::string_view path, const std::array
     static_cast<FBoolProperty*>(cleanup)->SetPropertyValueInContainer(frame.data(), true);
     static_cast<FBoolProperty*>(activate)->SetPropertyValueInContainer(frame.data(), true);
     library->ProcessEvent(spawn, frame.data());
-    return usable(*result->ContainerPtrToValuePtr<UObject*>(frame.data()));
+    auto* particle = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+    return usable(particle) ? particle : nullptr;
 }
 
 /// Plays the regular pickaxe or machete impact and the enemy's configured blood on a confirmed hit.
 bool play_stock_impact(AActor* player, const GuestMeleeContact& contact, std::uint8_t blood) {
     constexpr std::string_view Spark = "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick01Hit01.PS_Stick01Hit01";
-    const bool spark = spawn_stock_impact(player, Spark, contact.point, {});
+    const bool spark = spawn_stock_particle(player, Spark, contact.point, {}) != nullptr;
     const bool spray = blood && blood <= StockContactBlood.size() &&
-        spawn_stock_impact(player, StockContactBlood[blood - 1], contact.point, contact.blood_rotation);
+        spawn_stock_particle(player, StockContactBlood[blood - 1], contact.point, contact.blood_rotation);
     return spark || spray;
 }

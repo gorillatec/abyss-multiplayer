@@ -37,8 +37,9 @@ public:
     void cancel_restore();
     /// Consumes a finished or timed-out restore result once.
     std::optional<bool> take_restore_result();
-    /// Replaces the session's visible actors and connected health-bar entries together.
-    void publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health);
+    /// Publishes the visible party and its host's stock projectile events together.
+    void publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health,
+                         std::vector<StockProjectileEvent> projectiles);
     /// Copies the host roster. A missed game sample is distinct from a cleared world.
     std::shared_ptr<const EnemyView> local_enemies() const;
     /// Arms native spawn admission before an authenticated connection can request map travel.
@@ -56,6 +57,8 @@ public:
     void queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits);
     /// Moves confirmed melee feedback between the native damage call and the attacking guest.
     std::vector<HostEnemyHitConfirmation> take_host_hit_confirmations();
+    /// Drains real stock projectile launches and stops observed on the host.
+    std::vector<StockProjectileEvent> take_host_projectiles();
     /// Queues confirmed stock impact effects for local presentation.
     void queue_enemy_hit_confirmations(MapId map, std::vector<EnemyHitConfirmation> impacts);
     /// Drains the native enemy hits observed against a host-owned guest target.

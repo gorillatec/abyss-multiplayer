@@ -68,6 +68,10 @@ public:
     bool send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount);
     /// Hands authenticated, non-duplicate damage events to the guest game thread.
     std::vector<EnemyDamage> take_enemy_damage();
+    /// Routes verified stock web binds and releases only to their same-map victim.
+    bool send_silkfang_trap(const HostSilkfangTrap& event);
+    /// Drains verified web events for the local stock pawn.
+    std::vector<SilkfangTrap> take_silkfang_traps();
 
     /// Publishes one native projectile visual to authenticated viewers of this encounter.
     bool publish_projectile_spawn(MapId map, const StockProjectileSpawn& spawn);
@@ -315,6 +319,9 @@ private:
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
     std::uint32_t received_damage_serial_{}; // Last valid damage event from the connected host.
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
+    std::vector<SilkfangTrap> silkfang_traps_; // Ordered native bind and release events for this guest.
+    std::uint32_t last_silkfang_bind_{}; // Highest received bind ID from the current host.
+    std::uint32_t active_silkfang_bind_{}; // Exact active bind that may be released.
     std::vector<EnemyHitConfirmation> confirmed_hits_; // Successful guest swings awaiting presentation.
     std::deque<std::pair<EnemyHit, std::uint64_t>> unconfirmed_hits_; // Exact swings awaiting a fresh host receipt.
     std::uint64_t shared_hit_slot_{}; // Most recent 60 Hz send budget slot.

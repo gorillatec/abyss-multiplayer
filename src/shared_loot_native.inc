@@ -27,7 +27,8 @@ class SharedLootNative {
         LootVisual visual; // Frozen geometry for this published source ID.
         bool consumed{};
         std::optional<std::vector<LootStack>> rolled; // A retry must not reroll corpse materials.
-        ULONGLONG fade_until{}; // Printed only after the native enemy's exact fade timeline starts.
+        ULONGLONG fade_until{}; // Set only after the native enemy's exact fade timeline starts.
+        bool fade_only{}; // The native enemy had no published stock loot actor.
     };
 
     /// Saved visibility and collision state for a carcass source mesh.
@@ -206,6 +207,15 @@ private:
         const auto elapsed = native_float(timeline, L"/Script/Engine.TimelineComponent:GetPlaybackPosition");
         if (!length || *length != 1.0f || !elapsed || *elapsed < 0.0f || *elapsed >= *length) return 0;
         return static_cast<std::uint16_t>(std::ceil((*length - *elapsed) * MaxCorpseFadeMs));
+    }
+
+    /// Latches the final visible body without keeping the native source claimable.
+    static void start_corpse_fade(Source& source, AActor* enemy, ULONGLONG now, std::uint16_t remaining) {
+        source.consumed = true;
+        source.fade_until = now + remaining;
+        if (auto* mesh = object_field(enemy, L"Mesh")) {
+            if (auto body = corpse_body(enemy, mesh)) source.visual.body = *body;
+        }
     }
 
     /// Reads the stock actor interaction gate without starting the interaction.
@@ -452,6 +462,39 @@ private:
     }
 
 public:
+    /// Handles only the caller-verified stock death timeline update for this native enemy.
+    bool observe_fade(AActor* enemy, std::uint32_t enemy_id, ULONGLONG now) {
+        if (!usable(enemy) || !map_ || !usable(host_world_) || enemy->GetWorld() != host_world_) return false;
+        const auto published = std::find_if(sources_.begin(), sources_.end(), [&](const auto& entry) {
+            return entry.second.kind == SourceKind::corpse && entry.second.corpse.Get() == enemy;
+        });
+        if (published != sources_.end() && published->second.fade_until) return false;
+        const auto measured = native_corpse_fade(enemy);
+        const auto remaining = measured ? measured : MaxCorpseFadeMs; // The exact authored callback is already verified.
+        if (published != sources_.end()) {
+            auto& source = published->second;
+            if (!source.visual.enemy) source.visual.enemy = enemy_id;
+            start_corpse_fade(source, enemy, now, remaining);
+        } else {
+            if (!enemy_id || sources_.count(enemy) ||
+                (!ordinary_enemy(enemy, host_world_) && !view_only_silkfang(enemy, host_world_)) ||
+                std::count_if(sources_.begin(), sources_.end(), [](const auto& entry) {
+                    return entry.second.fade_only;
+                }) >= static_cast<std::ptrdiff_t>(MaxSharedEnemies)) return false;
+            auto* mesh = object_field(enemy, L"Mesh");
+            auto path = mesh_path(mesh, L"SkeletalMesh");
+            const auto pose = actor_pose(enemy);
+            const auto identity = enemy_identity(enemy);
+            if (identity.Get() != enemy || !finite(pose) || !stock_enemy_mesh(path)) return false;
+            if (++next_id_ == 0) ++next_id_;
+            auto& row = sources_.emplace(enemy, Source{identity, identity, SourceKind::corpse, 0, 0,
+                {next_id_, LootKind::corpse, enemy_id, std::move(path), pose}, true, std::nullopt, 0, true}).first->second;
+            start_corpse_fade(row, enemy, now, remaining);
+        }
+        next_host_sample_ = 0; // Let the current game-thread tick publish the reliable phase.
+        return true;
+    }
+
     std::optional<LootView> capture(AActor* player, UWorld* world, MapId map,
                                     const std::vector<RemotePlayer>& peers, const EnemyMirror& enemies, ULONGLONG now) {
         if (!usable(world) || !map) return std::nullopt;
@@ -469,11 +512,7 @@ public:
             auto* enemy = static_cast<AActor*>(source.corpse.Get());
             if (source.kind != SourceKind::corpse || source.fade_until || !usable(enemy) || enemy->GetWorld() != world) continue;
             if (const auto remaining = native_corpse_fade(enemy)) {
-                source.consumed = true;
-                source.fade_until = now + remaining;
-                if (auto* mesh = object_field(enemy, L"Mesh")) {
-                    if (auto body = corpse_body(enemy, mesh)) source.visual.body = *body;
-                }
+                start_corpse_fade(source, enemy, now, remaining);
             }
         }
         std::erase_if(sources_, [world, now](const auto& entry) {
@@ -517,6 +556,8 @@ public:
             if (carcass) {
                 auto* enemy = corpse_enemy(actor, world);
                 if (!enemy) return;
+                const auto fade_only = sources_.find(enemy);
+                if (fade_only != sources_.end() && fade_only->second.fade_only && fade_only->second.corpse.Get() == enemy) return;
                 const auto id = enemies.live_enemy_id(enemy);
                 const Candidate candidate{actor, enemy, SourceKind::corpse, 0, 0, id, pose, distance};
                 const auto source = sources_.find(actor);

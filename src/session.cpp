@@ -14,13 +14,14 @@ namespace {
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
-    enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect
+    enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect, silkfang_trap
 };
 
 /// Seven guests leaves room for the host in a party of eight.
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxOutbox = 256; // Fits a new enemy roster and clip state for all seven guests.
 constexpr std::size_t MaxPendingEnemyDamage = 16; // Damage events are bounded independently of pose and roster state.
+constexpr std::size_t MaxQueuedSilkfangTraps = 8; // One native companion can have only one active web lease.
 constexpr std::uint8_t MaxHitEffectsPerSlot = 8; // Stock impacts are cosmetic and may be dropped under load.
 constexpr std::size_t MaxQueuedHitEffects = 32; // Count each viewer's packet against the reliable queue.
 constexpr std::size_t MaxPendingProjectileEvents = MaxStockProjectiles * 2; // One launch and one stop per active effect.
@@ -755,6 +756,7 @@ void Session::on_peer_left(PeerId peer) {
         clear_loot();
         received_damage_serial_ = 0;
         received_shared_hit_serial_ = 0;
+        last_silkfang_bind_ = 0;
         peer_health_.clear();
         local_health_.reset();
         reported_vitals_.reset();
@@ -1387,7 +1389,8 @@ void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roste
         std::stable_partition(outbox_.begin(), outbox_.end(), [viewer](const Pending& pending) {
             const auto kind = static_cast<Kind>(pending.packet.bytes.front());
             return pending.packet.peer != viewer ||
-                   (kind != Kind::enemy_damage && kind != Kind::shared_hit_effect && !projectile_packet(kind));
+                   (kind != Kind::enemy_damage && kind != Kind::shared_hit_effect &&
+                    kind != Kind::silkfang_trap && !projectile_packet(kind));
         });
     }
 }
@@ -1407,6 +1410,8 @@ void Session::clear_enemies() {
     enemies_ = {};
     enemy_hits_.clear();
     enemy_damage_.clear();
+    silkfang_traps_.clear();
+    active_silkfang_bind_ = 0;
     confirmed_hits_.clear();
     shared_hit_effects_.clear();
     clear_projectiles();
@@ -1426,7 +1431,8 @@ void Session::clear_enemies() {
     if (had_view) {
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
             const auto kind = static_cast<Kind>(pending.packet.bytes.front());
-            return kind == Kind::enemy_damage || kind == Kind::enemy_hit_confirmed || kind == Kind::shared_hit_effect;
+            return kind == Kind::enemy_damage || kind == Kind::enemy_hit_confirmed ||
+                   kind == Kind::shared_hit_effect || kind == Kind::silkfang_trap;
         }), outbox_.end());
         advance(enemy_revision_);
         for (auto& [peer, guest] : guests_) {
@@ -1485,6 +1491,8 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         }
         if (map != enemies_.map) {
             enemy_damage_.clear();
+            silkfang_traps_.clear();
+            active_silkfang_bind_ = 0;
             confirmed_hits_.clear();
             shared_hit_effects_.clear();
             unconfirmed_hits_.clear();
@@ -1757,6 +1765,32 @@ std::vector<EnemyDamage> Session::take_enemy_damage() {
     return std::exchange(enemy_damage_, {});
 }
 
+bool Session::send_silkfang_trap(const HostSilkfangTrap& event) {
+    const auto& trap = event.trap;
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= MaxOutbox || !trap.map ||
+        trap.map != local_.map || trap.map != enemies_.map || !trap.id ||
+        trap.duration_ms > MaxSilkfangBindMs) return false;
+    const auto peer = guests_.find(event.peer);
+    if (peer == guests_.end() || peer->second.presence.map != trap.map ||
+        peer->second.presence.campaign != local_.campaign || !peer->second.enemy_revision ||
+        peer->second.appearance != event.appearance) return false;
+    const auto queued = std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& row) {
+        return row.packet.bytes.front() == static_cast<std::uint8_t>(Kind::silkfang_trap);
+    });
+    if (queued >= static_cast<std::ptrdiff_t>(MaxQueuedSilkfangTraps)) return false;
+    auto bytes = packet(Kind::silkfang_trap);
+    append(bytes, peer->second.presence.epoch);
+    append(bytes, trap.map);
+    append(bytes, trap.id);
+    append(bytes, trap.duration_ms);
+    enqueue(event.peer, true, std::move(bytes));
+    return true;
+}
+
+std::vector<SilkfangTrap> Session::take_silkfang_traps() {
+    return std::exchange(silkfang_traps_, {});
+}
+
 bool Session::can_queue_projectiles(std::size_t viewers, bool spawning) const {
     const auto queued = std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& message) {
         return projectile_packet(static_cast<Kind>(message.packet.bytes.front()));
@@ -1971,7 +2005,7 @@ void Session::update_loot(const LootView& view) {
     for (std::size_t index = 0; index < count; ++index) {
         const auto& item = view.items[index];
         const auto pose = valid_sample(item.pose);
-        if (!pose || !valid_loot_visual(item) || (!item.corpse_fade_ms && committed_loot_.count(item.id))) continue;
+        if (!pose || !valid_loot_visual(item) || (item.kind != LootKind::corpse && committed_loot_.count(item.id))) continue;
         next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body, item.corpse_fade_ms});
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
@@ -2252,8 +2286,9 @@ bool Session::send_loot_grant(const LootGrant& grant) {
         committed_loot_.insert(grant.id);
         const auto removed = std::find_if(loot_.items.begin(), loot_.items.end(),
             [&](const auto& item) { return item.id == grant.id; });
-        if (removed != loot_.items.end() && !removed->corpse_fade_ms) {
-            const auto previous = loot_; // A committed removal does not need to wait for the next native sample.
+        // The native corpse fade owns visual retirement, even when the grant reaches this thread first.
+        if (removed != loot_.items.end() && removed->kind != LootKind::corpse) {
+            const auto previous = loot_; // Ordinary collected items can disappear immediately.
             const auto previous_revision = loot_revision_;
             loot_.items.erase(removed);
             advance(loot_revision_);
@@ -2303,7 +2338,8 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     auto& guest = found->second;
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
-    if (enemy_packet(kind) || kind == Kind::enemy_damage || kind == Kind::shared_hit_effect || projectile_packet(kind)) {
+    if (enemy_packet(kind) || kind == Kind::enemy_damage || kind == Kind::shared_hit_effect ||
+        kind == Kind::silkfang_trap || projectile_packet(kind)) {
         return;
     }
     if (loot_packet(kind)) {
@@ -2367,7 +2403,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
             const auto opcode = static_cast<Kind>(pending.packet.bytes.front());
             return pending.packet.peer == peer &&
-                   (opcode == Kind::enemy_damage || opcode == Kind::shared_hit_effect ||
+                   (opcode == Kind::enemy_damage || opcode == Kind::shared_hit_effect || opcode == Kind::silkfang_trap ||
                     loot_packet(opcode) || projectile_packet(opcode));
         }), outbox_.end());
         guest.presence = next;
@@ -2518,6 +2554,23 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         const bool fresh = now_ms_ - sent->second <= EnemyHitActionAgeMs;
         unconfirmed_hits_.erase(sent);
         if (fresh && confirmed_hits_.size() < MaxPendingEnemyDamage) confirmed_hits_.push_back(impact);
+        return;
+    }
+    if (kind == Kind::silkfang_trap) {
+        std::uint32_t epoch{};
+        SilkfangTrap trap{};
+        if (!reliable || !local_.map || enemy_authority_map() != local_.map ||
+            !reader.read(epoch) || epoch != local_.epoch || !reader.read(trap.map) || trap.map != local_.map ||
+            !reader.read(trap.id) || !trap.id || !reader.read(trap.duration_ms) ||
+            trap.duration_ms > MaxSilkfangBindMs || !reader.empty()) return;
+        if (trap.duration_ms) {
+            if (!newer_epoch(trap.id, last_silkfang_bind_) || silkfang_traps_.size() >= MaxQueuedSilkfangTraps - 1) return;
+            last_silkfang_bind_ = active_silkfang_bind_ = trap.id;
+        } else {
+            if (trap.id != active_silkfang_bind_) return;
+            active_silkfang_bind_ = 0;
+        }
+        silkfang_traps_.push_back(trap);
         return;
     }
     if (kind == Kind::shared_hit_effect) {

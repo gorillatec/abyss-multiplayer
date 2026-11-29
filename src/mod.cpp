@@ -69,7 +69,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.57");
+        ModVersion = STR("0.1.58");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -187,6 +187,7 @@ public:
             }
         }
         game_.queue_enemy_damage(session_.enemy_authority_map(), session_.take_enemy_damage());
+        for (const auto& trap : game_.take_host_silkfang_traps()) session_.send_silkfang_trap(trap);
         if (const auto stock = game_.take_local_loot()) session_.update_loot(*stock);
         if (const auto claim = game_.take_local_loot_request()) {
             write_log(session_.submit_loot_claim(claim) ? "Guest asked the host to pick up shared loot." :
@@ -223,7 +224,7 @@ public:
             peer.display_name = transport_.display_name(peer.peer);
         }
         game_.publish_remotes(std::move(remotes), std::move(health), session_.take_projectile_events(),
-                              session_.take_shared_hit_effects());
+                              session_.take_shared_hit_effects(), session_.take_silkfang_traps());
     }
 
 private:

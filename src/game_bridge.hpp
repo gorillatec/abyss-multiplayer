@@ -39,7 +39,8 @@ public:
     std::optional<bool> take_restore_result();
     /// Publishes the visible party and its host's one-shot world effects together.
     void publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health,
-                         std::vector<StockProjectileEvent> projectiles, std::vector<SharedHitEffect> hits);
+                         std::vector<StockProjectileEvent> projectiles, std::vector<SharedHitEffect> hits,
+                         std::vector<SilkfangTrap> traps);
     /// Copies the host roster. A missed game sample is distinct from a cleared world.
     std::shared_ptr<const EnemyView> local_enemies() const;
     /// Arms native spawn admission before an authenticated connection can request map travel.
@@ -70,6 +71,8 @@ public:
     void queue_enemy_hit_confirmations(MapId map, std::vector<EnemyHitConfirmation> impacts);
     /// Drains the native enemy hits observed against a host-owned guest target.
     std::vector<HostEnemyDamage> take_host_enemy_damage();
+    /// Drains verified stock binds or releases addressed to their victim.
+    std::vector<HostSilkfangTrap> take_host_silkfang_traps();
     /// Schedules authenticated incoming enemy damage on the local game thread.
     void queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage);
     /// Moves stock loot through the game thread and reliable session independently of combat motion.

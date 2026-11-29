@@ -3144,6 +3144,7 @@ void notice_existing_guest_spawn(AActor* actor);
 #include "guest_spawn_authority.inc"
 #include "enemy_projectile_capture.inc"
 #include "enemy_projectile_display.inc"
+#include "silkfang_trap.inc"
 
 /// Computes a sphere-to-body test from the world's current stock component bounds.
 float box_distance_squared(const ActorBox& box, const std::array<float, 3>& point) {
@@ -3235,22 +3236,25 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
 class EnemyDeathAppearance {
     static constexpr ULONGLONG Duration = 1000; // Both stock enemy curves are one second.
     EnemyDeathMaterial material_; // Only this replica's material state.
-    ULONGLONG dark_until_{}; // Starts at death or is already settled on a late corpse spawn.
+    ULONGLONG dark_until_{}; // Starts when the host's dismantleable carcass appears.
     ULONGLONG fade_until_{}; // Set only by a verified native fade in the shared loot view.
 
 public:
     /// Keeps the current body until an already received fade finishes.
     bool fading(ULONGLONG now) const { return now < fade_until_; }
+    /// A fading body no longer accepts movement or a living pose.
+    bool fade_started() const { return fade_until_ != 0; }
 
     /// Applies the exact linear authored curves without replaying their gameplay events.
-    void update(AActor* actor, ULONGLONG now, std::uint16_t remaining = 0, bool settled = false) {
-        if (!dark_until_) dark_until_ = settled ? now : now + Duration;
+    void update(AActor* actor, ULONGLONG now, std::uint16_t remaining, bool darken, GameBridge::Log log) {
+        if (darken && !dark_until_) dark_until_ = now + Duration;
         if (remaining && !fade_until_) fade_until_ = now + std::min<ULONGLONG>(remaining, Duration);
         const auto fraction = [now](ULONGLONG end) {
             return now < end ? static_cast<float>(end - now) / Duration : 0.0f;
         };
-        material_.apply(object_field(actor, L"SkeletalMeshComponent"), std::lerp(0.3f, 1.0f, fraction(dark_until_)),
-                        fade_until_ ? fraction(fade_until_) : 1.0f);
+        const auto tint = dark_until_ ? std::lerp(0.3f, 1.0f, fraction(dark_until_)) : 1.0f;
+        material_.apply(object_field(actor, L"SkeletalMeshComponent"), tint,
+                        fade_until_ ? fraction(fade_until_) : 1.0f, log);
     }
 };
 
@@ -3594,9 +3598,11 @@ public:
             const auto found = std::find_if(desired.begin(), desired.end(),
                 [&](const auto& enemy) { return enemy.id == it->first && enemy.mesh == replica.mesh && visible(enemy); });
             const LootVisual* corpse{}; // Only the host's matching corpse can keep a dead replica alive.
-            if (found == desired.end() && loot && map && loot->map == map && replica.health.current <= 0.0f) {
+            if (loot && map && loot->map == map &&
+                (found == desired.end() || found->health.current <= 0.0f)) {
                 const auto item = std::find_if(loot->items.begin(), loot->items.end(), [&](const auto& row) {
-                    return row.kind == LootKind::corpse && row.enemy == it->first && row.mesh == replica.mesh;
+                    return row.kind == LootKind::corpse && row.enemy == it->first && row.mesh == replica.mesh &&
+                           (row.corpse_fade_ms || (found == desired.end() && replica.health.current <= 0.0f));
                 });
                 if (item != loot->items.end()) corpse = &*item;
             }
@@ -3609,8 +3615,15 @@ public:
                 retire(replica);
                 it = replicas_.erase(it);
             } else {
-                if (corpse) present_corpse(actor, replica, *corpse, blend, now, log);
-                else if (found == desired.end() && finishing) replica.death_appearance.update(actor, now);
+                if (corpse) {
+                    if (replica.health.current > 0.0f) {
+                        replica.health.current = 0.0f;
+                        actor->SetActorEnableCollision(false);
+                    }
+                    present_corpse(actor, replica, *corpse, blend, now, log);
+                } else if (replica.death_appearance.fade_started()) {
+                    replica.death_appearance.update(actor, now, 0, false, log);
+                }
                 ++it;
             }
         }
@@ -3640,6 +3653,7 @@ public:
                 continue;
             }
             auto& replica = found->second;
+            if (replica.death_appearance.fade_started()) continue;
             const bool defeated = enemy.health.current <= 0.0f && replica.health.current > 0.0f;
             if (!(replica.health == enemy.health)) {
                 replica.health = enemy.health;
@@ -3714,7 +3728,7 @@ private:
     /// Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
     void present_corpse(AActor* actor, Replica& replica, const LootVisual& corpse,
                         float blend, ULONGLONG now, GameBridge::Log log) {
-        replica.death_appearance.update(actor, now, corpse.corpse_fade_ms, corpse.corpse_fade_ms != 0);
+        replica.death_appearance.update(actor, now, corpse.corpse_fade_ms, !corpse.corpse_fade_ms, log);
         if (!replica.corpse_checked) {
             replica.corpse_checked = true;
             auto* mesh = object_field(object_field(actor, L"SkeletalMeshComponent"), L"SkeletalMesh");
@@ -4220,6 +4234,9 @@ struct GameBridge::Impl {
     std::uint32_t incoming_projectile_appearance{}; // Matches the host appearance in the same party snapshot.
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
+    SilkfangTrapBridge silkfang_trap; // Mirrors only the verified stock trap on its victim.
+    std::vector<HostSilkfangTrap> outgoing_silkfang_traps; // Host's game-thread receipts for the pump.
+    std::vector<SilkfangTrap> incoming_silkfang_traps; // Guest's authenticated same-map binds and releases.
     std::vector<HostEnemyHitConfirmation> host_hit_confirmations; // Approved local guest impact cues.
     std::vector<EnemyHitConfirmation> incoming_hit_confirmations; // Guest impact cues awaiting the game thread.
     std::vector<GameBridge::WitnessedHit> witnessed_hits; // Host effects pending same-map delivery.
@@ -4261,6 +4278,7 @@ struct GameBridge::Impl {
         MapId map{};
         std::uint32_t enemy{};
         float before{};
+        bool silkfang{}; // A QTE taking over the stock attack cancels this normal damage receipt.
     };
     std::optional<NativeEnemyReceipt> native_enemy_receipt;
     FWeakObjectPtr refill_guest_target; // Refill the hidden target after its stock attack returns.
@@ -4684,6 +4702,7 @@ struct GameBridge::Impl {
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
         hammerbeak_target.clear();
+        silkfang_trap.clear();
         guest_targets.clear();
         guest_spawn_authority.clear();
         projectile_capture.clear();
@@ -4753,6 +4772,8 @@ struct GameBridge::Impl {
         pending_spawn_requests.clear();
         outgoing_projectiles.clear();
         incoming_projectiles.clear();
+        incoming_silkfang_traps.clear();
+        outgoing_silkfang_traps.clear();
         incoming_projectile_appearance = 0;
         local_hits.clear();
         accepted_hits.clear();
@@ -5400,6 +5421,7 @@ struct GameBridge::Impl {
         std::vector<GuestSpawnRequest> spawn_requests;
         std::vector<StockProjectileEvent> remote_projectiles;
         std::vector<SharedHitEffect> remote_hits;
+        std::vector<SilkfangTrap> remote_silkfang_traps;
         std::vector<StockProjectileEvent> stock_projectiles;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
@@ -5412,6 +5434,7 @@ struct GameBridge::Impl {
             })) {
                 remote_projectiles.swap(incoming_projectiles);
                 remote_hits.swap(observed_hits);
+                remote_silkfang_traps.swap(incoming_silkfang_traps);
             }
         }
         if (guest_triggers_host_spawns.load()) {
@@ -5424,6 +5447,11 @@ struct GameBridge::Impl {
         }
         const bool hosting = enemy_capture.load();
         update_guest_combat(actor, world, remotes, now, hosting);
+        if (silkfang_trap.host_bound()) {
+            if (const auto release = silkfang_trap.update_host(guest_targets.active_target(), map, now)) {
+                send_silkfang_trap(*release);
+            }
+        }
         if (hosting) {
             const auto record = [&](const auto& event) {
                 if (stock_projectiles.size() < MaxStockProjectiles * 2) stock_projectiles.push_back({map, event});
@@ -5483,6 +5511,13 @@ struct GameBridge::Impl {
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();
+        silkfang_trap.update_guest(actor, shared_world, now);
+        if (shared_world) {
+            for (const auto& trap : remote_silkfang_traps) {
+                if (trap.map == map && (!trap.duration_ms || guest_combat_world(actor, world)) &&
+                    silkfang_trap.apply(actor, trap, now) && log) log("Guest applied a native Silkfang web bind.");
+            }
+        }
         projectile_display.update(actor, map, shared_world ? host : 0, shared_world ? host_player->appearance : 0,
                                   remote_projectiles, now, log);
         update_shared_loot(actor, world, pose, remotes, now, hosting);
@@ -5636,7 +5671,7 @@ struct GameBridge::Impl {
                 reported_loot_ = true;
                 log("Guest received the host's shared loot view.");
             }
-            loot_display.show(world, map, pose, *view, enemy_mirror, now);
+            loot_display.show(world, map, pose, *view, enemy_mirror, now, log);
             auto* controller = object_field(player, L"Controller");
             if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
                 !stock_menu_flag(controller, L"bOpenedSystemMenu") && !stock_menu_flag(controller, L"bIsEventPlay")) {
@@ -5835,11 +5870,16 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Admits an observed normal hit from the exact shared Silkfang outside its stock QTE.
+    static bool stock_proxy_damage_source(AActor* enemy, UWorld* world) {
+        return stock_ambient_guest_damage_source(enemy, world) || view_only_silkfang(enemy, world);
+    }
+
     /// Resolves the stock enemy behind direct damage or a stock projectile's native damage wrapper.
     static AActor* stock_enemy_causer(UObject* causer, UWorld* world) {
         if (!usable(causer)) return nullptr;
         auto* direct = static_cast<AActor*>(causer);
-        if (stock_ambient_guest_damage_source(direct, world)) return direct;
+        if (stock_proxy_damage_source(direct, world)) return direct;
 
         UObject* projectile = causer;
         UObject* wrapper{};
@@ -5858,7 +5898,15 @@ struct GameBridge::Impl {
         if (!owner || (instigator && instigator != owner) ||
             (wrapper && object_field(wrapper, L"Instigator") != owner)) return nullptr;
         auto* enemy = static_cast<AActor*>(owner);
-        return stock_ambient_guest_damage_source(enemy, world) ? enemy : nullptr;
+        return stock_proxy_damage_source(enemy, world) ? enemy : nullptr;
+    }
+
+    /// Hands one verified native trap event to the network pump.
+    void send_silkfang_trap(const HostSilkfangTrap& event) {
+        const std::lock_guard<std::mutex> lock(mailbox);
+        if (outgoing_silkfang_traps.size() >= MaxPendingEnemyHits) return;
+        outgoing_silkfang_traps.push_back(event);
+        if (log && event.trap.duration_ms) log("Host confirmed a native Silkfang web bind on the guest companion.");
     }
 
     /// Observes audited stock enemies damaging the currently leased guest pawn.
@@ -5867,6 +5915,17 @@ struct GameBridge::Impl {
             !receiver || !event || !frame) return;
         static const FName send_damage(L"EventSendDamage", FNAME_Add);
         static const FName pawn_response(L"BP_OnPostTakeDamage", FNAME_Add);
+        static const FName trap_bind(L"OnBindByTrap", FNAME_Add);
+        static const FName trap_release(L"OnReleaseTrap", FNAME_Add);
+        if (finished && (event->GetNamePrivate() == trap_bind || event->GetNamePrivate() == trap_release)) {
+            const auto target = guest_targets.active_target();
+            if (target && receiver == target->pawn && target->map == map) {
+                if (const auto trap = silkfang_trap.observe(pawn_hint, *target, event, frame, game_time_ms())) {
+                    send_silkfang_trap(*trap);
+                }
+            }
+            return;
+        }
         if (event->GetNamePrivate() != send_damage) {
             if (finished && event->GetNamePrivate() == pawn_response) observe_guest_proxy_response(receiver, event, frame);
             return;
@@ -5879,6 +5938,7 @@ struct GameBridge::Impl {
             const auto after = native_float(pawn, health);
             if (!after) return;
             guest_targets.replace_target_health(pawn, *after);
+            if (receipt->silkfang && !view_only_silkfang(static_cast<AActor*>(receiver), pawn->GetWorld())) return;
             report_guest_proxy_loss(pawn, receiver, receipt->peer, receipt->map, receipt->enemy, receipt->before, *after);
             return;
         }
@@ -5888,12 +5948,12 @@ struct GameBridge::Impl {
         auto* damaged = scalar(event, L"DamagedActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
         if (!damaged || *damaged->ContainerPtrToValuePtr<UObject*>(frame) != target->pawn) return;
         auto* enemy = static_cast<AActor*>(receiver);
-        if (!stock_ambient_guest_damage_source(enemy, target->pawn->GetWorld())) return;
+        if (!stock_proxy_damage_source(enemy, target->pawn->GetWorld())) return;
         const auto id = enemy_mirror.live_enemy_id(enemy);
         const auto before = native_float(target->pawn, health);
         if (id && before && *before > 0.0f) {
             native_enemy_receipt = NativeEnemyReceipt{frame, enemy_identity(target->pawn), target->peer,
-                                                       target->map, id, *before};
+                                                       target->map, id, *before, enemy->GetClassPrivate()->GetPathName() == SilkfangClass};
         }
     }
 
@@ -5965,6 +6025,26 @@ struct GameBridge::Impl {
         if (event->GetNamePrivate() != destroyed) return;
         try { projectile_capture.observe_end(receiver, event); }
         catch (...) { /* The next host tick can still retire the unobserved instance. */ }
+    }
+
+    /// Records the actual stock fade event even when a death has no native dismantle source.
+    void on_enemy_death_fade(UObject* receiver, UFunction* event) noexcept {
+        if (!active.load() || !enemy_capture.load() || game_thread.load() != GetCurrentThreadId() ||
+            !map || !receiver || !event) return;
+        static const FName update(L"TimeLineDeadFadeOut__UpdateFunc", FNAME_Add);
+        if (event->GetNamePrivate() != update || event->GetNumParms() != 0) return;
+        try {
+            constexpr auto Stock = L"/Game/MadeInAbyss/Core/Characters/Enemy/"
+                L"BP_EnemyCoreLogic.BP_EnemyCoreLogic_C:TimeLineDeadFadeOut__UpdateFunc";
+            if (event != find(Stock) || !usable(receiver) ||
+                !receiver->IsA(static_cast<UClass*>(event->GetOuterPrivate()))) return;
+            auto* enemy = static_cast<AActor*>(receiver);
+            if (loot_native.observe_fade(enemy, enemy_mirror.live_enemy_id(enemy), game_time_ms()) && log) {
+                log("Host observed a stock enemy death fade.");
+            }
+        } catch (...) {
+            // Keep stock destruction independent of the shared visual.
+        }
     }
 
     /// Relays the host's native melee cue without re-playing it for the host.
@@ -6065,6 +6145,7 @@ void GameBridge::start() {
             event_post = Hook::RegisterProcessEventPostCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
                 shared->on_footstep(notify, frame, true);
                 shared->on_projectile_end(receiver, notify);
+                shared->on_enemy_death_fade(receiver, notify);
                 try { shared->watch_guest_target_damage(receiver, notify, frame, true); }
                 catch (...) { shared->native_enemy_receipt.reset(); }
                 shared->after_stock_menu(receiver, notify);
@@ -6090,6 +6171,7 @@ void GameBridge::stop() {
         if (tick != Hook::ERROR_ID) impl_->cleanup_tick.store(tick);
     } else if (thread) {
         impl_->cancel_dismantle();
+        impl_->silkfang_trap.clear();
     }
     for (auto& callback : impl_->callbacks) {
         if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(std::exchange(callback, Hook::ERROR_ID));
@@ -6170,7 +6252,8 @@ std::optional<bool> GameBridge::take_restore_result() {
 }
 
 void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health,
-                                 std::vector<StockProjectileEvent> projectiles, std::vector<SharedHitEffect> hits) {
+                                 std::vector<StockProjectileEvent> projectiles, std::vector<SharedHitEffect> hits,
+                                 std::vector<SilkfangTrap> traps) {
     if (!impl_->active.load()) {
         return;
     }
@@ -6184,6 +6267,7 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
     const auto appearance = host != players.end() ? host->appearance : 0;
     if (appearance != impl_->incoming_projectile_appearance) {
         impl_->incoming_projectiles.clear();
+        impl_->incoming_silkfang_traps.clear();
         impl_->observed_hits.clear();
         impl_->incoming_projectile_appearance = appearance;
     }
@@ -6195,6 +6279,10 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
         for (const auto& effect : hits) {
             if (impl_->observed_hits.size() >= MaxPendingEnemyHits) break;
             if (effect.map == host->map) impl_->observed_hits.push_back(effect);
+        }
+        for (const auto& trap : traps) {
+            if (impl_->incoming_silkfang_traps.size() >= MaxPendingEnemyHits) break;
+            if (trap.map == host->map) impl_->incoming_silkfang_traps.push_back(trap);
         }
     }
     impl_->desired = std::move(players);
@@ -6234,6 +6322,7 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
     if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != authority_map) {
         impl_->local_spawn_notices.clear();
         impl_->incoming_projectiles.clear();
+        impl_->incoming_silkfang_traps.clear();
         impl_->observed_hits.clear();
         impl_->incoming_projectile_appearance = 0;
     }
@@ -6244,6 +6333,7 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->accepted_hits.clear();
         impl_->pending_spawn_requests.clear();
         impl_->outgoing_projectiles.clear();
+        impl_->outgoing_silkfang_traps.clear();
         impl_->witnessed_hits.clear();
     }
     if (!connected) {
@@ -6293,6 +6383,11 @@ void GameBridge::queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits) {
 std::vector<HostEnemyDamage> GameBridge::take_host_enemy_damage() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     return std::exchange(impl_->host_enemy_damage, {});
+}
+
+std::vector<HostSilkfangTrap> GameBridge::take_host_silkfang_traps() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->outgoing_silkfang_traps, {});
 }
 
 std::vector<HostEnemyHitConfirmation> GameBridge::take_host_hit_confirmations() {

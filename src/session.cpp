@@ -1216,6 +1216,7 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
         std::equal(view.enemies.begin(), view.enemies.end(), enemies_.enemies.begin(), enemies_.enemies.end(),
             [](const EnemyVisual& sample, const EnemyVisual& cached) {
                 return sample.id == cached.id && sample.mesh == cached.mesh && sample.health == cached.health &&
+                       sample.moth_variant == cached.moth_variant &&
                        sample.animation == cached.animation && valid_sample(sample.pose) && valid_vine_aim(sample.vine_aim) &&
                        sample.pose.velocity.x == cached.pose.velocity.x && sample.pose.velocity.y == cached.pose.velocity.y &&
                        sample.pose.velocity.z == cached.pose.velocity.z;
@@ -1234,16 +1235,18 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
             const auto& animation = enemy.animation;
             const auto aim = stock_vine_stopper_mesh(enemy.mesh) && valid_vine_aim(enemy.vine_aim) ?
                 enemy.vine_aim : std::array<std::int8_t, 2>{};
+            const auto variant = enemy.mesh == StockMothMesh && enemy.moth_variant <= MothVariant::strength_sucker ?
+                enemy.moth_variant : MothVariant::stock_1200;
             checked.enemies.push_back({enemy.id, enemy.mesh, *pose, enemy.health,
                 animation && valid_action(*animation) && stock_enemy_animation(enemy.mesh, animation->asset) ? animation : nullptr,
-                aim});
+                aim, variant});
         }
         std::sort(checked.enemies.begin(), checked.enemies.end(),
                   [](const EnemyVisual& first, const EnemyVisual& second) { return first.id < second.id; });
         for (std::size_t index = 0; index < checked.enemies.size(); ++index) {
             const auto& enemy = checked.enemies[index];
             const auto previous = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& old) {
-                return old.id == enemy.id && old.mesh == enemy.mesh;
+                return old.id == enemy.id && old.mesh == enemy.mesh && old.moth_variant == enemy.moth_variant;
             });
             changed_action[index] = previous == enemies_.enemies.end() ? static_cast<bool>(enemy.animation) :
                 !same_enemy_action(previous->animation, enemy.animation);
@@ -1253,7 +1256,8 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
     const bool same_roster = reuse_roster || (next.map == enemies_.map &&
         std::equal(next.enemies.begin(), next.enemies.end(), enemies_.enemies.begin(), enemies_.enemies.end(),
             [](const EnemyVisual& first, const EnemyVisual& second) {
-                return first.id == second.id && first.mesh == second.mesh && first.health == second.health;
+                return first.id == second.id && first.mesh == second.mesh && first.health == second.health &&
+                       first.moth_variant == second.moth_variant;
             }));
     static_assert(MaxSharedEnemies <= 32);
     std::uint32_t motion_rows{};
@@ -1367,6 +1371,7 @@ void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roste
             append_pose(bytes, enemy.pose);
             append_scalar(bytes, enemy.health.current);
             append_scalar(bytes, enemy.health.maximum);
+            if (enemy.mesh == StockMothMesh) append(bytes, static_cast<std::uint8_t>(enemy.moth_variant));
         } else {
             /// Enemy replicas interpolate the absolute pose and do not use velocity predictions.
             append_scalar(bytes, enemy.pose.x);
@@ -1465,13 +1470,18 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         for (std::uint8_t index = 0; index < count; ++index) {
             EnemyVisual enemy{};
             if (!reader.read(enemy.id) || enemy.id <= previous_id || !reader.text(enemy.mesh, MaxEnemyMeshPath) ||
-                !stock_enemy_mesh(enemy.mesh) || !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health) ||
-                !read_vine_aim(reader, enemy.mesh, enemy.vine_aim)) {
+                !stock_enemy_mesh(enemy.mesh) || !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health)) {
                 return;
             }
+            if (enemy.mesh == StockMothMesh) {
+                std::uint8_t variant{};
+                if (!reader.read(variant) || variant > static_cast<std::uint8_t>(MothVariant::strength_sucker)) return;
+                enemy.moth_variant = static_cast<MothVariant>(variant);
+            }
+            if (!read_vine_aim(reader, enemy.mesh, enemy.vine_aim)) return;
             if (map == enemies_.map) {
                 const auto previous = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& old) {
-                    return old.id == enemy.id && old.mesh == enemy.mesh;
+                    return old.id == enemy.id && old.mesh == enemy.mesh && old.moth_variant == enemy.moth_variant;
                 });
                 if (previous != enemies_.enemies.end() &&
                     (previous->health.current > 0.0f) == (enemy.health.current > 0.0f)) {

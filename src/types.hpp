@@ -228,6 +228,10 @@ inline constexpr std::size_t MaxSharedEnemies = 24; ///< One bounded roster for 
 inline constexpr std::size_t MaxEnemyMeshPath = 128; ///< Stock enemy mesh packages fit in one roster row.
 inline constexpr std::size_t MaxSessionPayload = 4096; ///< Fits a complete reliable roster without fragmentation in the mod.
 
+/// The stock 1200 family shares one mesh and uses a different body material for each variant.
+enum class MothVariant : std::uint8_t { stock_1200, stock_1201, strength_sucker };
+inline constexpr std::string_view StockMothMesh = "/Game/MadeInAbyss/Enemies/1200Chou/Meshes/SK_1200_Body.SK_1200_Body";
+
 /// A display snapshot of an enemy simulated by the host.
 struct EnemyVisual {
     std::uint32_t id{}; ///< Lifetime identity allocated by the host.
@@ -236,6 +240,7 @@ struct EnemyVisual {
     PlayerHealth health{}; ///< Stock health read on the host's game thread.
     std::shared_ptr<const ActionAnimation> animation{}; ///< Current host playback segment, shared only on change.
     std::array<std::int8_t, 2> vine_aim{}; ///< Vine-stopper aim yaw and pitch in whole degrees.
+    MothVariant moth_variant{}; ///< Stock material selector, carried only in this family's reliable roster rows.
 };
 
 /// A roster applies only to one playable map. Zero clears the roster.

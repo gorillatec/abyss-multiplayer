@@ -27,6 +27,17 @@ class SilkfangTrapBridge {
         return type ? type : scalar(call, L"TrapType", L"ByteProperty", 1, size);
     }
 
+    /// Runs the same stock release used by the web's normal destruction path.
+    static void release_native(AActor* actor) {
+        if (!usable(actor) || !usable(actor->GetWorld())) return;
+        auto* call = function(L"/Script/MadeInAbyss.MIACharacterBase:ReleaseTrap", 1, 8);
+        auto* type = type_field(call);
+        if (!type || !actor->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
+        alignas(8) std::array<std::byte, 8> frame{};
+        *type->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = SpidersThread;
+        actor->ProcessEvent(call, frame.data());
+    }
+
     /// Reads the stock result without taking ownership of an unrelated active root effect.
     static std::optional<bool> rooted(AActor* actor) {
         auto* call = function(L"/Script/MadeInAbyss.MIACharacterBase:HasGameplayTag", 2, 24);
@@ -67,9 +78,14 @@ class SilkfangTrapBridge {
     }
 
     /// Reports the end of an already witnessed native bind.
-    std::optional<HostSilkfangTrap> end_host() {
+    std::optional<HostSilkfangTrap> end_host(bool recover_proxy = false) {
         const auto lease = std::exchange(host_, std::nullopt);
         if (!lease) return std::nullopt;
+        if (recover_proxy) {
+            // An abruptly destroyed strand can skip ReleaseTrap and leave the stock root looping.
+            auto* victim = static_cast<AActor*>(lease->victim.Get());
+            if (rooted(victim).value_or(false)) release_native(victim);
+        }
         auto event = lease->event;
         event.trap.duration_ms = 0;
         return event;
@@ -119,7 +135,7 @@ public:
         if (!host_) return std::nullopt;
         if (!target || target->peer != host_->event.peer || target->appearance != host_->event.appearance ||
             map != host_->event.trap.map ||
-            host_->victim.Get() != target->pawn || !host_->strand.Get() || now >= host_->expires) return end_host();
+            host_->victim.Get() != target->pawn || !host_->strand.Get() || now >= host_->expires) return end_host(true);
         return std::nullopt;
     }
 
@@ -151,13 +167,7 @@ public:
         const bool owned = std::exchange(guest_id_, 0) != 0;
         guest_ = FWeakObjectPtr{};
         guest_until_ = 0;
-        if (!owned || !usable(actor) || !usable(actor->GetWorld())) return;
-        auto* call = function(L"/Script/MadeInAbyss.MIACharacterBase:ReleaseTrap", 1, 8);
-        auto* type = type_field(call);
-        if (!type || !actor->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
-        alignas(8) std::array<std::byte, 8> frame{};
-        *type->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = SpidersThread;
-        actor->ProcessEvent(call, frame.data());
+        if (owned) release_native(actor);
     }
 
     /// A missed release cannot keep the local pawn rooted after travel or disconnect.
@@ -167,7 +177,7 @@ public:
 
     /// Native state belongs to the outgoing world.
     void clear() {
-        host_.reset();
+        end_host(true);
         clear_guest();
     }
 };

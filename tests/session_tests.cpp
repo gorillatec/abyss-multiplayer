@@ -1158,6 +1158,43 @@ void vine_stopper_aim() {
     require(aim() == std::array<std::int8_t, 2>{-90, 45}, "a stale aim row cannot rewind a newer aim");
 }
 
+// The stock moth variants share geometry and only need their material in a reliable roster.
+void stock_moth_material_variant() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    EnemyView view{First, {{7, std::string(StockMothMesh), sample(First, 30).pose, {90, 100}}}};
+    view.enemies[0].moth_variant = MothVariant::strength_sucker;
+    host.update_enemies(view, 0);
+    const auto roster = take(host);
+    require(roster.reliable && roster.bytes.size() == 20 + 41 + StockMothMesh.size() + 1,
+            "a moth roster row adds one stock material byte");
+    auto invalid = roster;
+    invalid.bytes.back() = 3;
+    deliver(guest, Host, invalid);
+    require(guest.visible_enemies().enemies.empty(), "unrecognized material selectors are rejected");
+    deliver(guest, Host, roster);
+    require(guest.visible_enemies().enemies[0].moth_variant == MothVariant::strength_sucker,
+            "the guest can distinguish Strength-sucker from the shared base mesh");
+    view.enemies[0].pose.x += 25;
+    host.update_enemies(view, 17);
+    const auto movement = take(host);
+    require(!movement.reliable && movement.bytes.size() == 40, "moth movement carries no material data");
+    deliver(guest, Host, movement);
+    require(guest.visible_enemies().enemies[0].moth_variant == MothVariant::strength_sucker,
+            "movement preserves the stock material");
+    view.enemies[0].moth_variant = MothVariant::stock_1201;
+    host.update_enemies(view, 34);
+    const auto changed = take(host);
+    require(changed.reliable, "changing the material alone replaces the reliable roster");
+    deliver(guest, Host, changed);
+    require(guest.visible_enemies().enemies[0].moth_variant == MothVariant::stock_1201,
+            "a same-mesh roster refresh installs the new stock variant");
+}
+
 // Provides a decoded stock normal melee state without accessing Unreal.
 LocalPlayer melee_player(std::uint32_t instance, bool pickax = false) {
     auto player = sample(First);
@@ -2405,6 +2442,7 @@ int main() {
     large_enemy_roster();
     sparse_enemy_motion();
     vine_stopper_aim();
+    stock_moth_material_variant();
     shared_enemies();
     validates_enemy_hit_intents();
     replicates_enemy_actions();

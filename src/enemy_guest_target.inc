@@ -101,8 +101,8 @@ float guest_target_range(UObject* enemy, bool preparing = false) {
     }
     constexpr std::wstring_view Stinger =
         L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
-    /// Hammerbeak uses checked authored points and the same stock pawn for its attack.
-    if (stock_hammerbeak_target_candidate(enemy)) return GuestThreatRadius;
+    /// The audited player-zero trees can safely approach this stock companion.
+    if (stock_hammerbeak_target_candidate(enemy) || stock_strength_sucker_target_candidate(enemy)) return GuestThreatRadius;
     /// Known Party-aware trees may wait to publish their BTAsset during initialization.
     return type == VineBinderClass || type == TallVineBinderClass || type == Stinger || stock_party_target(enemy) ?
         GuestThreatRadius : 0.0f;

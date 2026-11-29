@@ -3217,10 +3217,20 @@ bool stock_silkfang_mesh(std::string_view mesh) {
     return mesh.starts_with("/Game/MadeInAbyss/Enemies/1070Gokouge/");
 }
 
+/// Reads the native moth class because its skeletal mesh is shared by all three variants.
+MothVariant capture_moth_variant(AActor* actor, std::string_view mesh) {
+    if (mesh != StockMothMesh) return MothVariant::stock_1200;
+    const auto type = actor->GetClassPrivate()->GetPathName();
+    if (type == L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1202Chou.BP_1202Chou_C") return MothVariant::strength_sucker;
+    if (type == L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1201Chou.BP_1201Chou_C") return MothVariant::stock_1201;
+    return MothVariant::stock_1200;
+}
+
 /// Logs the shared ID when an audited encounter enters the native or visual roster.
-void report_encounter(GameBridge::Log log, const char* action, std::string_view mesh, std::uint32_t id) {
+void report_encounter(GameBridge::Log log, const char* action, std::string_view mesh, std::uint32_t id,
+                      MothVariant moth = MothVariant::stock_1200) {
     if (!log) return;
-    const char* species = stock_silkfang_mesh(mesh) ? "Silkfang" :
+    const char* species = moth == MothVariant::strength_sucker ? "Strength-sucker" : stock_silkfang_mesh(mesh) ? "Silkfang" :
         mesh.starts_with("/Game/MadeInAbyss/Enemies/1180Fuchiitachi/") ? "Man-toyer" :
         mesh.starts_with("/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/") ? "Vine-stopper" : nullptr;
     if (!species) return;
@@ -3289,6 +3299,7 @@ class EnemyMirror {
         Pose pose{}; // The current visual pose.
         Pose target{}; // The most recent accepted host pose.
         PlayerHealth health{}; // Last applied authoritative health change.
+        MothVariant moth_variant{}; // Material bound to this replica's stock mesh.
         std::shared_ptr<const ActionAnimation> animation{}; // The authoritative descriptor currently presented.
         MontagePlayback montage{}; // Paused native slot for visual crossfades.
         ActionPlayback playback{}; // Local phase clock and notify-free sequence fallback.
@@ -3388,6 +3399,7 @@ public:
             return {};
         }
         for (auto& candidate : nearest) {
+            const auto moth = capture_moth_variant(candidate.actor, candidate.mesh);
             auto source = std::find_if(sources_.begin(), sources_.end(),
                 [&](const Source& source) { return source.actor.matches(candidate.actor); });
             if (source == sources_.end()) {
@@ -3399,7 +3411,7 @@ public:
                     ++next_id_;
                 }
                 sources_.push_back({EffectIdentity(candidate.actor), identity, next_id_, {}});
-                report_encounter(log, "Host published", candidate.mesh, next_id_);
+                report_encounter(log, "Host published", candidate.mesh, next_id_, moth);
                 source = std::prev(sources_.end());
             }
             if (source->death_until > now) continue;
@@ -3408,7 +3420,7 @@ public:
             const auto aim = stock_vine_stopper_mesh(candidate.mesh) ?
                 capture_vine_aim(object_field(candidate.actor, L"Mesh")) : std::array<std::int8_t, 2>{};
             view.enemies.push_back({source->id, std::move(candidate.mesh), candidate.pose,
-                                    candidate.health, source->animation.descriptor, aim});
+                                    candidate.health, source->animation.descriptor, aim, moth});
         }
         std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         captured_ = view;
@@ -3596,7 +3608,10 @@ public:
             auto& replica = it->second;
             auto* actor = static_cast<AActor*>(replica.actor.Get());
             const auto found = std::find_if(desired.begin(), desired.end(),
-                [&](const auto& enemy) { return enemy.id == it->first && enemy.mesh == replica.mesh && visible(enemy); });
+                [&](const auto& enemy) {
+                    return enemy.id == it->first && enemy.mesh == replica.mesh &&
+                           enemy.moth_variant == replica.moth_variant && visible(enemy);
+                });
             const LootVisual* corpse{}; // Only the host's matching corpse can keep a dead replica alive.
             if (loot && map && loot->map == map &&
                 (found == desired.end() || found->health.current <= 0.0f)) {
@@ -3641,7 +3656,7 @@ public:
                     next_spawn_ = now + 150; // Spread cold asset loads across frames.
                     if (spawn(world, enemy, log)) {
                         spawn_retries_.erase(enemy.id);
-                        report_encounter(log, "Guest displayed host", enemy.mesh, enemy.id);
+                        report_encounter(log, "Guest displayed host", enemy.mesh, enemy.id, enemy.moth_variant);
                         if (log && !reported_) {
                             reported_ = true;
                             log("Host enemy visual created on the current map.");
@@ -4068,7 +4083,8 @@ private:
         auto* physics = object_field(mesh, L"PhysicsAsset");
         auto* physics_type = static_cast<UClass*>(find(L"/Script/Engine.PhysicsAsset"));
         if (!physics || !usable(physics_type) || !physics->IsA(physics_type)) return false;
-        constexpr std::uint8_t Pawn = 2; // UE4.25 ECollisionChannel.
+        constexpr std::uint8_t Pawn = 2; // Stock MIA_EnemyCapsule object type.
+        constexpr std::uint8_t PawnPlayer = 29, PawnCharacter = 30; // Stock GameTraceChannel16 and 17.
         constexpr std::uint8_t Ignore = 0, Block = 2; // UE4.25 ECollisionResponse.
         constexpr std::uint8_t QueryOnly = 1; // UE4.25 ECollisionEnabled, no simulated body.
 
@@ -4103,10 +4119,12 @@ private:
             field(response, L"Channel") : nullptr; // Affects player movement, leaving other queries ignored.
         auto* change = channel ? field(response, L"NewResponse") : nullptr;
         if (!change) return false;
-        frame.fill(std::byte{});
-        *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Pawn;
-        *change->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Block;
-        body->ProcessEvent(response, frame.data());
+        for (const auto pawn_channel : {Pawn, PawnPlayer, PawnCharacter}) {
+            frame.fill(std::byte{});
+            *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = pawn_channel;
+            *change->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Block;
+            body->ProcessEvent(response, frame.data());
+        }
         if (!set(L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled", L"NewType", QueryOnly)) return false;
 
         auto* read = function(L"/Script/Engine.PrimitiveComponent:GetCollisionEnabled", 1, 8);
@@ -4121,6 +4139,25 @@ private:
         return ready;
     }
 
+    /// Applies only the two cooked body overrides on the replica's own mesh component.
+    static bool bind_moth_variant(UObject* body, const EnemyVisual& enemy) {
+        if (enemy.moth_variant == MothVariant::stock_1200) return true;
+        if (enemy.mesh != StockMothMesh || enemy.moth_variant > MothVariant::strength_sucker) return false;
+        const auto path = enemy.moth_variant == MothVariant::strength_sucker ?
+            "/Game/MadeInAbyss/Enemies/1200Chou/Materials/MI_UCel_1202_Body.MI_UCel_1202_Body" :
+            "/Game/MadeInAbyss/Enemies/1200Chou/Materials/MI_UCel_1201_Body.MI_UCel_1201_Body";
+        auto* material = load_typed_asset(path, L"/Script/Engine.MaterialInstanceConstant", L"MaterialInstanceConstant");
+        auto* set = function(L"/Script/Engine.PrimitiveComponent:SetMaterial", 2, 16);
+        if (!material || !set || !body->IsA(static_cast<UClass*>(set->GetOuterPrivate()))) return false;
+        auto* index = scalar(set, L"ElementIndex", L"IntProperty", sizeof(std::int32_t), set->GetParmsSize());
+        auto* value = scalar(set, L"Material", L"ObjectProperty", sizeof(UObject*), set->GetParmsSize());
+        if (!index || !value) return false;
+        alignas(16) std::array<std::byte, 16> frame{}; // Slot zero is the stock body material.
+        *value->ContainerPtrToValuePtr<UObject*>(frame.data()) = material;
+        body->ProcessEvent(set, frame.data());
+        return true;
+    }
+
     /// Loads a typed stock mesh without spawning an enemy brain or controller.
     bool spawn(UWorld* world, const EnemyVisual& enemy, GameBridge::Log log) {
         auto* mesh = stock_enemy_mesh(enemy.mesh) ?
@@ -4133,14 +4170,18 @@ private:
         actor->SetActorEnableCollision(false);
         actor->SetActorTickEnabled(false);
         auto* body = object_field(actor, L"SkeletalMeshComponent");
-        if (body && bind_mesh(body, mesh) && renew(actor)) {
-            Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose, enemy.health};
+        if (body && bind_mesh(body, mesh) && bind_moth_variant(body, enemy) && renew(actor)) {
+            Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose, enemy.health, enemy.moth_variant};
             replica.actor = actor;
             if (replica.actor.Get() == actor) {
                 const bool plant = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
                 if (!plant && !enemy.animation) bind_idle(body, mesh, enemy.mesh);
                 if (enemy.health.current > 0.0f) {
                     const bool collision = bind_enemy_pawn_collision(actor, body, mesh);
+                    if (log && stock_silkfang_mesh(enemy.mesh)) {
+                        log(collision ? "Guest Silkfang stock movement collision enabled." :
+                                        "Guest Silkfang stock movement collision unavailable.");
+                    }
                     if (log && !reported_collision_) {
                         reported_collision_ = true;
                         log(collision ? "Guest enemy stock pawn collision enabled." :
@@ -4225,7 +4266,7 @@ struct GameBridge::Impl {
     std::vector<PendingGuestStrike> pending_proxy_hits; // Game-thread-only strikes awaiting their matching pawn.
     GuestEnemyView guest_enemy_view; // Suspends local ordinary enemies in the shared encounter.
     EnemyGuestTargets guest_targets; // Host owns the native AI target and the stock party lease.
-    HammerbeakGuestTarget hammerbeak_target; // Owns only eligible bird target substitutions on the host.
+    PlayerZeroEnemyTargets player_zero_targets; // Owns the audited stock target substitutions on the host.
     GuestSpawnAuthority guest_spawn_authority; // Current same-map permissions for real stock host spawners.
     EnemyProjectileCapture projectile_capture; // Observes real host projectiles on the game thread.
     EnemyProjectileDisplay projectile_display; // Guest-only visual effects without stock projectile actors.
@@ -4701,7 +4742,7 @@ struct GameBridge::Impl {
         menu_session_running = false;
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
-        hammerbeak_target.clear();
+        player_zero_targets.clear();
         silkfang_trap.clear();
         guest_targets.clear();
         guest_spawn_authority.clear();
@@ -5755,7 +5796,7 @@ struct GameBridge::Impl {
                              ULONGLONG now, bool hosting) {
         if (!hosting) {
             pending_proxy_hits.clear();
-            hammerbeak_target.clear();
+            player_zero_targets.clear();
             guest_targets.update(host, world, map, {}, now, log);
             return;
         }
@@ -5790,11 +5831,11 @@ struct GameBridge::Impl {
         guest_targets.update(host, world, map, remotes, now, log, melee_peer);
         const auto target = guest_targets.active_target();
         if (target && target->map == map) {
-            hammerbeak_target.update(host, world, target->pawn, now, log, [&](auto visit) {
+            player_zero_targets.update(host, world, target->pawn, now, log, [&](auto visit) {
                 enemy_mirror.visit_living(world, visit);
             });
         } else {
-            hammerbeak_target.clear();
+            player_zero_targets.clear();
         }
         if (pending_proxy_hits.empty() || !enemy_capture.load()) return;
         const bool fallback_allowed = guest_combat_world(host, world);
@@ -5924,7 +5965,8 @@ struct GameBridge::Impl {
         const std::lock_guard<std::mutex> lock(mailbox);
         if (outgoing_silkfang_traps.size() >= MaxPendingEnemyHits) return;
         outgoing_silkfang_traps.push_back(event);
-        if (log && event.trap.duration_ms) log("Host confirmed a native Silkfang web bind on the guest companion.");
+        if (log) log(event.trap.duration_ms ? "Host confirmed a native Silkfang web bind on the guest companion." :
+                                              "Host queued the release of a confirmed Silkfang web bind.");
     }
 
     /// Observes audited stock enemies damaging the currently leased guest pawn.

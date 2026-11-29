@@ -10,17 +10,28 @@ bool stock_hammerbeak_target_candidate(UObject* enemy) {
     return tree && tree == find(Behavior);
 }
 
-/// Lends ordinary Hammerbeaks the authenticated stock guest pawn as an attack target.
-class HammerbeakGuestTarget {
+/// Identifies the stock Strength-sucker whose approach and attack start from player zero.
+bool stock_strength_sucker_target_candidate(UObject* enemy) {
+    constexpr auto Type = L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1202Chou.BP_1202Chou_C";
+    constexpr auto Behavior = L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BT_1202Chou.BT_1202Chou";
+    if (!usable(enemy) || enemy->GetClassPrivate()->GetPathName() != Type ||
+        !enemy_flag(enemy, L"bSetTargetActor").value_or(false)) return false;
+    auto* tree = object_field(enemy, L"BTAsset");
+    return tree && tree == find(Behavior);
+}
+
+/// Lends audited player-zero enemies the authenticated stock guest pawn as an attack target.
+class PlayerZeroEnemyTargets {
     static constexpr auto Board = L"/Script/MadeInAbyss.MIAAIBlackboard";
     static constexpr auto Checkpoint =
         L"/Game/MadeInAbyss/Enemies/1160Onituchibashi/Blueprints/TP_AttackPoint.TP_AttackPoint_C";
 
-    /// Records a bird's original target and gives a later stock target priority.
+    /// Records an enemy's original player and gives later stock targets priority.
     struct Lease {
-        FWeakObjectPtr enemy; // The stock bird whose blackboard was changed.
+        FWeakObjectPtr enemy; // The stock enemy whose blackboard was changed.
         FWeakObjectPtr controller; // The verified possession when we acquired it.
         FWeakObjectPtr prior; // The native target to restore if the lease still owns the key.
+        bool strength_sucker{}; // This tree also approaches PlayerActor before combat.
         bool superseded{}; // Keep stock's new target for the rest of this guest admission.
     };
 
@@ -28,12 +39,13 @@ class HammerbeakGuestTarget {
     FWeakObjectPtr guest_; // The exact BP_Player_Seq active in the native party.
     ULONGLONG next_scan_{}; // Candidate checks need not follow transform ticks.
 
-    /// Calls the stock actor blackboard getter or setter for TargetActor only.
-    static std::optional<AActor*> blackboard_target(UObject* controller, AActor* value = nullptr, bool write = false) {
+    /// Calls the stock actor blackboard getter or setter for an authored key.
+    static std::optional<AActor*> blackboard_target(UObject* controller, AActor* value = nullptr, bool write = false,
+                                                    const wchar_t* field = L"TargetActor") {
         auto* type = static_cast<UClass*>(find(Board));
         auto* call = function(write ? L"/Script/MadeInAbyss.MIAAIBlackboard:SetBlackboardValueAsActor" :
             L"/Script/MadeInAbyss.MIAAIBlackboard:GetBlackboardValueAsActor", 2, 24);
-        const FName key(L"TargetActor", FNAME_Find);
+        const FName key(field, FNAME_Find);
         if (!usable(controller) || !usable(type) || !controller->IsA(type) || !call ||
             call->GetOuterPrivate() != type || key == FName{}) return std::nullopt;
         const auto size = call->GetParmsSize();
@@ -45,6 +57,29 @@ class HammerbeakGuestTarget {
         if (write) *target->ContainerPtrToValuePtr<AActor*>(frame.data()) = value;
         controller->ProcessEvent(call, frame.data());
         return *target->ContainerPtrToValuePtr<AActor*>(frame.data());
+    }
+
+    /// Uses the actual ordinary raid's stock territory calculation, including its vertical and box rules.
+    static bool within_strength_sucker_territory(AActor* enemy, AActor* target, UWorld* world) {
+        constexpr auto Low = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_ChouW.BP_SpawnRaid_ChouW_C";
+        constexpr auto Ground = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_ChouGW.BP_SpawnRaid_ChouGW_C";
+        auto* owner = authoritative_spawn_source(enemy, world);
+        if (!usable(owner)) return false;
+        const auto type = owner->GetClassPrivate()->GetPathName();
+        if (type != Low && type != Ground) return false;
+        auto* call = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 24);
+        if (!call || !owner->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+        const auto size = call->GetParmsSize();
+        using Point = std::array<float, 3>; // UE4.25 FVector.
+        auto* location = scalar(call, L"TargetLocation", L"StructProperty", sizeof(Point), size);
+        auto* offset = scalar(call, L"Offset", L"FloatProperty", sizeof(float), size);
+        auto* result = static_cast<FBoolProperty*>(scalar(call, L"ReturnValue", L"BoolProperty", 1, size));
+        const auto pose = actor_pose(target);
+        if (!location || !offset || !result || !finite(pose)) return false;
+        alignas(16) std::array<std::byte, 24> frame{}; // Stock TargetActor decorator's RadiusOffset is zero.
+        *location->ContainerPtrToValuePtr<Point>(frame.data()) = {pose.x, pose.y, pose.z};
+        owner->ProcessEvent(call, frame.data());
+        return result->GetPropertyValueInContainer(frame.data());
     }
 
     /// Reads one checked actor input / bool output query without triggering an attack or notify.
@@ -93,13 +128,15 @@ class HammerbeakGuestTarget {
         return false;
     }
 
-    /// Accepts a living actor in a real attack zone only if the bird can see it and stock sneak rules permit it.
-    static bool eligible(AActor* bird, UObject* controller, AActor* target, UWorld* world, bool starting) {
+    /// Accepts a living victim under the enemy's authored approach and attack rules.
+    static bool eligible(AActor* bird, UObject* controller, AActor* target, UWorld* world, bool starting,
+                         bool strength_sucker) {
         constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
         if (!usable(bird) || !usable(controller) || !usable(target) || target->GetWorld() != world ||
             bird->GetWorld() != world || enemy_flag(target, L"bHidden").value_or(true) ||
-            native_float(bird, health).value_or(0.0f) <= 0.0f || native_float(target, health).value_or(0.0f) <= 0.0f ||
-            !within_attack_point(bird, target, world, starting)) return false;
+            native_float(bird, health).value_or(0.0f) <= 0.0f || native_float(target, health).value_or(0.0f) <= 0.0f) return false;
+        if (strength_sucker) return within_strength_sucker_territory(bird, target, world);
+        if (!within_attack_point(bird, target, world, starting)) return false;
         auto* sneak = function(L"/Script/MadeInAbyss.MIAEnemyBase:IsSneaking", 2, 24);
         auto* sight = function(L"/Script/Engine.Controller:LineOfSightTo", 4, 48);
         return sneak && bird->IsA(static_cast<UClass*>(sneak->GetOuterPrivate())) &&
@@ -120,15 +157,17 @@ class HammerbeakGuestTarget {
         return !static_cast<FBoolProperty*>(value)->GetPropertyValueInContainer(frame.data());
     }
 
-    /// Returns control to stock only if this lease still owns the exact controller and target.
+    /// Returns each still-owned actor key independently and keeps any replacement chosen by stock.
     static void release(const Lease& lease, AActor* guest) {
         auto* bird = static_cast<AActor*>(lease.enemy.Get());
         auto* controller = lease.controller.Get();
-        if (!lease.superseded && usable(bird) && usable(controller) && usable(guest) &&
-            object_field(bird, L"Controller") == controller && object_field(controller, L"Pawn") == bird &&
-            blackboard_target(controller) == guest) {
-            auto* prior = static_cast<AActor*>(lease.prior.Get());
-            blackboard_target(controller, usable(prior) && prior->GetWorld() == bird->GetWorld() ? prior : nullptr, true);
+        if (lease.superseded || !usable(bird) || !usable(controller) || !usable(guest) ||
+            object_field(bird, L"Controller") != controller || object_field(controller, L"Pawn") != bird) return;
+        auto* prior = static_cast<AActor*>(lease.prior.Get());
+        auto* target = usable(prior) && prior->GetWorld() == bird->GetWorld() ? prior : nullptr;
+        if (blackboard_target(controller) == guest) blackboard_target(controller, target, true);
+        if (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") == guest) {
+            blackboard_target(controller, target, true, L"PlayerActor");
         }
     }
 
@@ -142,7 +181,7 @@ public:
         next_scan_ = 0;
     }
 
-    /// Maintains independent native leases for eligible stock birds against the same admitted pawn.
+    /// Maintains independent native leases against the same admitted pawn.
     template<class Visit>
     void update(AActor* host, UWorld* world, AActor* guest, ULONGLONG now, GameBridge::Log log, Visit visit) {
         constexpr auto GuestClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
@@ -171,11 +210,16 @@ public:
             if (lease.superseded) continue;
             auto* controller = lease.controller.Get();
             if (!usable(controller) || object_field(bird, L"Controller") != controller ||
-                object_field(controller, L"Pawn") != bird || blackboard_target(controller) != guest) {
+                object_field(controller, L"Pawn") != bird || blackboard_target(controller) != guest ||
+                (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") != guest)) {
+                release(lease, guest);
                 lease.superseded = true;
                 continue;
             }
-            if (ordinary_enemy(bird, world) && eligible(bird, controller, guest, world, false)) continue;
+            if (ordinary_enemy(bird, world) &&
+                ((eligible(bird, controller, guest, world, false, lease.strength_sucker) &&
+                    (!lease.strength_sucker || blackboard_target(controller, nullptr, false, L"TargetFood") == nullptr)) ||
+                 (lease.strength_sucker && !between_attacks(bird)))) continue;
             release(lease, guest);
             lease.enemy = FWeakObjectPtr{};
         }
@@ -187,7 +231,8 @@ public:
         const auto prior = enemy_identity(host);
         if (prior.Get() != host) return;
         visit([&](AActor* bird) {
-            if (leases_.size() >= MaxSharedEnemies || !stock_hammerbeak_target_candidate(bird) ||
+            const bool strength_sucker = stock_strength_sucker_target_candidate(bird);
+            if (leases_.size() >= MaxSharedEnemies || (!strength_sucker && !stock_hammerbeak_target_candidate(bird)) ||
                 std::any_of(leases_.begin(), leases_.end(), [&](const Lease& lease) { return lease.enemy.Get() == bird; })) return;
             const auto position = actor_pose(bird);
             const auto distance = std::hypot(position.x - guest_pose.x, position.y - guest_pose.y, position.z - guest_pose.z);
@@ -195,19 +240,24 @@ public:
             if (!std::isfinite(distance) || distance >= 2000.0f || !ordinary_enemy(bird, world)) return;
             auto* controller = object_field(bird, L"Controller");
             if (!controller || object_field(controller, L"Pawn") != bird || blackboard_target(controller) != host ||
-                !between_attacks(bird) || !eligible(bird, controller, guest, world, true)) return;
+                (strength_sucker && (blackboard_target(controller, nullptr, false, L"PlayerActor") != host ||
+                                     blackboard_target(controller, nullptr, false, L"TargetFood") != nullptr)) ||
+                !between_attacks(bird) || !eligible(bird, controller, guest, world, true, strength_sucker)) return;
             const auto host_distance = std::hypot(position.x - host_pose.x, position.y - host_pose.y, position.z - host_pose.z);
-            if (host_distance <= distance && eligible(bird, controller, host, world, true)) return;
+            if (host_distance <= distance && eligible(bird, controller, host, world, true, strength_sucker)) return;
             const auto enemy = enemy_identity(bird);
             const auto owner = enemy_identity(static_cast<AActor*>(controller));
             if (enemy.Get() != bird || owner.Get() != controller) return;
-            leases_.push_back({enemy, owner, prior});
-            if (!blackboard_target(controller, guest, true) || blackboard_target(controller) != guest) {
+            leases_.push_back({enemy, owner, prior, strength_sucker});
+            if (!blackboard_target(controller, guest, true) || blackboard_target(controller) != guest ||
+                (strength_sucker && (!blackboard_target(controller, guest, true, L"PlayerActor") ||
+                                     blackboard_target(controller, nullptr, false, L"PlayerActor") != guest))) {
                 release(leases_.back(), guest);
                 leases_.pop_back();
                 return;
             }
-            if (log) log("Host assigned a stock Hammerbeak attack target to the guest companion.");
+            if (log) log(strength_sucker ? "Host assigned a stock Strength-sucker attack target to the guest companion." :
+                                          "Host assigned a stock Hammerbeak attack target to the guest companion.");
         });
     }
 };

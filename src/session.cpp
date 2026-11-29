@@ -13,7 +13,7 @@ namespace {
 /// Packet opcodes are stable within the lobby protocol version.
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
-    vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster, loot_claim, loot_grant,
+    vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
     enemy_hit_confirmed
 };
 
@@ -21,8 +21,8 @@ enum class Kind : std::uint8_t {
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxOutbox = 256; // Fits a new enemy roster and clip state for all seven guests.
 constexpr std::size_t MaxPendingEnemyDamage = 16; // Damage events are bounded independently of pose and roster state.
-constexpr std::size_t MaxPendingLootClaims = MaxGuests * MaxSharedLoot; // One request per viewer and visible source.
-constexpr std::size_t MaxPendingLootGrants = MaxSharedLoot; // Bounds guest game-thread work independently of movement.
+constexpr std::size_t MaxPendingLootClaims = MaxGuests * MaxPendingLootPerPeer;
+constexpr std::size_t MaxPendingLootGrants = MaxPendingLootPerPeer;
 constexpr std::uint64_t LootClaimPoseAgeMs = 500; // Require the companion's recent authenticated position.
 constexpr float LootClaimReachCm = 250.0f; // Broad bound; the host rechecks the native source before consuming it.
 constexpr float MaxEnemyDamage = 1'000.0f; // Bounds one native hit notification.
@@ -52,8 +52,9 @@ static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<floa
               "The motion protocol requires IEEE binary32 floats.");
 static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float)) <= MaxPacket,
               "A complete enemy roster must fit in one Steam message.");
+static_assert(MaxSharedLoot <= std::numeric_limits<std::uint8_t>::max());
 static_assert(25 + MaxDepletedMines * sizeof(std::uint16_t) +
-              MaxSharedLoot * (12 + sizeof(std::uint32_t) + MaxLootMeshPath + 10 * sizeof(float)) <= MaxPacket,
+              MaxSharedLoot * (12 + sizeof(std::uint32_t) + MaxLootMeshPath + 10 * sizeof(float)) <= MaxHostLootPayload,
               "A complete loot delta with replacements must fit in one Steam message.");
 
 /// Verifies a scalar before it participates in later game or interpolation math.
@@ -79,12 +80,13 @@ bool valid_stock_path(std::string_view path) {
 /// Limits network visuals to canonical stock item and corpse packages.
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath) return false;
-    if (item.kind == LootKind::corpse) {
+    if (carve_loot(item.kind)) {
         if (item.body) {
             for (const auto value : item.body->position) if (!valid_scalar(value, CoordinateLimit)) return false;
             for (const auto angle : item.body->rotation) if (!valid_scalar(angle, 360.0f)) return false;
         }
-        return item.mesh.empty() ? item.enemy != 0 : stock_enemy_mesh(item.mesh);
+        if (item.kind == LootKind::corpse) return item.mesh.empty() ? item.enemy != 0 : stock_enemy_mesh(item.mesh);
+        return !item.enemy && item.body && stock_fish_mesh(item.mesh);
     }
     const std::string_view mesh = item.mesh;
     constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
@@ -103,6 +105,13 @@ bool valid_loot_visual(const LootVisual& item) {
 /// A source's asset and link need no repetition when only its pose changes.
 bool same_loot_description(const LootVisual& first, const LootVisual& second) {
     return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy && first.mesh == second.mesh;
+}
+
+/// Looks up a source in a validated roster sorted by host ID.
+const LootVisual* find_loot_source(const std::vector<LootVisual>& items, std::uint32_t id) {
+    const auto found = std::lower_bound(items.begin(), items.end(), id,
+        [](const LootVisual& row, std::uint32_t key) { return row.id < key; });
+    return found != items.end() && found->id == id ? &*found : nullptr;
 }
 
 /// Keeps reflected native IDs, quantities and optional work values within their stock representation.
@@ -737,7 +746,11 @@ std::vector<std::pair<PeerId, PlayerCheckpoint>> Session::checkpoints() const {
 }
 
 void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable) {
-    if (!bytes || size == 0 || size > MaxPacket || !peer) {
+    if (!bytes || size == 0 || !peer) {
+        return;
+    }
+    const bool host_loot = role_ == SessionRole::guest && peer == host_peer_ && reliable && bytes[0] == LootRosterOpcode;
+    if (size > (host_loot ? MaxHostLootPayload : MaxPacket)) {
         return;
     }
     if (role_ == SessionRole::host) {
@@ -1622,12 +1635,16 @@ void Session::update_loot(const LootView& view) {
     for (std::size_t index = 0; index < count; ++index) {
         const auto& item = view.items[index];
         const auto pose = valid_sample(item.pose);
-        if (!pose || !valid_loot_visual(item) || committed_loot_.count(item.id) ||
-            std::any_of(next.items.begin(), next.items.end(), [&](const auto& copy) { return copy.id == item.id; })) continue;
+        if (!pose || !valid_loot_visual(item) || committed_loot_.count(item.id)) continue;
         next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body});
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
-    std::sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) { return first.id < second.id; });
+    std::stable_sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) {
+        return first.id < second.id;
+    });
+    next.items.erase(std::unique(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) {
+        return first.id == second.id;
+    }), next.items.end());
     const auto mine_count = std::min(view.depleted_mines.size(), MaxDepletedMines);
     next.depleted_mines.assign(view.depleted_mines.begin(), view.depleted_mines.begin() + mine_count);
     next.depleted_mines.erase(std::remove(next.depleted_mines.begin(), next.depleted_mines.end(), 0),
@@ -1636,9 +1653,9 @@ void Session::update_loot(const LootView& view) {
     next.depleted_mines.erase(std::unique(next.depleted_mines.begin(), next.depleted_mines.end()), next.depleted_mines.end());
     if (next.map == loot_.map) {
         for (auto& item : next.items) {
-            const auto prior = std::find_if(loot_.items.begin(), loot_.items.end(), [&](const auto& row) { return row.id == item.id; });
+            const auto* prior = find_loot_source(loot_.items, item.id);
             /// Keep insignificant motion on the published baseline until it accumulates enough to send.
-            if (prior != loot_.items.end() && !changed(prior->pose, item.pose)) item.pose = prior->pose;
+            if (prior && !changed(prior->pose, item.pose)) item.pose = prior->pose;
         }
     }
     const bool unchanged = next.map == loot_.map && next.depleted_mines == loot_.depleted_mines &&
@@ -1669,12 +1686,7 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
     const auto rows = bytes.size(); // Filled after skipping unchanged sources.
     append(bytes, std::uint8_t{0});
     for (const auto& item : loot_.items) {
-        const auto* prior = static_cast<const LootVisual*>(nullptr);
-        if (delta) {
-            const auto found = std::find_if(previous->items.begin(), previous->items.end(),
-                [&](const auto& row) { return row.id == item.id; });
-            if (found != previous->items.end()) prior = &*found;
-        }
+        const auto* prior = delta ? find_loot_source(previous->items, item.id) : nullptr;
         const bool describe = !prior || !same_loot_description(item, *prior);
         if (!describe && item.body == prior->body && !changed(item.pose, prior->pose)) continue;
         ++bytes[rows];
@@ -1689,7 +1701,7 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
         append_scalar(bytes, item.pose.y);
         append_scalar(bytes, item.pose.z);
         append_scalar(bytes, item.pose.yaw);
-        if (item.kind == LootKind::corpse) {
+        if (carve_loot(item.kind)) {
             append(bytes, static_cast<std::uint8_t>(item.body.has_value()));
             if (item.body) {
                 for (const auto value : item.body->position) append_scalar(bytes, value);
@@ -1701,7 +1713,7 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
     append(bytes, std::uint8_t{0});
     if (delta) {
         for (const auto& item : previous->items) {
-            if (std::none_of(loot_.items.begin(), loot_.items.end(), [&](const auto& row) { return row.id == item.id; })) {
+            if (!find_loot_source(loot_.items, item.id)) {
                 ++bytes[removals];
                 append(bytes, item.id);
             }
@@ -1772,7 +1784,7 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
         if (!reader.scalar(item.pose.x, CoordinateLimit) ||
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||
             !reader.scalar(item.pose.yaw, YawLimit)) return;
-        if (item.kind == LootKind::corpse) {
+        if (carve_loot(item.kind)) {
             std::uint8_t has_body{};
             if (!reader.read(has_body) || has_body > 1) return;
             if (has_body) {
@@ -1833,7 +1845,8 @@ const LootView& Session::visible_loot() const {
 
 bool Session::submit_loot_claim(std::uint32_t id) {
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !latest_local_pose_ ||
-        !loot_.map || loot_.map != local_.map || loot_requests_.count(id) || committed_loot_.count(id)) return false;
+        !loot_.map || loot_.map != local_.map || loot_requests_.size() >= MaxPendingLootPerPeer ||
+        loot_requests_.count(id) || committed_loot_.count(id)) return false;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
     if (source == loot_.items.end() || !close_to_loot(*latest_local_pose_, source->pose)) return false;
     /// A reliable current pose allows stationary players to pick up items without a movement heartbeat.
@@ -1857,6 +1870,7 @@ void Session::receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* 
     if (!loot_.map || loot_.map != local_.map || guest.presence.map != local_.map ||
         guest.presence.campaign != local_.campaign || !guest.loot_revision || !guest.appearance ||
         now_ms_ - guest.pose_at > LootClaimPoseAgeMs || loot_claims_.size() >= MaxPendingLootClaims ||
+        guest.loot_requests.size() >= MaxPendingLootPerPeer ||
         !reader.read(epoch) || epoch != guest.presence.epoch || !reader.read(map) || map != loot_.map ||
         !reader.read(id) || !reader.empty() || guest.loot_requests.count(id) || committed_loot_.count(id)) return;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });

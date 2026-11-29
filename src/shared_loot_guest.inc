@@ -1,5 +1,16 @@
 /// Displays stock host loot without running a second copy of the pickup Blueprint.
 class SharedLootDisplay {
+    static constexpr float SpawnRange = 3600.0f; // Stream nearby replicas before their stock interaction can be reached.
+    static constexpr float KeepRange = 4200.0f; // Prevent source churn at the streaming boundary.
+
+    /// Measures range from the stock pickup anchor.
+    static float distance_from(const LootVisual& item, Pose player) {
+        const auto dx = item.pose.x - player.x;
+        const auto dy = item.pose.y - player.y;
+        const auto dz = item.pose.z - player.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
 public:
     /// Uses one interaction radius for a guest's key press and host-side validation.
     static std::uint32_t nearest(const LootView& view, MapId map, Pose player) {
@@ -8,10 +19,7 @@ public:
         float closest = Reach * Reach;
         std::uint32_t id{};
         for (const auto& item : view.items) {
-            const auto dx = item.pose.x - player.x;
-            const auto dy = item.pose.y - player.y;
-            const auto dz = item.pose.z - player.z;
-            const auto distance = dx * dx + dy * dy + dz * dz;
+            const auto distance = distance_from(item, player);
             if (distance < closest) {
                 closest = distance;
                 id = item.id;
@@ -21,26 +29,28 @@ public:
     }
 
     /// Reconciles display-only loot actors with the authoritative same-map roster.
-    void show(UWorld* world, MapId map, const LootView& view, const EnemyMirror& enemies, ULONGLONG now) {
+    void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies, ULONGLONG now) {
         if (view.map != map) {
             clear();
             return;
         }
-        const auto wanted = [&](std::uint32_t id) {
-            return std::any_of(view.items.begin(), view.items.end(), [&](const auto& item) { return item.id == id; });
+        const auto find_item = [&](std::uint32_t id) -> const LootVisual* {
+            const auto item = std::lower_bound(view.items.begin(), view.items.end(), id,
+                [](const LootVisual& row, std::uint32_t key) { return row.id < key; });
+            return item != view.items.end() && item->id == id ? &*item : nullptr;
         };
         const auto mirrored = [&](const LootVisual& item) {
             return item.enemy && enemies.visual_enemy(item.enemy, world);
         };
         std::erase_if(display_, [&](const auto& entry) {
             auto* actor = static_cast<AActor*>(entry.second.Get());
-            const auto item = std::find_if(view.items.begin(), view.items.end(),
-                [&](const LootVisual& row) { return row.id == entry.first; });
-            if (item != view.items.end() && !mirrored(*item) && usable(actor) && actor->GetWorld() == world) return false;
+            const auto* item = find_item(entry.first);
+            if (item && distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) &&
+                usable(actor) && actor->GetWorld() == world) return false;
             if (usable(actor)) actor->K2_DestroyActor();
             return true;
         });
-        std::erase_if(unavailable_, [&](const auto id) { return !wanted(id); });
+        std::erase_if(unavailable_, [&](const auto id) { return !find_item(id); });
         if (now >= renew_at_) {
             renew_at_ = now + 3000;
             for (const auto& [id, entry] : display_) {
@@ -48,22 +58,27 @@ public:
             }
         }
         if (now < spawn_at_) return;
+        spawn_at_ = now + 100; // Avoid searching or loading all the meshes on every frame.
+        const LootVisual* nearest_source{};
+        float nearest_distance = SpawnRange * SpawnRange;
         for (const auto& item : view.items) {
+            const auto distance = distance_from(item, player);
+            if (distance >= nearest_distance) continue;
             if (display_.contains(item.id) || std::find(unavailable_.begin(), unavailable_.end(), item.id) != unavailable_.end() ||
                 mirrored(item)) continue;
-            spawn_at_ = now + 100; // Avoid loading all the meshes on a single frame.
-            if (auto* actor = spawn(world, item); usable(actor)) {
-                const auto identity = enemy_identity(actor);
-                if (identity.Get() == actor) {
-                    display_.emplace(item.id, identity);
-                    return;
-                }
-                actor->K2_DestroyActor();
-            }
-            /// A failed old mesh must not prevent nearby pickups from appearing.
-            unavailable_.push_back(item.id);
-            break;
+            nearest_source = &item;
+            nearest_distance = distance;
         }
+        if (!nearest_source) return;
+        if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
+            const auto identity = enemy_identity(actor);
+            if (identity.Get() == actor) {
+                display_.emplace(nearest_source->id, identity);
+                return;
+            }
+            actor->K2_DestroyActor();
+        }
+        unavailable_.push_back(nearest_source->id); // A failed stock asset must not block nearby replicas.
     }
 
     /// Retires only display actors created by this module.
@@ -80,12 +95,12 @@ public:
 private:
     /// Uses a stock floor pickup mesh or the final stock death pose of a carcass.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
-        const bool corpse = item.kind == LootKind::corpse;
-        auto* mesh = corpse ? load_typed_asset(item.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") :
+        const bool skeletal = carve_loot(item.kind);
+        auto* mesh = skeletal ? load_typed_asset(item.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") :
                               load_typed_asset(item.mesh, L"/Script/Engine.StaticMesh", L"StaticMesh");
-        auto* type = static_cast<UClass*>(find(corpse ? MeshActorClass : L"/Script/Engine.StaticMeshActor"));
+        auto* type = static_cast<UClass*>(find(skeletal ? MeshActorClass : L"/Script/Engine.StaticMeshActor"));
         auto pose = item.pose; // Ground pickups still render at their stock interaction anchor.
-        if (corpse && item.body) {
+        if (skeletal && item.body) {
             const auto& [point, rotation] = *item.body;
             pose = {point[0], point[1], point[2], rotation[1]};
         }
@@ -93,7 +108,7 @@ private:
         if (!usable(actor)) return nullptr;
         actor->SetActorEnableCollision(false);
         actor->SetActorTickEnabled(false);
-        if (corpse && item.body) {
+        if (skeletal && item.body) {
             const auto& rotation = item.body->rotation;
             FHitResult hit{};
             if (!actor->K2_SetActorLocationAndRotation({pose.x, pose.y, pose.z},
@@ -102,9 +117,9 @@ private:
                 return nullptr;
             }
         }
-        auto* component = object_field(actor, corpse ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
-        const bool ready = component && (corpse ? bind_mesh(component, mesh) && corpse_pose(component, mesh, item.mesh) :
-                                                  bind_item_static_mesh(component, mesh));
+        auto* component = object_field(actor, skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
+        const bool ready = component && (skeletal ? bind_mesh(component, mesh) : bind_item_static_mesh(component, mesh)) &&
+            (item.kind != LootKind::corpse || corpse_pose(component, mesh, item.mesh));
         if (ready && renew(actor)) return actor;
         actor->K2_DestroyActor();
         return nullptr;
@@ -214,7 +229,7 @@ private:
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
         auto* text = scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize());
         if (!activate || !label || !input || !text) return false;
-        const FString name{kind == LootKind::corpse ? L"Dismantle" : kind == LootKind::gather ? L"Gather" : L"Pick up"};
+        const FString name{carve_loot(kind) ? L"Dismantle" : kind == LootKind::gather ? L"Gather" : L"Pick up"};
         alignas(16) std::array<std::byte, 48> conversion{};
         alignas(16) std::array<std::byte, 48> frame{}; // Zero is stock EGimmickInput::Activate.
         input->InitializeValue_InContainer(conversion.data());

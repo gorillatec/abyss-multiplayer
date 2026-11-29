@@ -26,12 +26,13 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "24"; // Adds loot deltas, subset enemy motion and confirmed impact particles.
+constexpr char LobbyVersion[] = "25"; // Expands the reliable host loot window.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.
 constexpr int MaxPlayers = 8;
 constexpr std::size_t MaxPayload = MaxSessionPayload;
+static_assert(MaxHostLootPayload <= k_cbMaxSteamNetworkingSocketsMessageSizeSend);
 constexpr std::size_t MaxEvents = 256;
 constexpr int ReceiveBatch = 16;
 constexpr std::size_t CallbackCapacity = 128;
@@ -478,11 +479,15 @@ struct SteamTransport::Impl {
             for (int i = 0; i < count; ++i) {
                 auto* message = messages[i];
                 const auto size = message->GetSize();
-                if (size > 0 && size <= MaxPayload) {
-                    const auto* bytes = static_cast<const std::uint8_t*>(message->GetData());
+                const auto* bytes = static_cast<const std::uint8_t*>(message->GetData());
+                if (bytes && size > 0) {
                     const bool reliable = (message->m_nFlags & k_nSteamNetworkingSend_Reliable) != 0;
-                    events_.push_back({TransportEventKind::message, entry.second.peer,
-                                       {bytes, bytes + size}, reliable});
+                    /// A guest's only ready connection is the verified Steam lobby host.
+                    const bool host_loot = role_ == TransportRole::guest && reliable && bytes[0] == LootRosterOpcode;
+                    if (static_cast<std::size_t>(size) <= (host_loot ? MaxHostLootPayload : MaxPayload)) {
+                        events_.push_back({TransportEventKind::message, entry.second.peer,
+                                           {bytes, bytes + size}, reliable});
+                    }
                 }
                 message->Release();
             }
@@ -591,7 +596,11 @@ struct SteamTransport::Impl {
 
     /// Uses unreliable no-delay delivery for motion and reliable delivery for RPCs.
     bool send(PeerId peer, const std::uint8_t* data, std::size_t size, bool reliable) {
-        if (!data || !size || size > MaxPayload) {
+        if (!data || !size) {
+            return false;
+        }
+        const bool host_loot = role_ == TransportRole::host && reliable && data[0] == LootRosterOpcode;
+        if (size > (host_loot ? MaxHostLootPayload : MaxPayload)) {
             return false;
         }
         const auto entry = find_peer(peer);

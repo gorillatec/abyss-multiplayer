@@ -1513,6 +1513,67 @@ void bounds_enemy_damage_backlog() {
     require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
 }
 
+// Exercises the expanded host-only loot payload without increasing the guest's pickup backlog.
+void large_loot_window() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    const auto here = sample(First);
+    host.update(here, 0);
+    first.update(here, 0);
+    second.update(sample(Second), 0);
+    net.flush();
+
+    const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    LootView view{First, {}};
+    for (std::uint32_t id = 1; id <= MaxSharedLoot + 1; ++id) {
+        view.items.push_back({id, LootKind::ground, 0, mesh, here.pose});
+    }
+    const LootBodyTransform fish_pose{{12.0f, 20.0f, 3.0f}, {0.0f, 90.0f, 5.0f}};
+    view.items.front() = {1, LootKind::fish, 0,
+        "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu", here.pose, fish_pose};
+    host.update_loot(view);
+    const auto baseline = take(host);
+    require(baseline.reliable && baseline.peer == A && baseline.bytes.size() > MaxSessionPayload &&
+            baseline.bytes.size() <= MaxHostLootPayload && !host.next_packet(),
+            "the expanded window is one bounded reliable host message");
+    auto unreliable = baseline;
+    unreliable.reliable = false;
+    deliver(first, Host, unreliable);
+    deliver(first, B, baseline);
+    deliver(host, A, baseline);
+    require(first.visible_loot().items.empty() && host.take_loot_claims().empty(),
+            "oversized loot is not accepted from a guest or over an unreliable channel");
+    deliver(first, Host, baseline);
+    require(first.visible_loot().items.size() == MaxSharedLoot && first.visible_loot().items.front() == view.items.front() &&
+            first.visible_loot().items.back().id == MaxSharedLoot,
+            "the guest receives all nearby sources through the cap");
+    host.update_loot(view);
+    require(!host.next_packet(), "repeating the large static native window sends no delta");
+
+    view.items.pop_back();
+    for (auto& item : view.items) item.id += static_cast<std::uint32_t>(MaxSharedLoot);
+    host.update_loot(view);
+    const auto replacement = take(host);
+    require(replacement.reliable && replacement.bytes.size() > MaxSessionPayload &&
+            replacement.bytes.size() <= MaxHostLootPayload && !host.next_packet(),
+            "a full replacement can describe more than 16 removals and additions in one delta");
+    deliver(first, Host, replacement);
+    require(first.visible_loot().items == view.items, "the replacement preserves all new stock placements");
+    second.update(here, 100);
+    net.flush();
+    require(second.visible_loot().items == view.items, "entering the map receives the expanded baseline");
+
+    for (std::size_t index = 0; index < MaxPendingLootPerPeer; ++index) {
+        require(first.submit_loot_claim(view.items[index].id), "an ordinary nearby claim is accepted");
+    }
+    require(!first.submit_loot_claim(view.items[MaxPendingLootPerPeer].id),
+            "the larger display window does not expand pending claims");
+    net.flush();
+    require(host.take_loot_claims().size() == MaxPendingLootPerPeer, "the host receives only the bounded requests");
+}
+
 // Verifies exact loot deltas, ordered delivery, and a fresh baseline after entering the world.
 void replicates_loot_deltas() {
     Network net{A, B};
@@ -1720,6 +1781,7 @@ int main() {
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
     shares_loot_with_one_winner();
+    large_loot_window();
     replicates_loot_deltas();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

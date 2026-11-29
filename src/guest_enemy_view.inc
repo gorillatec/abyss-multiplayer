@@ -29,6 +29,27 @@ bool ambient_raid_spawner(UObject* spawner) {
            std::wstring_view(path).starts_with(L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_");
 }
 
+/// Map08's authored plants use the stock pollen-counter subclass with a normal 1370 resident.
+bool map08_vine_stopper_spawner(UObject* spawner) {
+    constexpr std::wstring_view Placement =
+        L"/Game/MadeInAbyss/Maps/08/Enemies/M08_Enemies.M08_Enemies:PersistentLevel.Spawn_Houdai_";
+    constexpr std::wstring_view Enemy =
+        L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C";
+    const auto path = spawner->GetPathName();
+    if (!path.starts_with(Placement) || path.size() != Placement.size() + 1 ||
+        std::wstring_view(L"ABDEFG").find(path.back()) == std::wstring_view::npos) return false;
+    auto* field = scalar(spawner, L"SpawnEnemies", L"ArrayProperty", sizeof(FScriptArray),
+                         spawner->GetClassPrivate()->GetPropertiesSize());
+    auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+    if (!inner || field->GetOwnerVariant().ToUObject() != find(L"/Script/MadeInAbyss.MIASpawnBase") ||
+        inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UClass*) ||
+        inner->GetClass().GetFName().ToString() != L"ClassProperty") return false;
+    const auto* classes = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
+    auto* const* entries = static_cast<UClass* const*>(classes->GetData());
+    return entries && classes->Num() == 1 && classes->Max() >= classes->Num() &&
+           usable(entries[0]) && entries[0]->GetPathName() == Enemy;
+}
+
 /// Classifies the stock placement from its serialized encounter settings.
 bool ordinary_spawner_definition(UObject* spawner) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
@@ -47,8 +68,14 @@ bool ordinary_spawner_definition(UObject* spawner) {
         return condition && count && *condition->ContainerPtrToValuePtr<std::int32_t>(spawner) == 0 &&
                *count->ContainerPtrToValuePtr<std::int32_t>(spawner) == 0;
     }
-    if (path != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" ||
-        type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple")) {
+    auto* native_simple = find(L"/Script/MadeInAbyss.MIASpawnSimple");
+    auto* base = type->GetSuperClass();
+    constexpr auto Simple = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C";
+    constexpr auto Plant = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnBakuhaShokubutu.BP_SpawnBakuhaShokubutu_C";
+    const bool standard = path == Simple && usable(native_simple) && base == native_simple;
+    const bool map08_plant = path == Plant && usable(native_simple) && usable(base) &&
+        base->GetPathName() == Simple && base->GetSuperClass() == native_simple && map08_vine_stopper_spawner(spawner);
+    if (!standard && !map08_plant) {
         return ambient_raid_spawner(spawner);
     }
     /// All three QTE actor pointers on the simple spawner must be present and unset.
@@ -58,7 +85,7 @@ bool ordinary_spawner_definition(UObject* spawner) {
     }
     auto* supporters = scalar(spawner, L"QTE_SupporterLocations", L"ArrayProperty", sizeof(FScriptArray), size);
     auto* inner = supporters ? static_cast<FArrayProperty*>(supporters)->GetInner() : nullptr;
-    if (!inner || supporters->GetOwnerVariant().ToUObject() != type->GetSuperClass() ||
+    if (!inner || supporters->GetOwnerVariant().ToUObject() != native_simple ||
         inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UObject*) ||
         inner->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
     /// MIASpawnSimple reserves three null supporter slots even for ordinary encounters.

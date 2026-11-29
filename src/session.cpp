@@ -2722,18 +2722,23 @@ std::vector<RemotePlayer> Session::visible_remotes() const {
     if (!local_.map) {
         return players;
     }
+    const auto alive = [this](PeerId peer) {
+        const auto health = peer_health_.find(peer);
+        return health == peer_health_.end() || health->second.current > 0.0f;
+    };
     for (const auto& [peer, guest] : guests_) {
         if (guest.presence.map == local_.map) {
             players.push_back({peer, local_.map, guest.presence.pose, guest.appearance, guest.presence.sequence,
                                guest.presence.appearance_assets, guest.presence.held_item,
-                               guest.presence.action_animation, guest.presence.effects, guest.presence.locomotion_animation});
+                               guest.presence.action_animation, guest.presence.effects, guest.presence.locomotion_animation,
+                               alive(peer)});
         }
     }
     for (const auto& [peer, presence] : replicas_) {
         if (presence.map == local_.map) {
             players.push_back({peer, local_.map, presence.pose, presence.epoch, presence.sequence,
                                presence.appearance_assets, presence.held_item, presence.action_animation,
-                               presence.effects, presence.locomotion_animation});
+                               presence.effects, presence.locomotion_animation, alive(peer)});
         }
     }
     return players;

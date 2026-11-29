@@ -4346,6 +4346,7 @@ struct GameBridge::Impl {
     /// Hook and shutdown state visible across threads.
     Log log{};
     bool registered{};
+    bool proxy_death_guard{}; // Set before enabling game-thread callbacks that can admit a combat proxy.
     std::array<Hook::GlobalCallbackId, 5> callbacks{}; // Own only this bridge's loader registrations.
     std::atomic<Hook::GlobalCallbackId> cleanup_tick{}; // Retains the existing tick long enough to unlock on the game thread.
     std::atomic<bool> active{false};
@@ -4867,6 +4868,13 @@ struct GameBridge::Impl {
         }
         const auto& checkpoint = request->checkpoint;
         if (map == checkpoint.map && level == checkpoint.level) {
+            const auto floor = stock_kill_z(world);
+            if (floor && checkpoint.pose.z <= *floor) {
+                // Keep the stock landing point after an older checkpoint captured the guest mid-fall.
+                if (log) log("Saved position is below this map's death boundary. Keeping the stock spawn.");
+                finish_restore(request->generation, std::nullopt, now);
+                return true;
+            }
             auto* status = checkpoint.vitals ? status_manager(actor) : nullptr;
             std::optional<PlayerVitals> current;
             float maximum{};
@@ -5794,7 +5802,7 @@ struct GameBridge::Impl {
     /// Prefers the native combat pawn and allows audited normal Man-toyer damage while admission is blocked.
     void update_guest_combat(AActor* host, UWorld* world, const std::vector<RemotePlayer>& remotes,
                              ULONGLONG now, bool hosting) {
-        if (!hosting) {
+        if (!hosting || !proxy_death_guard) {
             pending_proxy_hits.clear();
             player_zero_targets.clear();
             guest_targets.update(host, world, map, {}, now, log);
@@ -5805,7 +5813,7 @@ struct GameBridge::Impl {
             const auto& hit = strike.hit;
             return now < strike.expires && hit.map == map && hit.appearance &&
                    std::any_of(remotes.begin(), remotes.end(), [&](const RemotePlayer& peer) {
-                       return peer.peer == hit.peer && peer.map == map && peer.appearance == hit.appearance;
+                       return peer.combat_alive && peer.peer == hit.peer && peer.map == map && peer.appearance == hit.appearance;
                    }) && enemy_mirror.live_enemy(world, hit.hit.enemy);
         };
         std::erase_if(pending_proxy_hits, [&](const auto& strike) { return !current(strike); });
@@ -6017,6 +6025,19 @@ struct GameBridge::Impl {
         }
     }
 
+    /// The sequence pawn inherits death events intended to end the local player's run.
+    bool blocks_proxy_death(UObject* receiver, UFunction* event) const {
+        if (!active.load() || game_thread.load() != GetCurrentThreadId() || !receiver || !event) return false;
+        static const FName died(L"BP_OnDied", FNAME_Add);
+        static const FName dead(L"BP_OnDead", FNAME_Add);
+        const auto name = event->GetNamePrivate();
+        if ((name != died && name != dead) || event->GetNumParms() != 0 || !guest_targets.owns_pawn(receiver)) return false;
+        constexpr auto PlayerLogic = L"/Game/MadeInAbyss/Core/Characters/Player/BP_PlayerLogic.BP_PlayerLogic_C";
+        if (event->GetOuterPrivate() != find(PlayerLogic)) return false;
+        if (log && name == died) log("Host isolated the combat proxy's stock death event.");
+        return true;
+    }
+
     /// Binds the known game-thread hooks without moving retained engine handles across threads.
     bool bind_game_thread(DWORD thread) {
         DWORD unset{};
@@ -6189,7 +6210,11 @@ void GameBridge::start() {
         }, options(L"Observe stock actor creation"));
     }
     if (UObject::ProcessEventInternal.is_ready()) {
-        event_pre = Hook::RegisterProcessEventPreCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
+        event_pre = Hook::RegisterProcessEventPreCallback([shared](auto& hook, UObject* receiver, UFunction* notify, void* frame) {
+            if (shared->blocks_proxy_death(receiver, notify)) {
+                hook.PreventOriginalFunctionCall();
+                return;
+            }
             if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
                 shared->loot_prompt.stock_event(receiver, notify);
                 if (const auto source = shared->loot_prompt.activation(receiver, notify)) {
@@ -6213,6 +6238,7 @@ void GameBridge::start() {
             if (event_post == Hook::ERROR_ID) Hook::UnregisterCallback(std::exchange(event_pre, Hook::ERROR_ID));
         }
         shared->footstep_hook = event_post != Hook::ERROR_ID;
+        shared->proxy_death_guard = event_pre != Hook::ERROR_ID;
     }
     shared->registered = true;
     shared->active.store(true);

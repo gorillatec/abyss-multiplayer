@@ -803,6 +803,32 @@ void replicates_session_health() {
             "rejoining republishes the first cached sample even if it matches the old session");
 }
 
+// The stock combat proxy eligibility follows only the matching peer's authenticated health.
+void combat_presence_follows_peer_health() {
+    Network net{A, B};
+    auto host = sample(First);
+    host.health = PlayerHealth{210, 300};
+    auto guest = sample(First);
+    net.sessions[Host].update(host, 0);
+    net.sessions[A].update(guest, 0);
+    net.sessions[B].update(sample(First), 0);
+    net.flush();
+    require(visible(net.sessions[Host], A)->combat_alive, "unknown health keeps the ordinary guest presence");
+
+    guest.health = PlayerHealth{0, 320};
+    net.sessions[A].update(guest, 100);
+    net.flush();
+    require(!visible(net.sessions[Host], A)->combat_alive && !visible(net.sessions[B], A)->combat_alive &&
+            visible(net.sessions[Host], B)->combat_alive && health_of(net.sessions[B], Host) == host.health,
+            "one guest's death removes only that guest from combat eligibility");
+
+    guest.health = PlayerHealth{120, 320};
+    net.sessions[A].update(guest, 200);
+    net.flush();
+    require(visible(net.sessions[Host], A)->combat_alive && visible(net.sessions[B], A)->combat_alive,
+            "valid health after a respawn restores combat eligibility");
+}
+
 // Keeps the newest health and effects independently while the sender is backlogged.
 void coalesces_health_backlog() {
     Network net{A};
@@ -2434,6 +2460,7 @@ int main() {
     replicates_stock_root_socket();
     coalesces_cosmetic_backlog();
     replicates_session_health();
+    combat_presence_follows_peer_health();
     coalesces_health_backlog();
     reconnect_and_departure();
     invalid_inputs();

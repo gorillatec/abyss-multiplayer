@@ -6,11 +6,11 @@ struct EnemyGuestTarget {
 };
 
 /// Limits guest combat to stock enemies that select an actor from the native Party.
-float guest_target_range(UObject* enemy) {
+float guest_target_range(UObject* enemy, bool preparing = false) {
     if (!usable(enemy)) return 0.0f;
     const auto type = enemy->GetClassPrivate()->GetPathName(); // Compare the live class, including its cooked package.
     if (stock_man_toyer(enemy)) {
-        return 650.0f; // Stock acquisition is 500 cm, with a short attack margin.
+        return preparing ? 1000.0f : 650.0f; // Prepare ahead of the stock 500 cm acquisition radius.
     }
     constexpr std::wstring_view Stinger =
         L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
@@ -24,7 +24,8 @@ bool guest_combat_world(AActor* host, UWorld* world) {
     if (!controller || !usable(world) || host->GetWorld() != world ||
         enemy_flag(controller, L"bIsEventPlay").value_or(true)) return false;
     const auto path = world->GetPathName();
-    return path.starts_with(L"/Game/MadeInAbyss/Maps/04/") || path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
+    return path == L"/Game/MadeInAbyss/Maps/03/Map03.Map03" ||
+           path.starts_with(L"/Game/MadeInAbyss/Maps/04/") || path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
 }
 
 /// Gives one admitted guest an invisible native target while preserving the real local pawn.
@@ -198,6 +199,19 @@ class EnemyGuestTargets {
         return usable(type) && mesh && mesh->GetClassPrivate() == type && mesh->GetOuterPrivate() == target ? mesh : nullptr;
     }
 
+    /// Reads the native animation metaclass field from the generated Blueprint class object.
+    static UObject* animation_target_skeleton(UClass* generated) {
+        if (!usable(generated)) return nullptr;
+        auto* meta = generated->GetClassPrivate();
+        auto* expected = find(L"/Script/Engine.AnimBlueprintGeneratedClass");
+        if (!usable(meta) || meta != expected) return nullptr;
+        // UE4SS 4 searches a UClass's described instance fields, so look up this field on the metaclass.
+        auto* target = scalar(meta, L"TargetSkeleton", L"ObjectProperty", sizeof(UObject*), meta->GetPropertiesSize());
+        if (!target || target->GetOwnerVariant().ToUObject() != meta) return nullptr;
+        auto* skeleton = *target->ContainerPtrToValuePtr<UObject*>(generated);
+        return usable(skeleton) ? skeleton : nullptr;
+    }
+
     /// Uses the active host's normal Seeker animation class, excluding cinematic or modded alternatives.
     static UObject* stock_player_animation(AActor* host) {
         auto* mesh = stock_player_mesh(host);
@@ -206,7 +220,7 @@ class EnemyGuestTargets {
         auto* skeleton = object_field(object_field(mesh, L"SkeletalMesh"), L"Skeleton");
         if (!anim || !usable(seeker) || !anim->IsA(seeker) || !skeleton ||
             anim->GetClassPrivate()->GetPathName() != L"/Game/MadeInAbyss/Core/Characters/Player/ABP_Player.ABP_Player_C" ||
-            object_field(anim->GetClassPrivate(), L"TargetSkeleton") != skeleton ||
+            animation_target_skeleton(anim->GetClassPrivate()) != skeleton ||
             object_field(anim, L"CurrentSkeleton") != skeleton ||
             animation_object(anim, L"/Script/Engine.AnimInstance:GetOwningComponent") != mesh ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != host) return nullptr;
@@ -414,8 +428,8 @@ class EnemyGuestTargets {
     }
 
     /// Tests the current stock encounter without touching the enemy's targeting logic.
-    static bool nearby_threat(AActor* enemy, UWorld* world, Pose guest_pose) {
-        const auto range = guest_target_range(enemy);
+    static bool nearby_threat(AActor* enemy, UWorld* world, Pose guest_pose, bool preparing = false) {
+        const auto range = guest_target_range(enemy, preparing);
         if (range <= 0.0f || enemy->GetWorld() != world ||
             !ordinary_enemy(enemy, world) || enemy_flag(enemy, L"bHidden").value_or(true)) return false;
         const auto pose = actor_pose(enemy);
@@ -428,10 +442,10 @@ class EnemyGuestTargets {
     }
 
     /// Finds a supported live threat with one native class census and no spawner writes.
-    bool find_threat(AActor* host, UWorld* world, Pose pose) {
+    bool find_threat(AActor* host, UWorld* world, Pose pose, bool preparing = false) {
         threat_ = FWeakObjectPtr{};
         for_each_enemy(host, world, [&](AActor* enemy) {
-            if (!threat_.Get() && nearby_threat(enemy, world, pose)) threat_ = enemy_identity(enemy);
+            if (!threat_.Get() && nearby_threat(enemy, world, pose, preparing)) threat_ = enemy_identity(enemy);
         });
         return threat_.Get() != nullptr;
     }
@@ -603,7 +617,9 @@ class EnemyGuestTargets {
         if (began_spawn_) {
             refuse_presence(true);
         } else {
-            next_census_ = game_time_ms() + 2000; // The stock placement can become clear as the guest moves.
+            const bool waiting_for_animation = admission_stage_ && std::string_view(admission_stage_) == "stock host animation";
+            // Wait for the next stock animation update, or give a blocked spawn location longer to clear.
+            next_census_ = game_time_ms() + (waiting_for_animation ? CensusInterval : 2000);
         }
         clear();
     }
@@ -694,7 +710,7 @@ public:
                 return failure.matches(peer.peer, peer.map, peer.appearance) && (!failure.retry_at || now < failure.retry_at);
             });
             if (!refused && permitted(peer) &&
-                (melee_peer ? peer.peer == melee_peer : find_threat(host, world, peer.pose))) {
+                (melee_peer ? peer.peer == melee_peer : find_threat(host, world, peer.pose, true))) {
                 admit(host, world, peer);
                 if (state_ == State::active) lease_until_ = now + LeaseGrace;
                 return;

@@ -21,7 +21,7 @@ constexpr std::array<UCHAR, 32> ImageSha{
 thread_local AActor* running_spawner{}; // Only this explicit stock call may pass the host spawn condition.
 thread_local bool allow_one_spawn{}; // Consumed before entering the trampoline to reject nested automatic calls.
 
-// Ensures an address still belongs to the loaded executable's readable code.
+/// Ensures an address still belongs to the loaded executable's readable code.
 bool is_image_code(HMODULE image, const void* code, std::size_t bytes) {
     MEMORY_BASIC_INFORMATION page{};
     if (VirtualQuery(code, &page, sizeof(page)) != sizeof(page) || page.AllocationBase != image ||
@@ -31,7 +31,7 @@ bool is_image_code(HMODULE image, const void* code, std::size_t bytes) {
     return offset < page.RegionSize && bytes <= page.RegionSize - offset;
 }
 
-// Owns the digest handles and keeps the hash object's backing storage alive.
+/// Owns the digest handles and keeps the hash object's backing storage alive.
 struct ImageHash {
     BCRYPT_ALG_HANDLE algorithm{};
     BCRYPT_HASH_HANDLE hash{};
@@ -42,6 +42,7 @@ struct ImageHash {
         if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
     }
 
+    /// Creates the SHA-256 provider and hash state used for executable verification.
     bool start() {
         if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
         DWORD size{}, read{};
@@ -52,13 +53,13 @@ struct ImageHash {
     }
 };
 
-// Keeps the file pinned to its opened identity throughout verification.
+/// Keeps the file pinned to its opened identity throughout verification.
 struct ImageFile {
     HANDLE handle{INVALID_HANDLE_VALUE};
     ~ImageFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
 };
 
-// Confirms a supported binary even if it was launched from a copied game directory.
+/// Confirms a supported binary even if it was launched from a copied game directory.
 bool hash_image(HANDLE file) {
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size) || size.QuadPart != static_cast<LONGLONG>(FileBytes)) return false;
@@ -77,19 +78,20 @@ bool hash_image(HANDLE file) {
     return BCryptFinishHash(digest.hash, result.data(), static_cast<ULONG>(result.size()), 0) >= 0 && result == ImageSha;
 }
 
-// Binds the native entry to the verified file and unmodified loaded code.
+/// Binds the native entry to the verified file and unmodified loaded code.
 struct Executor {
     HMODULE image{};
     const std::byte* entry{};
     std::array<std::byte, ExecutorBytes> original{};
 
+    /// Confirms the loaded executor bytes still match the verified retail image.
     bool unchanged() const {
         return entry && is_image_code(image, entry, original.size()) &&
                std::memcmp(entry, original.data(), original.size()) == 0;
     }
 };
 
-// Verifies the PE layout independently of ASLR and reads the exact executor bytes from disk.
+/// Verifies the PE layout independently of ASLR and reads the exact executor bytes from disk.
 Executor verify_executor() {
     Executor result{};
     const auto image = GetModuleHandleW(nullptr);
@@ -143,14 +145,14 @@ Executor verify_executor() {
 }
 
 const Executor& verified_executor() {
-    // Run the Win32-only verification once, even if the local provider is unavailable.
+    /// Run the Win32-only verification once, even if the local provider is unavailable.
     static const Executor executor = [] {
         try { return verify_executor(); } catch (...) { return Executor{}; }
     }();
     return executor;
 }
 
-// Exact complete position-independent instructions before this retail routine's first RIP-relative load.
+/// Exact complete position-independent instructions before this retail routine's first RIP-relative load.
 constexpr std::array<std::uint8_t, 18> EntryPrefix{
     0x40, 0x55, 0x53, 0x57, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xC8,
     0x48, 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00
@@ -163,9 +165,10 @@ std::atomic<Execute> gate_original{}; // Trampoline lifetime extends until proce
 std::atomic<bool> gate_installed{};
 std::mutex gate_install_mutex; // Coordinates original-byte and owned-patch checks with installation.
 
+/// Applies the spawn gate only to the verified stock executor call.
 bool intercept_spawn(AActor* spawner, bool restore) noexcept;
 
-// An indirect RIP-relative jump preserves the original argument and scratch registers.
+/// An indirect RIP-relative jump preserves the original argument and scratch registers.
 void absolute_jump(std::uint8_t* destination, std::uintptr_t address) {
     static_assert(sizeof(address) == 8);
     constexpr std::array<std::uint8_t, 6> opcode{0xFF, 0x25, 0, 0, 0, 0};
@@ -173,7 +176,7 @@ void absolute_jump(std::uint8_t* destination, std::uintptr_t address) {
     std::memcpy(destination + opcode.size(), &address, sizeof(address));
 }
 
-// Matches only this mod's installed patch, plus the complete original body after it.
+/// Matches only this mod's installed patch, plus the complete original body after it.
 bool owned_gate(const Executor& executor) {
     if (!gate_original.load() || !executor.entry ||
         !is_image_code(executor.image, executor.entry, executor.original.size())) return false;
@@ -185,7 +188,7 @@ bool owned_gate(const Executor& executor) {
                        executor.original.size() - patch.size()) == 0;
 }
 
-// Describes only the four register pushes and stack allocation performed in the trampoline.
+/// Describes only the four register pushes and stack allocation performed in the trampoline.
 struct Trampoline {
     std::array<std::uint8_t, EntryPrefix.size() + AbsoluteJumpBytes> code{};
     std::array<std::uint8_t, 16> unwind{
@@ -195,7 +198,7 @@ struct Trampoline {
     RUNTIME_FUNCTION function{};
 };
 
-// Publishes executable trampoline memory only after it can also be unwound by Win64.
+/// Publishes executable trampoline memory only after it can also be unwound by Win64.
 Trampoline* create_trampoline(const Executor& executor) {
     auto* page = VirtualAlloc(nullptr, sizeof(Trampoline), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!page) return nullptr;
@@ -204,8 +207,8 @@ Trampoline* create_trampoline(const Executor& executor) {
     std::memcpy(thunk->code.data(), EntryPrefix.data(), EntryPrefix.size());
     auto* tail = thunk->code.data() + EntryPrefix.size();
     const auto resume = reinterpret_cast<std::uintptr_t>(executor.entry + EntryPrefix.size());
-    // The original resume instruction reloads RAX. A register jump avoids a false
-    // x64 unwind epilog at this point, where the copied prologue still owns the stack.
+    /// The original resume instruction reloads RAX. A register jump avoids a false
+    /// x64 unwind epilog at this point, where the copied prologue still owns the stack.
     tail[0] = 0x48;
     tail[1] = 0xB8;
     std::memcpy(tail + 2, &resume, sizeof(resume));
@@ -225,7 +228,7 @@ Trampoline* create_trampoline(const Executor& executor) {
     return thunk;
 }
 
-// Installs once from the verified game thread, when it cannot be inside the native spawn body.
+/// Installs once from the verified game thread, when it cannot be inside the native spawn body.
 bool install_gate() {
     const auto& executor = verified_executor();
     constexpr std::array<std::uint8_t, 3> ReloadRax{0x48, 0x8B, 0x05};
@@ -269,7 +272,7 @@ bool install_gate() {
     return installed;
 }
 
-// Recover the scope of stock enemy sublevels while the spawner's world is still linking.
+/// Recover the scope of stock enemy sublevels while the spawner's world is still linking.
 bool ordinary_cooked_spawner(AActor* spawner) {
     constexpr auto rejected = static_cast<EObjectFlags>(RF_NeedLoad | RF_BeginDestroyed | RF_FinishDestroyed |
                                                         RF_ClassDefaultObject | RF_ArchetypeObject);
@@ -287,7 +290,7 @@ bool ordinary_cooked_spawner(AActor* spawner) {
     return level <= 50 && supported_level(level) && ordinary_spawner_definition(spawner);
 }
 
-// Unknown callers and stock scripted spawners retain the original native behavior.
+/// Unknown callers and stock scripted spawners retain the original native behavior.
 bool intercept_spawn(AActor* spawner, bool restore) noexcept {
     const auto original = gate_original.load();
     const auto policy = gate_policy.load();
@@ -301,7 +304,7 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
         try {
             auto* world = usable(spawner) ? spawner->GetWorld() : nullptr;
             if (usable(world)) {
-                // The exact Deep Silkfang remains a stock encounter on the host alone.
+                /// The exact Deep Silkfang remains a stock encounter on the host alone.
                 if (role == GuestRole && shared_silkfang_spawner(spawner, world)) return false;
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
@@ -310,13 +313,13 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
             }
             if (role == GuestRole && ordinary_cooked_spawner(spawner)) return false;
         } catch (...) {
-            // Missing reflection and unsupported worlds leave stock gameplay intact.
+            /// Missing reflection and unsupported worlds leave stock gameplay intact.
         }
     }
     return original(spawner, restore);
 }
 
-// Confirms the reflected array matches the native field and SDK element layout.
+/// Confirms the reflected array matches the native field and SDK element layout.
 FScriptArray* stock_array(AActor* spawner, UObject* base, const wchar_t* name, std::size_t offset,
                          std::wstring_view kind, std::size_t stride, const wchar_t* structure = nullptr) {
     auto* field = scalar(spawner, name, L"ArrayProperty", sizeof(FScriptArray), SpawnerBytes);
@@ -333,7 +336,7 @@ FScriptArray* stock_array(AActor* spawner, UObject* base, const wchar_t* name, s
     return array->Num() >= 0 && array->Num() <= QueueLimit && (array->Num() == 0 || array->GetData()) ? array : nullptr;
 }
 
-// Verifies native state populated by stock initialization before reading a pending record.
+/// Verifies native state populated by stock initialization before reading a pending record.
 struct State {
     UWorld* world{};
     FScriptArray* queue{};
@@ -364,7 +367,7 @@ State state(AActor* spawner) {
     return usable(cdo) && usable(enemy_base) && cdo->IsA(enemy_base) ? State{world, queue, spawned} : State{};
 }
 
-// Restores the leased readiness byte only while it still belongs to our exact live object.
+/// Restores the leased readiness byte only while it still belongs to our exact live object.
 struct ReadyLease {
     AActor* spawner;
     FWeakObjectPtr identity;
@@ -381,7 +384,7 @@ struct ReadyLease {
 
 } // namespace guest_spawn_native
 
-// Installs on the first known game-thread pump, before any network role is armed.
+/// Installs on the first known game-thread pump, before any network role is armed.
 bool install_guest_spawn_gate() {
     using namespace guest_spawn_native;
     const std::lock_guard<std::mutex> lock(gate_install_mutex);
@@ -389,7 +392,7 @@ bool install_guest_spawn_gate() {
     return installed && gate_installed.load() && owned_gate(verified_executor());
 }
 
-// Publishes the current role without using Unreal APIs off the game thread.
+/// Publishes the current role without using Unreal APIs off the game thread.
 void set_guest_spawn_gate(bool hosting, bool guest, DWORD game_thread) {
     using namespace guest_spawn_native;
     const unsigned role = hosting == guest ? 0u : hosting ? HostRole : GuestRole;
@@ -397,7 +400,7 @@ void set_guest_spawn_gate(bool hosting, bool guest, DWORD game_thread) {
                       (static_cast<std::uint64_t>(game_thread) << 2) | role : 0);
 }
 
-// May run on the network pump before enabling the stock host suppression policy.
+/// May run on the network pump before enabling the stock host suppression policy.
 bool guest_spawn_executor_ready() {
     using namespace guest_spawn_native;
     if (!gate_installed.load()) return false;
@@ -408,12 +411,12 @@ bool guest_spawn_executor_ready() {
     return false;
 }
 
-// Reads only a current stock queue on the game thread; callers also enforce ordinary spawner scope.
+/// Reads only a current stock queue on the game thread; callers also enforce ordinary spawner scope.
 bool has_queued_guest_spawn(AActor* spawner) {
     return guest_spawn_native::verified_executor().entry && guest_spawn_native::state(spawner).queue;
 }
 
-// Executes one original spawn record and confirms that the stock owner accepted the live enemy.
+/// Executes one original spawn record and confirms that the stock owner accepted the live enemy.
 bool activate_guest_spawn(AActor* spawner) {
     using namespace guest_spawn_native;
     const auto& executor = verified_executor();

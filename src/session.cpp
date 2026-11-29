@@ -10,14 +10,14 @@
 namespace abyss {
 namespace {
 
-// Packet opcodes are stable within the lobby protocol version.
+/// Packet opcodes are stable within the lobby protocol version.
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster, loot_claim, loot_grant,
     enemy_hit_confirmed
 };
 
-// Seven guests leaves room for the host in a party of eight.
+/// Seven guests leaves room for the host in a party of eight.
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxOutbox = 256; // Fits a new enemy roster and clip state for all seven guests.
 constexpr std::size_t MaxPendingEnemyDamage = 16; // Damage events are bounded independently of pose and roster state.
@@ -32,11 +32,13 @@ constexpr std::size_t MaxSocketName = 64;
 constexpr std::size_t MaxEffects = 4; // Keeps a complete cosmetic update within one message.
 constexpr float MaxTrailWidth = 10; // Maximum scale relative to the trail's stock width.
 constexpr std::string_view EffectRoot = "/Game/MadeInAbyss/Effects/"; // Cooked stock particle package root.
-// Allow one motion or stop update in each 60 Hz time slot.
+/// Allow one motion or stop update in each 60 Hz time slot.
 constexpr std::uint64_t MotionRateHz = 60;
 constexpr std::uint64_t SettleIntervalMs = 200;
 constexpr std::uint64_t VitalsIntervalMs = 500; // Native stat changes need no frame-by-frame reports.
-constexpr std::uint64_t EnemyIntervalMs = 100; // Full transforms at 10 Hz, including stationary heartbeats.
+constexpr std::uint64_t EnemyHeartbeatMs = 200; // An unchanged roster needs only a header to remain fresh.
+constexpr std::uint8_t EnemySettleRepeats = 2; // Repair dropped final movement packets in the next two slots.
+constexpr std::uint16_t EnemyReorderWindow = 32; // Late partial batches can fill rows within this many slots.
 constexpr std::uint64_t EnemyTimeoutMs = 750; // A stale pose cannot support contact or an old one-shot action.
 constexpr std::uint64_t EnemyHitPoseAgeMs = 450; // Keep contact checks near a recent authenticated pose.
 constexpr std::uint64_t EnemyHitActionAgeMs = 900; // A request must arrive during the current short swing.
@@ -50,22 +52,22 @@ static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<floa
               "The motion protocol requires IEEE binary32 floats.");
 static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float)) <= MaxPacket,
               "A complete enemy roster must fit in one Steam message.");
-static_assert(19 + MaxDepletedMines * sizeof(std::uint16_t) +
-              MaxSharedLoot * (11 + MaxLootMeshPath + 10 * sizeof(float)) <= MaxPacket,
-              "A complete loot roster must fit in one Steam message.");
+static_assert(25 + MaxDepletedMines * sizeof(std::uint16_t) +
+              MaxSharedLoot * (12 + sizeof(std::uint32_t) + MaxLootMeshPath + 10 * sizeof(float)) <= MaxPacket,
+              "A complete loot delta with replacements must fit in one Steam message.");
 
-// Verifies a scalar before it participates in later game or interpolation math.
+/// Verifies a scalar before it participates in later game or interpolation math.
 bool valid_scalar(float value, float limit) {
     return std::isfinite(value) && std::abs(value) <= limit;
 }
 
-// Health is a display value with a finite, positive maximum.
+/// Health is a display value with a finite, positive maximum.
 bool valid_health(PlayerHealth health) {
     return health.maximum > 0.0f && health.maximum <= HealthLimit &&
            health.current >= 0.0f && health.current <= health.maximum;
 }
 
-// Accept bounded stock object paths, with a type check in the game bridge before use.
+/// Accept bounded stock object paths, with a type check in the game bridge before use.
 bool valid_stock_path(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/";
     return path.size() <= MaxAssetPath && path.compare(0, Root.size(), Root) == 0 &&
@@ -74,7 +76,7 @@ bool valid_stock_path(std::string_view path) {
                std::string_view::npos;
 }
 
-// Limits network visuals to canonical stock item and corpse packages.
+/// Limits network visuals to canonical stock item and corpse packages.
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath) return false;
     if (item.kind == LootKind::corpse) {
@@ -98,19 +100,24 @@ bool valid_loot_visual(const LootVisual& item) {
            mesh.substr(slash + 1, dot - slash - 1) == mesh.substr(dot + 1);
 }
 
-// Keeps reflected native IDs, quantities and optional work values within their stock representation.
+/// A source's asset and link need no repetition when only its pose changes.
+bool same_loot_description(const LootVisual& first, const LootVisual& second) {
+    return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy && first.mesh == second.mesh;
+}
+
+/// Keeps reflected native IDs, quantities and optional work values within their stock representation.
 bool valid_loot_stack(const LootStack& stack) {
     return stack.item > 0 && stack.item <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
            stack.amount > 0 && stack.amount <= 1000 && stack.work >= -1;
 }
 
-// Checks the player's position without trusting anything supplied in the loot request itself.
+/// Checks the player's position without trusting anything supplied in the loot request itself.
 bool close_to_loot(const Pose& player, const Pose& source) {
     const auto x = player.x - source.x, y = player.y - source.y, z = player.z - source.z;
     return x * x + y * y + z * z <= LootClaimReachCm * LootClaimReachCm;
 }
 
-// A locomotion clip names an exact object in a stock character animation package.
+/// A locomotion clip names an exact object in a stock character animation package.
 bool valid_locomotion_animation(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Characters/";
     const auto slash = path.rfind('/');
@@ -121,7 +128,7 @@ bool valid_locomotion_animation(std::string_view path) {
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
 }
 
-// Outfits use only stock character and item folders.
+/// Outfits use only stock character and item folders.
 bool valid_asset(const std::string& path) {
     constexpr std::string_view Characters = "/Game/MadeInAbyss/Characters/";
     constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
@@ -133,7 +140,7 @@ bool valid_asset(const std::string& path) {
             path.compare(0, Items.size(), Items) == 0);
 }
 
-// Keeps hand-relative transforms within the range of normal equipment.
+/// Keeps hand-relative transforms within the range of normal equipment.
 bool valid_item(const HeldItemAppearance& item) {
     return valid_stock_path(item.mesh) && !item.socket.empty() && item.socket.size() <= MaxSocketName &&
            item.socket.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
@@ -143,7 +150,7 @@ bool valid_item(const HeldItemAppearance& item) {
            std::all_of(item.scale.begin(), item.scale.end(), [](float n) { return n > 0 && n <= 10; });
 }
 
-// Bounds playback data before queuing an action for a remote client.
+/// Bounds playback data before queuing an action for a remote client.
 bool valid_action(const ActionAnimation& action) {
     return action.instance && valid_stock_path(action.asset) && action.clip_start >= 0 &&
            action.clip_end > action.clip_start && action.clip_end <= 600 &&
@@ -151,7 +158,7 @@ bool valid_action(const ActionAnimation& action) {
            action.play_rate >= 0 && action.play_rate <= 16 && action.blend_out >= 0 && action.blend_out <= 0.5f;
 }
 
-// Compare playback controls independently of the continuously changing sequence position.
+/// Compare playback controls independently of the continuously changing sequence position.
 bool same_enemy_action(const std::shared_ptr<const ActionAnimation>& first,
                        const std::shared_ptr<const ActionAnimation>& second) {
     return first == second || (first && second && first->asset == second->asset &&
@@ -160,12 +167,12 @@ bool same_enemy_action(const std::shared_ptr<const ActionAnimation>& first,
            first->blend_out == second->blend_out && first->looping == second->looping);
 }
 
-// Validates a stock Pickel or Machete swing against the authored held mesh and base offense.
+/// Validates a stock Pickel or Machete swing against the authored held mesh and base offense.
 float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance* item) {
     if (!action || !item || item->skeletal || action->looping || action->play_rate <= 0.0f) {
         return 0.0f;
     }
-    // Effective retail DT_ItemInfomation, Item_4396 through Item_4409.
+    /// Effective retail DT_ItemInfomation, Item_4396 through Item_4409.
     constexpr std::array<float, 14> BaseOffense{
         30, 30, 80, 80, 140, 220, 330, // Pickel
         25, 25, 65, 65, 115, 175, 265  // Machete
@@ -209,7 +216,7 @@ float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance
     return BaseOffense[item_id - 4396];
 }
 
-// Coarse host-side admission before the native visibility and contact check.
+/// Coarse host-side admission before the native visibility and contact check.
 bool enemy_in_melee_reach(const Pose& attacker, const Pose& enemy) {
     constexpr float MaxCenterDistance = 375.0f; // The game thread checks the native body and obstructions.
     constexpr float DegreesToRadians = 0.01745329252f;
@@ -221,14 +228,14 @@ bool enemy_in_melee_reach(const Pose& attacker, const Pose& enemy) {
     return distance < 20.0f || std::cos(yaw) * dx + std::sin(yaw) * dy >= -0.5f * distance; // Wide stock side swings.
 }
 
-// Empty names attach at the component origin rather than at a named socket.
+/// Empty names attach at the component origin rather than at a named socket.
 bool valid_effect_socket(const std::string& socket) {
     return socket.size() <= MaxSocketName &&
            socket.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
                std::string::npos;
 }
 
-// Only canonical stock particle template paths and bounded attachment data can be represented.
+/// Only canonical stock particle template paths and bounded attachment data can be represented.
 bool valid_effect(const CharacterEffect& effect) {
     const std::string_view path = effect.asset; // Fully qualified object path from the local bridge.
     const auto slash = path.rfind('/'); // Starts the package's leaf name.
@@ -245,7 +252,7 @@ bool valid_effect(const CharacterEffect& effect) {
            std::all_of(effect.scale.begin(), effect.scale.end(), [](float n) { return n >= 0 && n <= 10; });
 }
 
-// Each active component has a distinct instance within its character's current map.
+/// Each active component has a distinct instance within its character's current map.
 bool valid_effects(const CharacterEffects& effects) {
     if (effects.active.size() > MaxEffects) {
         return false;
@@ -260,13 +267,13 @@ bool valid_effects(const CharacterEffects& effects) {
     return true;
 }
 
-// A new allocation with the same values does not need another update.
+/// A new allocation with the same values does not need another update.
 template <class T>
 bool changed_detail(const std::shared_ptr<const T>& previous, const std::shared_ptr<const T>& next) {
     return previous != next && (!previous || !next || !(*previous == *next));
 }
 
-// A verified native destination and campaign are required for a durable location.
+/// A verified native destination and campaign are required for a durable location.
 bool valid_checkpoint(const PlayerCheckpoint& point) {
     return point.map && point.level && point.level <= 1000 &&
            (point.campaign == Campaign::hello || point.campaign == Campaign::deep) &&
@@ -274,12 +281,12 @@ bool valid_checkpoint(const PlayerCheckpoint& point) {
            valid_scalar(point.pose.z, CoordinateLimit) && valid_scalar(point.pose.yaw, YawLimit);
 }
 
-// Arms a final-state message even when a moving actor stops just after joining.
+/// Arms a final-state message even when a moving actor stops just after joining.
 bool has_velocity(const Pose& pose) {
     return pose.velocity.x != 0 || pose.velocity.y != 0 || pose.velocity.z != 0;
 }
 
-// Appends an unsigned integer without relying on native layout or alignment.
+/// Appends an unsigned integer without relying on native layout or alignment.
 template <class T>
 void append(std::vector<std::uint8_t>& bytes, T value) {
     for (std::size_t index = 0; index < sizeof(value); ++index) {
@@ -287,14 +294,14 @@ void append(std::vector<std::uint8_t>& bytes, T value) {
     }
 }
 
-// Encodes one IEEE float independently of native struct layout.
+/// Encodes one IEEE float independently of native struct layout.
 void append_scalar(std::vector<std::uint8_t>& bytes, float value) {
     std::uint32_t raw{};
     std::memcpy(&raw, &value, sizeof(raw));
     append(bytes, raw);
 }
 
-// Appends raw position, heading, and velocity as little-endian IEEE floats.
+/// Appends raw position, heading, and velocity as little-endian IEEE floats.
 void append_pose(std::vector<std::uint8_t>& bytes, const Pose& pose) {
     for (const float value : {pose.x, pose.y, pose.z, pose.yaw,
                               pose.velocity.x, pose.velocity.y, pose.velocity.z}) {
@@ -302,27 +309,27 @@ void append_pose(std::vector<std::uint8_t>& bytes, const Pose& pose) {
     }
 }
 
-// Appends the optional checkpoint trailer or a guest's vitals-only update.
+/// Appends the optional checkpoint trailer or a guest's vitals-only update.
 void append_vitals(std::vector<std::uint8_t>& bytes, PlayerVitals vitals) {
     append_scalar(bytes, vitals.health);
     append_scalar(bytes, vitals.satiety);
     append_scalar(bytes, vitals.stamina);
 }
 
-// All strings use a bounded one-byte length followed by ASCII bytes.
+/// All strings use a bounded one-byte length followed by ASCII bytes.
 void append_text(std::vector<std::uint8_t>& bytes, const std::string& text) {
     append(bytes, static_cast<std::uint8_t>(text.size()));
     bytes.insert(bytes.end(), text.begin(), text.end());
 }
 
-// Assets are small, length-prefixed stock paths on the reliable channel.
+/// Assets are small, length-prefixed stock paths on the reliable channel.
 void append_assets(std::vector<std::uint8_t>& bytes, const CharacterAppearance& assets) {
     for (const auto& path : assets.meshes) {
         append_text(bytes, path);
     }
 }
 
-// An absent item or action uses an empty payload, which reliably clears the old value.
+/// An absent item or action uses an empty payload, which reliably clears the old value.
 void append_item(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const HeldItemAppearance>& item) {
     if (!item) {
         return;
@@ -338,7 +345,7 @@ void append_item(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const H
     append_text(bytes, item->stance);
 }
 
-// The animation phase is part of the action start, not the movement stream.
+/// The animation phase is part of the action start, not the movement stream.
 void append_action(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const ActionAnimation>& action) {
     if (!action) {
         return;
@@ -353,7 +360,7 @@ void append_action(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const
     append(bytes, static_cast<std::uint8_t>(action->looping));
 }
 
-// Encodes the current cosmetic components without any animation or movement samples.
+/// Encodes the current cosmetic components without any animation or movement samples.
 void append_effects(std::vector<std::uint8_t>& bytes, const std::shared_ptr<const CharacterEffects>& effects) {
     if (!effects) {
         return;
@@ -376,35 +383,35 @@ void append_effects(std::vector<std::uint8_t>& bytes, const std::shared_ptr<cons
     }
 }
 
-// Opens a packet with its single-byte opcode.
+/// Opens a packet with its single-byte opcode.
 std::vector<std::uint8_t> packet(Kind kind) {
     return {static_cast<std::uint8_t>(kind)};
 }
 
-// Identifies packets that can only originate from the host.
+/// Identifies packets that can only originate from the host.
 bool enemy_packet(Kind kind) {
     return kind == Kind::enemy_roster || kind == Kind::enemy_motion || kind == Kind::enemy_action;
 }
 
-// Identifies messages scoped by the loot authority and the viewer's current map epoch.
+/// Identifies messages scoped by the loot authority and the viewer's current map epoch.
 bool loot_packet(Kind kind) {
     return kind == Kind::loot_roster || kind == Kind::loot_claim || kind == Kind::loot_grant;
 }
 
-// Recognizes reliable state that can be superseded before the message is sent.
+/// Recognizes reliable state that can be superseded before the message is sent.
 bool replaceable_state_packet(const std::vector<std::uint8_t>& bytes) {
     const auto kind = static_cast<Kind>(bytes.front());
     return kind == Kind::effects || kind == Kind::health || kind == Kind::locomotion_animation ||
-           kind == Kind::vitals || kind == Kind::loot_roster || enemy_packet(kind);
+           kind == Kind::vitals || enemy_packet(kind);
 }
 
-// Reads little-endian packet fields with bounds checks before every field.
+/// Reads little-endian packet fields with bounds checks before every field.
 class Reader {
 public:
-    // Borrows one message buffer for the lifetime of its decoding.
+    /// Borrows one message buffer for the lifetime of its decoding.
     Reader(const std::uint8_t* bytes, std::size_t size) : bytes_(bytes), size_(size) {}
 
-    // Reads the next unsigned field.
+    /// Reads the next unsigned field.
     template <class T>
     bool read(T& value) {
         if (size_ < sizeof(value)) {
@@ -420,7 +427,7 @@ public:
         return true;
     }
 
-    // Reads a bounded movement sample.
+    /// Reads a bounded movement sample.
     bool pose(Pose& value) {
         return scalar(value.x, CoordinateLimit) && scalar(value.y, CoordinateLimit) &&
                scalar(value.z, CoordinateLimit) && scalar(value.yaw, YawLimit) &&
@@ -428,10 +435,10 @@ public:
                scalar(value.velocity.z, VelocityLimit);
     }
 
-    // Rejects trailing data after a packet is decoded.
+    /// Rejects trailing data after a packet is decoded.
     bool empty() const { return size_ == 0; }
 
-    // Copies one bounded string before the caller validates its semantic type.
+    /// Copies one bounded string before the caller validates its semantic type.
     bool text(std::string& path, std::size_t maximum = MaxAssetPath) {
         std::uint8_t length{};
         if (!read(length) || length > maximum || length > size_) {
@@ -443,7 +450,7 @@ public:
         return true;
     }
 
-    // Reads a raw IEEE float and rejects invalid or out-of-range input.
+    /// Reads a raw IEEE float and rejects invalid or out-of-range input.
     bool scalar(float& value, float limit) {
         std::uint32_t raw{};
         if (!read(raw)) {
@@ -454,29 +461,29 @@ public:
     }
 
 private:
-    // Cursor and count of the unread portion of the packet.
+    /// Cursor and count of the unread portion of the packet.
     const std::uint8_t* bytes_;
     std::size_t size_;
 };
 
-// Verifies the two health values within a packet or one roster row.
+/// Verifies the two health values within a packet or one roster row.
 bool read_health_values(Reader& reader, PlayerHealth& health) {
     return reader.scalar(health.current, HealthLimit) && reader.scalar(health.maximum, HealthLimit) &&
            valid_health(health);
 }
 
-// Decodes a complete player display sample before changing the roster.
+/// Decodes a complete player display sample before changing the roster.
 bool read_health(Reader& reader, PlayerHealth& health) {
     return read_health_values(reader, health) && reader.empty();
 }
 
-// Decodes exactly three valid native stats before replacing a checkpoint's sample.
+/// Decodes exactly three valid native stats before replacing a checkpoint's sample.
 bool read_vitals(Reader& reader, PlayerVitals& vitals) {
     return reader.scalar(vitals.health, PlayerVitalsLimit) && reader.scalar(vitals.satiety, PlayerVitalsLimit) &&
            reader.scalar(vitals.stamina, PlayerVitalsLimit) && reader.empty() && valid_player_vitals(vitals);
 }
 
-// Rejects incomplete outfits and messages with extra data.
+/// Rejects incomplete outfits and messages with extra data.
 std::shared_ptr<const CharacterAppearance> read_assets(Reader& reader) {
     auto assets = std::make_shared<CharacterAppearance>();
     for (auto& path : assets->meshes) {
@@ -487,7 +494,7 @@ std::shared_ptr<const CharacterAppearance> read_assets(Reader& reader) {
     return reader.empty() && !assets->meshes[0].empty() ? assets : nullptr;
 }
 
-// Reads item state atomically so a malformed message cannot clear existing equipment.
+/// Reads item state atomically so a malformed message cannot clear existing equipment.
 bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output) {
     if (reader.empty()) {
         const bool changed = static_cast<bool>(output);
@@ -515,7 +522,7 @@ bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output
     return true;
 }
 
-// Reads one complete action state, including an explicit clear.
+/// Reads one complete action state, including an explicit clear.
 bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output) {
     if (reader.empty()) {
         const bool changed = static_cast<bool>(output);
@@ -539,7 +546,7 @@ bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output)
     return true;
 }
 
-// Replaces the locomotion clip only with one complete valid update or an explicit clear.
+/// Replaces the locomotion clip only with one complete valid update or an explicit clear.
 bool read_locomotion_animation(Reader& reader, std::shared_ptr<const std::string>& output) {
     if (reader.empty()) {
         const bool changed = static_cast<bool>(output);
@@ -554,7 +561,7 @@ bool read_locomotion_animation(Reader& reader, std::shared_ptr<const std::string
     return true;
 }
 
-// Builds the full next cosmetic state before replacing the validated current state.
+/// Builds the full next cosmetic state before replacing the validated current state.
 bool read_effects(Reader& reader, std::shared_ptr<const CharacterEffects>& output) {
     if (reader.empty()) {
         const bool changed = static_cast<bool>(output); // An empty payload is a clear.
@@ -591,19 +598,19 @@ bool read_effects(Reader& reader, std::shared_ptr<const CharacterEffects>& outpu
     return true;
 }
 
-// Compares a wrapping motion sequence within one map generation.
+/// Compares a wrapping motion sequence within one map generation.
 bool newer(std::uint16_t incoming, std::uint16_t last) {
     const auto difference = static_cast<std::uint16_t>(incoming - last);
     return difference != 0 && difference < 0x8000u;
 }
 
-// Orders nonzero map and appearance generations across wraparound.
+/// Orders nonzero map and appearance generations across wraparound.
 bool newer_epoch(std::uint32_t incoming, std::uint32_t last) {
     const auto difference = incoming - last;
     return incoming && (!last || (difference != 0 && difference < 0x80000000u));
 }
 
-// Advances a generation while reserving zero for an uninitialized state.
+/// Advances a generation while reserving zero for an uninitialized state.
 std::uint32_t advance(std::uint32_t& generation) {
     ++generation;
     if (!generation) {
@@ -700,7 +707,7 @@ void Session::complete_restore(bool restored) {
     if (role_ != SessionRole::guest || !host_peer_ || !received_join_ || admitted_) {
         return;
     }
-    // Force the next actual gameplay observation to announce a new map generation.
+    /// Force the next actual gameplay observation to announce a new map generation.
     local_.map = 0;
     local_.appearance_assets.reset();
     replicas_.clear();
@@ -767,7 +774,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     latest_local_pose_.reset();
     if (enemy_authority_map() && !enemy_motion_fresh()) {
         for (auto& enemy : enemies_.enemies) {
-            // A resumed pose heartbeat must not restart an old one-shot attack.
+            /// A resumed pose heartbeat must not restart an old one-shot attack.
             if (enemy.health.current > 0.0f && enemy.animation && !enemy.animation->looping) {
                 enemy.animation.reset();
             }
@@ -816,7 +823,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     publish_local_assets(player->appearance_assets);
     publish_local_details(*player);
     publish_vitals(player->vitals, now_ms);
-    // Compare slots so rounding an interval to whole milliseconds cannot accumulate drift.
+    /// Compare slots so rounding an interval to whole milliseconds cannot accumulate drift.
     const auto motion_slot = now_ms * MotionRateHz / 1000;
     const auto last_motion_slot = last_motion_ms_ * MotionRateHz / 1000;
     if (motion_slot == last_motion_slot) {
@@ -824,7 +831,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     }
     const auto elapsed = now_ms - last_motion_ms_;
     const bool moving = changed(local_.pose, *pose);
-    // A zero-velocity sample ends prediction at the next send opportunity.
+    /// A zero-velocity sample ends prediction at the next send opportunity.
     const bool stopped = has_velocity(local_.pose) && !has_velocity(*pose);
     if (pending_settlement_ && (stopped || (!moving && elapsed >= SettleIntervalMs))) {
         auto settled = *pose;
@@ -1125,47 +1132,84 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
         clear_enemies();
         return;
     }
-    if (now_ms < next_enemy_update_) {
+    const auto slot = now_ms * MotionRateHz / 1000;
+    if (enemy_publish_slot_ == slot) {
         return;
     }
-    next_enemy_update_ = now_ms + EnemyIntervalMs;
+    enemy_publish_slot_ = slot;
 
-    // Strip invalid native rows and keep instance order stable between observations.
-    EnemyView next{view.map};
-    const auto count = std::min(view.enemies.size(), MaxSharedEnemies);
-    next.enemies.reserve(count);
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto& enemy = view.enemies[index];
-        const auto pose = valid_sample(enemy.pose);
-        if (!enemy.id || !pose || !valid_health(enemy.health) || enemy.mesh.size() > MaxAssetPath ||
-            !stock_enemy_mesh(enemy.mesh) || std::any_of(next.enemies.begin(), next.enemies.end(),
-                [&](const EnemyVisual& added) { return added.id == enemy.id; })) {
-            continue;
-        }
-        const auto& animation = enemy.animation;
-        next.enemies.push_back({enemy.id, enemy.mesh, *pose, enemy.health,
-            animation && valid_action(*animation) && stock_enemy_animation(enemy.mesh, animation->asset) ? animation : nullptr});
-    }
-    std::sort(next.enemies.begin(), next.enemies.end(),
-              [](const EnemyVisual& first, const EnemyVisual& second) { return first.id < second.id; });
+    /// Keep validated assets and clips in place while the native source updates only positions.
+    const bool reuse_roster = view.map == enemies_.map &&
+        std::equal(view.enemies.begin(), view.enemies.end(), enemies_.enemies.begin(), enemies_.enemies.end(),
+            [](const EnemyVisual& sample, const EnemyVisual& cached) {
+                return sample.id == cached.id && sample.mesh == cached.mesh && sample.health == cached.health &&
+                       sample.animation == cached.animation && valid_sample(sample.pose) &&
+                       sample.pose.velocity.x == cached.pose.velocity.x && sample.pose.velocity.y == cached.pose.velocity.y &&
+                       sample.pose.velocity.z == cached.pose.velocity.z;
+            });
+    EnemyView checked{view.map};
     std::array<bool, MaxSharedEnemies> changed_action{}; // One entry per sorted roster row.
-    for (std::size_t index = 0; index < next.enemies.size(); ++index) {
-        const auto& enemy = next.enemies[index];
-        const auto previous = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& old) {
-            return old.id == enemy.id && old.mesh == enemy.mesh;
-        });
-        changed_action[index] = previous == enemies_.enemies.end() ? static_cast<bool>(enemy.animation) :
-            !same_enemy_action(previous->animation, enemy.animation);
+    if (!reuse_roster) {
+        const auto count = std::min(view.enemies.size(), MaxSharedEnemies);
+        checked.enemies.reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& enemy = view.enemies[index];
+            const auto pose = valid_sample(enemy.pose);
+            if (!enemy.id || !pose || !valid_health(enemy.health) || enemy.mesh.size() > MaxAssetPath ||
+                !stock_enemy_mesh(enemy.mesh) || std::any_of(checked.enemies.begin(), checked.enemies.end(),
+                    [&](const EnemyVisual& added) { return added.id == enemy.id; })) continue;
+            const auto& animation = enemy.animation;
+            checked.enemies.push_back({enemy.id, enemy.mesh, *pose, enemy.health,
+                animation && valid_action(*animation) && stock_enemy_animation(enemy.mesh, animation->asset) ? animation : nullptr});
+        }
+        std::sort(checked.enemies.begin(), checked.enemies.end(),
+                  [](const EnemyVisual& first, const EnemyVisual& second) { return first.id < second.id; });
+        for (std::size_t index = 0; index < checked.enemies.size(); ++index) {
+            const auto& enemy = checked.enemies[index];
+            const auto previous = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(), [&](const EnemyVisual& old) {
+                return old.id == enemy.id && old.mesh == enemy.mesh;
+            });
+            changed_action[index] = previous == enemies_.enemies.end() ? static_cast<bool>(enemy.animation) :
+                !same_enemy_action(previous->animation, enemy.animation);
+        }
     }
-    const bool same_roster = next.map == enemies_.map &&
+    const auto& next = reuse_roster ? view : checked;
+    const bool same_roster = reuse_roster || (next.map == enemies_.map &&
         std::equal(next.enemies.begin(), next.enemies.end(), enemies_.enemies.begin(), enemies_.enemies.end(),
             [](const EnemyVisual& first, const EnemyVisual& second) {
                 return first.id == second.id && first.mesh == second.mesh && first.health == second.health;
-            });
-    enemies_ = std::move(next);
-    if (!same_roster) {
+            }));
+    static_assert(MaxSharedEnemies <= 32);
+    std::uint32_t motion_rows{};
+    if (same_roster) {
+        /// Compare with the last published pose so small real motion accumulates rather than disappearing.
+        constexpr float PositionEpsilon = 0.01f;
+        constexpr float HeadingEpsilon = 0.05f;
+        for (std::size_t index = 0; index < next.enemies.size(); ++index) {
+            auto& enemy = enemies_.enemies[index];
+            if (!reuse_roster) enemy.animation = std::move(checked.enemies[index].animation);
+            if (enemy.health.current <= 0.0f) {
+                enemy_settle_[index] = 0;
+                continue;
+            }
+            const auto& prior = enemy.pose;
+            const auto& pose = next.enemies[index].pose;
+            if (std::abs(pose.x - prior.x) >= PositionEpsilon || std::abs(pose.y - prior.y) >= PositionEpsilon ||
+                std::abs(pose.z - prior.z) >= PositionEpsilon ||
+                std::abs(std::remainder(pose.yaw - prior.yaw, 360.0f)) >= HeadingEpsilon) {
+                enemy.pose = pose;
+                enemy_settle_[index] = EnemySettleRepeats;
+            } else {
+                if (!enemy_settle_[index]) continue;
+                --enemy_settle_[index];
+            }
+            motion_rows |= std::uint32_t{1} << index;
+        }
+    } else {
+        enemies_ = std::move(checked);
         advance(enemy_revision_);
         enemy_sequence_ = 0;
+        enemy_settle_.fill(0);
     }
     ++enemy_sequence_;
 
@@ -1174,10 +1218,12 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
             continue;
         }
         const bool roster = guest.enemy_revision != enemy_revision_;
-        send_enemies(peer, guest.presence.epoch, roster);
+        if (roster || motion_rows || now_ms >= next_enemy_heartbeat_) {
+            send_enemies(peer, guest.presence.epoch, roster, motion_rows);
+        }
         for (std::size_t index = 0; index < enemies_.enemies.size(); ++index) {
             const auto& enemy = enemies_.enemies[index];
-            // Rebind unsent updates (including clears) if this viewer's roster revision changed.
+            /// Rebind unsent updates (including clears) if this viewer's roster revision changed.
             const bool rebind = roster && std::any_of(outbox_.begin(), outbox_.end(), [&](const Pending& pending) {
                 return pending.packet.peer == peer && pending.enemy == enemy.id && pending.packet.bytes.front() ==
                     static_cast<std::uint8_t>(Kind::enemy_action);
@@ -1191,14 +1237,17 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
         }
         guest.enemy_revision = enemy_revision_;
     }
+    if (!same_roster || motion_rows || now_ms >= next_enemy_heartbeat_) {
+        next_enemy_heartbeat_ = now_ms + EnemyHeartbeatMs;
+    }
 }
 
-void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster) {
+void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster, std::uint32_t motion_rows) {
     const bool replaces_roster = roster && std::any_of(outbox_.begin(), outbox_.end(), [viewer](const Pending& pending) {
         return pending.packet.peer == viewer && pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_roster);
     });
     if (roster) {
-        // Drop superseded poses and updates for actors removed from this viewer's roster.
+        /// Drop superseded poses and updates for actors removed from this viewer's roster.
         const auto stale = [&](const Pending& pending) {
             if (pending.packet.peer != viewer) {
                 return false;
@@ -1210,27 +1259,43 @@ void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roste
                 }));
         };
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), stale), outbox_.end());
+    } else {
+        /// Preserve earlier changed rows while a pending unreliable batch is being replaced.
+        for (const auto& pending : outbox_) {
+            if (pending.packet.peer == viewer && pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_motion)) {
+                motion_rows |= pending.enemy;
+                break;
+            }
+        }
     }
     auto bytes = packet(roster ? Kind::enemy_roster : Kind::enemy_motion);
     append(bytes, viewer_epoch);
     append(bytes, enemy_revision_);
     append(bytes, enemies_.map);
     append(bytes, enemy_sequence_);
-    append(bytes, static_cast<std::uint8_t>(enemies_.enemies.size()));
-    for (const auto& enemy : enemies_.enemies) {
+    const auto count_position = bytes.size();
+    append(bytes, std::uint8_t{});
+    for (std::size_t index = 0; index < enemies_.enemies.size(); ++index) {
+        if (!roster && !(motion_rows & (std::uint32_t{1} << index))) continue;
+        const auto& enemy = enemies_.enemies[index];
+        ++bytes[count_position];
         append(bytes, enemy.id);
         if (roster) {
             append_text(bytes, enemy.mesh);
-        }
-        append_pose(bytes, enemy.pose);
-        if (roster) {
+            append_pose(bytes, enemy.pose);
             append_scalar(bytes, enemy.health.current);
             append_scalar(bytes, enemy.health.maximum);
+        } else {
+            /// Enemy replicas interpolate the absolute pose and do not use velocity predictions.
+            append_scalar(bytes, enemy.pose.x);
+            append_scalar(bytes, enemy.pose.y);
+            append_scalar(bytes, enemy.pose.z);
+            append_scalar(bytes, enemy.pose.yaw);
         }
     }
-    enqueue(viewer, roster, std::move(bytes));
+    enqueue(viewer, roster, std::move(bytes), 0, roster ? 0 : motion_rows);
     if (replaces_roster) {
-        // A coalesced roster must still establish authority before pending damage is delivered.
+        /// A coalesced roster must still establish authority before pending damage is delivered.
         std::stable_partition(outbox_.begin(), outbox_.end(), [viewer](const Pending& pending) {
             return pending.packet.peer != viewer || pending.packet.bytes.front() != static_cast<std::uint8_t>(Kind::enemy_damage);
         });
@@ -1255,7 +1320,11 @@ void Session::clear_enemies() {
     confirmed_hits_.clear();
     unconfirmed_hits_.clear();
     enemy_sequence_ = 0;
-    next_enemy_update_ = 0;
+    enemy_publish_slot_.reset();
+    next_enemy_heartbeat_ = 0;
+    enemy_settle_.fill(0);
+    enemy_motion_tick_ = 0;
+    enemy_pose_ticks_.fill(0);
     enemy_received_at_ = 0;
     if (role_ != SessionRole::host) {
         enemy_revision_ = 0;
@@ -1329,26 +1398,46 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         enemies_ = std::move(next);
         enemy_revision_ = revision;
         enemy_sequence_ = sequence;
+        enemy_motion_tick_ = 0;
+        enemy_pose_ticks_.fill(0);
     } else {
         std::uint8_t count{};
-        if (!map || map != enemies_.map || revision != enemy_revision_ || !newer(sequence, enemy_sequence_) ||
-            !reader.read(count) || count != enemies_.enemies.size()) {
+        if (!map || map != enemies_.map || revision != enemy_revision_ || sequence == enemy_sequence_ ||
+            !reader.read(count) || count > enemies_.enemies.size()) {
             return;
         }
-        std::array<Pose, MaxSharedEnemies> poses{}; // Commit only after the entire batch is verified.
-        for (std::size_t index = 0; index < count; ++index) {
+        const auto latest = newer(sequence, enemy_sequence_);
+        const auto distance = static_cast<std::uint16_t>(latest ? sequence - enemy_sequence_ : enemy_sequence_ - sequence);
+        if (!latest && (distance > EnemyReorderWindow || distance > enemy_motion_tick_)) return;
+        const auto tick = latest ? enemy_motion_tick_ + distance : enemy_motion_tick_ - distance;
+        std::array<std::optional<Pose>, MaxSharedEnemies> poses{}; // Commit only after the complete batch is verified.
+        std::size_t row{};
+        for (std::size_t index = 0; index < count; ++index, ++row) {
             std::uint32_t id{};
-            if (!reader.read(id) || id != enemies_.enemies[index].id || !reader.pose(poses[index])) {
+            if (!reader.read(id)) return;
+            while (row < enemies_.enemies.size() && enemies_.enemies[row].id < id) ++row;
+            if (row == enemies_.enemies.size() || id != enemies_.enemies[row].id ||
+                enemies_.enemies[row].health.current <= 0.0f) {
+                return;
+            }
+            auto& pose = poses[row].emplace();
+            if (!reader.scalar(pose.x, CoordinateLimit) || !reader.scalar(pose.y, CoordinateLimit) ||
+                !reader.scalar(pose.z, CoordinateLimit) || !reader.scalar(pose.yaw, YawLimit)) {
                 return;
             }
         }
         if (!reader.empty()) {
             return;
         }
-        for (std::size_t index = 0; index < count; ++index) {
-            enemies_.enemies[index].pose = poses[index];
+        for (std::size_t index = 0; index < enemies_.enemies.size(); ++index) {
+            if (poses[index] && tick > enemy_pose_ticks_[index]) {
+                enemy_pose_ticks_[index] = tick;
+                enemies_.enemies[index].pose = *poses[index];
+            }
         }
+        if (!latest) return; // A late row must not refresh a stalled feed.
         enemy_sequence_ = sequence;
+        enemy_motion_tick_ = tick;
     }
     enemy_received_at_ = now_ms_;
 }
@@ -1406,7 +1495,7 @@ bool Session::submit_enemy_hit(EnemyHit hit) {
         })) {
         return false;
     }
-    // Refresh an old stationary pose using the normal reliable player channel before the intent.
+    /// Refresh an old stationary pose using the normal reliable player channel before the intent.
     if (now_ms_ - last_motion_ms_ >= EnemyHitPoseAgeMs / 2 || changed(local_.pose, *latest_local_pose_)) {
         send_local_pose(*latest_local_pose_, true);
         last_motion_ms_ = now_ms_;
@@ -1462,12 +1551,13 @@ std::vector<GuestEnemyHit> Session::take_enemy_hits() {
     return std::exchange(enemy_hits_, {});
 }
 
-// Reports a committed swing only to the guest whose stock contact produced it.
-bool Session::confirm_enemy_hit(const HostEnemyHitSound& sound) {
-    const auto& strike = sound.strike;
+/// Reports a committed swing only to the guest whose stock contact produced it.
+bool Session::confirm_enemy_hit(const HostEnemyHitConfirmation& impact) {
+    const auto& strike = impact.strike;
     if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= MaxOutbox - 1 ||
         strike.map != local_.map || strike.map != enemies_.map ||
-        !strike.hit.enemy || !strike.hit.attack || sound.cue > MaxEnemyContactCue) return false;
+        !strike.hit.enemy || !strike.hit.attack || impact.cue > MaxEnemyContactCue ||
+        impact.blood > MaxEnemyContactBlood) return false;
     const auto peer = guests_.find(strike.peer);
     if (peer == guests_.end() || peer->second.presence.map != strike.map ||
         peer->second.presence.campaign != local_.campaign || peer->second.appearance != strike.appearance) return false;
@@ -1476,12 +1566,13 @@ bool Session::confirm_enemy_hit(const HostEnemyHitSound& sound) {
     append(bytes, strike.map);
     append(bytes, strike.hit.enemy);
     append(bytes, strike.hit.attack);
-    append(bytes, sound.cue);
+    append(bytes, impact.cue);
+    append(bytes, impact.blood);
     enqueue(strike.peer, true, std::move(bytes));
     return !overflowed_;
 }
 
-std::vector<EnemyHitSound> Session::take_confirmed_enemy_hits() {
+std::vector<EnemyHitConfirmation> Session::take_confirmed_enemy_hits() {
     return std::exchange(confirmed_hits_, {});
 }
 
@@ -1543,33 +1634,57 @@ void Session::update_loot(const LootView& view) {
                               next.depleted_mines.end());
     std::sort(next.depleted_mines.begin(), next.depleted_mines.end());
     next.depleted_mines.erase(std::unique(next.depleted_mines.begin(), next.depleted_mines.end()), next.depleted_mines.end());
+    if (next.map == loot_.map) {
+        for (auto& item : next.items) {
+            const auto prior = std::find_if(loot_.items.begin(), loot_.items.end(), [&](const auto& row) { return row.id == item.id; });
+            /// Keep insignificant motion on the published baseline until it accumulates enough to send.
+            if (prior != loot_.items.end() && !changed(prior->pose, item.pose)) item.pose = prior->pose;
+        }
+    }
     const bool unchanged = next.map == loot_.map && next.depleted_mines == loot_.depleted_mines &&
         std::equal(next.items.begin(), next.items.end(), loot_.items.begin(), loot_.items.end(),
             [](const LootVisual& first, const LootVisual& second) {
-                return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy &&
-                       first.mesh == second.mesh && first.body == second.body && !changed(first.pose, second.pose);
+                return same_loot_description(first, second) && first.body == second.body && !changed(first.pose, second.pose);
             });
+    LootView previous; // Needed only when a new revision advances the shared native view.
+    const auto previous_revision = loot_revision_;
     if (!unchanged) {
+        previous = std::move(loot_);
         loot_ = std::move(next);
         advance(loot_revision_);
     }
     for (auto& [peer, guest] : guests_) {
         if (guest.presence.map == loot_.map && guest.presence.campaign == local_.campaign &&
-            guest.loot_revision != loot_revision_) send_loot(peer, guest);
+            guest.loot_revision != loot_revision_) send_loot(peer, guest, unchanged ? nullptr : &previous, previous_revision);
     }
 }
 
-void Session::send_loot(PeerId peer, Guest& guest) {
+void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std::uint32_t previous_revision) {
+    const bool delta = previous && previous->map == loot_.map && previous_revision && guest.loot_revision == previous_revision;
     auto bytes = packet(Kind::loot_roster);
     append(bytes, guest.presence.epoch);
     append(bytes, loot_revision_);
     append(bytes, loot_.map);
-    append(bytes, static_cast<std::uint8_t>(loot_.items.size()));
+    append(bytes, delta ? previous_revision : 0u);
+    const auto rows = bytes.size(); // Filled after skipping unchanged sources.
+    append(bytes, std::uint8_t{0});
     for (const auto& item : loot_.items) {
+        const auto* prior = static_cast<const LootVisual*>(nullptr);
+        if (delta) {
+            const auto found = std::find_if(previous->items.begin(), previous->items.end(),
+                [&](const auto& row) { return row.id == item.id; });
+            if (found != previous->items.end()) prior = &*found;
+        }
+        const bool describe = !prior || !same_loot_description(item, *prior);
+        if (!describe && item.body == prior->body && !changed(item.pose, prior->pose)) continue;
+        ++bytes[rows];
         append(bytes, item.id);
-        append(bytes, static_cast<std::uint8_t>(item.kind));
-        append(bytes, item.enemy);
-        append_text(bytes, item.mesh);
+        append(bytes, static_cast<std::uint8_t>(describe));
+        if (describe) {
+            append(bytes, static_cast<std::uint8_t>(item.kind));
+            append(bytes, item.enemy);
+            append_text(bytes, item.mesh);
+        }
         append_scalar(bytes, item.pose.x);
         append_scalar(bytes, item.pose.y);
         append_scalar(bytes, item.pose.z);
@@ -1582,8 +1697,23 @@ void Session::send_loot(PeerId peer, Guest& guest) {
             }
         }
     }
-    append(bytes, static_cast<std::uint8_t>(loot_.depleted_mines.size()));
-    for (const auto index : loot_.depleted_mines) append(bytes, index);
+    const auto removals = bytes.size(); // Sorted removed IDs need no item data.
+    append(bytes, std::uint8_t{0});
+    if (delta) {
+        for (const auto& item : previous->items) {
+            if (std::none_of(loot_.items.begin(), loot_.items.end(), [&](const auto& row) { return row.id == item.id; })) {
+                ++bytes[removals];
+                append(bytes, item.id);
+            }
+        }
+    }
+    const bool changed_mines = !delta || previous->depleted_mines != loot_.depleted_mines;
+    append(bytes, static_cast<std::uint8_t>(changed_mines));
+    if (changed_mines) {
+        append(bytes, static_cast<std::uint8_t>(loot_.depleted_mines.size()));
+        for (const auto index : loot_.depleted_mines) append(bytes, index);
+    }
+    /// Deltas depend on the preceding queued revision and must be delivered in order.
     enqueue(peer, true, std::move(bytes));
     guest.loot_revision = loot_.map ? loot_revision_ : 0;
 }
@@ -1591,6 +1721,7 @@ void Session::send_loot(PeerId peer, Guest& guest) {
 void Session::clear_loot() {
     const bool had_view = loot_.map != 0;
     loot_ = {};
+    displayed_loot_ = {};
     loot_requests_.clear();
     committed_loot_.clear();
     loot_claims_.clear();
@@ -1611,22 +1742,36 @@ void Session::clear_loot() {
 
 void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
     Reader reader(bytes + 1, size - 1);
-    std::uint32_t epoch{}, revision{};
+    std::uint32_t epoch{}, revision{}, base{};
     std::uint8_t count{};
-    LootView next{};
+    MapId map{};
     if (!local_.map || !reader.read(epoch) || epoch != local_.epoch ||
-        !reader.read(revision) || !newer_epoch(revision, loot_revision_) || !reader.read(next.map) ||
-        (next.map && next.map != local_.map) || !reader.read(count) || count > MaxSharedLoot || (!next.map && count)) return;
+        !reader.read(revision) || !newer_epoch(revision, loot_revision_) || !reader.read(map) ||
+        (map && map != local_.map) || !reader.read(base) || (base && (!map || map != loot_.map || base != loot_revision_)) ||
+        !reader.read(count) || count > MaxSharedLoot || (!map && count)) return;
+    LootView next = base ? loot_ : LootView{map, {}}; // A malformed delta never mutates the current authenticated base.
+    std::array<std::uint32_t, MaxSharedLoot> updated{}; // Upserts and removals may not name the same source.
     std::uint32_t previous_id{}; // Sorted unique IDs keep the reliable payload canonical.
-    next.items.reserve(count);
     for (std::uint8_t index = 0; index < count; ++index) {
         LootVisual item{};
-        std::uint8_t kind{};
-        if (!reader.read(item.id) || item.id <= previous_id || !reader.read(kind) || !reader.read(item.enemy) ||
-            !reader.text(item.mesh, MaxLootMeshPath) || !reader.scalar(item.pose.x, CoordinateLimit) ||
+        std::uint8_t description{};
+        if (!reader.read(item.id) || item.id <= previous_id || !reader.read(description) || description > 1) return;
+        const auto position = std::lower_bound(next.items.begin(), next.items.end(), item.id,
+            [](const auto& row, std::uint32_t id) { return row.id < id; });
+        const bool known = position != next.items.end() && position->id == item.id;
+        if (description) {
+            std::uint8_t kind{};
+            if (!reader.read(kind) || !reader.read(item.enemy) || !reader.text(item.mesh, MaxLootMeshPath)) return;
+            item.kind = static_cast<LootKind>(kind);
+        } else {
+            if (!base || !known) return;
+            item.kind = position->kind;
+            item.enemy = position->enemy;
+            item.mesh = position->mesh;
+        }
+        if (!reader.scalar(item.pose.x, CoordinateLimit) ||
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||
             !reader.scalar(item.pose.yaw, YawLimit)) return;
-        item.kind = static_cast<LootKind>(kind);
         if (item.kind == LootKind::corpse) {
             std::uint8_t has_body{};
             if (!reader.read(has_body) || has_body > 1) return;
@@ -1638,15 +1783,34 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
         }
         if (!valid_loot_visual(item)) return;
         previous_id = item.id;
-        if (!committed_loot_.count(item.id)) next.items.push_back(std::move(item));
+        updated[index] = item.id;
+        if (known) *position = std::move(item);
+        else next.items.insert(position, std::move(item));
     }
-    std::uint8_t mine_count{};
-    if (!reader.read(mine_count) || mine_count > MaxDepletedMines || (!next.map && mine_count)) return;
-    next.depleted_mines.reserve(mine_count);
-    for (unsigned index = 0; index < mine_count; ++index) {
-        std::uint16_t mine{};
-        if (!reader.read(mine) || !mine || (!next.depleted_mines.empty() && mine <= next.depleted_mines.back())) return;
-        next.depleted_mines.push_back(mine);
+    std::uint8_t removed{};
+    if (!reader.read(removed) || removed > MaxSharedLoot || (!base && removed)) return;
+    previous_id = 0;
+    for (std::uint8_t index = 0; index < removed; ++index) {
+        std::uint32_t id{};
+        if (!reader.read(id) || id <= previous_id || std::binary_search(updated.begin(), updated.begin() + count, id)) return;
+        const auto position = std::lower_bound(next.items.begin(), next.items.end(), id,
+            [](const auto& row, std::uint32_t key) { return row.id < key; });
+        if (position == next.items.end() || position->id != id) return;
+        next.items.erase(position);
+        previous_id = id;
+    }
+    std::uint8_t changed_mines{};
+    if (next.items.size() > MaxSharedLoot || !reader.read(changed_mines) || changed_mines > 1 || (!base && !changed_mines)) return;
+    if (changed_mines) {
+        std::uint8_t mine_count{};
+        if (!reader.read(mine_count) || mine_count > MaxDepletedMines || (!map && mine_count)) return;
+        next.depleted_mines.clear();
+        next.depleted_mines.reserve(mine_count);
+        for (unsigned index = 0; index < mine_count; ++index) {
+            std::uint16_t mine{};
+            if (!reader.read(mine) || !mine || (!next.depleted_mines.empty() && mine <= next.depleted_mines.back())) return;
+            next.depleted_mines.push_back(mine);
+        }
     }
     if (!reader.empty()) return;
     if (!next.map) {
@@ -1656,12 +1820,15 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
         }), outbox_.end());
     }
     loot_ = std::move(next);
+    displayed_loot_ = loot_;
+    displayed_loot_.items.erase(std::remove_if(displayed_loot_.items.begin(), displayed_loot_.items.end(),
+        [&](const auto& item) { return committed_loot_.count(item.id); }), displayed_loot_.items.end());
     loot_revision_ = revision;
 }
 
 const LootView& Session::visible_loot() const {
     static const LootView empty;
-    return role_ == SessionRole::guest && admitted_ && loot_.map == local_.map ? loot_ : empty;
+    return role_ == SessionRole::guest && admitted_ && displayed_loot_.map == local_.map ? displayed_loot_ : empty;
 }
 
 bool Session::submit_loot_claim(std::uint32_t id) {
@@ -1669,7 +1836,7 @@ bool Session::submit_loot_claim(std::uint32_t id) {
         !loot_.map || loot_.map != local_.map || loot_requests_.count(id) || committed_loot_.count(id)) return false;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
     if (source == loot_.items.end() || !close_to_loot(*latest_local_pose_, source->pose)) return false;
-    // A reliable current pose allows stationary players to pick up items without a movement heartbeat.
+    /// A reliable current pose allows stationary players to pick up items without a movement heartbeat.
     send_local_pose(*latest_local_pose_, true);
     last_motion_ms_ = now_ms_;
     pending_settlement_ = has_velocity(*latest_local_pose_);
@@ -1725,13 +1892,17 @@ bool Session::send_loot_grant(const LootGrant& grant) {
     found->second.loot_requests.erase(grant.id);
     if (awarded) {
         committed_loot_.insert(grant.id);
-        const auto removed = std::remove_if(loot_.items.begin(), loot_.items.end(),
+        const auto removed = std::find_if(loot_.items.begin(), loot_.items.end(),
             [&](const auto& item) { return item.id == grant.id; });
         if (removed != loot_.items.end()) {
-            loot_.items.erase(removed, loot_.items.end());
+            const auto previous = loot_; // A committed removal does not need to wait for the next native sample.
+            const auto previous_revision = loot_revision_;
+            loot_.items.erase(removed);
             advance(loot_revision_);
             for (auto& [peer, viewer] : guests_) {
-                if (viewer.presence.map == loot_.map && viewer.presence.campaign == local_.campaign) send_loot(peer, viewer);
+                if (viewer.presence.map == loot_.map && viewer.presence.campaign == local_.campaign) {
+                    send_loot(peer, viewer, &previous, previous_revision);
+                }
             }
         }
     }
@@ -1757,8 +1928,8 @@ void Session::receive_loot_grant(const std::uint8_t* bytes, std::size_t size) {
     loot_requests_.erase(grant.id);
     if (!count) return;
     committed_loot_.insert(grant.id);
-    loot_.items.erase(std::remove_if(loot_.items.begin(), loot_.items.end(),
-        [&](const auto& item) { return item.id == grant.id; }), loot_.items.end());
+    displayed_loot_.items.erase(std::remove_if(displayed_loot_.items.begin(), displayed_loot_.items.end(),
+        [&](const auto& item) { return item.id == grant.id; }), displayed_loot_.items.end());
     loot_grants_.push_back(std::move(grant));
 }
 
@@ -1964,17 +2135,18 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
     if (kind == Kind::enemy_hit_confirmed) {
         std::uint32_t epoch{};
         MapId map{};
-        EnemyHitSound sound{};
+        EnemyHitConfirmation impact{};
         if (!reliable || !local_.map || enemies_.map != local_.map || !reader.read(epoch) || epoch != local_.epoch ||
-            !reader.read(map) || map != local_.map || !reader.read(sound.hit.enemy) || !reader.read(sound.hit.attack) ||
-            !reader.read(sound.cue) || sound.cue > MaxEnemyContactCue || !reader.empty()) return;
+            !reader.read(map) || map != local_.map || !reader.read(impact.hit.enemy) || !reader.read(impact.hit.attack) ||
+            !reader.read(impact.cue) || impact.cue > MaxEnemyContactCue ||
+            !reader.read(impact.blood) || impact.blood > MaxEnemyContactBlood || !reader.empty()) return;
         const auto sent = std::find_if(unconfirmed_hits_.begin(), unconfirmed_hits_.end(), [&](const auto& entry) {
-            return entry.first.attack == sound.hit.attack && entry.first.enemy == sound.hit.enemy;
+            return entry.first.attack == impact.hit.attack && entry.first.enemy == impact.hit.enemy;
         });
         if (sent == unconfirmed_hits_.end()) return;
         const bool fresh = now_ms_ - sent->second <= EnemyHitActionAgeMs;
         unconfirmed_hits_.erase(sent);
-        if (fresh && confirmed_hits_.size() < MaxPendingEnemyDamage) confirmed_hits_.push_back(sound);
+        if (fresh && confirmed_hits_.size() < MaxPendingEnemyDamage) confirmed_hits_.push_back(impact);
         return;
     }
     if (kind == Kind::enemy_action) {
@@ -2050,11 +2222,13 @@ void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
         return;
     }
     const auto opcode = bytes.front();
-    if (subject || enemy_packet(static_cast<Kind>(opcode)) || static_cast<Kind>(opcode) == Kind::loot_roster) {
+    if (subject || enemy_packet(static_cast<Kind>(opcode))) {
         const bool state = replaceable_state_packet(bytes); // Enemy batches use subject zero to keep motion independent.
         const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [peer, subject, enemy, state, opcode](const Pending& pending) {
             return pending.packet.peer == peer && pending.subject == subject &&
-                   (state ? pending.packet.bytes.front() == opcode && pending.enemy == enemy : !pending.packet.reliable);
+                   (state ? pending.packet.bytes.front() == opcode &&
+                                (static_cast<Kind>(opcode) == Kind::enemy_motion || pending.enemy == enemy) :
+                            !pending.packet.reliable);
         });
         if (matching != outbox_.end()) {
             outbox_.erase(matching);

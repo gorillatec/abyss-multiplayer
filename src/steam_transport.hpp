@@ -10,13 +10,13 @@
 
 namespace abyss {
 
-// Role in the currently joined Steam lobby.
+/// Role in the currently joined Steam lobby.
 enum class TransportRole { idle, host, guest };
 
-// Events from an authenticated, connection-oriented transport.
+/// Events from an authenticated, connection-oriented transport.
 enum class TransportEventKind { peer_joined, peer_left, message, session_ended };
 
-// A transport event. Incoming messages are attributed to their socket's peer.
+/// A transport event. Incoming messages are attributed to their socket's peer.
 struct TransportEvent {
     TransportEventKind kind{};
     PeerId peer{};
@@ -24,48 +24,48 @@ struct TransportEvent {
     bool reliable{};
 };
 
-// Owns the private Steam lobby and its star of peer connections.
-// The caller uses this object on one thread. Steam callbacks only post to an inbox.
+/// Owns the private Steam lobby and its star of peer connections.
+/// The caller uses this object on one thread. Steam callbacks only post to an inbox.
 class SteamTransport {
 public:
-    // Uses the optional writer for transport status and local troubleshooting.
+    /// Uses the optional writer for transport status and local troubleshooting.
     explicit SteamTransport(void (*log)(const char*) = nullptr);
 
-    // Leaves the lobby and releases callback registrations and sockets.
+    /// Leaves the lobby and releases callback registrations and sockets.
     ~SteamTransport();
 
-    // Initializes Steam in the base game's app context. Safe to retry.
+    /// Initializes Steam in the base game's app context. Safe to retry.
     bool initialize();
 
-    // Pumps Steam callbacks, updates membership and polls connected sockets.
+    /// Pumps Steam callbacks, updates membership and polls connected sockets.
     void tick();
 
-    // Creates a private lobby or reopens the current host's invite dialog.
+    /// Creates a private lobby or reopens the current host's invite dialog.
     void host_or_invite();
 
-    // Ends this client's participation in the current session.
+    /// Ends this client's participation in the current session.
     void leave();
 
-    // Ends one guest connection, or leaves the session if the host is lost.
+    /// Ends one guest connection, or leaves the session if the host is lost.
     void disconnect(PeerId peer);
 
-    // Returns the client's established lobby role.
+    /// Returns the client's established lobby role.
     TransportRole role() const;
 
-    // Returns the local authenticated Steam identity, or zero before startup.
+    /// Returns the local authenticated Steam identity, or zero before startup.
     PeerId local_id() const;
 
-    // Resolves a current lobby member's Steam display name on the transport thread.
+    /// Resolves a current lobby member's Steam display name on the transport thread.
     std::shared_ptr<const std::wstring> display_name(PeerId peer);
 
-    // Sends one bounded application message to an established peer.
+    /// Sends one bounded application message to an established peer.
     bool send(PeerId peer, const std::uint8_t* bytes, std::size_t length, bool reliable);
 
-    // Retrieves one queued event, preserving transport arrival order.
+    /// Retrieves one queued event, preserving transport arrival order.
     bool next_event(TransportEvent& event);
 
 private:
-    // Keeps SDK types and callback state out of the shared transport interface.
+    /// Keeps SDK types and callback state out of the shared transport interface.
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

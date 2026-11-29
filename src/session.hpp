@@ -2,6 +2,7 @@
 
 #include "types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -13,90 +14,93 @@
 
 namespace abyss {
 
-// Gameplay role of this endpoint, independent of transport and Unreal.
+/// Gameplay role of this endpoint, independent of transport and Unreal.
 enum class SessionRole { idle, host, guest };
 
-// One outbound message and its requested delivery guarantee.
+/// One outbound message and its requested delivery guarantee.
 struct SessionPacket {
     PeerId peer{};
     bool reliable{};
     std::vector<std::uint8_t> bytes;
 };
 
-// Routes presence and movement through the host. All methods run on the session pump.
+/// Routes presence and movement through the host. All methods run on the session pump.
 class Session {
 public:
-    // Starts an empty session and clears any unsent messages.
+    /// Starts an empty session and clears any unsent messages.
     void reset(SessionRole role, PeerId local_id);
 
-    // Registers an authenticated transport peer with the current session.
+    /// Registers an authenticated transport peer with the current session.
     void on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkpoint = std::nullopt);
 
-    // Clears a peer and sends reliable disappearance notices where applicable.
+    /// Clears a peer and sends reliable disappearance notices where applicable.
     void on_peer_left(PeerId peer);
 
-    // Validates one message from an authenticated transport peer.
+    /// Validates one message from an authenticated transport peer.
     void on_message(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
-    // Samples the local player at a monotonic millisecond timestamp.
+    /// Samples the local player at a monotonic millisecond timestamp.
     void update(std::optional<LocalPlayer> player, std::uint64_t now_ms);
 
-    // Publishes the host's bounded enemy view to guests in its current map.
+    /// Publishes the host's bounded enemy view to guests in its current map.
     void update_enemies(const EnemyView& view, std::uint64_t now_ms);
-    // Borrows the guest's last reliable enemy roster and most recent known poses.
+    /// Borrows the guest's last reliable enemy roster and most recent known poses.
     const EnemyView& visible_enemies() const;
-    // Retains the reliable host lease across temporary gaps in the motion feed.
+    /// Retains the reliable host lease across temporary gaps in the motion feed.
     MapId enemy_authority_map() const;
-    // Reports motion freshness independently of reliable enemy lifetime.
+    /// Reports motion freshness independently of reliable enemy lifetime.
     bool enemy_motion_fresh() const;
-    // Exposes the authenticated host for guest-side world presentation.
+    /// Exposes the authenticated host for guest-side world presentation.
     PeerId host_id() const { return host_peer_; }
-    // Queues one guest hit intent for the current stock melee swing.
+    /// Queues one guest hit intent for the current stock melee swing.
     bool submit_enemy_hit(EnemyHit hit);
-    // Hands the host's verified requests to its game thread and clears the inbox.
+    /// Hands the host's verified requests to its game thread and clears the inbox.
     std::vector<GuestEnemyHit> take_enemy_hits();
-    // Confirms native enemy HP loss to the guest who landed the strike.
-    bool confirm_enemy_hit(const HostEnemyHitSound& sound);
-    std::vector<EnemyHitSound> take_confirmed_enemy_hits();
-    // Reports one native, host-observed enemy hit to its same-map guest.
+    /// Confirms native enemy HP loss to the guest who landed the strike.
+    bool confirm_enemy_hit(const HostEnemyHitConfirmation& impact);
+    /// Consumes confirmed impacts for presentation by the local guest.
+    std::vector<EnemyHitConfirmation> take_confirmed_enemy_hits();
+    /// Reports one native, host-observed enemy hit to its same-map guest.
     bool send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount);
-    // Hands authenticated, non-duplicate damage events to the guest game thread.
+    /// Hands authenticated, non-duplicate damage events to the guest game thread.
     std::vector<EnemyDamage> take_enemy_damage();
 
-    // Reliably publishes the host's current loot sources without sending motion updates.
+    /// Reliably publishes the host's current loot sources without sending motion updates.
     void update_loot(const LootView& view);
     const LootView& visible_loot() const;
-    // Requests one visible source without letting the guest choose its contents.
+    /// Requests one visible source without letting the guest choose its contents.
     bool submit_loot_claim(std::uint32_t id);
+    /// Consumes authenticated loot claims awaiting host validation.
     std::vector<GuestLootClaim> take_loot_claims();
-    // Routes a committed inventory grant or an empty decline to the matching claimant.
+    /// Routes a committed inventory grant or an empty decline to the matching claimant.
     bool send_loot_grant(const LootGrant& grant);
+    /// Consumes committed loot results addressed to this guest.
     std::vector<LootGrant> take_loot_grants();
 
-    // Hands a guest the host's reliable restore request once.
+    /// Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
-    // Releases guest publication after the game has completed or declined the restore.
+    /// Releases guest publication after the game has completed or declined the restore.
     void complete_restore(bool restored);
-    // Returns last playable positions, including peers currently between maps.
+    /// Returns last playable positions, including peers currently between maps.
     std::vector<std::pair<PeerId, PlayerCheckpoint>> checkpoints() const;
 
-    // Copies the players currently visible in the local map.
+    /// Copies the players currently visible in the local map.
     std::vector<RemotePlayer> visible_remotes() const;
 
-    // Copies reported health for connected peers, including peers on other maps.
+    /// Copies reported health for connected peers, including peers on other maps.
     std::vector<PeerHealth> peer_health() const;
 
-    // Borrows the oldest pending message until the next mutating call.
+    /// Borrows the oldest pending message until the next mutating call.
     const SessionPacket* next_packet() const;
 
-    // Removes the borrowed message after it is sent or intentionally dropped.
+    /// Removes the borrowed message after it is sent or intentionally dropped.
     void finish_packet();
 
-    // Signals that reliable state can no longer be queued and the session must end.
+    /// Signals that reliable state can no longer be queued and the session must end.
     bool overflowed() const;
 
 private:
-    // Map generation and motion sequence describe the last valid pose.
+    /// Map generation and motion sequence describe the last valid pose.
     struct Presence {
         MapId map{};
         std::uint32_t epoch{};
@@ -111,7 +115,7 @@ private:
         std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
     };
 
-    // A host-assigned appearance ID distinguishes reconnects and map re-entry.
+    /// A host-assigned appearance ID distinguishes reconnects and map re-entry.
     struct Guest {
         Presence presence{};
         std::uint32_t appearance{};
@@ -125,97 +129,107 @@ private:
         std::uint64_t action_at{}; // Arrival time of this swing, excluding rate updates.
         std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
         std::uint32_t damage_serial{}; // Host-issued event order for this connected viewer.
-        std::uint32_t loot_revision{}; // Latest reliable loot roster queued for this map visit.
+        std::uint32_t loot_revision{}; // Latest reliable loot baseline or delta queued for this map visit.
         std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
     };
 
-    // The subject allows unsent updates for each player to be coalesced independently.
+    /// The subject allows unsent updates for each player to be coalesced independently.
     struct Pending {
         SessionPacket packet;
         PeerId subject{};
-        std::uint32_t enemy{}; // Separates reliable updates for each enemy on the same connection.
+        std::uint32_t enemy{}; // Enemy ID for an action or a row mask for a coalesced motion batch.
     };
 
-    // Validates a sample while preserving raw finite position and velocity values.
+    /// Validates a sample while preserving raw finite position and velocity values.
     static std::optional<Pose> valid_sample(Pose pose);
 
-    // Detects display-worthy translation or rotation since the last sent pose.
+    /// Detects display-worthy translation or rotation since the last sent pose.
     static bool changed(const Pose& old_pose, const Pose& new_pose);
 
-    // Bounds the outbox and retains each latest replaceable snapshot per peer and subject.
+    /// Bounds the outbox and retains each latest replaceable snapshot per peer and subject.
     void enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0,
                  std::uint32_t enemy = 0);
 
-    // Handles the controlled pawn entering a different map or leaving gameplay.
+    /// Handles the controlled pawn entering a different map or leaving gameplay.
     void change_map(MapId map, const Pose& pose, std::uint32_t level = 0,
                     Campaign campaign = Campaign::unknown);
 
-    // Sends the guest's current map and initial pose to the host reliably.
+    /// Sends the guest's current map and initial pose to the host reliably.
     void send_map();
 
-    // Sends a movement sample or a reliable final pose after movement stops.
+    /// Sends a movement sample or a reliable final pose after movement stops.
     void send_local_pose(const Pose& pose, bool reliable);
 
-    // Updates visibility when an authoritative host-side presence changes maps.
+    /// Updates visibility when an authoritative host-side presence changes maps.
     void refresh_visibility(PeerId subject, MapId old_map, std::uint32_t old_appearance,
                             const Presence& presence, std::uint32_t appearance);
 
-    // Sends an appearance or movement sample tagged with both map generations.
+    /// Sends an appearance or movement sample tagged with both map generations.
     void send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
                      const Presence& presence, std::uint32_t appearance, bool entering, bool reliable);
 
-    // Removes a specific appearance from a viewer.
+    /// Removes a specific appearance from a viewer.
     void hide_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, std::uint32_t appearance);
 
-    // Fans a valid sample out to connected guests in the subject's map.
+    /// Fans a valid sample out to connected guests in the subject's map.
     void forward_pose(PeerId subject, const Presence& presence, std::uint32_t appearance, bool reliable);
-    // Sends a stock outfit only to players who can currently see the subject.
+    /// Sends a stock outfit only to players who can currently see the subject.
     void send_assets(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
                      const Presence& presence, std::uint32_t appearance);
+    /// Sends the subject outfit to each currently authorized viewer.
     void forward_assets(PeerId subject, const Presence& presence, std::uint32_t appearance);
+    /// Publishes changed outfit state for the local presence.
     void publish_local_assets(const std::shared_ptr<const CharacterAppearance>& assets);
-    // Handles independent cosmetic state changes outside the motion stream.
+    /// Handles independent cosmetic state changes outside the motion stream.
     enum class Detail { item, action, effects, locomotion_animation };
     void send_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
                      const Presence& presence, std::uint32_t appearance, Detail detail);
+    /// Forwards one changed cosmetic detail to viewers of the subject.
     void forward_detail(PeerId subject, const Presence& presence, std::uint32_t appearance, Detail detail);
+    /// Publishes changed held item, action, effects, or locomotion state.
     void publish_local_details(const LocalPlayer& player);
 
-    // Publishes local health and forwards changed or removed entries through the host.
+    /// Publishes local health and forwards changed or removed entries through the host.
     void publish_health(std::optional<PlayerHealth> health);
+    /// Sends one peer health value or its removal to an authorized viewer.
     void send_health(PeerId viewer, PeerId subject, std::optional<PlayerHealth> health);
+    /// Routes changed health state to connected viewers.
     void forward_health(PeerId subject, std::optional<PlayerHealth> health);
 
-    // Sends changed native stats without adding data to movement or other peers' HUD.
+    /// Sends changed native stats without adding data to movement or other peers' HUD.
     void publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t now_ms);
 
-    // Sends the whole roster reliably or its current poses without repeating mesh and health.
-    void send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster);
-    // Sends one enemy's animation, with an absent action clearing the previous one.
+    /// Sends the whole reliable roster or only the indicated motion rows.
+    void send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster, std::uint32_t motion_rows = 0);
+    /// Sends one enemy's animation, with an absent action clearing the previous one.
     void send_enemy_action(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy);
-    // Clears the old map's enemy authority and notifies guests that received it.
+    /// Clears the old map's enemy authority and notifies guests that received it.
     void clear_enemies();
-    // Validates a host-only roster or motion batch before updating the guest view.
+    /// Validates a host-only roster or motion batch before updating the guest view.
     void receive_enemies(const std::uint8_t* bytes, std::size_t size, bool reliable);
-    // Applies an animation only to the matching current host roster.
+    /// Applies an animation only to the matching current host roster.
     void receive_enemy_action(const std::uint8_t* bytes, std::size_t size, bool reliable);
-    // Checks one guest request against host state before selecting damage locally.
+    /// Checks one guest request against host state before selecting damage locally.
     void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
 
-    // Sends an authenticated snapshot or an explicit release of the old map.
-    void send_loot(PeerId peer, Guest& guest);
+    /// Sends one appearance baseline or the exact changes from its preceding revision.
+    void send_loot(PeerId peer, Guest& guest, const LootView* previous = nullptr, std::uint32_t previous_revision = 0);
+    /// Clears the active host loot revision and notifies guests.
     void clear_loot();
+    /// Validates and applies a reliable loot roster or delta from the host.
     void receive_loot_roster(const std::uint8_t* bytes, std::size_t size);
+    /// Validates a guest claim against the current host view and peer state.
     void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    /// Applies a host grant or decline for a pending guest loot claim.
     void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
 
-    // Validates guest-authored map and movement messages using transport identity.
+    /// Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
-    // Validates the host's visibility and movement messages for the active local map.
+    /// Validates the host's visibility and movement messages for the active local map.
     void receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable);
 
-    // Session identity and the one host connection on guests.
+    /// Session identity and the one host connection on guests.
     SessionRole role_{SessionRole::idle};
     PeerId local_id_{};
     PeerId host_peer_{};
@@ -223,7 +237,7 @@ private:
     bool received_join_{}; // A second join message cannot replace an in-flight checkpoint.
     std::optional<PlayerCheckpoint> restore_{};
 
-    // One local presence, host-side guests, and rendered remote presences on guests.
+    /// One local presence, host-side guests, and rendered remote presences on guests.
     Presence local_{};
     std::map<PeerId, Guest> guests_;
     std::map<PeerId, Presence> replicas_;
@@ -232,11 +246,11 @@ private:
     std::optional<PlayerHealth> local_health_; // Last valid value, retained through map changes.
     std::map<PeerId, PlayerHealth> peer_health_; // Bounded session roster, excluding the local player.
 
-    // Appearance sequence is assigned by the host and is independent of guest epochs.
+    /// Appearance sequence is assigned by the host and is independent of guest epochs.
     std::uint32_t appearance_counter_{};
     std::uint32_t local_appearance_{};
 
-    // Timing is local to each sender. A reliable settlement repairs any dropped tail packet.
+    /// Timing is local to each sender. A reliable settlement repairs any dropped tail packet.
     std::uint64_t last_motion_ms_{};
     bool pending_settlement_{};
     std::optional<PlayerVitals> reported_vitals_; // Guest's last queued native stats.
@@ -246,7 +260,11 @@ private:
     EnemyView enemies_{}; // Latest validated host sample or received guest roster.
     std::uint32_t enemy_revision_{}; // Changes when enemy identities, health or map change.
     std::uint16_t enemy_sequence_{}; // Orders pose batches within the current revision.
-    std::uint64_t next_enemy_update_{}; // Earliest paced host batch.
+    std::optional<std::uint64_t> enemy_publish_slot_; // The most recent 60 Hz host sample slot.
+    std::uint64_t next_enemy_heartbeat_{}; // Earliest empty heartbeat while every enemy is stationary.
+    std::array<std::uint8_t, MaxSharedEnemies> enemy_settle_{}; // Final-pose repeats aligned to the host roster.
+    std::uint64_t enemy_motion_tick_{}; // Receiver sequence expanded across 16-bit wraps.
+    std::array<std::uint64_t, MaxSharedEnemies> enemy_pose_ticks_{}; // Latest applied motion per reliable roster row.
     std::uint64_t enemy_received_at_{}; // Local pump time of the last complete received batch.
     std::uint64_t now_ms_{}; // Last session pump timestamp for expiration.
     std::optional<Pose> latest_local_pose_{}; // Latest valid sample, not necessarily the last pose sent.
@@ -254,17 +272,18 @@ private:
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
     std::uint32_t received_damage_serial_{}; // Last valid damage event from the connected host.
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
-    std::vector<EnemyHitSound> confirmed_hits_; // Successful guest swings awaiting local audio.
+    std::vector<EnemyHitConfirmation> confirmed_hits_; // Successful guest swings awaiting presentation.
     std::deque<std::pair<EnemyHit, std::uint64_t>> unconfirmed_hits_; // Exact swings awaiting a fresh host receipt.
 
-    LootView loot_; // Last checked host roster or authenticated guest view.
+    LootView loot_; // Last checked native view or complete authenticated delta base.
+    LootView displayed_loot_; // Filters locally committed claims before their host removal arrives.
     std::uint32_t loot_revision_{}; // Reliable revision for the current host world.
     std::set<std::uint32_t> loot_requests_; // Guest intents retained across ordinary roster removals.
     std::set<std::uint32_t> committed_loot_; // Distinct source IDs awarded in this map lifetime.
     std::vector<GuestLootClaim> loot_claims_; // Native host validations still pending.
     std::vector<LootGrant> loot_grants_; // Verified results awaiting the guest game thread.
 
-    // Bounded FIFO with a terminal flag for reliable backpressure.
+    /// Bounded FIFO with a terminal flag for reliable backpressure.
     std::deque<Pending> outbox_;
     bool overflowed_{};
 };

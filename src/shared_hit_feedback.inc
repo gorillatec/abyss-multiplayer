@@ -1,0 +1,93 @@
+/// Retail melee impact cues referenced by the enemy damage sound fields. Zero means no verified cue.
+constexpr std::array<std::string_view, 8> StockContactCues{
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMeatPickel_Cue.A_DamageMeatPickel_Cue",
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMeatMachete_Cue.A_DamageMeatMachete_Cue",
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageCarapacePickel_Cue.A_DamageCarapacePickel_Cue",
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageCarapaceMachete_Cue.A_DamageCarapaceMachete_Cue",
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageSoftbodyPickel_Cue.A_DamageSoftbodyPickel_Cue",
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageSoftbodyMachete_Cue.A_DamageSoftbodyMachete_Cue",
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMetalPickel_Cue.A_DamageMetalPickel_Cue",
+    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMetalMachete_Cue.A_DamageMetalMachete_Cue",
+};
+static_assert(StockContactCues.size() == MaxEnemyContactCue);
+
+/// Selects the live native enemy's stock impact material for the authenticated weapon family.
+std::uint8_t stock_contact_cue(AActor* enemy, bool machete) {
+    auto* sound = object_field(enemy, machete ? L"DamageFromMachete" : L"DamageFromPickel");
+    auto* type = static_cast<UClass*>(find(L"/Script/Engine.SoundCue"));
+    if (!sound || !usable(type) || !sound->IsA(type)) return 0;
+    const auto path = item_name(sound->GetPathName()); // Compare the full object path, including the package leaf.
+    const auto cue = std::find(StockContactCues.begin(), StockContactCues.end(), path);
+    return cue == StockContactCues.end() ? 0 : static_cast<std::uint8_t>(cue - StockContactCues.begin() + 1);
+}
+
+/// Plays an authenticated confirmed contact locally without calling its weapon or damage Blueprint.
+bool play_stock_contact(AActor* actor, std::uint8_t cue) {
+    if (!usable(actor) || !cue || cue > StockContactCues.size()) return false;
+    ActionSound sound; // Uses the existing spatial stock SoundCue playback, at normal gain and pitch.
+    sound.asset = StockContactCues[cue - 1];
+    return play_action_sound(actor, sound);
+}
+
+/// The stock weapon hit Blueprint uses these enemy-authored ParticleSystem references.
+constexpr std::array<std::string_view, MaxEnemyContactBlood> StockContactBlood{
+    "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood.PS_Hit_Blood",
+    "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood_Insect.PS_Hit_Blood_Insect",
+};
+
+/// Selects the verified stock blood particle configured on a native enemy.
+std::uint8_t stock_enemy_blood(AActor* enemy) {
+    auto* particle = object_field(enemy, L"BloodyEffectParticle");
+    if (!particle || particle->GetClassPrivate()->GetPathName() != L"/Script/Engine.ParticleSystem") return 0;
+    const auto path = item_name(particle->GetPathName());
+    const auto variant = std::find(StockContactBlood.begin(), StockContactBlood.end(), path);
+    return variant == StockContactBlood.end() ? 0 : static_cast<std::uint8_t>(variant - StockContactBlood.begin() + 1);
+}
+
+/// Stores the guest's contact point until the host confirms the same swing and enemy.
+struct GuestMeleeContact {
+    EnemyHit hit;
+    std::array<float, 3> point{};
+    std::array<float, 3> blood_rotation{};
+    ULONGLONG expires{};
+};
+
+/// Calls the stock detached emitter API with world coordinates and Unreal-managed lifetime.
+bool spawn_stock_impact(AActor* context, std::string_view path, const std::array<float, 3>& point,
+                        const std::array<float, 3>& rotation) {
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    auto* spawn = function(L"/Script/Engine.GameplayStatics:SpawnEmitterAtLocation", 9, 96, true);
+    auto* asset = load_typed_asset(path, L"/Script/Engine.ParticleSystem", L"ParticleSystem");
+    if (!asset || !spawn || !usable(library) || spawn->GetOuterPrivate() != library->GetClassPrivate()) return false;
+    const auto size = spawn->GetParmsSize();
+    auto* world = scalar(spawn, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+    auto* emitter = scalar(spawn, L"EmitterTemplate", L"ObjectProperty", sizeof(UObject*), size);
+    auto* location = scalar(spawn, L"Location", L"StructProperty", sizeof(point), size);
+    auto* rotator = scalar(spawn, L"Rotation", L"StructProperty", sizeof(rotation), size);
+    auto* scale = scalar(spawn, L"Scale", L"StructProperty", sizeof(point), size);
+    auto* cleanup = scalar(spawn, L"bAutoDestroy", L"BoolProperty", 1, size);
+    auto* activate = scalar(spawn, L"bAutoActivateSystem", L"BoolProperty", 1, size);
+    auto* result = scalar(spawn, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+    if (!world || !emitter || !location || !rotator || !scale || !cleanup || !activate || !result ||
+        (!scalar(spawn, L"PoolingMethod", L"EnumProperty", 1, size) &&
+         !scalar(spawn, L"PoolingMethod", L"ByteProperty", 1, size))) return false;
+    alignas(16) std::array<std::byte, 96> frame{}; // An all-zero pooling policy is stock None.
+    *world->ContainerPtrToValuePtr<UObject*>(frame.data()) = context;
+    *emitter->ContainerPtrToValuePtr<UObject*>(frame.data()) = asset;
+    *location->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = point;
+    *rotator->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = rotation;
+    *scale->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {1, 1, 1};
+    static_cast<FBoolProperty*>(cleanup)->SetPropertyValueInContainer(frame.data(), true);
+    static_cast<FBoolProperty*>(activate)->SetPropertyValueInContainer(frame.data(), true);
+    library->ProcessEvent(spawn, frame.data());
+    return usable(*result->ContainerPtrToValuePtr<UObject*>(frame.data()));
+}
+
+/// Plays the regular pickaxe or machete impact and the enemy's configured blood on a confirmed hit.
+bool play_stock_impact(AActor* player, const GuestMeleeContact& contact, std::uint8_t blood) {
+    constexpr std::string_view Spark = "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick01Hit01.PS_Stick01Hit01";
+    const bool spark = spawn_stock_impact(player, Spark, contact.point, {});
+    const bool spray = blood && blood <= StockContactBlood.size() &&
+        spawn_stock_impact(player, StockContactBlood[blood - 1], contact.point, contact.blood_rotation);
+    return spark || spray;
+}

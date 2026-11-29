@@ -44,7 +44,7 @@ namespace {
 
 using namespace RC::Unreal;
 
-// Reflected symbols from the MIA SDK and base Unreal classes on UE4.25.
+/// Reflected symbols from the MIA SDK and base Unreal classes on UE4.25.
 constexpr auto PlayerClass = L"/Script/MadeInAbyss.MIAPlayerBase";
 constexpr auto MeshActorClass = L"/Script/Engine.SkeletalMeshActor";
 constexpr auto MeshComponentClass = L"/Script/Engine.SkeletalMeshComponent";
@@ -54,7 +54,7 @@ constexpr auto LevelResolver = L"/Script/MadeInAbyss.LibLevel:GetAngelScriptLeve
 constexpr auto TravelActorClass = L"/Script/MadeInAbyss.MIAAngelScriptLevel";
 constexpr auto GameInstanceClass = L"/Script/MadeInAbyss.MIAGameInstance";
 
-// Non-gameplay worlds, collision, and stale world pointers stay outside the bridge.
+/// Non-gameplay worlds, collision, and stale world pointers stay outside the bridge.
 constexpr std::wstring_view MapDirectory = L"/Game/MadeInAbyss/Maps/";
 constexpr ULONGLONG PawnTickGap = 450; // Recheck possession on the game thread after a long stall.
 constexpr ULONGLONG PawnRecheckInterval = 250; // Avoid reflection on every unrelated actor tick.
@@ -62,32 +62,33 @@ constexpr ULONGLONG RestoreTimeout = 30000; // Bound the wait for a playable paw
 constexpr ULONGLONG RestorePawnReady = 250; // Give the newly possessed pawn time to finish setup.
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxPendingEnemyHits = 8; // A few accepted contacts can wait for the next game tick.
+constexpr ULONGLONG EnemyPoseRate = 60; // Matches the session's network motion tick.
 constexpr ULONGLONG GuestStrikeLifetime = 750; // Allow one proxy admission pass before a strike expires.
 constexpr float DegreesToRadians = 0.01745329251994329577f;
 constexpr float ProxyLife = 15.0f;
 
-// Uses the same clock for frame timestamps, restore timeouts and sample freshness.
+/// Uses the same clock for frame timestamps, restore timeouts and sample freshness.
 ULONGLONG game_time_ms() {
     return static_cast<ULONGLONG>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// Normal UObject lifetime check for observations on the game thread.
+/// Normal UObject lifetime check for observations on the game thread.
 bool usable(UObject* object) {
     constexpr auto flags = static_cast<EObjectFlags>(RF_BeginDestroyed | RF_FinishDestroyed |
                                                       RF_NeedLoad | RF_NeedPostLoad);
-    // A mesh lookup during travel can still return an object without a live array slot.
+    /// A mesh lookup during travel can still return an object without a live array slot.
     auto* item = object ? object->GetObjectItem() : nullptr;
     return item && item->GetUObject() == object && UObjectArray::IsValid(item, false) &&
            !object->HasAnyFlags(flags);
 }
 
-// Looks up a loaded engine object without loading packages or creating assets.
+/// Looks up a loaded engine object without loading packages or creating assets.
 UObject* find(const wchar_t* path) {
     return UObjectGlobals::StaticFindObject(nullptr, nullptr, path);
 }
 
-// Validates the reflected scalar used by a small POD invocation.
+/// Validates the reflected scalar used by a small POD invocation.
 FProperty* scalar(UObject* object, const wchar_t* name, std::wstring_view kind,
                   std::size_t width, std::size_t extent) {
     auto* field = object->GetPropertyByNameInChain(name);
@@ -100,7 +101,7 @@ FProperty* scalar(UObject* object, const wchar_t* name, std::wstring_view kind,
            width <= extent - static_cast<std::size_t>(start) ? field : nullptr;
 }
 
-// Reads an object property on a live UObject by its reflected name.
+/// Reads an object property on a live UObject by its reflected name.
 UObject* object_field(UObject* object, const wchar_t* name) {
     if (!usable(object)) {
         return nullptr;
@@ -114,7 +115,7 @@ UObject* object_field(UObject* object, const wchar_t* name) {
     return usable(value) ? value : nullptr;
 }
 
-// Validates the exact reflected function before interpreting its parameter frame.
+/// Validates the exact reflected function before interpreting its parameter frame.
 UFunction* function(const wchar_t* path, unsigned count, std::size_t capacity, bool is_static = false) {
     auto* object = find(path);
     if (!usable(object) || !object->IsA<UFunction>()) {
@@ -126,7 +127,7 @@ UFunction* function(const wchar_t* path, unsigned count, std::size_t capacity, b
            result->GetNumParms() == count && result->GetParmsSize() <= capacity ? result : nullptr;
 }
 
-// Returns whether the game owns this controller's input locally.
+/// Returns whether the game owns this controller's input locally.
 bool locally_controlled(UObject* controller) {
     auto* query = function(L"/Script/Engine.Controller:IsLocalPlayerController", 1, 8);
     if (!query) {
@@ -141,13 +142,13 @@ bool locally_controlled(UObject* controller) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-// Reads the stock controller flags without replacing its menu or input mode.
+/// Reads the stock controller flags without replacing its menu or input mode.
 bool stock_menu_flag(UObject* controller, const wchar_t* name) {
     auto* field = scalar(controller, name, L"BoolProperty", 1, controller->GetClassPrivate()->GetPropertiesSize());
     return field && static_cast<FBoolProperty*>(field)->GetPropertyValueInContainer(controller);
 }
 
-// Queries or sets the local world's pause through Unreal's supported gameplay entry points.
+/// Queries or sets the local world's pause through Unreal's supported gameplay entry points.
 std::optional<bool> stock_pause(AActor* local, std::optional<bool> desired = std::nullopt) {
     auto* call = desired ? function(L"/Script/Engine.GameplayStatics:SetGamePaused", 3, 16, true) :
                            function(L"/Script/Engine.GameplayStatics:IsGamePaused", 2, 16, true);
@@ -171,12 +172,12 @@ std::optional<bool> stock_pause(AActor* local, std::optional<bool> desired = std
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-// Only route to numbered playable packages from the shipping map table.
+/// Only route to numbered playable packages from the shipping map table.
 bool supported_level(std::uint32_t level) {
     return (level >= 1 && level <= 50 && level != 27 && level != 36) || level == 60 || level == 80;
 }
 
-// The resolver returns -1 in Orth, whose canonical package is travel level 60.
+/// The resolver returns -1 in Orth, whose canonical package is travel level 60.
 std::uint32_t travel_level(std::wstring_view package) {
     const auto relative = package.substr(MapDirectory.size());
     if (relative == L"Orth/Orth") {
@@ -191,7 +192,7 @@ std::uint32_t travel_level(std::wstring_view package) {
     return (level != 60 && supported_level(level)) ? level : 0;
 }
 
-// Hello and Deep saves can share a map package but have different gameplay state.
+/// Hello and Deep saves can share a map package but have different gameplay state.
 Campaign player_campaign(UWorld* world) {
     auto* instance = object_field(world, L"OwningGameInstance");
     auto* type = static_cast<UClass*>(find(GameInstanceClass));
@@ -207,7 +208,7 @@ Campaign player_campaign(UWorld* world) {
            Campaign::hello : Campaign::deep;
 }
 
-// Includes the checked SDK map number and canonical map package in the session key.
+/// Includes the checked SDK map number and canonical map package in the session key.
 MapId map_identity(UWorld* world, AActor* player, std::uint32_t& level, GameBridge::Log log) {
     level = 0;
     auto package = world->GetPathName();
@@ -220,7 +221,7 @@ MapId map_identity(UWorld* world, AActor* player, std::uint32_t& level, GameBrid
         return 0;
     }
 
-    // The resolver returns an int32, including zero for the title in SDK scripts.
+    /// The resolver returns an int32, including zero for the title in SDK scripts.
     std::int32_t number = -1;
     auto* query = function(MapFunction, 2, 32, true);
     auto* library = find(MapLibrary);
@@ -238,7 +239,7 @@ MapId map_identity(UWorld* world, AActor* player, std::uint32_t& level, GameBrid
         }
     }
 
-    // A loaded package disambiguates separate coordinate spaces sharing a map number.
+    /// A loaded package disambiguates separate coordinate spaces sharing a map number.
     MapId hash = 14695981039346656037ull;
     for (wchar_t character : package) {
         if (character > 127) {
@@ -258,7 +259,7 @@ MapId map_identity(UWorld* world, AActor* player, std::uint32_t& level, GameBrid
     return hash ? hash : 1;
 }
 
-// Resolve the current native level actor and let its Blueprint schedule normal travel.
+/// Resolve the current native level actor and let its Blueprint schedule normal travel.
 bool change_level(UWorld* world, std::uint32_t destination) {
     auto* resolver = function(LevelResolver, 2, 64, true);
     auto* library = find(MapLibrary);
@@ -297,7 +298,7 @@ bool change_level(UWorld* world, std::uint32_t destination) {
     return true;
 }
 
-// Captures the currently possessed player's location and facing.
+/// Captures the currently possessed player's location and facing.
 Pose actor_pose(AActor* actor) {
     auto location = actor->K2_GetActorLocation();
     const auto orientation = actor->K2_GetActorRotation();
@@ -305,21 +306,21 @@ Pose actor_pose(AActor* actor) {
             static_cast<float>(location.GetZ()), static_cast<float>(orientation.GetYaw())};
 }
 
-// Rejects unavailable or unrepresentable transforms at the game boundary.
+/// Rejects unavailable or unrepresentable transforms at the game boundary.
 bool finite(Pose pose) {
     return std::isfinite(pose.x) && std::isfinite(pose.y) && std::isfinite(pose.z) &&
            std::isfinite(pose.yaw) && std::isfinite(pose.velocity.x) &&
            std::isfinite(pose.velocity.y) && std::isfinite(pose.velocity.z);
 }
 
-// Moves an inert proxy without querying physics or performing a sweep.
+/// Moves an inert proxy without querying physics or performing a sweep.
 bool set_pose(AActor* proxy, Pose pose) {
     FHitResult hit{};
     return proxy->K2_SetActorLocationAndRotation(
         {pose.x, pose.y, pose.z}, {0.0, pose.yaw, 0.0}, false, hit, true);
 }
 
-// Controls the bounded lifespan of an owned visual actor through the engine timer.
+/// Controls the bounded lifespan of an owned visual actor through the engine timer.
 bool renew(AActor* proxy) {
     auto* setter = function(L"/Script/Engine.Actor:SetLifeSpan", 1, 8);
     auto* argument = setter ? scalar(setter, L"InLifespan", L"FloatProperty",
@@ -333,7 +334,7 @@ bool renew(AActor* proxy) {
     return true;
 }
 
-// Makes an inert visual component movable before it is attached to a replica.
+/// Makes an inert visual component movable before it is attached to a replica.
 bool make_movable(UObject* component) {
     auto* set_mobility = function(L"/Script/Engine.SceneComponent:SetMobility", 1, 8);
     auto* mobility = set_mobility ? scalar(set_mobility, L"NewMobility", L"ByteProperty", 1,
@@ -347,7 +348,7 @@ bool make_movable(UObject* component) {
     return true;
 }
 
-// Configures stock skeletal-mesh components as movable visual-only objects.
+/// Configures stock skeletal-mesh components as movable visual-only objects.
 bool bind_mesh(UObject* component, UObject* mesh) {
     auto* set_mesh = function(L"/Script/Engine.SkinnedMeshComponent:SetSkeletalMesh", 2, 32);
     if (!set_mesh) {
@@ -365,21 +366,21 @@ bool bind_mesh(UObject* component, UObject* mesh) {
     return object_field(component, L"SkeletalMesh") == mesh;
 }
 
-// A cosmetic part follows either the animated body pose or its authored socket.
+/// A cosmetic part follows either the animated body pose or its authored socket.
 struct CosmeticPart {
     UObject* asset{};
     FName socket{};
     bool follow_pose{};
 };
 
-// Holds locally loaded meshes and their alignment relative to the player's input pose.
+/// Holds locally loaded meshes and their alignment relative to the player's input pose.
 struct Appearance {
     UObject* asset{};
     Pose offset{};
     std::array<CosmeticPart, static_cast<std::size_t>(MeshSlot::count)> parts{};
 };
 
-// Reads a reflected UE4.25 vector or rotator without assuming an engine object offset.
+/// Reads a reflected UE4.25 vector or rotator without assuming an engine object offset.
 bool components(UObject* source, const wchar_t* path, std::array<float, 3>& values) {
     auto* query = function(path, 1, 16);
     auto* result = query ? scalar(query, L"ReturnValue", L"StructProperty",
@@ -393,7 +394,7 @@ bool components(UObject* source, const wchar_t* path, std::array<float, 3>& valu
     return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
 }
 
-// Checks native component visibility before reusing a modular mesh.
+/// Checks native component visibility before reusing a modular mesh.
 bool visible_part(UObject* component) {
     auto* query = function(L"/Script/Engine.SceneComponent:IsVisible", 1, 8);
     auto* result = query ? scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize()) : nullptr;
@@ -402,14 +403,14 @@ bool visible_part(UObject* component) {
     }
     alignas(16) std::array<std::byte, 8> frame{};
     component->ProcessEvent(query, frame.data());
-    // Parts can remain registered after equipping changes hide their meshes.
+    /// Parts can remain registered after equipping changes hide their meshes.
     auto* hidden = scalar(component, L"bHiddenInGame", L"BoolProperty", 1,
                           component->GetClassPrivate()->GetPropertiesSize());
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data()) &&
            (!hidden || !static_cast<FBoolProperty*>(hidden)->GetPropertyValueInContainer(component));
 }
 
-// Restricts remote lookups to stock skeletal mesh object paths.
+/// Restricts remote lookups to stock skeletal mesh object paths.
 bool stock_mesh_path(std::string_view path) {
     const bool character = path.starts_with("/Game/MadeInAbyss/Characters/") &&
                            path.find("/Meshes/") != std::string_view::npos;
@@ -428,7 +429,7 @@ bool stock_mesh_path(std::string_view path) {
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
 }
 
-// Gets a bounded wire path from a local mesh rather than sending the asset itself.
+/// Gets a bounded wire path from a local mesh rather than sending the asset itself.
 std::string mesh_path(UObject* mesh) {
     if (!usable(mesh)) {
         return {};
@@ -445,7 +446,7 @@ std::string mesh_path(UObject* mesh) {
     return stock_mesh_path(encoded) ? encoded : std::string{};
 }
 
-// Identifies stock modular outfit folders and named characters' head meshes.
+/// Identifies stock modular outfit folders and named characters' head meshes.
 MeshSlot mesh_slot(UObject* mesh) {
     constexpr std::wstring_view folders[] = {
         L"/Meshes/Body/", L"/Meshes/Face/", L"/Meshes/Hair/", L"/Meshes/Hat/",
@@ -466,11 +467,11 @@ MeshSlot mesh_slot(UObject* mesh) {
     return MeshSlot::count;
 }
 
-// Captures visible stock parts from the locally possessed player.
+/// Captures visible stock parts from the locally possessed player.
 Appearance appearance(AActor* player, Pose pose) {
     auto* component = object_field(player, L"Mesh");
     auto* mesh = object_field(component, L"SkeletalMesh");
-    // The modular Deep player can place the body on a secondary mesh component.
+    /// The modular Deep player can place the body on a secondary mesh component.
     auto* component_class = static_cast<UClass*>(find(MeshComponentClass));
     Appearance look{};
     if (usable(component_class)) {
@@ -499,7 +500,7 @@ Appearance appearance(AActor* player, Pose pose) {
                     look.parts[slot].asset || !visible_part(part)) {
                     continue;
                 }
-                // Clothing and worn Seeker backpacks share the same human skeleton.
+                /// Clothing and worn Seeker backpacks share the same human skeleton.
                 if (object_field(candidate, L"Skeleton") == body_skeleton) {
                     look.parts[slot] = {candidate, {}, true};
                 } else if (kind == MeshSlot::hat || kind == MeshSlot::backpack) {
@@ -538,14 +539,14 @@ Appearance appearance(AActor* player, Pose pose) {
     return look;
 }
 
-// Resolves a validated stock path and checks its registry class before loading.
+/// Resolves a validated stock path and checks its registry class before loading.
 UObject* load_typed_asset(std::string_view path, const wchar_t* class_path, std::wstring_view class_name) {
     const std::wstring name(path.begin(), path.end());
     auto* type = static_cast<UClass*>(find(class_path));
     if (!usable(type)) {
         return nullptr;
     }
-    // An exact class lookup bypasses UE4SS's untyped object cache after travel.
+    /// An exact class lookup bypasses UE4SS's untyped object cache after travel.
     auto* asset = UObjectGlobals::StaticFindObject(type, nullptr, name.c_str(), true);
     if (usable(asset) && asset->IsA(type)) {
         return asset;
@@ -562,12 +563,12 @@ UObject* load_typed_asset(std::string_view path, const wchar_t* class_path, std:
     return usable(asset) && asset->IsA(type) ? asset : nullptr;
 }
 
-// Only the shipped outfit meshes are accepted by outfit replication.
+/// Only the shipped outfit meshes are accepted by outfit replication.
 UObject* load_stock_mesh(std::string_view path) {
     return stock_mesh_path(path) ? load_typed_asset(path, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") : nullptr;
 }
 
-// Uses the peer's stock parts, keeping compatible local fallbacks for unavailable assets.
+/// Uses the peer's stock parts, keeping compatible local fallbacks for unavailable assets.
 Appearance peer_appearance(Appearance look, const CharacterAppearance& assets) {
     const auto* previous_skeleton = object_field(look.asset, L"Skeleton");
     if (auto* mesh = load_stock_mesh(assets.meshes[0])) {
@@ -593,7 +594,7 @@ Appearance peer_appearance(Appearance look, const CharacterAppearance& assets) {
     return look;
 }
 
-// Attaches a cosmetic component to the replica body at the shared origin or hat socket.
+/// Attaches a cosmetic component to the replica body at the shared origin or hat socket.
 bool attach_part(UObject* child, UObject* body, FName socket) {
     auto* attach = function(L"/Script/Engine.SceneComponent:K2_AttachToComponent", 7, 32);
     if (!attach) {
@@ -619,7 +620,7 @@ bool attach_part(UObject* child, UObject* body, FName socket) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-// Drives matching modular meshes with the replica body's evaluated bones.
+/// Drives matching modular meshes with the replica body's evaluated bones.
 bool use_body_pose(UObject* child, UObject* body) {
     auto* setter = function(L"/Script/Engine.SkinnedMeshComponent:SetMasterPoseComponent", 2, 16);
     if (!setter) {
@@ -638,10 +639,10 @@ bool use_body_pose(UObject* child, UObject* body) {
     return true;
 }
 
-// Simple visual states for the shipped Seeker locomotion sequences.
+/// Simple visual states for the shipped Seeker locomotion sequences.
 enum class Gait : std::uint8_t { idle, walk, jog };
 
-// Loads the SDK's SKEL_Human loops if a peer's stock selection is unavailable.
+/// Loads the SDK's SKEL_Human loops if a peer's stock selection is unavailable.
 UObject* locomotion_clip(Gait gait, bool masculine, UObject* skeleton) {
     constexpr auto idle = "/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_C_Idle.A_Seeker_C_Idle";
     constexpr auto walks = std::array{
@@ -667,7 +668,7 @@ UObject* locomotion_clip(Gait gait, bool masculine, UObject* skeleton) {
     return compatible(idle);
 }
 
-// Starts a local looping sequence on the stock skeletal mesh component.
+/// Starts a local looping sequence on the stock skeletal mesh component.
 bool play(UObject* mesh, UObject* clip) {
     auto* action = function(L"/Script/Engine.SkeletalMeshComponent:PlayAnimation", 2, 16);
     if (!action) {
@@ -685,7 +686,7 @@ bool play(UObject* mesh, UObject* clip) {
     return true;
 }
 
-// Allows exact stock animation object paths only, without loading scripts or classes.
+/// Allows exact stock animation object paths only, without loading scripts or classes.
 bool stock_action_path(std::string_view path) {
     const auto slash = path.rfind('/');
     const auto dot = path.find('.');
@@ -698,7 +699,7 @@ bool stock_action_path(std::string_view path) {
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
 }
 
-// Copies and validates the stock object path only when the active segment changes.
+/// Copies and validates the stock object path only when the active segment changes.
 std::string action_path(UObject* sequence) {
     const auto wide = sequence->GetPathName();
     if (wide.size() > 192) {
@@ -715,20 +716,20 @@ std::string action_path(UObject* sequence) {
     return stock_action_path(path) ? path : std::string{};
 }
 
-// A checked reflected struct view borrowed for the current game-thread callback.
+/// A checked reflected struct view borrowed for the current game-thread callback.
 struct AnimRow {
     UStruct* type{};
     void* data{};
 };
 
-// Reads a single reflected value from a montage track, segment, or sequence.
+/// Reads a single reflected value from a montage track, segment, or sequence.
 template <class T>
 std::optional<T> animation_field(AnimRow row, const wchar_t* name, std::wstring_view kind) {
     auto* field = scalar(row.type, name, kind, sizeof(T), row.type->GetStructureSize());
     return field ? std::optional<T>(*field->ContainerPtrToValuePtr<T>(row.data)) : std::nullopt;
 }
 
-// Steps through a bounded reflected array without assuming game-specific structure offsets.
+/// Steps through a bounded reflected array without assuming game-specific structure offsets.
 struct AnimRows {
     UScriptStruct* type{};
     std::byte* data{};
@@ -758,7 +759,7 @@ AnimRows animation_rows(AnimRow owner, const wchar_t* name, std::wstring_view ro
 constexpr std::string_view SeekerBlendRoot = "/Game/MadeInAbyss/Characters/Seeker/BlendSpaces/"; // Cooked stance assets.
 constexpr std::string_view IdleWalkSuffix = "_IdleWalk"; // Native split stance name shared with its run sibling.
 
-// Extracts the compact key from a canonical stock object path.
+/// Extracts the compact key from a canonical stock object path.
 std::string held_stance_key(UObject* stance) {
     if (!usable(stance)) {
         return {};
@@ -780,13 +781,13 @@ std::string held_stance_key(UObject* stance) {
     return {key_view.begin(), key_view.end()};
 }
 
-// Derives the run sibling of a validated split idle/walk key.
+/// Derives the run sibling of a validated split idle/walk key.
 std::string held_run_key(std::string_view walk) {
     std::string run(walk.substr(0, walk.size() - IdleWalkSuffix.size())); // Keep the stock folder and family.
     return run.append("_IdleRun");
 }
 
-// Reads the stock stance selected for the current held item and outfit.
+/// Reads the stock stance selected for the current held item and outfit.
 std::string capture_held_stance(AActor* player) {
     auto* query = function(L"/Script/MadeInAbyss.MIASeekerBase:GetCurrentLoadedLayeredBlend_Implementation", 1, 64);
     auto* seeker = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASeekerBase"));
@@ -817,10 +818,10 @@ std::string capture_held_stance(AActor* player) {
     return valid_held_stance(combined) ? std::move(combined) : std::string{};
 }
 
-// Pairs authored one-dimensional speed coordinates with local stock clips.
+/// Pairs authored one-dimensional speed coordinates with local stock clips.
 using HeldStanceSamples = std::array<std::pair<float, UObject*>, 3>;
 
-// Reads authored samples from a stock BlendSpace loaded by either client.
+/// Reads authored samples from a stock BlendSpace loaded by either client.
 std::optional<HeldStanceSamples> stance_samples(UObject* blend, UObject* skeleton, std::int32_t count = 0) {
     if (!blend || object_field(blend, L"Skeleton") != skeleton) {
         return std::nullopt;
@@ -847,7 +848,7 @@ std::optional<HeldStanceSamples> stance_samples(UObject* blend, UObject* skeleto
     return samples;
 }
 
-// Loads a BlendSpace only from a validated stock key supplied by the mod.
+/// Loads a BlendSpace only from a validated stock key supplied by the mod.
 std::optional<HeldStanceSamples> held_stance_samples(std::string_view stance, UObject* skeleton, std::int32_t count) {
     std::string path(SeekerBlendRoot);
     path.append(stance).append(".").append(stance.substr(stance.find('/') + 1));
@@ -855,7 +856,7 @@ std::optional<HeldStanceSamples> held_stance_samples(std::string_view stance, UO
     return stance_samples(blend, skeleton, count);
 }
 
-// Selects idle, walk or jog from the stock combined blend space or validated split pair.
+/// Selects idle, walk or jog from the stock combined blend space or validated split pair.
 UObject* held_locomotion_clip(std::string_view stance, Gait gait, UObject* skeleton) {
     if (stance.empty() || !valid_held_stance(stance) || !skeleton) {
         return nullptr;
@@ -872,7 +873,7 @@ UObject* held_locomotion_clip(std::string_view stance, Gait gait, UObject* skele
     return (*samples)[static_cast<std::size_t>(gait)].second;
 }
 
-// Reads a native animation query without invoking an ability or animation event.
+/// Reads a native animation query without invoking an ability or animation event.
 UObject* animation_object(UObject* object, const wchar_t* path) {
     auto* query = function(path, 1, 16);
     auto* result = query ? scalar(query, L"ReturnValue", L"ObjectProperty", sizeof(UObject*),
@@ -886,7 +887,7 @@ UObject* animation_object(UObject* object, const wchar_t* path) {
     return usable(value) ? value : nullptr;
 }
 
-// Observes the active montage's playhead or rate.
+/// Observes the active montage's playhead or rate.
 std::optional<float> montage_value(UObject* anim, UObject* montage, const wchar_t* path) {
     auto* query = function(path, 2, 24);
     auto* input = query ? scalar(query, L"Montage", L"ObjectProperty", sizeof(UObject*), query->GetParmsSize()) : nullptr;
@@ -901,7 +902,7 @@ std::optional<float> montage_value(UObject* anim, UObject* montage, const wchar_
     return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
 }
 
-// Reads the authored duration that stock playback uses for the outgoing fade.
+/// Reads the authored duration that stock playback uses for the outgoing fade.
 float montage_blend_out(UObject* montage) {
     constexpr float maximum = 0.5f; // Bounds the wire value before replication.
     auto* query = function(L"/Script/Engine.AnimMontage:GetDefaultBlendOutTime", 1, 8);
@@ -916,7 +917,7 @@ float montage_blend_out(UObject* montage) {
     return std::isfinite(value) && value > 0.0f ? std::min(value, maximum) : 0.0f;
 }
 
-// Only plain sequences can be sampled on a stand-alone skeletal visual.
+/// Only plain sequences can be sampled on a stand-alone skeletal visual.
 std::optional<float> action_length(UObject* clip) {
     auto* type = static_cast<UClass*>(find(L"/Script/Engine.AnimSequence"));
     if (!usable(clip) || !usable(type) || clip->GetClassPrivate() != type) {
@@ -929,10 +930,10 @@ std::optional<float> action_length(UObject* clip) {
                    *length > 0.0f && *length <= 600.0f ? length : std::nullopt;
 }
 
-// Identifies which stock locomotion branch is active.
+/// Identifies which stock locomotion branch is active.
 enum class SeekerMotion { ground, dash, wall };
 
-// Reads the same gameplay flags that drive the stock animation transitions.
+/// Reads the same gameplay flags that drive the stock animation transitions.
 SeekerMotion seeker_motion(AnimRow state) {
     auto* field = state.type->GetPropertyByNameInChain(L"GameplayTags");
     if (!field || field->GetClass().GetFName().ToString() != L"StructProperty") {
@@ -961,7 +962,7 @@ SeekerMotion seeker_motion(AnimRow state) {
     return motion;
 }
 
-// Resolves the hanging or directional clip from the live wall BlendSpace.
+/// Resolves the hanging or directional clip from the live wall BlendSpace.
 UObject* capture_wall_clip(AnimRow state, UObject* anim, UObject* skeleton) {
     const auto input = animation_field<std::array<float, 2>>(state, L"InputMoveAxis", L"StructProperty");
     const auto scale = animation_field<float>(state, L"MoveVectorScale_Other", L"FloatProperty").value_or(1.0f);
@@ -994,7 +995,7 @@ UObject* capture_wall_clip(AnimRow state, UObject* anim, UObject* skeleton) {
     return clip;
 }
 
-// Chooses the stock loop from the same BlendSpace and speed input as the local Seeker graph.
+/// Chooses the stock loop from the same BlendSpace and speed input as the local Seeker graph.
 UObject* capture_locomotion_clip(AActor* player) {
     auto* mesh = object_field(player, L"Mesh");
     auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
@@ -1031,7 +1032,7 @@ UObject* capture_locomotion_clip(AActor* player) {
     return action_length(clip) ? clip : nullptr;
 }
 
-// One stock sequence currently evaluated by the local montage.
+/// One stock sequence currently evaluated by the local montage.
 struct ActionSample {
     UObject* montage{}; // Borrowed for the current callback.
     UObject* sequence{}; // Typed stock sequence selected from the montage.
@@ -1044,7 +1045,7 @@ struct ActionSample {
     bool looping{}; // The segment has another iteration after this one.
 };
 
-// Extracts the stock sequence evaluated at a montage phase.
+/// Extracts the stock sequence evaluated at a montage phase.
 std::optional<ActionSample> sample_montage(UObject* montage, float phase, float rate) {
     if (!usable(montage)) return std::nullopt;
     const auto montage_scale = animation_field<float>({montage->GetClassPrivate(), montage}, L"RateScale", L"FloatProperty");
@@ -1107,7 +1108,7 @@ std::optional<ActionSample> sample_montage(UObject* montage, float phase, float 
     return std::nullopt;
 }
 
-// Extracts the active stock segment generically, regardless of the montage's asset name.
+/// Extracts the active stock segment generically, regardless of the montage's asset name.
 std::optional<ActionSample> capture_action(AActor* player) {
     auto* mesh = object_field(player, L"Mesh");
     auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
@@ -1118,7 +1119,7 @@ std::optional<ActionSample> capture_action(AActor* player) {
     return phase && rate ? sample_montage(montage, *phase, *rate) : std::nullopt;
 }
 
-// Owns the seek binding for the one active track in a private Unreal montage slot.
+/// Owns the seek binding for the one active track in a private Unreal montage slot.
 struct MontagePlayback {
     FWeakObjectPtr anim; // Kept alive by the proxy's skeletal component.
     UFunction* seek{}; // Native AnimInstance::Montage_SetPosition.
@@ -1130,7 +1131,7 @@ struct MontagePlayback {
     bool disabled{}; // The replica falls back to plain sequence playback.
 };
 
-// Scrubs the sole active track. Outgoing tracks retain their poses during the blend.
+/// Scrubs the sole active track. Outgoing tracks retain their poses during the blend.
 bool seek_montage(MontagePlayback& playback, float phase) {
     auto* anim = playback.anim.Get();
     if (!playback.seek || !usable(anim)) {
@@ -1145,7 +1146,7 @@ bool seek_montage(MontagePlayback& playback, float phase) {
     return true;
 }
 
-// Keeps the single-node montage slot installed and uses Unreal's native pose weights.
+/// Keeps the single-node montage slot installed and uses Unreal's native pose weights.
 bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float length, float phase, ULONGLONG now,
                   ULONGLONG blend_ms = DefaultActionBlendMs) {
     if (playback.disabled || !usable(body) || !usable(clip)) {
@@ -1239,7 +1240,7 @@ bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float
     return !playback.disabled;
 }
 
-// A one-shot audio cue held by path because UE4SS may see assets without a weak serial.
+/// A one-shot audio cue held by path because UE4SS may see assets without a weak serial.
 struct ActionSound {
     std::string asset; // Stock wave or cue, resolved at playback.
     float at{}; // Cue time in sequence seconds.
@@ -1251,7 +1252,7 @@ struct ActionSound {
     std::int32_t weapon{}; // WeaponType in the cooked action cue.
 };
 
-// A stock one-shot weapon particle copied from the original notify.
+/// A stock one-shot weapon particle copied from the original notify.
 struct ActionParticle {
     CharacterEffect effect; // Authored stock particle and relative transform.
     float at{}; // Time in the stock swing sequence.
@@ -1260,7 +1261,7 @@ struct ActionParticle {
     bool spawned{}; // Keeps the observed effect available if local spawning fails.
 };
 
-// Cached vanilla sequence seek for engines that cannot establish the private slot.
+/// Cached vanilla sequence seek for engines that cannot establish the private slot.
 struct ActionPlayback {
     FWeakObjectPtr body{}; // The remote component being sampled.
     UFunction* seek{}; // Native stock SkeletalMeshComponent::SetPosition.
@@ -1274,7 +1275,7 @@ struct ActionPlayback {
     std::array<ActionParticle, 4> particles{}; // Bounded visual cues for this action's stock clip.
 };
 
-// Binds the plain sequence to the remote component without starting native animation events.
+/// Binds the plain sequence to the remote component without starting native animation events.
 ActionPlayback prepare_action(UObject* body, UObject* sequence, float length, ULONGLONG now) {
     auto* mode = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimationMode", 1, 8);
     auto* bind = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimation", 1, 16);
@@ -1304,7 +1305,7 @@ ActionPlayback prepare_action(UObject* body, UObject* sequence, float length, UL
     return playback;
 }
 
-// Samples the sequence locally between reliable transitions, with notifies suppressed.
+/// Samples the sequence locally between reliable transitions, with notifies suppressed.
 bool seek_sequence(ActionPlayback& playback, float position) {
     auto* body = playback.body.Get();
     if (!playback.seek || !usable(body)) {
@@ -1321,13 +1322,13 @@ bool seek_sequence(ActionPlayback& playback, float position) {
     return true;
 }
 
-// Keeps same-instance timing changes anchored to what the remote viewer was seeing.
+/// Keeps same-instance timing changes anchored to what the remote viewer was seeing.
 ActionAnimation presentation_timing(const ActionPlayback& playback, const ActionAnimation& action) {
     return {.position = playback.start_position, .play_rate = action.play_rate, .clip_start = action.clip_start,
             .clip_end = action.clip_end, .looping = action.looping};
 }
 
-// Keeps locomotion running on a local phase clock, including while an action plays.
+/// Keeps locomotion running on a local phase clock, including while an action plays.
 void advance_gait(MontagePlayback& playback, ULONGLONG elapsed) {
     if (!playback.disabled && playback.length > 0.0f) {
         const auto seconds = static_cast<double>(elapsed) * 0.001 * playback.scale;
@@ -1335,7 +1336,7 @@ void advance_gait(MontagePlayback& playback, ULONGLONG elapsed) {
     }
 }
 
-// Applies local mesh alignment to the network pawn transform.
+/// Applies local mesh alignment to the network pawn transform.
 Pose aligned(Pose pose, Pose offset) {
     const float angle = pose.yaw * DegreesToRadians;
     return {pose.x + offset.x * std::cos(angle) - offset.y * std::sin(angle),
@@ -1343,7 +1344,7 @@ Pose aligned(Pose pose, Pose offset) {
             pose.z + offset.z, pose.yaw + offset.yaw};
 }
 
-// Uses UE4.25's reflected transform envelope for deferred stock-actor spawning.
+/// Uses UE4.25's reflected transform envelope for deferred stock-actor spawning.
 AActor* spawn_actor(UWorld* world, UClass* type, Pose pose) {
     using Transform = FTransform::FTransform_AsPre500;
     const float half_yaw = pose.yaw * DegreesToRadians * 0.5f;
@@ -1357,7 +1358,7 @@ AActor* spawn_actor(UWorld* world, UClass* type, Pose pose) {
         finish->GetOuterPrivate() != library->GetClassPrivate()) {
         return nullptr;
     }
-    // Field identities and sizes match the installed UE4.25 reflection data.
+    /// Field identities and sizes match the installed UE4.25 reflection data.
     auto* context = scalar(begin, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), begin->GetParmsSize());
     auto* actor_class = scalar(begin, L"ActorClass", L"ClassProperty", sizeof(UClass*), begin->GetParmsSize());
     auto* initial = scalar(begin, L"SpawnTransform", L"StructProperty", sizeof(transform), begin->GetParmsSize());
@@ -1395,7 +1396,7 @@ AActor* spawn_actor(UWorld* world, UClass* type, Pose pose) {
     return actor;
 }
 
-// Restricts item references to shipped meshes in the game's item packages.
+/// Restricts item references to shipped meshes in the game's item packages.
 bool stock_item_mesh(std::string_view path) {
     const auto slash = path.rfind('/');
     const auto dot = path.find('.');
@@ -1405,7 +1406,7 @@ bool stock_item_mesh(std::string_view path) {
            dot != std::string_view::npos && dot > slash + 1 && path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
 }
 
-// The replica uses only ordinary bone and socket names, with bounded offsets.
+/// The replica uses only ordinary bone and socket names, with bounded offsets.
 bool valid_held_item(const HeldItemAppearance& item) {
     const auto bounded = [](const auto& values, float minimum, float maximum) {
         return std::all_of(values.begin(), values.end(), [=](float value) {
@@ -1418,7 +1419,7 @@ bool valid_held_item(const HeldItemAppearance& item) {
            bounded(item.scale, 0.01f, 10.0f);
 }
 
-// Encodes only the visible ASCII names used by stock item assets and sockets.
+/// Encodes only the visible ASCII names used by stock item assets and sockets.
 std::string item_name(std::wstring_view name) {
     std::string result;
     result.reserve(name.size());
@@ -1431,7 +1432,7 @@ std::string item_name(std::wstring_view name) {
     return result;
 }
 
-// Converts a stock sequence notify to the time used by the local pose sampler.
+/// Converts a stock sequence notify to the time used by the local pose sampler.
 std::optional<float> action_notify_time(AnimRow event, float start, float end) {
     const auto time = animation_field<float>(event, L"LinkValue", L"FloatProperty");
     const auto link = animation_field<std::uint8_t>(event, L"CachedLinkMethod", L"ByteProperty");
@@ -1442,7 +1443,7 @@ std::optional<float> action_notify_time(AnimRow event, float start, float end) {
     return std::isfinite(offset) ? std::clamp(*time + offset, start, end) : *time;
 }
 
-// The cooked sound cue orders weapon branches independently of the gameplay enum.
+/// The cooked sound cue orders weapon branches independently of the gameplay enum.
 std::optional<std::int32_t> action_sound_weapon(std::string_view path) {
     constexpr std::string_view root = "/Game/MadeInAbyss/Characters/Seeker/Animations/";
     constexpr std::array<std::string_view, 5> families{"Pickel", "Gun", "Bow", "Machete", "Reg"};
@@ -1456,9 +1457,9 @@ std::optional<std::int32_t> action_sound_weapon(std::string_view path) {
         std::optional<std::int32_t>(static_cast<std::int32_t>(found - families.begin()));
 }
 
-// Uses the stock male or female Seeker effort voice in the listener's audio language.
+/// Uses the stock male or female Seeker effort voice in the listener's audio language.
 std::string action_voice_path(std::int32_t index, AActor* listener, bool masculine) {
-    // Cooked voice cue slots for short hurt, jump, and weapon effort sounds.
+    /// Cooked voice cue slots for short hurt, jump, and weapon effort sounds.
     if ((index < 7 || index > 9) && index != 12 && index != 19 && index != 26) {
         return {};
     }
@@ -1470,7 +1471,7 @@ std::string action_voice_path(std::int32_t index, AActor* listener, bool masculi
     return "/Game/MadeInAbyss/Sounds/CueVoice/" + std::string(japanese ? "ja/" : "en/") + bank + wave + "." + wave;
 }
 
-// Reads audio cues without executing animation notifies on the remote actor.
+/// Reads audio cues without executing animation notifies on the remote actor.
 void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAnimation& action,
                         AActor* listener, bool masculine) {
     constexpr auto movement_sound = 0; // SDK EActionSeKind.
@@ -1534,7 +1535,7 @@ void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAni
     }
 }
 
-// Delegates audited SFX to the game's own spatial action cue and switch parameters.
+/// Delegates audited SFX to the game's own spatial action cue and switch parameters.
 bool play_seeker_sound(AActor* actor, const ActionSound& cue) {
     auto* get = function(L"/Script/MadeInAbyss.MIASingletonObject:GetInstance", 1, 16, true);
     auto* play = function(L"/Script/MadeInAbyss.MIASingletonObject:PlayActionSe", 5, 48);
@@ -1568,7 +1569,7 @@ bool play_seeker_sound(AActor* actor, const ActionSound& cue) {
     return usable(*audio->ContainerPtrToValuePtr<UObject*>(frame.data()));
 }
 
-// Plays a stock sound from the replica's current position through Unreal's audio system.
+/// Plays a stock sound from the replica's current position through Unreal's audio system.
 bool play_action_sound(AActor* actor, const ActionSound& cue) {
     if (cue.kind >= 0) {
         return play_seeker_sound(actor, cue);
@@ -1607,7 +1608,7 @@ bool play_action_sound(AActor* actor, const ActionSound& cue) {
 
 using ItemTransform = FTransform::FTransform_AsPre500; // UE4.25's actual reflected transform size.
 
-// Reads a mesh or socket's world transform in the checked UE4.25 envelope.
+/// Reads a mesh or socket's world transform in the checked UE4.25 envelope.
 bool item_world_transform(UObject* component, FName socket, ItemTransform& value) {
     const bool from_socket = socket != FName{};
     auto* query = from_socket ? function(L"/Script/Engine.SceneComponent:GetSocketTransform", 3, 80) :
@@ -1629,7 +1630,7 @@ bool item_world_transform(UObject* component, FName socket, ItemTransform& value
     return true;
 }
 
-// Uses Unreal's transform math to account for nested component offsets and socket scale.
+/// Uses Unreal's transform math to account for nested component offsets and socket scale.
 template <class Visual>
 bool component_offset(UObject* component, UObject* parent, FName socket, Visual& held) {
     ItemTransform child{};
@@ -1666,7 +1667,7 @@ bool component_offset(UObject* component, UObject* parent, FName socket, Visual&
     return true;
 }
 
-// Captures the visible mesh of the current item from the stock holding manager.
+/// Captures the visible mesh of the current item from the stock holding manager.
 std::optional<HeldItemAppearance> capture_held_item(AActor* player) {
     auto* manager = object_field(player, L"HoldingItemManagerComponent");
     auto* manager_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent"));
@@ -1706,7 +1707,7 @@ std::optional<HeldItemAppearance> capture_held_item(AActor* player) {
         if (!stock_item_mesh(held.mesh)) {
             continue;
         }
-        // An item can be attached through a small hierarchy of holder components.
+        /// An item can be attached through a small hierarchy of holder components.
         auto* child = mesh;
         for (unsigned hops = 0; child && hops < 6; ++hops) {
             auto* parent = object_field(child, L"AttachParent");
@@ -1731,7 +1732,7 @@ std::optional<HeldItemAppearance> capture_held_item(AActor* player) {
     return std::nullopt;
 }
 
-// Requires the advertised socket to exist on the resolved remote body.
+/// Requires the advertised socket to exist on the resolved remote body.
 bool has_item_socket(UObject* body, FName socket) {
     auto* query = function(L"/Script/Engine.SceneComponent:DoesSocketExist", 2, 24);
     if (!query) {
@@ -1748,7 +1749,7 @@ bool has_item_socket(UObject* body, FName socket) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-// Builds the bounded local grip transform through Unreal's own rotation convention.
+/// Builds the bounded local grip transform through Unreal's own rotation convention.
 bool apply_item_offset(UObject* component, const HeldItemAppearance& held) {
     auto* library = find(L"/Script/Engine.Default__KismetMathLibrary");
     auto* make = function(L"/Script/Engine.KismetMathLibrary:MakeTransform", 4, 96, true);
@@ -1778,7 +1779,7 @@ bool apply_item_offset(UObject* component, const HeldItemAppearance& held) {
     return true;
 }
 
-// Binds a plain static mesh without instantiating its held-item gameplay Blueprint.
+/// Binds a plain static mesh without instantiating its held-item gameplay Blueprint.
 bool bind_item_static_mesh(UObject* component, UObject* mesh) {
     auto* setter = function(L"/Script/Engine.StaticMeshComponent:SetStaticMesh", 2, 24);
     auto* asset = setter ? scalar(setter, L"NewMesh", L"ObjectProperty", sizeof(UObject*), setter->GetParmsSize()) : nullptr;
@@ -1791,7 +1792,7 @@ bool bind_item_static_mesh(UObject* component, UObject* mesh) {
     return object_field(component, L"StaticMesh") == mesh;
 }
 
-// Spawns a local mesh actor that shares the replica's hand socket and carries no gameplay state.
+/// Spawns a local mesh actor that shares the replica's hand socket and carries no gameplay state.
 FWeakObjectPtr spawn_held_visual(UWorld* world, UObject* body, Pose pose, const HeldItemAppearance& held) {
     if (!body || !valid_held_item(held)) {
         return {};
@@ -1826,7 +1827,7 @@ FWeakObjectPtr spawn_held_visual(UWorld* world, UObject* body, Pose pose, const 
     return {};
 }
 
-// One started or pending emitter owned by a remote replica.
+/// One started or pending emitter owned by a remote replica.
 struct RemoteEffectSlot {
     FWeakObjectPtr owner; // The inert actor owning the attachment component.
     FWeakObjectPtr component; // Used when the engine has assigned a weak serial.
@@ -1840,7 +1841,7 @@ struct RemoteEffectSlot {
     bool trail{};
 };
 
-// A nearby Steam label follows the owned replica and never controls gameplay.
+/// A nearby Steam label follows the owned replica and never controls gameplay.
 struct PlayerNameTag {
     FWeakObjectPtr actor; // Only this locally spawned text actor may be changed.
     std::shared_ptr<const std::wstring> display_name; // Last name successfully assigned to the actor.
@@ -1849,7 +1850,7 @@ struct PlayerNameTag {
     float height{150.0f}; // Offset from the replica origin until bounds are available.
 };
 
-// Holds only serial-backed identities of test-independent visual actors.
+/// Holds only serial-backed identities of test-independent visual actors.
 struct Proxy {
     FWeakObjectPtr actor;
     PlayerNameTag name_tag; // The label has the same map lifetime as this replica.
@@ -1875,7 +1876,7 @@ struct Proxy {
     ULONGLONG renewed{};
 };
 
-// Removes the owned label on map change, disconnect, or leaving its display range.
+/// Removes the owned label on map change, disconnect, or leaving its display range.
 void retire_name_tag(PlayerNameTag& tag) {
     if (auto* actor = static_cast<AActor*>(tag.actor.Get()); usable(actor)) {
         actor->SetActorHiddenInGame(true);
@@ -1884,7 +1885,7 @@ void retire_name_tag(PlayerNameTag& tag) {
     tag = {};
 }
 
-// Copies UTF-16 Steam text through Unreal's own string-to-text converter.
+/// Copies UTF-16 Steam text through Unreal's own string-to-text converter.
 bool set_name_tag_text(UObject* text_component, const std::wstring& name) {
     auto* set_text = function(L"/Script/Engine.TextRenderComponent:K2_SetText", 1, 32);
     auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
@@ -1913,7 +1914,7 @@ bool set_name_tag_text(UObject* text_component, const std::wstring& name) {
     return true;
 }
 
-// Uses the native text actor's centered, bottom-aligned world geometry.
+/// Uses the native text actor's centered, bottom-aligned world geometry.
 bool configure_name_tag(UObject* component) {
     auto* scale = function(L"/Script/Engine.TextRenderComponent:SetWorldSize", 1, 8);
     auto* align = function(L"/Script/Engine.TextRenderComponent:SetHorizontalAlignment", 1, 8);
@@ -1931,13 +1932,13 @@ bool configure_name_tag(UObject* component) {
     return true;
 }
 
-// Stock actor bounds used by name placement and melee contact checks.
+/// Stock actor bounds used by name placement and melee contact checks.
 struct ActorBox {
     std::array<float, 3> center{};
     std::array<float, 3> extent{};
 };
 
-// Measures the actor without including attached cosmetic actors.
+/// Measures the actor without including attached cosmetic actors.
 std::optional<ActorBox> actor_box(AActor* actor) {
     auto* bounds = function(L"/Script/Engine.Actor:GetActorBounds", 4, 32);
     auto* origin = bounds ? scalar(bounds, L"Origin", L"StructProperty", 3 * sizeof(float), bounds->GetParmsSize()) : nullptr;
@@ -1957,7 +1958,7 @@ std::optional<ActorBox> actor_box(AActor* actor) {
     return box;
 }
 
-// Updates name height at a lower rate than camera-facing placement.
+/// Updates name height at a lower rate than camera-facing placement.
 void update_name_tag_height(PlayerNameTag& tag, AActor* body, float body_z, ULONGLONG now) {
     if (now < tag.next_bounds) {
         return;
@@ -1971,7 +1972,7 @@ void update_name_tag_height(PlayerNameTag& tag, AActor* body, float body_z, ULON
     }
 }
 
-// Places one local label above the body and turns its positive X axis toward the camera.
+/// Places one local label above the body and turns its positive X axis toward the camera.
 void sync_name_tag(Proxy& proxy, AActor* body, UWorld* world, Pose local, const std::array<float, 3>& camera,
                    const std::shared_ptr<const std::wstring>& display_name, ULONGLONG now) {
     auto& tag = proxy.name_tag;
@@ -2026,7 +2027,7 @@ void sync_name_tag(Proxy& proxy, AActor* body, UWorld* world, Pose local, const 
     actor->K2_SetActorLocationAndRotation({at.x, at.y, label_z}, {pitch, yaw, 0.0f}, false, hit, true);
 }
 
-// Destroys only the inert actor owned by this replica.
+/// Destroys only the inert actor owned by this replica.
 void retire_held_visual(Proxy& proxy) {
     if (auto* actor = static_cast<AActor*>(proxy.held_actor.Get()); usable(actor)) {
         actor->SetActorHiddenInGame(true);
@@ -2035,16 +2036,16 @@ void retire_held_visual(Proxy& proxy) {
     proxy.held_actor = FWeakObjectPtr{};
 }
 
-// Determines whether the same actor can represent the newly sampled grip.
+/// Determines whether the same actor can represent the newly sampled grip.
 bool same_held_binding(const HeldItemAppearance& a, const HeldItemAppearance& b) {
     return a.mesh == b.mesh && a.socket == b.socket && a.skeletal == b.skeletal;
 }
 
-// Applies equipment to the hand independently of body and animation updates.
+/// Applies equipment to the hand independently of body and animation updates.
 void sync_held_visual(Proxy& proxy, UWorld* world, AActor* body_actor,
                       const std::shared_ptr<const HeldItemAppearance>& desired, ULONGLONG now) {
     if (proxy.held_item != desired && (!proxy.held_item || !desired || !(*proxy.held_item == *desired))) {
-        // A changed grip can reuse the same mesh actor and hand attachment.
+        /// A changed grip can reuse the same mesh actor and hand attachment.
         if (desired && valid_held_item(*desired) && proxy.held_item && same_held_binding(*desired, *proxy.held_item)) {
             auto* actor = proxy.held_actor.Get();
             auto* component = object_field(actor, desired->skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
@@ -2065,13 +2066,13 @@ void sync_held_visual(Proxy& proxy, UWorld* world, AActor* body_actor,
     proxy.held_actor = spawn_held_visual(world, body, aligned(proxy.pose, proxy.offset), *desired);
 }
 
-// Returns the owned replica component selected by a cosmetic effect.
+/// Returns the owned replica component selected by a cosmetic effect.
 UObject* effect_component(UObject* owner, EffectAnchor anchor) {
     auto* component = object_field(owner, L"SkeletalMeshComponent");
     return component || anchor == EffectAnchor::body ? component : object_field(owner, L"StaticMeshComponent");
 }
 
-// Rejects paths and parameters outside the stock particle visual contract.
+/// Rejects paths and parameters outside the stock particle visual contract.
 bool valid_remote_effect(const CharacterEffect& effect) {
     constexpr auto valid_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.";
     const auto slash = effect.asset.rfind('/');
@@ -2105,7 +2106,7 @@ bool valid_remote_effect(const CharacterEffect& effect) {
     return true;
 }
 
-// Finds this emitter among fresh children of its owned attachment component.
+/// Finds this emitter among fresh children of its owned attachment component.
 UObject* owned_effect_component(const RemoteEffectSlot& slot) {
     if (auto* component = slot.component.Get(); usable(component)) {
         return component;
@@ -2141,7 +2142,7 @@ UObject* owned_effect_component(const RemoteEffectSlot& slot) {
     return nullptr;
 }
 
-// Stops only the owned cosmetic emitter. The engine destroys it after its particles finish.
+/// Stops only the owned cosmetic emitter. The engine destroys it after its particles finish.
 void stop_remote_effect(RemoteEffectSlot& slot) {
     if (auto* component = owned_effect_component(slot)) {
         if (slot.trail) {
@@ -2157,7 +2158,7 @@ void stop_remote_effect(RemoteEffectSlot& slot) {
     slot = {};
 }
 
-// Starts a trail on the already-validated pair of sockets.
+/// Starts a trail on the already-validated pair of sockets.
 bool begin_remote_trail(UObject* component, FName first, FName second, const CharacterEffect& effect) {
     auto* begin = function(L"/Script/Engine.ParticleSystemComponent:BeginTrails", 4, 32);
     if (!begin) {
@@ -2182,7 +2183,7 @@ bool begin_remote_trail(UObject* component, FName first, FName second, const Cha
     return true;
 }
 
-// Freezes a burst at its spawn transform when its stock notify uses world space.
+/// Freezes a burst at its spawn transform when its stock notify uses world space.
 void detach_particle(UObject* component) {
     auto* detach = function(L"/Script/Engine.SceneComponent:K2_DetachFromComponent", 4, 8);
     if (!detach) {
@@ -2199,7 +2200,7 @@ void detach_particle(UObject* component) {
     component->ProcessEvent(detach, frame.data());
 }
 
-// Instantiates only a typed stock Cascade system through the native visual API.
+/// Instantiates only a typed stock Cascade system through the native visual API.
 bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const CharacterEffect& effect, bool detached = false) {
     auto* parent = effect_component(owner, effect.anchor);
     if (!parent) {
@@ -2279,7 +2280,7 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     return true;
 }
 
-// Copies stock weapon bursts from the animation instead of hard-coding each weapon or combo.
+/// Copies stock weapon bursts from the animation instead of hard-coding each weapon or combo.
 void read_action_particles(ActionPlayback& playback, UObject* clip, const ActionAnimation& action) {
     const auto end = action_clip_end(action, playback.length);
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
@@ -2321,13 +2322,13 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
     }
 }
 
-// Lets the bridge report the first successful start without logging every effect.
+/// Lets the bridge report the first successful start without logging every effect.
 struct EffectStarts {
     bool particle{};
     bool trail{};
 };
 
-// Reconciles at most four active instances without respawning completed bursts.
+/// Reconciles at most four active instances without respawning completed bursts.
 EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const CharacterEffects>& desired, ULONGLONG now) {
     EffectStarts started;
     if (!desired || desired->active.size() > proxy.effects.size()) {
@@ -2338,7 +2339,7 @@ EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const Chara
         }
         return started;
     }
-    // Authored swing bursts never use the fallback, even if their action has already ended.
+    /// Authored swing bursts never use the fallback, even if their action has already ended.
     const auto authored = [&](const CharacterEffect& effect) {
         return effect.trail_start.empty() && (authored_swing_burst(effect.asset) ||
             std::any_of(proxy.playback.particles.begin(), proxy.playback.particles.end(), [&](const auto& cue) {
@@ -2389,7 +2390,7 @@ EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const Chara
     return started;
 }
 
-// Socket-relative transforms can differ slightly as the same grip animates.
+/// Socket-relative transforms can differ slightly as the same grip animates.
 bool same_held_visual(const HeldItemAppearance& a, const HeldItemAppearance& b) {
     if (!same_held_binding(a, b) || a.stance != b.stance) {
         return false;
@@ -2404,7 +2405,7 @@ bool same_held_visual(const HeldItemAppearance& a, const HeldItemAppearance& b) 
     return true;
 }
 
-// Matches only a freshly validated object. UE4SS does not assign missing weak serials.
+/// Matches only a freshly validated object. UE4SS does not assign missing weak serials.
 struct EffectIdentity {
     EffectIdentity() = default;
     explicit EffectIdentity(UObject* object) {
@@ -2425,7 +2426,7 @@ struct EffectIdentity {
     bool serial_backed{};
 };
 
-// Retains the initial grip for the lifetime of one attached particle activation.
+/// Retains the initial grip for the lifetime of one attached particle activation.
 struct LocalEffect {
     EffectIdentity component;
     EffectIdentity particle;
@@ -2433,19 +2434,19 @@ struct LocalEffect {
     EffectIdentity notify_body; // Only set for a trail driven directly by a native notify.
 };
 
-// Matches the original Blueprint notify and the two dry effects selected by it.
+/// Matches the original Blueprint notify and the two dry effects selected by it.
 constexpr auto FootstepNotify = L"/Game/MadeInAbyss/Core/Notifies/Seeker/AN_FootEffect.AN_FootEffect_C:Received_Notify";
 constexpr std::wstring_view FootstepDust = L"/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Run_01.PS_Chr0001_Run_01";
 constexpr std::wstring_view FootstepDustAlternate = L"/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Run_03.PS_Chr0001_Run_03";
 constexpr ULONGLONG FootstepHold = 150; // Leaves time for the next reliable cosmetic update.
 
-// Keeps the short stock burst visible to the network pump even if it ends between samples.
+/// Keeps the short stock burst visible to the network pump even if it ends between samples.
 struct RetainedFootstep {
     LocalEffect effect;
     ULONGLONG until{}; // Expiry of the retained copy, measured on the game thread.
 };
 
-// A trail definition read from the locally animated body on this tick.
+/// A trail definition read from the locally animated body on this tick.
 struct NativeTrail {
     UObject* notify{};
     UObject* particle{};
@@ -2455,6 +2456,7 @@ struct NativeTrail {
     float width{1};
 };
 
+/// Active stock trails associated with an animation instance.
 struct NativeTrails {
     std::array<NativeTrail, 8> entries{}; // An action can contain several simultaneous trails.
     std::size_t count{};
@@ -2477,7 +2479,7 @@ float active_trail_width(UObject* anim, FName curve) {
     return std::isfinite(value) && value > 0.0f && value <= 10.0f ? value : 1.0f;
 }
 
-// Extracts active trail sockets from the shipped notify state, independent of the weapon.
+/// Extracts active trail sockets from the shipped notify state, independent of the weapon.
 NativeTrails active_trails(UObject* body) {
     NativeTrails result;
     auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
@@ -2507,7 +2509,7 @@ NativeTrails active_trails(UObject* body) {
     return result;
 }
 
-// Checks the published names and limits before latching a new effect.
+/// Checks the published names and limits before latching a new effect.
 bool valid_local_effect(const CharacterEffect& effect) {
     const auto socket_is_safe = [](const std::string& name) {
         return name.size() <= 64 && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos;
@@ -2532,7 +2534,7 @@ bool valid_local_effect(const CharacterEffect& effect) {
            bounded(effect.scale, 0.0f, 10.0f);
 }
 
-// Verifies the runtime's attachment array before reading its component pointers.
+/// Verifies the runtime's attachment array before reading its component pointers.
 const FScriptArray* effect_children(UObject* component) {
     auto* field = scalar(component, L"AttachChildren", L"ArrayProperty", sizeof(FScriptArray), component->GetClassPrivate()->GetPropertiesSize());
     auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
@@ -2543,9 +2545,9 @@ const FScriptArray* effect_children(UObject* component) {
     return array->Num() > 0 && array->Num() <= 128 && array->GetData() ? array : nullptr;
 }
 
-// Holds the short active list and gives each new activation a stable wire identity.
+/// Holds the short active list and gives each new activation a stable wire identity.
 struct EffectCapture {
-    // Remembers a particle already represented by a notify until the native component finishes.
+    /// Remembers a particle already represented by a notify until the native component finishes.
     struct NotifyParticle {
         EffectIdentity component;
         EffectIdentity particle;
@@ -2565,7 +2567,7 @@ struct EffectCapture {
     }
 };
 
-// Publishes the real active trail before looking for its particle component.
+/// Publishes the real active trail before looking for its particle component.
 void collect_trails(UObject* body, UObject* held_mesh, const NativeTrails& trails,
                     const EffectCapture& previous, EffectCapture& captured) {
     auto* asset_type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystem"));
@@ -2622,7 +2624,7 @@ void collect_trails(UObject* body, UObject* held_mesh, const NativeTrails& trail
     }
 }
 
-// Skips a live particle also represented by a notify, including its native drain period.
+/// Skips a live particle also represented by a notify, including its native drain period.
 bool notify_particle(UObject* component, UObject* asset, const EffectCapture& previous, EffectCapture& captured) {
     const auto matches = [&](const EffectCapture::NotifyParticle& pair) {
         return pair.component.matches(component) && pair.particle.matches(asset);
@@ -2641,7 +2643,7 @@ bool notify_particle(UObject* component, UObject* asset, const EffectCapture& pr
     return true;
 }
 
-// Observes real local Cascade components, never the separate remote proxy actors.
+/// Observes real local Cascade components, never the separate remote proxy actors.
 void collect_effects(UObject* root, UObject* anchor, UObject* exclude, EffectAnchor kind,
                      const EffectCapture& previous, EffectCapture& captured) {
     auto* component_type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystemComponent"));
@@ -2649,7 +2651,7 @@ void collect_effects(UObject* root, UObject* anchor, UObject* exclude, EffectAnc
     if (!usable(root) || !usable(anchor) || !usable(component_type) || !usable(asset_type)) {
         return;
     }
-    // A fixed traversal bound covers stock hand/body attachments without a world scan.
+    /// A fixed traversal bound covers stock hand/body attachments without a world scan.
     struct Node { UObject* component{}; FName socket{}; unsigned depth{}; };
     std::array<Node, 64> nodes{};
     nodes[0] = {root, {}, 0};
@@ -2725,9 +2727,9 @@ void collect_effects(UObject* root, UObject* anchor, UObject* exclude, EffectAnc
     }
 }
 
-// Presents read-only peer health in separate instances of the stock companion gauge.
+/// Presents read-only peer health in separate instances of the stock companion gauge.
 class PeerHealthHud {
-    // Stores the last value sent to one owned widget and a fallback for unassigned weak serials.
+    /// Stores the last value sent to one owned widget and a fallback for unassigned weak serials.
     struct Row {
         PeerId peer{};
         PlayerHealth health{};
@@ -2739,7 +2741,7 @@ class PeerHealthHud {
     static constexpr auto GaugeClass =
         L"/Game/MadeInAbyss/UI/HUD/WBP_NPCHPGauge.WBP_NPCHPGauge_C";
 
-    // Checks the Blueprint function and the object that owns its parameter frame.
+    /// Checks the Blueprint function and the object that owns its parameter frame.
     static UFunction* gauge_event(UObject* gauge, const wchar_t* path, unsigned count, std::size_t capacity) {
         auto* object = find(path);
         if (!usable(gauge) || !usable(object) || !object->IsA<UFunction>()) {
@@ -2751,7 +2753,7 @@ class PeerHealthHud {
                event->GetParmsSize() <= capacity ? event : nullptr;
     }
 
-    // Gets the original VerticalBox without touching the stock array of four gauges.
+    /// Gets the original VerticalBox without touching the stock array of four gauges.
     static UObject* panel_for(UObject* controller) {
         auto* hud = object_field(controller, L"WBP_HUDLayout");
         auto* base_gauge = object_field(hud, L"WBP_NPCHPGauge0");
@@ -2764,7 +2766,7 @@ class PeerHealthHud {
         return panel && panel->IsA(panel_type) ? panel : nullptr;
     }
 
-    // Creates the same widget class the game uses, owned by the local player.
+    /// Creates the same widget class the game uses, owned by the local player.
     static UObject* create_gauge(UObject* controller) {
         auto* make = function(L"/Script/UMG.WidgetBlueprintLibrary:Create", 4, 32, true);
         auto* library = find(L"/Script/UMG.Default__WidgetBlueprintLibrary");
@@ -2790,7 +2792,7 @@ class PeerHealthHud {
         return usable(gauge) && gauge->GetClassPrivate() == gauge_type ? gauge : nullptr;
     }
 
-    // Appends an owned gauge after the game-managed rows.
+    /// Appends an owned gauge after the game-managed rows.
     static bool append(UObject* panel, UObject* gauge) {
         auto* add = function(L"/Script/UMG.VerticalBox:AddChildToVerticalBox", 2, 16);
         auto* child = add ? scalar(add, L"Content", L"ObjectProperty", sizeof(UObject*), add->GetParmsSize()) : nullptr;
@@ -2804,7 +2806,7 @@ class PeerHealthHud {
         return usable(*result->ContainerPtrToValuePtr<UObject*>(frame.data()));
     }
 
-    // Initializes the stock gauge with a stable Steam identity and the current health.
+    /// Initializes the stock gauge with a stable Steam identity and the current health.
     static bool initialize(UObject* gauge, const PeerHealth& peer) {
         auto* event = gauge_event(gauge,
             L"/Game/MadeInAbyss/UI/HUD/WBP_NPCHPGauge.WBP_NPCHPGauge_C:InitializeParameters", 4, 48);
@@ -2844,7 +2846,7 @@ class PeerHealthHud {
         return true;
     }
 
-    // Updates the gauge's scale on a maximum change and animates normal health changes.
+    /// Updates the gauge's scale on a maximum change and animates normal health changes.
     static bool update(UObject* gauge, PlayerHealth previous, PlayerHealth health) {
         const bool rescale = previous.maximum != health.maximum;
         auto* event = gauge_event(gauge, rescale ?
@@ -2871,13 +2873,13 @@ class PeerHealthHud {
         return true;
     }
 
-    // Resolves only a widget this class created, even after a HUD is replaced.
+    /// Resolves only a widget this class created, even after a HUD is replaced.
     static UObject* widget(const Row& row) {
         auto* object = row.identity.serial_backed ? row.identity.weak.Get() : find(row.path.c_str());
         return usable(object) && row.identity.matches(object) ? object : nullptr;
     }
 
-    // Removes one owned child without changing the stock panel or its spacers.
+    /// Removes one owned child without changing the stock panel or its spacers.
     static void remove(UObject* gauge) {
         auto* detach = function(L"/Script/UMG.Widget:RemoveFromParent", 0, 8);
         if (usable(gauge) && detach) {
@@ -2886,7 +2888,7 @@ class PeerHealthHud {
     }
 
 public:
-    // Reconciles the display with the latest authenticated peer health on the game thread.
+    /// Reconciles the display with the latest authenticated peer health on the game thread.
     void sync(AActor* player, const std::vector<PeerHealth>& peers, ULONGLONG now) {
         if (peers.empty()) {
             clear();
@@ -2921,7 +2923,7 @@ public:
         for (const auto& peer : peers) {
             auto row = std::ranges::find(rows_, peer.peer, &Row::peer);
             if (row != rows_.end()) {
-                // Steam can supply the name shortly after the health row first appears.
+                /// Steam can supply the name shortly after the health row first appears.
                 if (row->display_name != peer.display_name) {
                     if (initialize(widget(*row), peer)) {
                         row->display_name = peer.display_name;
@@ -2942,7 +2944,7 @@ public:
         }
     }
 
-    // Detaches our gauges on leave, level travel, or HUD replacement.
+    /// Detaches our gauges on leave, level travel, or HUD replacement.
     void clear() {
         for (const auto& row : rows_) {
             remove(widget(row));
@@ -2960,7 +2962,7 @@ private:
     ULONGLONG next_create_{}; // Prevents recreating widgets repeatedly if binding fails.
 };
 
-// Reads one native scalar from the initialized local player or status object.
+/// Reads one native scalar from the initialized local player or status object.
 std::optional<float> native_float(UObject* object, const wchar_t* path) {
     auto* query = function(path, 1, 8);
     auto* result = query ? scalar(query, L"ReturnValue", L"FloatProperty", sizeof(float), query->GetParmsSize()) : nullptr;
@@ -2973,23 +2975,24 @@ std::optional<float> native_float(UObject* object, const wchar_t* path) {
     return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
 }
 
-// The stock status manager owns the live gauges rather than the HUD widgets.
+/// The stock status manager owns the live gauges rather than the HUD widgets.
 UObject* status_manager(AActor* actor) {
     auto* status = object_field(actor, L"StatusManager");
     auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIACharacterStatus"));
     return status && usable(type) && status->IsA(type) ? status : nullptr;
 }
 
-enum class SubGauge : std::uint8_t { satiety = 0, stamina = 1 }; // SDK ECharaStatusKind.
+/// Stock secondary gauge identifiers accepted by the reflected status API.
+enum class SubGauge : std::uint8_t { satiety = 0, stamina = 1 }; ///< SDK ECharaStatusKind.
 
-// Checks the stock one-byte reflected gauge selector.
+/// Checks the stock one-byte reflected gauge selector.
 FProperty* gauge_kind(UFunction* call) {
     if (!call) return nullptr;
     auto* field = scalar(call, L"InKind", L"EnumProperty", 1, call->GetParmsSize());
     return field ? field : scalar(call, L"InKind", L"ByteProperty", 1, call->GetParmsSize());
 }
 
-// Uses the game's current gauge value, including changes made by native gameplay.
+/// Uses the game's current gauge value, including changes made by native gameplay.
 std::optional<float> read_gauge(UObject* status, SubGauge kind) {
     auto* query = function(L"/Script/MadeInAbyss.MIACharacterStatus:GetSubGaugeValue", 2, 16);
     auto* selector = gauge_kind(query);
@@ -3002,7 +3005,7 @@ std::optional<float> read_gauge(UObject* status, SubGauge kind) {
     return std::isfinite(value) ? std::optional<float>(value) : std::nullopt;
 }
 
-// Samples all three checkpoint gauges from the same living pawn.
+/// Samples all three checkpoint gauges from the same living pawn.
 std::optional<PlayerVitals> read_vitals(UObject* status, float health) {
     const auto satiety = read_gauge(status, SubGauge::satiety);
     const auto stamina = read_gauge(status, SubGauge::stamina);
@@ -3012,7 +3015,7 @@ std::optional<PlayerVitals> read_vitals(UObject* status, float health) {
     return PlayerVitals{health, *satiety, *stamina};
 }
 
-// Refreshes only the local stock health display after the status object changes.
+/// Refreshes only the local stock health display after the status object changes.
 void refresh_player_health_gauge(AActor* actor, float current) {
     auto* hud = object_field(object_field(actor, L"Controller"), L"WBP_HUDLayout");
     auto* event = hud ? hud->GetFunctionByNameInChain(L"SetPlayerGauge") : nullptr;
@@ -3026,7 +3029,7 @@ void refresh_player_health_gauge(AActor* actor, float current) {
     hud->ProcessEvent(event, frame.data());
 }
 
-// Applies signed deltas through the stock status functions on the restored local pawn.
+/// Applies signed deltas through the stock status functions on the restored local pawn.
 bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, PlayerVitals saved, float maximum) {
     auto* life = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoveryLife", 1, 8);
     auto* gauge = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoverySubGauge", 2, 16);
@@ -3059,7 +3062,7 @@ bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, Player
            matches(read_gauge(status, SubGauge::stamina), saved.stamina);
 }
 
-// Visits actors of a stock class in the current world and releases the engine's output array.
+/// Visits actors of a stock class in the current world and releases the engine's output array.
 template<class Visit>
 bool for_each_stock_actor(AActor* player, UWorld* world, const wchar_t* class_path, Visit visit) {
     auto* type = static_cast<UClass*>(find(class_path));
@@ -3093,20 +3096,20 @@ bool for_each_stock_actor(AActor* player, UWorld* world, const wchar_t* class_pa
     return true;
 }
 
-// Visits live native enemies in the current world.
+/// Visits live native enemies in the current world.
 template<class Visit>
 bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
     return for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIAEnemyBase", visit);
 }
 
 #include "enemy_damage.inc"
-#include "shared_hit_audio.inc"
+#include "shared_hit_feedback.inc"
 #include "guest_enemy_view.inc"
 #include "enemy_guest_target.inc"
 #include "guest_spawn_executor.inc"
 #include "guest_spawn_authority.inc"
 
-// Computes a sphere-to-body test from the world's current stock component bounds.
+/// Computes a sphere-to-body test from the world's current stock component bounds.
 float box_distance_squared(const ActorBox& box, const std::array<float, 3>& point) {
     float distance = 0.0f;
     for (std::size_t i = 0; i < point.size(); ++i) {
@@ -3116,7 +3119,7 @@ float box_distance_squared(const ActorBox& box, const std::array<float, 3>& poin
     return distance;
 }
 
-// Tests the host's live visibility from the proxy, excluding the two ends of the attack.
+/// Tests the host's live visibility from the proxy, excluding the two ends of the attack.
 bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) {
     constexpr float Reach = 275.0f; // Broad upper bound in centimeters before the stock visibility trace.
     const std::array<float, 3> origin{attacker.x, attacker.y, attacker.z};
@@ -3156,7 +3159,7 @@ bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) 
     return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-// Selects the compatible terminal pose, including the stock Stinger's three-part death.
+/// Selects the compatible terminal pose, including the stock Stinger's three-part death.
 UObject* stock_corpse_sequence(UObject* mesh, std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
     const auto family = stock_enemy_animation_family(path);
@@ -3169,9 +3172,9 @@ UObject* stock_corpse_sequence(UObject* mesh, std::string_view path) {
     return skeleton && object_field(clip, L"Skeleton") == skeleton ? clip : nullptr;
 }
 
-// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
+/// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
-    // Keeps the host clip identity and uses the stock montage playhead only when a transition changes.
+    /// Keeps the host clip identity and uses the stock montage playhead only when a transition changes.
     struct AnimationSource {
         EffectIdentity montage; // Null identifies an ordinary locomotion loop.
         EffectIdentity clip; // Checked against the current stock sequence.
@@ -3180,6 +3183,7 @@ class EnemyMirror {
         float segment{}; // Montage segment offset.
         float elapsed{}; // Previous unwrapped montage phase.
     };
+    /// Native enemy state retained while its display replica is active.
     struct Source {
         EffectIdentity actor; // Compared only against live actors returned by this world's query.
         FWeakObjectPtr live; // Safe access between world censuses.
@@ -3187,10 +3191,12 @@ class EnemyMirror {
         AnimationSource animation; // Stock visual state for this native enemy.
         ULONGLONG death_until{}; // Keeps the verified death pose in the roster after native cleanup.
     };
+    /// One sound cue already considered for the current enemy sequence.
     struct SoundMark {
         float at{}; // Authored sequence time.
         std::int32_t kind{}, id{}; // Selectors in the creature's stock sound cue.
     };
+    /// Local presentation state associated with a single roster enemy.
     struct Replica {
         std::string mesh; // The checked stock mesh bound to this owned actor.
         FWeakObjectPtr actor;
@@ -3208,13 +3214,14 @@ class EnemyMirror {
         bool corpse_checked{}; // Resolve the terminal clip once when ownership passes to loot.
     };
 public:
-    // Shares stock enemies already in the host world near any party member on that map.
+    /// Shares stock enemies already in the host world near any party member on that map.
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
                       const std::vector<RemotePlayer>& observers, ULONGLONG now) {
         next_animation_sample_ = now + 50;
         constexpr float GroundRange = 4500.0f; // Same-map interest for ordinary ground enemies, in centimeters.
         constexpr float BirdRange = 6000.0f; // Give stock flyers room to remain visible while above the party.
         static const FName BirdGraph(L"ABP_EnemyBird_C", FNAME_Add); // Shared stock animation class for flying species.
+        /// Eligible native enemy selected during the current world census.
         struct Candidate {
             AActor* actor;
             float distance;
@@ -3237,7 +3244,7 @@ public:
         const auto available = MaxSharedEnemies - view.enemies.size();
         std::vector<Candidate> nearest;
         nearest.reserve(available + 1);
-        // Keep tracked deaths through the visual clip, even after the original has been destroyed.
+        /// Keep tracked deaths through the visual clip, even after the original has been destroyed.
         std::erase_if(sources_, [world, now](const Source& source) {
             auto* actor = static_cast<AActor*>(source.live.Get());
             return source.death_until <= now && (!usable(actor) || actor->GetWorld() != world);
@@ -3317,31 +3324,53 @@ public:
         return view;
     }
 
-    // Catches short combat transitions between the slower world and transform censuses.
-    std::optional<EnemyView> refresh_animations(UWorld* world, ULONGLONG now) {
-        if (sources_.empty() || now < next_animation_sample_) {
-            return std::nullopt;
-        }
-        next_animation_sample_ = now + 50;
-        bool changed = false; // Leave the published view alone when every descriptor remains stable.
-        for (auto& source : sources_) {
-            if (source.death_until) continue;
-            auto* actor = static_cast<AActor*>(source.live.Get());
+    /// Reads only the already-shared living actors between the slower world censuses.
+    std::optional<EnemyView> refresh(UWorld* world, ULONGLONG now) {
+        if (captured_.enemies.empty()) return std::nullopt;
+        const auto slot = now * EnemyPoseRate / 1000;
+        const bool sample_pose = slot != last_pose_slot_;
+        const bool sample_action = now >= next_animation_sample_;
+        if (!sample_pose && !sample_action) return std::nullopt;
+        last_pose_slot_ = slot;
+        if (sample_action) next_animation_sample_ = now + 50;
+        auto* query = sample_pose ? function(L"/Script/Engine.SceneComponent:K2_GetComponentToWorld", 1, 64) : nullptr;
+        auto* result = query ? scalar(query, L"ReturnValue", L"StructProperty", sizeof(ItemTransform),
+                                    query->GetParmsSize()) : nullptr;
+        bool changed = false; // Reuse the last snapshot while all poses and actions are unchanged.
+        for (auto& enemy : captured_.enemies) {
+            if (enemy.health.current <= 0.0f) continue;
+            const auto source = std::find_if(sources_.begin(), sources_.end(),
+                [&](const Source& row) { return row.id == enemy.id; });
+            if (source == sources_.end() || source->death_until) continue;
+            auto* actor = static_cast<AActor*>(source->live.Get());
             if (!usable(actor) || actor->GetWorld() != world) continue;
-            const auto enemy = std::find_if(captured_.enemies.begin(), captured_.enemies.end(),
-                [&](const EnemyVisual& visual) { return visual.id == source.id; });
-            if (enemy == captured_.enemies.end()) continue;
-            auto* mesh = object_field(object_field(actor, L"Mesh"), L"SkeletalMesh");
-            sample_animation(actor, mesh, enemy->mesh, source.animation);
-            if (enemy->animation != source.animation.descriptor) {
-                enemy->animation = source.animation.descriptor;
-                changed = true;
+            auto* body = object_field(actor, L"Mesh");
+            if (body && result) {
+                alignas(16) std::array<std::byte, 64> frame{}; // One native call reads both position and rotation.
+                body->ProcessEvent(query, frame.data());
+                const auto& transform = *result->ContainerPtrToValuePtr<ItemTransform>(frame.data());
+                const auto& q = transform.Rotation;
+                const auto yaw = std::atan2(2 * (q.W * q.Z + q.X * q.Y), 1 - 2 * (q.Y * q.Y + q.Z * q.Z));
+                const auto& p = transform.Translation;
+                const Pose pose{p.X, p.Y, p.Z, yaw / DegreesToRadians};
+                if (finite(pose) && (std::abs(pose.x - enemy.pose.x) >= 0.05f || std::abs(pose.y - enemy.pose.y) >= 0.05f ||
+                    std::abs(pose.z - enemy.pose.z) >= 0.05f || std::abs(std::remainder(pose.yaw - enemy.pose.yaw, 360.0f)) >= 0.1f)) {
+                    enemy.pose = pose;
+                    changed = true;
+                }
+            }
+            if (sample_action) {
+                sample_animation(actor, object_field(body, L"SkeletalMesh"), enemy.mesh, source->animation);
+                if (enemy.animation != source->animation.descriptor) {
+                    enemy.animation = source->animation.descriptor;
+                    changed = true;
+                }
             }
         }
         return changed ? std::optional<EnemyView>(captured_) : std::nullopt;
     }
 
-    // Revalidates a host roster identity against the current world before any native damage call.
+    /// Revalidates a host roster identity against the current world before any native damage call.
     AActor* live_enemy(UWorld* world, std::uint32_t id) const {
         const auto found = std::find_if(sources_.begin(), sources_.end(),
             [id](const Source& source) { return source.id == id; });
@@ -3352,7 +3381,7 @@ public:
         return ordinary_enemy(target, world) && found->actor.matches(target) ? target : nullptr;
     }
 
-    // Uses the current host roster identity for damage caused by its native enemy.
+    /// Uses the current host roster identity for damage caused by its native enemy.
     std::uint32_t live_enemy_id(AActor* actor) const {
         const auto found = std::find_if(sources_.begin(), sources_.end(), [actor](const Source& source) {
             return source.live.Get() == actor;
@@ -3360,24 +3389,24 @@ public:
         return found != sources_.end() ? found->id : 0;
     }
 
-    // Returns the optional visual cause for a hit routed to the local guest.
+    /// Returns the optional visual cause for a hit routed to the local guest.
     AActor* visual_enemy(std::uint32_t id, UWorld* world) const {
         const auto found = replicas_.find(id);
         auto* actor = found == replicas_.end() ? nullptr : static_cast<AActor*>(found->second.actor.Get());
         return usable(actor) && actor->GetWorld() == world ? actor : nullptr;
     }
 
-    // Matches the real equipped weapon's active stock attack sphere against a visible host enemy.
-    std::uint32_t melee_contact(AActor* player, std::uint32_t attack, ULONGLONG now) {
+    /// Matches the real equipped weapon's active stock attack sphere against a visible host enemy.
+    std::optional<GuestMeleeContact> melee_contact(AActor* player, std::uint32_t attack, ULONGLONG now) {
         auto* manager = object_field(player, L"HoldingItemManagerComponent");
         auto* item = object_field(manager, L"CurrentHoldingItem");
         auto* melee = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase"));
         if (replicas_.empty() || !item || !usable(melee) || !item->IsA(melee) || object_field(item, L"Owner") != player) {
-            return 0;
+            return std::nullopt;
         }
         auto* attacking = scalar(item, L"bIsAttacking", L"BoolProperty", 1, item->GetClassPrivate()->GetPropertiesSize());
         if (!attacking || !static_cast<FBoolProperty*>(attacking)->GetPropertyValueInContainer(item)) {
-            return 0;
+            return std::nullopt;
         }
         auto* sphere = object_field(item, L"BoundingSphereComponent");
         const auto radius = native_float(sphere, L"/Script/Engine.SphereComponent:GetScaledSphereRadius");
@@ -3385,7 +3414,7 @@ public:
         if (!radius || *radius <= 0.0f || !sphere ||
             !components(sphere, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", center) ||
             !std::all_of(center.begin(), center.end(), [](float value) { return std::isfinite(value); })) {
-            return 0;
+            return std::nullopt;
         }
         auto midpoint = center; // A brief sweep catches contact between rendered weapon samples.
         if (attack == prior_melee_attack_ && item == prior_melee_item_ && now - prior_melee_at_ <= 50 &&
@@ -3401,9 +3430,10 @@ public:
         prior_melee_at_ = now;
         const auto reach = std::min(*radius, 110.0f); // Keep the stock sphere bounded in the guest contact check.
         float nearest = reach * reach;
-        std::uint32_t target{};
+        GuestMeleeContact contact{};
+        std::array<float, 3> normal{}; // Outward direction from the body toward the weapon sample.
         for (const auto& [id, replica] : replicas_) {
-            // The stock Silkfang QTE belongs to the host; its world creature is shown to guests.
+            /// The stock Silkfang QTE belongs to the host; its world creature is shown to guests.
             if (replica.health.current <= 0.0f || replica.mesh.starts_with("/Game/MadeInAbyss/Enemies/1070Gokouge/")) continue;
             auto* body = static_cast<AActor*>(replica.actor.Get());
             if (!usable(body)) {
@@ -3411,17 +3441,35 @@ public:
             }
             const auto box = actor_box(body);
             if (box) {
-                const auto distance = std::min(box_distance_squared(*box, center), box_distance_squared(*box, midpoint));
-                if (distance < nearest || (distance == nearest && id < target)) {
+                const auto direct = box_distance_squared(*box, center);
+                const auto swept = box_distance_squared(*box, midpoint);
+                const auto distance = std::min(direct, swept);
+                if (distance < nearest || (distance == nearest && id < contact.hit.enemy)) {
                     nearest = distance;
-                    target = id;
+                    contact.hit = {id, attack};
+                    const auto& sample = direct <= swept ? center : midpoint;
+                    for (std::size_t axis = 0; axis < sample.size(); ++axis) {
+                        contact.point[axis] = std::clamp(sample[axis], box->center[axis] - box->extent[axis],
+                                                        box->center[axis] + box->extent[axis]);
+                        normal[axis] = sample[axis] - contact.point[axis];
+                    }
                 }
             }
         }
-        return target;
+        if (!contact.hit.enemy) return std::nullopt;
+        if (normal == std::array<float, 3>{}) {
+            const auto owner = actor_pose(player); // A sample inside the body points back toward the attacker.
+            normal = {owner.x - contact.point[0], owner.y - contact.point[1], owner.z - contact.point[2]};
+        }
+        /// The base weapon Blueprint rotates the impact normal +90 degrees in pitch before spawning blood.
+        const auto horizontal = std::hypot(normal[2], normal[1]);
+        contact.blood_rotation = {std::atan2(normal[0], horizontal) / DegreesToRadians,
+                                  std::atan2(normal[1], -normal[2]) / DegreesToRadians, 0};
+        contact.expires = now + 1000; // Bounded by the matching reliable receipt's shorter session lifetime.
+        return contact;
     }
 
-    // Draws only inert stock meshes for the enemy view supplied by the host.
+    /// Draws only inert stock meshes for the enemy view supplied by the host.
     void show(UWorld* world, MapId map, const EnemyView& view, const LootView* loot,
               ULONGLONG now, GameBridge::Log log) {
         const auto& desired = view.enemies;
@@ -3516,7 +3564,7 @@ public:
         }
     }
 
-    // Retires only our actors and releases source identities on travel or session end.
+    /// Retires only our actors and releases source identities on travel or session end.
     void clear() {
         for (auto& [id, replica] : replicas_) {
             retire(replica);
@@ -3526,6 +3574,7 @@ public:
         sources_.clear();
         captured_ = {};
         next_animation_sample_ = 0;
+        last_pose_slot_ = 0;
         next_spawn_ = shown_at_ = next_renew_ = 0;
         reported_ = false;
         reported_animation_ = reported_action_ = false;
@@ -3534,7 +3583,7 @@ public:
     }
 
 private:
-    // Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
+    /// Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
     void present_corpse(AActor* actor, Replica& replica, const LootVisual& corpse,
                         float blend, ULONGLONG now, GameBridge::Log log) {
         if (!replica.corpse_checked) {
@@ -3573,7 +3622,7 @@ private:
         }
     }
 
-    // Stock creature CDOs generally name their cue bank after the cooked mesh family.
+    /// Stock creature CDOs generally name their cue bank after the cooked mesh family.
     static std::string enemy_sound_bank(std::string_view mesh) {
         constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
         const auto family = stock_enemy_animation_family(mesh);
@@ -3585,7 +3634,7 @@ private:
         return "/Game/MadeInAbyss/Sounds/Cue/" + object + "." + object;
     }
 
-    // Copies the stock sound markers without invoking the original notify objects.
+    /// Copies the stock sound markers without invoking the original notify objects.
     static void read_enemy_sounds(Replica& replica, UObject* clip, const ActionAnimation& action) {
         if (replica.sound_bank.empty()) replica.sound_bank = enemy_sound_bank(replica.mesh);
         if (replica.sound_bank.empty()) return;
@@ -3611,7 +3660,7 @@ private:
         }
     }
 
-    // Lets the stock audio path handle attachment, attenuation, and sound switches.
+    /// Lets the stock audio path handle attachment, attenuation, and sound switches.
     static bool play_enemy_sound(AActor* actor, std::string_view bank, const SoundMark& mark) {
         auto* sound = load_typed_asset(bank, L"/Script/Engine.SoundCue", L"SoundCue");
         auto* get = function(L"/Script/MadeInAbyss.MIASingletonObject:GetInstance", 1, 16, true);
@@ -3642,7 +3691,7 @@ private:
         return usable(*audio->ContainerPtrToValuePtr<UObject*>(frame.data()));
     }
 
-    // Plays newly crossed markers, including each loop, without replaying missed audio.
+    /// Plays newly crossed markers, including each loop, without replaying missed audio.
     void present_enemy_sounds(AActor* actor, Replica& replica, float phase, GameBridge::Log log) {
         if (!replica.sound_count) return;
         const bool wrapped = replica.animation->looping && phase + 0.01f < replica.sound_phase;
@@ -3659,7 +3708,7 @@ private:
         }
     }
 
-    // The stock death montage provides one reliable visual clip for this already-shared native enemy.
+    /// The stock death montage provides one reliable visual clip for this already-shared native enemy.
     static void record_death(Source& source, EnemyVisual& previous, UWorld* world, ULONGLONG now) {
         if (source.death_until || previous.health.current <= 0.0f) return;
         auto* actor = static_cast<AActor*>(source.live.Get());
@@ -3682,11 +3731,11 @@ private:
         previous.health.current = 0.0f;
         previous.animation = std::make_shared<ActionAnimation>(ActionAnimation{asset, source.animation.instance,
             sample->clip_start, sample->rate, sample->clip_start, sample->clip_end, 0.0f, false});
-        // Leave time for the reliable action to arrive and enter its visual blend.
+        /// Leave time for the reliable action to arrive and enter its visual blend.
         source.death_until = now + static_cast<ULONGLONG>(std::ceil(duration * 1000.0f)) + 400;
     }
 
-    // Selects a nearby authored BlendSpace sample for the stock enemy's current movement input.
+    /// Selects a nearby authored BlendSpace sample for the stock enemy's current movement input.
     static std::optional<ActionSample> locomotion(AActor* actor, UObject* skeleton) {
         auto* body = object_field(actor, L"Mesh");
         auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
@@ -3732,7 +3781,7 @@ private:
         return selected;
     }
 
-    // Observes hostile actor poses on the host. The receiver will never run these stock animation events.
+    /// Observes hostile actor poses on the host. The receiver will never run these stock animation events.
     static void sample_animation(AActor* actor, UObject* asset, std::string_view mesh, AnimationSource& source) {
         auto* skeleton = object_field(asset, L"Skeleton");
         auto sample = skeleton ? capture_action(actor) : std::nullopt;
@@ -3775,7 +3824,7 @@ private:
             sample->position, sample->rate, sample->clip_start, sample->clip_end, fade, sample->looping});
     }
 
-    // Advances host-selected sequences on the inert mesh using the existing paused visual samplers.
+    /// Advances host-selected sequences on the inert mesh using the existing paused visual samplers.
     void present_animation(AActor* actor, Replica& replica, const std::shared_ptr<const ActionAnimation>& incoming,
                            ULONGLONG now, GameBridge::Log log) {
         const auto phase_at = [&] {
@@ -3832,7 +3881,7 @@ private:
         }
     }
 
-    // Seeds the model with a compatible stock idle pose when that family ships one.
+    /// Seeds the model with a compatible stock idle pose when that family ships one.
     static void bind_idle(UObject* body, UObject* mesh, std::string_view path) {
         constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
         const auto family = stock_enemy_animation_family(path);
@@ -3849,14 +3898,14 @@ private:
         }
     }
 
-    // Configures the stock Man-toyer physics shapes to block pawn movement queries only.
+    /// Configures the stock Man-toyer physics shapes to block pawn movement queries only.
     static bool bind_man_toyer_collision(AActor* actor, UObject* body, UObject* mesh) {
         if (!object_field(mesh, L"PhysicsAsset")) return false;
         constexpr std::uint8_t Pawn = 2; // UE4.25 ECollisionChannel.
         constexpr std::uint8_t Ignore = 0, Block = 2; // UE4.25 ECollisionResponse.
         constexpr std::uint8_t QueryOnly = 1; // UE4.25 ECollisionEnabled, no simulated body.
 
-        // Stock collision enums may be reflected as an enum or as a byte carrying an enum.
+        /// Stock collision enums may be reflected as an enum or as a byte carrying an enum.
         const auto field = [](UFunction* call, const wchar_t* name) {
             const auto size = call->GetParmsSize();
             auto* result = scalar(call, name, L"EnumProperty", 1, size);
@@ -3897,7 +3946,7 @@ private:
         return ready;
     }
 
-    // Loads a typed stock mesh without spawning an enemy brain or controller.
+    /// Loads a typed stock mesh without spawning an enemy brain or controller.
     bool spawn(UWorld* world, const EnemyVisual& enemy, GameBridge::Log log) {
         auto* mesh = stock_enemy_mesh(enemy.mesh) ?
             load_typed_asset(enemy.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") : nullptr;
@@ -3932,7 +3981,7 @@ private:
         return false;
     }
 
-    // Never touches actors belonging to the local game or the host's AI.
+    /// Never touches actors belonging to the local game or the host's AI.
     static void retire(Replica& replica) {
         if (auto* actor = static_cast<AActor*>(replica.actor.Get()); usable(actor)) {
             actor->SetActorEnableCollision(false);
@@ -3947,6 +3996,7 @@ private:
     EnemyView captured_; // Last roster and transforms to attach animation-only changes to.
     std::uint32_t next_id_{}; // Avoids reusing previous world identities.
     ULONGLONG next_animation_sample_{}; // Rate limit short active-stock-montage checks.
+    ULONGLONG last_pose_slot_{}; // Coalesces several rendered frames in one network tick.
     ULONGLONG next_spawn_{}; // Limits synchronous stock asset loading.
     ULONGLONG next_renew_{}; // Keeps only currently visible proxies alive.
     ULONGLONG shown_at_{}; // Last visual frame for interpolation.
@@ -3965,7 +4015,7 @@ private:
 #include "shared_loot_guest.inc"
 #include "shared_loot_animation.inc"
 
-// Protects callback addresses for the pinned UE4SS version's non-removable hooks.
+/// Protects callback addresses for the pinned UE4SS version's non-removable hooks.
 bool pin_callbacks() {
     HMODULE module{};
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -3974,8 +4024,9 @@ bool pin_callbacks() {
 
 } // namespace
 
-// Owns engine handles on the game thread and exports only plain snapshots.
+/// Owns engine handles on the game thread and exports only plain snapshots.
 struct GameBridge::Impl {
+    /// Current authority role used by the native spawn admission gate.
     enum class SpawnRole { idle, host, guest };
     std::atomic<bool> session_running{false}; // Multiplayer menus keep this shared world running.
     std::atomic<bool> enemy_capture{false}; // The host only scans while a guest shares its map.
@@ -3983,11 +4034,12 @@ struct GameBridge::Impl {
     SpawnRole spawn_role{SpawnRole::idle}; // Authenticated role, guarded by the mailbox.
     bool spawn_gate_ready{}; // Checked native hook, guarded by the mailbox.
     bool spawn_gate_attempted{}; // The game thread attempts installation once.
-    EnemyView local_enemy_view; // Game-thread capture published through the mailbox.
+    std::shared_ptr<const EnemyView> local_enemy_view; // Published only when game-thread capture changes.
     EnemyView desired_enemies; // Snapshot from the host, published through the mailbox.
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
     MapId enemy_authority_map{}; // Reliable world lease, independent of render heartbeat freshness.
     std::vector<EnemyHit> local_hits; // Contacts from the guest's live stock weapon.
+    /// Validated guest melee contact waiting for native target admission.
     struct PendingGuestStrike {
         GuestEnemyHit hit; // Session-validated contact, weapon damage and guest appearance.
         ULONGLONG expires{}; // The game thread can wait briefly for a native proxy slot.
@@ -3999,9 +4051,9 @@ struct GameBridge::Impl {
     GuestSpawnAuthority guest_spawn_authority; // Current same-map permissions for real stock host spawners.
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
-    std::vector<HostEnemyHitSound> host_hit_sounds; // Approved local guest impact cues.
-    std::vector<EnemyHitSound> incoming_hit_sounds; // Guest impact cues awaiting the game thread.
-    MapId incoming_hit_sound_map{};
+    std::vector<HostEnemyHitConfirmation> host_hit_confirmations; // Approved local guest impact cues.
+    std::vector<EnemyHitConfirmation> incoming_hit_confirmations; // Guest impact cues awaiting the game thread.
+    MapId incoming_hit_confirmation_map{};
     MapId incoming_damage_map{}; // Each batch belongs to the world observed by the session.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
     SharedLootNative loot_native; // Real host stocks and reversible local pickup suppression.
@@ -4009,6 +4061,7 @@ struct GameBridge::Impl {
     SharedLootPrompt loot_prompt; // Existing stock interaction UI on the guest pawn.
     std::atomic<unsigned> loot_button{}; // Latched pickup shortcut and keyboard interaction edges.
     std::uint32_t stock_loot_request{}; // Exact prompted ID from a stock action on the game thread.
+    /// Tracks a local stock dismantle animation until its loot claim is issued.
     struct DismantleRequest {
         FWeakObjectPtr player; // The local pawn that began this stock animation.
         std::uint32_t id{}; // Only this corpse can be claimed after the cut.
@@ -4026,7 +4079,9 @@ struct GameBridge::Impl {
     bool reported_loot_{}; // Confirms one visible host source per visited map.
     ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
     std::uint32_t last_contact_attack{}; // One target per physical swing on the guest.
-    // Captures actual native health on either side of one stock EventSendDamage call.
+    std::array<GuestMeleeContact, MaxPendingEnemyHits> melee_contacts{}; // Bounded recent world-space contacts.
+    std::size_t next_melee_contact{}; // Rotating write index for the next segment of the local swing.
+    /// Captures actual native health on either side of one stock EventSendDamage call.
     struct NativeEnemyReceipt {
         const void* frame{}; // Matches the corresponding ProcessEvent post callback.
         FWeakObjectPtr pawn; // Never follows a recycled native target.
@@ -4039,7 +4094,7 @@ struct GameBridge::Impl {
     FWeakObjectPtr refill_guest_target; // Refill the hidden target after its stock attack returns.
     explicit Impl(Log logger) : log(logger) {}
 
-    // A connection can cancel this request while native map travel is in progress.
+    /// A connection can cancel this request while native map travel is in progress.
     struct RestoreRequest {
         PlayerCheckpoint checkpoint; // Host-selected destination and transform.
         ULONGLONG deadline{}; // Latest time at which this restore is valid.
@@ -4047,7 +4102,7 @@ struct GameBridge::Impl {
         bool travel_started{}; // Request at most one native map transition.
     };
 
-    // Snapshot data shared with the network update thread.
+    /// Snapshot data shared with the network update thread.
     mutable std::mutex mailbox;
     std::optional<LocalPlayer> local;
     std::vector<RemotePlayer> desired;
@@ -4057,13 +4112,13 @@ struct GameBridge::Impl {
     std::optional<bool> restore_result; // Consumed once by the network pump.
     std::uint64_t restore_generation{}; // Increasing request identity.
 
-    // Hook and shutdown state visible across threads.
+    /// Hook and shutdown state visible across threads.
     Log log{};
     bool registered{};
     std::atomic<bool> active{false};
     std::atomic<DWORD> game_thread{0};
 
-    // These identities, poses, and throttles belong to the game thread.
+    /// These identities, poses, and throttles belong to the game thread.
     AActor* pawn_hint{};
     FWeakObjectPtr pawn_identity; // Validates a retained pawn without dereferencing a stale address.
     UWorld* world_hint{};
@@ -4122,7 +4177,7 @@ struct GameBridge::Impl {
     std::unordered_map<PeerId, Proxy> proxies;
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
 
-    // Publishes a stable, shared outfit snapshot rather than rebuilding it on each tick.
+    /// Publishes a stable, shared outfit snapshot rather than rebuilding it on each tick.
     std::shared_ptr<const CharacterAppearance> local_appearance(AActor* actor, Pose pose, ULONGLONG now) {
         if (now >= next_outfit_sample) {
             next_outfit_sample = now + 1000;
@@ -4141,7 +4196,7 @@ struct GameBridge::Impl {
         return outfit;
     }
 
-    // Publishes a stock loop change independently of equipment and one-shot actions.
+    /// Publishes a stock loop change independently of equipment and one-shot actions.
     std::shared_ptr<const std::string> local_locomotion_animation(AActor* actor, ULONGLONG now) {
         if (now >= next_locomotion_sample) {
             next_locomotion_sample = now + 32;
@@ -4164,7 +4219,7 @@ struct GameBridge::Impl {
         return locomotion_animation;
     }
 
-    // Reads the local MIACharacterBase health pair through its SDK-declared native functions.
+    /// Reads the local MIACharacterBase health pair through its SDK-declared native functions.
     std::optional<PlayerHealth> local_health(AActor* actor, ULONGLONG now) {
         if (now >= next_health_sample) {
             next_health_sample = now + 100;
@@ -4178,7 +4233,7 @@ struct GameBridge::Impl {
         return sampled_health;
     }
 
-    // Reports action transitions instead of sending the animation playhead every frame.
+    /// Reports action transitions instead of sending the animation playhead every frame.
     std::shared_ptr<const ActionAnimation> local_action_animation(AActor* actor, ULONGLONG now) {
         if (now < next_action_sample) {
             return captured_action;
@@ -4223,7 +4278,7 @@ struct GameBridge::Impl {
         return captured_action;
     }
 
-    // Captures item changes without re-running reflection on every pawn tick.
+    /// Captures item changes without re-running reflection on every pawn tick.
     std::shared_ptr<const HeldItemAppearance> local_held_item(AActor* actor, ULONGLONG now) {
         if (now >= next_held_sample) {
             next_held_sample = now + 100;
@@ -4246,7 +4301,7 @@ struct GameBridge::Impl {
         return held_item;
     }
 
-    // Checks the Blueprint signature before inspecting any calls to the footstep event.
+    /// Checks the Blueprint signature before inspecting any calls to the footstep event.
     void discover_footstep_notify(ULONGLONG now) {
         if (!footstep_hook || footstep_notify || now < next_footstep_lookup) {
             return;
@@ -4267,7 +4322,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Retains a real new emitter from the notify's surface selection and attachment.
+    /// Retains a real new emitter from the notify's surface selection and attachment.
     void retain_footstep(UObject* body) {
         const auto* children = effect_children(body);
         if (!children) {
@@ -4314,7 +4369,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Observes the stock notify on the tracked local mesh without replaying its gameplay tags.
+    /// Observes the stock notify on the tracked local mesh without replaying its gameplay tags.
     void on_footstep(UFunction* notify, void* frame, bool finished) noexcept {
         if (!active.load() || game_thread.load() != GetCurrentThreadId() || !frame || !footstep_notify ||
             notify != footstep_notify || !map || !pawn_hint) {
@@ -4353,7 +4408,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Looks only under this pawn's body and its own native held-item actor.
+    /// Looks only under this pawn's body and its own native held-item actor.
     std::shared_ptr<const CharacterEffects> local_effects(AActor* actor, ULONGLONG now) {
         if (now < next_effect_sample) {
             return effects;
@@ -4417,7 +4472,7 @@ struct GameBridge::Impl {
         return effects;
     }
 
-    // Limits errors from unusual runtime layouts to one line per second.
+    /// Limits errors from unusual runtime layouts to one line per second.
     void report(const char* line) {
         const auto now = game_time_ms();
         if (log && now - last_error >= 1000) {
@@ -4426,7 +4481,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Retires a proxy only while its weak reference still identifies a live actor.
+    /// Retires a proxy only while its weak reference still identifies a live actor.
     static void retire(Proxy& proxy) {
         sync_remote_effects(proxy, {}, 0);
         retire_name_tag(proxy.name_tag);
@@ -4443,7 +4498,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Clears the previous map even if a network frame is still in flight.
+    /// Clears the previous map even if a network frame is still in flight.
     void clear_world() {
         menu_session_running = false;
         menu_pause_suppressed = false;
@@ -4463,6 +4518,8 @@ struct GameBridge::Impl {
         enemy_mirror.clear();
         next_enemy_capture = 0;
         last_contact_attack = 0;
+        melee_contacts = {};
+        next_melee_contact = 0;
         health_hud.clear();
         name_roster.clear();
         sampled_health.reset();
@@ -4513,9 +4570,9 @@ struct GameBridge::Impl {
         accepted_hits.clear();
         host_enemy_damage.clear();
         incoming_enemy_damage.clear();
-        host_hit_sounds.clear();
-        incoming_hit_sounds.clear();
-        incoming_hit_sound_map = 0;
+        host_hit_confirmations.clear();
+        incoming_hit_confirmations.clear();
+        incoming_hit_confirmation_map = 0;
         incoming_damage_map = 0;
         host_loot.reset();
         accepted_loot_claims.clear();
@@ -4523,7 +4580,7 @@ struct GameBridge::Impl {
         loot_button.store(false);
     }
 
-    // Publishes a completed position before signaling the join handshake.
+    /// Publishes a completed position before signaling the join handshake.
     void finish_restore(std::uint64_t generation, std::optional<LocalPlayer> restored, ULONGLONG now,
                         bool gauges_restored = true) {
         std::lock_guard<std::mutex> lock(mailbox);
@@ -4538,7 +4595,7 @@ struct GameBridge::Impl {
         restore_request.reset();
     }
 
-    // Waits for a usable pawn, then travels or teleports on the game thread once.
+    /// Waits for a usable pawn, then travels or teleports on the game thread once.
     bool restore_player(AActor* actor, UWorld* world, ULONGLONG now) {
         std::optional<RestoreRequest> request; // Copy under the lock before calling Unreal.
         {
@@ -4562,7 +4619,7 @@ struct GameBridge::Impl {
             std::optional<PlayerVitals> current;
             float maximum{};
             if (checkpoint.vitals) {
-                // A newly possessed pawn may have a status object before its native gauges are ready.
+                /// A newly possessed pawn may have a status object before its native gauges are ready.
                 const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f);
                 maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth").value_or(0.0f);
                 current = read_vitals(status, health);
@@ -4622,7 +4679,7 @@ struct GameBridge::Impl {
         return true;
     }
 
-    // Adds one transient modular part and ties it to the body's transform or pose.
+    /// Adds one transient modular part and ties it to the body's transform or pose.
     FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose, const CosmeticPart& part) {
         auto* child = spawn_actor(world, type, pose);
         FWeakObjectPtr identity;
@@ -4644,7 +4701,7 @@ struct GameBridge::Impl {
         return {};
     }
 
-    // Presents stock actions on the owned replica, with a velocity-driven fallback gait.
+    /// Presents stock actions on the owned replica, with a velocity-driven fallback gait.
     void animate(Proxy& proxy, AActor* actor, Velocity velocity, ULONGLONG now,
                  const std::shared_ptr<const ActionAnimation>& action, const HeldItemAppearance* held,
                  const std::string* locomotion) {
@@ -4653,7 +4710,7 @@ struct GameBridge::Impl {
                                     now - proxy.playback.started_at);
         };
         auto gait_blend_ms = DefaultActionBlendMs; // A completed action can supply its authored fade duration.
-        // A rate or loop update for the same playback continues from its local phase.
+        /// A rate or loop update for the same playback continues from its local phase.
         if (action && proxy.action && action != proxy.action && proxy.playback.length > 0.0f &&
             action->instance == proxy.action->instance && action->asset == proxy.action->asset &&
             action->clip_start == proxy.action->clip_start && action->clip_end == proxy.action->clip_end) {
@@ -4662,7 +4719,7 @@ struct GameBridge::Impl {
             proxy.playback.started_at = now;
         }
         if (action != proxy.action) {
-            // Let a partial blend settle while holding the outgoing action's last pose.
+            /// Let a partial blend settle while holding the outgoing action's last pose.
             if (!proxy.montage.disabled && now < proxy.montage.blend_until) {
                 if (!proxy.action && proxy.gait) {
                     advance_gait(proxy.montage, now - proxy.gait_epoch);
@@ -4745,7 +4802,7 @@ struct GameBridge::Impl {
         }
         const auto speed = std::hypot(velocity.x, velocity.y);
         const auto previous = proxy.gait.value_or(Gait::idle);
-        // Hysteresis prevents a noisy velocity from restarting loops near a threshold.
+        /// Hysteresis prevents a noisy velocity from restarting loops near a threshold.
         const auto gait = speed < (previous == Gait::idle ? 22.0f : 12.0f) ? Gait::idle :
                           speed > (previous == Gait::jog ? 220.0f : 265.0f) ? Gait::jog : Gait::walk;
         const std::string_view stance = held ? std::string_view(held->stance) : std::string_view{};
@@ -4807,7 +4864,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Creates a transient, noninteractive replica for a same-map peer.
+    /// Creates a transient, noninteractive replica for a same-map peer.
     void spawn(UWorld* world, const RemotePlayer& peer, Appearance look, ULONGLONG now) {
         auto* type = static_cast<UClass*>(find(MeshActorClass));
         if (!usable(type) || !look.asset) {
@@ -4827,7 +4884,7 @@ struct GameBridge::Impl {
             report("Remote body component setup failed.");
             return;
         }
-        // SetLifeSpan binds a timer to the actor and obtains an engine weak serial.
+        /// SetLifeSpan binds a timer to the actor and obtains an engine weak serial.
         Proxy proxy{};
         proxy.actor = actor;
         if (proxy.actor.Get() != actor) {
@@ -4864,7 +4921,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Interpolates the last received transform and expires invisible peers.
+    /// Interpolates the last received transform and expires invisible peers.
     void present(AActor* player, UWorld* world, Pose pose, const std::vector<RemotePlayer>& players,
                  ULONGLONG now) {
         const auto permitted = [this](const RemotePlayer& peer) {
@@ -4900,7 +4957,7 @@ struct GameBridge::Impl {
             auto existing = proxies.find(peer.peer);
             if (existing == proxies.end()) {
                 if (now >= next_spawn) {
-                    // Pace actor creation so a full lobby doesn't stall one game frame.
+                    /// Pace actor creation so a full lobby doesn't stall one game frame.
                     next_spawn = now + 150;
                     if (!look) {
                         look = appearance(player, pose);
@@ -4930,7 +4987,7 @@ struct GameBridge::Impl {
                 }
                 proxy.renewed = now;
             }
-            // The buffer ignores duplicate publications and late sequence numbers.
+            /// The buffer ignores duplicate publications and late sequence numbers.
             proxy.motion.push(peer, now);
             const auto next = proxy.motion.sample(now);
             const float dx = next.x - proxy.pose.x;
@@ -4961,7 +5018,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Removes map presence only for a lost pawn or possession, regardless of frame timing.
+    /// Removes map presence only for a lost pawn or possession, regardless of frame timing.
     void recheck_tracked_pawn(ULONGLONG now) {
         if (now < next_pawn_check) {
             return;
@@ -4978,7 +5035,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Reconciles only a normal menu opened by the possessed local player.
+    /// Reconciles only a normal menu opened by the possessed local player.
     void sync_stock_menu_pause(AActor* actor) {
         const bool shared_world = active.load() && session_running.load();
         if (applying_menu_pause || (!shared_world && !menu_pause_suppressed) || !map ||
@@ -4995,6 +5052,7 @@ struct GameBridge::Impl {
             return;
         }
         applying_menu_pause = true;
+        /// Restores the thread-local event guard when this scope exits.
         struct ResetFlag {
             bool& flag;
             ~ResetFlag() { flag = false; }
@@ -5015,7 +5073,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Handles only stock transitions, even when regular actor ticks have paused.
+    /// Handles only stock transitions, even when regular actor ticks have paused.
     void after_stock_menu(UObject* receiver, UFunction* event) noexcept {
         if (!active.load() || game_thread.load() != GetCurrentThreadId() ||
             (!session_running.load() && !menu_pause_suppressed) || applying_menu_pause ||
@@ -5069,11 +5127,11 @@ struct GameBridge::Impl {
             }
             sync_stock_menu_pause(player);
         } catch (...) {
-            // A missing or replaced stock UI object must leave the engine's normal state intact.
+            /// A missing or replaced stock UI object must leave the engine's normal state intact.
         }
     }
 
-    // Handles one proven local player tick. All gameplay calls stay on this thread.
+    /// Handles one proven local player tick. All gameplay calls stay on this thread.
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
             if (bound_thread == thread && pawn_hint) {
@@ -5105,7 +5163,7 @@ struct GameBridge::Impl {
             }
             return;
         }
-        // A possessed local gameplay pawn ticks on Unreal's game thread.
+        /// A possessed local gameplay pawn ticks on Unreal's game thread.
         if (!bind_game_thread(thread)) {
             return;
         }
@@ -5167,12 +5225,12 @@ struct GameBridge::Impl {
             next_enemy_capture = now + 200;
             enemies_sample = enemy_mirror.capture(actor, world, map, pose, remotes, now);
         } else if (hosting) {
-            enemies_sample = enemy_mirror.refresh_animations(world, now);
+            enemies_sample = enemy_mirror.refresh(world, now);
         }
         EnemyView enemies;
         std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;
-        std::vector<EnemyHitSound> hit_sounds;
+        std::vector<EnemyHitConfirmation> hit_confirmations;
         PeerId host{};
         {
             std::lock_guard<std::mutex> lock(mailbox);
@@ -5183,7 +5241,7 @@ struct GameBridge::Impl {
                                 std::move(effects), health, std::move(locomotion), sampled_vitals};
             local_at = now;
             if (enemies_sample) {
-                local_enemy_view = std::move(*enemies_sample);
+                local_enemy_view = std::make_shared<EnemyView>(std::move(*enemies_sample));
             }
             if (enemy_authority_map == map) {
                 host = enemy_host;
@@ -5191,7 +5249,7 @@ struct GameBridge::Impl {
             if (incoming_damage_map == map && host) {
                 damage_for_guest.swap(incoming_enemy_damage);
             }
-            if (incoming_hit_sound_map == map && host) hit_sounds.swap(incoming_hit_sounds);
+            if (incoming_hit_confirmation_map == map && host) hit_confirmations.swap(incoming_hit_confirmations);
             if (desired_enemies.map == map) {
                 enemies = desired_enemies;
             }
@@ -5212,10 +5270,19 @@ struct GameBridge::Impl {
         const bool shared_world = host_player != remotes.end();
         update_shared_loot(actor, world, pose, remotes, now, hosting);
         if (shared_world) {
-            for (const auto& sound : hit_sounds) {
-                auto* enemy = enemy_mirror.visual_enemy(sound.hit.enemy, world);
-                if (play_stock_contact(enemy ? enemy : actor, sound.cue) && log) {
+            for (const auto& impact : hit_confirmations) {
+                auto* enemy = enemy_mirror.visual_enemy(impact.hit.enemy, world);
+                if (play_stock_contact(enemy ? enemy : actor, impact.cue) && log) {
                     log("Guest played a stock melee impact after confirmed enemy HP loss.");
+                }
+                const auto contact = std::find_if(melee_contacts.begin(), melee_contacts.end(), [&](const auto& guess) {
+                    return guess.expires > now && guess.hit.attack == impact.hit.attack && guess.hit.enemy == impact.hit.enemy;
+                });
+                if (contact != melee_contacts.end()) {
+                    if (play_stock_impact(actor, *contact, impact.blood) && log) {
+                        log("Guest played stock melee impact particles at confirmed contact.");
+                    }
+                    contact->expires = 0;
                 }
             }
             constexpr auto health_path = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
@@ -5249,11 +5316,12 @@ struct GameBridge::Impl {
             log(line);
         }
         if (shared_world && attack && attack != last_contact_attack) {
-            if (const auto target = enemy_mirror.melee_contact(actor, attack, now)) {
+            if (const auto contact = enemy_mirror.melee_contact(actor, attack, now)) {
                 last_contact_attack = attack;
                 const std::lock_guard<std::mutex> lock(mailbox);
                 if (local_hits.size() < MaxPendingEnemyHits) {
-                    local_hits.push_back({target, attack});
+                    melee_contacts[next_melee_contact++ % melee_contacts.size()] = *contact;
+                    local_hits.push_back(contact->hit);
                     if (log) {
                         log("Guest melee touched a host enemy visual.");
                     }
@@ -5262,7 +5330,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Stocks and claims live on the host game thread. The guest's duplicate actors are suspended.
+    /// Stocks and claims live on the host game thread. The guest's duplicate actors are suspended.
     void update_shared_loot(AActor* player, UWorld* world, Pose pose, const std::vector<RemotePlayer>& remotes,
                             ULONGLONG now, bool hosting) {
         std::shared_ptr<const LootView> view;
@@ -5384,7 +5452,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Uses one native pawn for both directions, and expires a strike if its matching pawn cannot be leased.
+    /// Uses one native pawn for both directions, and expires a strike if its matching pawn cannot be leased.
     void update_guest_combat(AActor* host, UWorld* world, const std::vector<RemotePlayer>& remotes,
                              ULONGLONG now, bool hosting) {
         if (!hosting) {
@@ -5436,10 +5504,11 @@ struct GameBridge::Impl {
                 if (log) log("Host guest strike did not pass live reach and visibility.");
             } else {
                 const auto cue = stock_contact_cue(enemy, hit.machete);
+                const auto blood = stock_enemy_blood(enemy); // Read before a lethal hit can retire the actor.
                 if (apply_enemy_hit(enemy, target->pawn, hit)) {
                     next_enemy_capture = 0;
                     const std::lock_guard<std::mutex> lock(mailbox);
-                    if (host_hit_sounds.size() < MaxPendingEnemyHits) host_hit_sounds.push_back({hit, cue});
+                    if (host_hit_confirmations.size() < MaxPendingEnemyHits) host_hit_confirmations.push_back({hit, cue, blood});
                     if (log) log("Host applied a guest melee hit through its combat proxy.");
                 } else if (log) {
                     log("Host guest strike left native enemy HP unchanged.");
@@ -5449,7 +5518,7 @@ struct GameBridge::Impl {
         });
     }
 
-    // Restores only the host's invisible combat target after it accounted for actual native HP loss.
+    /// Restores only the host's invisible combat target after it accounted for actual native HP loss.
     void restore_guest_target_health() {
         auto* pawn = static_cast<AActor*>(refill_guest_target.Get());
         if (!pawn) return;
@@ -5469,7 +5538,7 @@ struct GameBridge::Impl {
         if (const auto restored = native_float(pawn, health)) guest_targets.replace_target_health(pawn, *restored);
     }
 
-    // Sends only a real stock HP loss, attributed to an authoritative host enemy.
+    /// Sends only a real stock HP loss, attributed to an authoritative host enemy.
     void report_guest_proxy_loss(AActor* pawn, UObject* causer, PeerId peer, MapId world_map,
                                  std::uint32_t enemy, float before, float after) {
         const float amount = before - after;
@@ -5487,7 +5556,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Some stock attacks reach the pawn's native response without the observed sender event.
+    /// Some stock attacks reach the pawn's native response without the observed sender event.
     void observe_guest_proxy_response(UObject* recipient, UFunction* event, void* frame) {
         if (native_enemy_receipt || event->GetNumParms() != 6) return;
         const auto target = guest_targets.active_target();
@@ -5506,7 +5575,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Observes audited stock enemies damaging the currently leased guest pawn.
+    /// Observes audited stock enemies damaging the currently leased guest pawn.
     void watch_guest_target_damage(UObject* receiver, UFunction* event, void* frame, bool finished) {
         if (!active.load() || !enemy_capture.load() || game_thread.load() != GetCurrentThreadId() ||
             !receiver || !event || !frame) return;
@@ -5541,13 +5610,13 @@ struct GameBridge::Impl {
         }
     }
 
-    // Binds the known game-thread hooks without moving retained engine handles across threads.
+    /// Binds the known game-thread hooks without moving retained engine handles across threads.
     bool bind_game_thread(DWORD thread) {
         DWORD unset{};
         return game_thread.compare_exchange_strong(unset, thread) || unset == thread;
     }
 
-    // Publishes creation authority without relying on a rendered pawn or enemy roster.
+    /// Publishes creation authority without relying on a rendered pawn or enemy roster.
     void apply_spawn_role_locked() {
         const auto role = active.load() ? spawn_role : SpawnRole::idle;
         const bool hosting = role == SpawnRole::host;
@@ -5555,7 +5624,7 @@ struct GameBridge::Impl {
         guest_triggers_host_spawns.store(hosting && spawn_gate_ready);
     }
 
-    // Installs on a known game-thread hook and preserves stock behavior on unsupported builds.
+    /// Installs on a known game-thread hook and preserves stock behavior on unsupported builds.
     void prepare_spawn_gate() {
         if (!active.load() || spawn_gate_attempted) return;
         spawn_gate_attempted = true;
@@ -5563,7 +5632,7 @@ struct GameBridge::Impl {
         try {
             ready = install_guest_spawn_gate();
         } catch (...) {
-            // The native gate is optional on unverified game builds.
+            /// The native gate is optional on unverified game builds.
         }
         {
             const std::lock_guard<std::mutex> lock(mailbox);
@@ -5575,7 +5644,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Title and gameplay initialization precede native spawner wake-up.
+    /// Title and gameplay initialization precede native spawner wake-up.
     void on_init_game_state(AGameModeBase* mode) noexcept {
         try {
             if (active.load() && usable(mode) && bind_game_thread(GetCurrentThreadId())) {
@@ -5586,7 +5655,7 @@ struct GameBridge::Impl {
         }
     }
 
-    // Handles new guest-owned stock actors before their first presented world frame where possible.
+    /// Handles new guest-owned stock actors before their first presented world frame where possible.
     void on_begin_play(AActor* actor) noexcept {
         if (!active.load() || game_thread.load() != GetCurrentThreadId() || busy.test_and_set()) {
             return;
@@ -5595,19 +5664,19 @@ struct GameBridge::Impl {
             guest_enemy_view.actor_started(actor);
             loot_native.actor_started(actor);
         } catch (...) {
-            // The next game-thread pawn tick retries discovery through the ordinary world scan.
+            /// The next game-thread pawn tick retries discovery through the ordinary world scan.
         }
         busy.clear();
     }
 
-    // Contains bridge exceptions within the UE4SS lifecycle callback.
+    /// Contains bridge exceptions within the UE4SS lifecycle callback.
     void on_tick(AActor* actor) noexcept {
         const auto thread = GetCurrentThreadId();
         const auto bound_thread = game_thread.load();
         if ((bound_thread && bound_thread != thread) || busy.test_and_set()) {
             return;
         }
-        // Prevent reentry when a reflected call immediately ticks or registers an actor.
+        /// Prevent reentry when a reflected call immediately ticks or registers an actor.
         try {
             tick(actor, thread, bound_thread);
         } catch (const std::exception& error) {
@@ -5702,9 +5771,9 @@ void GameBridge::stop() {
     impl_->accepted_hits.clear();
     impl_->host_enemy_damage.clear();
     impl_->incoming_enemy_damage.clear();
-    impl_->host_hit_sounds.clear();
-    impl_->incoming_hit_sounds.clear();
-    impl_->incoming_hit_sound_map = 0;
+    impl_->host_hit_confirmations.clear();
+    impl_->incoming_hit_confirmations.clear();
+    impl_->incoming_hit_confirmation_map = 0;
     impl_->incoming_damage_map = 0;
     impl_->host_loot.reset();
     impl_->desired_loot.reset();
@@ -5771,13 +5840,15 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
     impl_->desired_health = std::move(health);
 }
 
-std::optional<EnemyView> GameBridge::local_enemies() const {
+std::shared_ptr<const EnemyView> GameBridge::local_enemies() const {
+    static const auto empty = std::make_shared<const EnemyView>(); // A clear remains distinct from a stalled sample.
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (!impl_->enemy_capture.load() || !impl_->local || impl_->local->map != impl_->local_enemy_view.map) {
-        return EnemyView{};
+    if (!impl_->enemy_capture.load() || !impl_->local || !impl_->local_enemy_view ||
+        impl_->local->map != impl_->local_enemy_view->map) {
+        return empty;
     }
     if (game_time_ms() - impl_->local_at > PawnTickGap) {
-        return std::nullopt;
+        return {};
     }
     return impl_->local_enemy_view;
 }
@@ -5809,9 +5880,9 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->local_hits.clear();
         impl_->host_enemy_damage.clear();
         impl_->incoming_enemy_damage.clear();
-        impl_->host_hit_sounds.clear();
-        impl_->incoming_hit_sounds.clear();
-        impl_->incoming_hit_sound_map = 0;
+        impl_->host_hit_confirmations.clear();
+        impl_->incoming_hit_confirmations.clear();
+        impl_->incoming_hit_confirmation_map = 0;
         impl_->incoming_damage_map = 0;
     }
 }
@@ -5840,19 +5911,19 @@ std::vector<HostEnemyDamage> GameBridge::take_host_enemy_damage() {
     return std::exchange(impl_->host_enemy_damage, {});
 }
 
-std::vector<HostEnemyHitSound> GameBridge::take_host_hit_sounds() {
+std::vector<HostEnemyHitConfirmation> GameBridge::take_host_hit_confirmations() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->host_hit_sounds, {});
+    return std::exchange(impl_->host_hit_confirmations, {});
 }
 
-void GameBridge::queue_enemy_hit_sounds(MapId map, std::vector<EnemyHitSound> sounds) {
-    if (!map || sounds.empty()) return;
+void GameBridge::queue_enemy_hit_confirmations(MapId map, std::vector<EnemyHitConfirmation> impacts) {
+    if (!map || impacts.empty()) return;
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (impl_->incoming_hit_sound_map != map) impl_->incoming_hit_sounds.clear();
-    impl_->incoming_hit_sound_map = map;
-    for (const auto& sound : sounds) {
-        if (impl_->incoming_hit_sounds.size() >= MaxPendingEnemyHits) break;
-        impl_->incoming_hit_sounds.push_back(sound);
+    if (impl_->incoming_hit_confirmation_map != map) impl_->incoming_hit_confirmations.clear();
+    impl_->incoming_hit_confirmation_map = map;
+    for (const auto& impact : impacts) {
+        if (impl_->incoming_hit_confirmations.size() >= MaxPendingEnemyHits) break;
+        impl_->incoming_hit_confirmations.push_back(impact);
     }
 }
 
@@ -5869,9 +5940,9 @@ void GameBridge::queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage) 
     }
 }
 
-std::optional<LootView> GameBridge::local_loot() const {
+std::optional<LootView> GameBridge::take_local_loot() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return impl_->host_loot;
+    return std::exchange(impl_->host_loot, std::nullopt);
 }
 
 void GameBridge::publish_loot(const LootView& view) {

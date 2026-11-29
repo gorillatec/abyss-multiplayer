@@ -1,10 +1,10 @@
-    // One ordinary gathering placement owned by the currently loaded game's stock state.
+    /// One ordinary gathering placement owned by the currently loaded game's stock state.
     struct Gather {
         UObject* state{}; // The current game instance owns the stock gathering records.
         std::int32_t map{}, index{}, item{}; // Authored save keys and inventory item.
     };
 
-    // Uses the same map and index fields as the shipped gathering Blueprint.
+    /// Uses the same map and index fields as the shipped gathering Blueprint.
     static std::optional<std::int32_t> gathering_state(const Gather& resource, bool consume = false) {
         auto* call = function(consume ? L"/Script/MadeInAbyss.MIAGimmickState:SetCollectingState" :
             L"/Script/MadeInAbyss.MIAGimmickState:GetCollectingState", 3, 16);
@@ -26,14 +26,14 @@
         return *state;
     }
 
-    // Returns the authored visible gathering mesh rather than an arbitrary component.
+    /// Returns the authored visible gathering mesh rather than an arbitrary component.
     static UObject* gather_mesh(AActor* actor) {
         auto* mesh = object_field(actor, L"MeshBefore");
         auto* type = static_cast<UClass*>(find(L"/Script/Engine.StaticMeshComponent"));
         return mesh && usable(type) && mesh->IsA(type) && object_field(mesh, L"StaticMesh") ? mesh : nullptr;
     }
 
-    // Quest counters, important rewards, and bait or scripted variants remain native to each game.
+    /// Quest counters, important rewards, and bait or scripted variants remain native to each game.
     static std::optional<Gather> gather(AActor* actor, UWorld* world, bool require_available = true) {
         if (!usable(actor) || !usable(world) || actor->GetWorld() != world) return std::nullopt;
         auto* type = actor->GetClassPrivate();
@@ -69,7 +69,7 @@
         return resource;
     }
 
-    // Changes only the stock component visibility requested by the completed gathering state.
+    /// Changes only the stock component visibility requested by the completed gathering state.
     static void gather_visibility(UObject* component, bool show) {
         auto* call = function(L"/Script/Engine.SceneComponent:SetVisibility", 2, 8);
         if (!component || !call || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
@@ -80,7 +80,7 @@
         component->ProcessEvent(call, frame.data());
     }
 
-    // Commits the host's native record before awarding the stock base quantity to the guest.
+    /// Commits the host's native record before awarding the stock base quantity to the guest.
     static bool consume_gather(AActor* actor, const Gather& resource) {
         const auto current = usable(actor) ? gather(actor, actor->GetWorld()) : std::nullopt;
         if (!current || current->state != resource.state || current->map != resource.map ||
@@ -109,7 +109,7 @@
         return true;
     }
 
-    // A stock mining node is addressed by its authored current-map index.
+    /// A stock mining node is addressed by its authored current-map index.
     struct MiningNode {
         std::int32_t index{};
         bool depleted{}; // Read from the native persistent hit count, never inferred from motion.
@@ -118,7 +118,7 @@
         UObject* terminal{}; // The stock mesh at RockLife - 1.
     };
 
-    // Uses the stock native getter also called when the mining Blueprint loads.
+    /// Uses the stock native getter also called when the mining Blueprint loads.
     static std::optional<std::int32_t> mining_hits(UObject* state, std::int32_t index) {
         auto* get = function(L"/Script/MadeInAbyss.MIAGimmickState:GetMiningPointStateCurrentMap", 3, 16);
         if (!state || !get || !state->IsA(static_cast<UClass*>(get->GetOuterPrivate()))) return std::nullopt;
@@ -132,7 +132,7 @@
         return *hits->ContainerPtrToValuePtr<std::int32_t>(frame.data());
     }
 
-    // Restricts the read to the effective retail stone and crystal placements using the legacy logic.
+    /// Restricts the read to the effective retail stone and crystal placements using the legacy logic.
     static std::optional<MiningNode> mining_node(AActor* actor, UWorld* world) {
         if (!usable(actor) || actor->GetWorld() != world) return std::nullopt;
         constexpr std::wstring_view Stone = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint.BP_GM_MiningPoint_C";
@@ -170,7 +170,7 @@
         return MiningNode{*index, *hits >= *life, rock, interaction, terminal};
     }
 
-    // Saves local gameplay appearance so a host mirror can be undone after leaving.
+    /// Saves local gameplay appearance so a host mirror can be undone after leaving.
     struct MiningLease {
         FWeakObjectPtr actor;
         std::string mesh; // Original typed stock mesh path, reloaded if the guest rock was redrawn.
@@ -179,7 +179,7 @@
         bool redrawn{}; // A host depletion changed this locally unspent rock.
     };
 
-    // Reads or applies only the audited primitive's native collision enum.
+    /// Reads or applies only the audited primitive's native collision enum.
     static std::optional<std::uint8_t> mining_collision(UObject* component, std::optional<std::uint8_t> set = {}) {
         auto* call = function(set ? L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled" :
             L"/Script/Engine.PrimitiveComponent:GetCollisionEnabled", 1, 8);
@@ -195,7 +195,7 @@
         return *value <= 3 ? std::optional(*value) : std::nullopt;
     }
 
-    // Restores the intact stock mesh only if the guest did not independently finish before authority began.
+    /// Restores the intact stock mesh only if the guest did not independently finish before authority began.
     static void restore_mining_rock(const MiningNode& node, MiningLease& lease) {
         if (!lease.redrawn || node.depleted) return;
         auto* mesh = load_typed_asset(lease.mesh, L"/Script/Engine.StaticMesh", L"StaticMesh");
@@ -204,7 +204,7 @@
         lease.redrawn = false;
     }
 
-    // Leaves the guest's stock save untouched and suppresses new local mining interactions.
+    /// Leaves the guest's stock save untouched and suppresses new local mining interactions.
     void mirror_mining(AActor* actor, const MiningNode& node, bool depleted) {
         if (!usable(actor)) return;
         auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
@@ -215,7 +215,7 @@
             mining_leases_.erase(lease);
             lease = mining_leases_.end();
         }
-        // Two live placements must not borrow one another's state.
+        /// Two live placements must not borrow one another's state.
         if (lease != mining_leases_.end() && lease->second.actor.Get() != actor) return;
         if (lease == mining_leases_.end()) {
             if (node.depleted || !stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return;
@@ -242,7 +242,7 @@
         }
     }
 
-    // Restores only the original controls and appearance of the verified leased actor.
+    /// Restores only the original controls and appearance of the verified leased actor.
     void clear_mining() {
         for (auto& [index, lease] : mining_leases_) {
             auto* actor = static_cast<AActor*>(lease.actor.Get());

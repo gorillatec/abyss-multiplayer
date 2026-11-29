@@ -1006,12 +1006,12 @@ void shared_enemies() {
             initial.enemies[0].health == PlayerHealth{70, 100}, "host roster strips invalid entries and carries native health");
 
     view.enemies[0].pose = sample(First, 45, {60, 0, 0}).pose;
-    host.update_enemies(view, 99);
-    require(!host.next_packet(), "enemy sampling never adds work to each player motion slot");
-    host.update_enemies(view, 100);
+    host.update_enemies(view, 16);
+    require(!host.next_packet(), "an enemy motion slot does not send twice");
+    host.update_enemies(view, 17);
     const auto older = take(host);
-    require(older.peer == A && !older.reliable && older.bytes.size() == 52,
-            "one-row enemy motion carries only bounded position, velocity and identity");
+    require(older.peer == A && !older.reliable && older.bytes.size() == 40,
+            "one-row enemy motion carries only bounded location, heading and identity");
     deliver(second, Host, take(host));
     view.enemies[0].pose.x = 55;
     host.update(sample(First, 14), 200);
@@ -1042,7 +1042,7 @@ void shared_enemies() {
     host.update_enemies(view, 800);
     net.flush();
     require(first.enemy_motion_fresh() && first.visible_enemies().enemies[0].id == 7 &&
-            first.visible_enemies().enemies[0].pose.x == 57, "a resumed heartbeat updates the same roster identity");
+            first.visible_enemies().enemies[0].pose.x == 55, "an empty heartbeat refreshes authority without moving a dead enemy");
     first.update(sample(Second), 900);
     deliver(first, Host, health);
     require(!first.visible_enemies().map, "guest travel clears the view and ignores its old epoch");
@@ -1057,6 +1057,53 @@ void shared_enemies() {
             "new same-map guests receive the new world revision");
     other_map.on_peer_left(Host);
     require(!other_map.visible_enemies().map, "disconnect clears authoritative enemy state");
+}
+
+// Exercises loss repair and out-of-order sparse batches independently of the reliable roster.
+void sparse_enemy_motion() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    EnemyView view{First, {{7, mesh, sample(First, 30).pose, {70, 100}},
+                          {8, mesh, sample(First, 60).pose, {60, 100}}}};
+    host.update_enemies(view, 0);
+    net.flush();
+    view.enemies[0].pose.x = 45;
+    host.update_enemies(view, 17);
+    const auto late = take(host);
+    host.update_enemies(view, 34);
+    take(host); // Model losing the first final-pose repeat.
+    host.update_enemies(view, 50);
+    const auto repaired = take(host);
+    require(late.bytes.size() == 40 && repaired.bytes.size() == 40, "only the moving or settling row is transmitted");
+    view.enemies[1].pose.x = 70;
+    host.update_enemies(view, 67);
+    const auto other = take(host);
+    deliver(guest, Host, other);
+    require(other.bytes.size() == 40 && guest.visible_enemies().enemies[0].pose.x == 30 &&
+            guest.visible_enemies().enemies[1].pose.x == 70, "a different moving row does not resubmit a settled enemy");
+    deliver(guest, Host, repaired);
+    require(guest.visible_enemies().enemies[0].pose.x == 45 && guest.visible_enemies().enemies[1].pose.x == 70,
+            "a late final-pose repeat repairs a lost row without disturbing newer rows");
+
+    view.enemies[0].pose.x = 55;
+    host.update_enemies(view, 84);
+    net.flush();
+    deliver(guest, Host, late);
+    require(guest.visible_enemies().enemies[0].pose.x == 55, "an older delta cannot move an already newer row backward");
+    host.update_enemies(view, 100);
+    host.update_enemies(view, 117);
+    net.flush();
+    host.update_enemies(view, 134);
+    require(!host.next_packet(), "settled live enemies stop sending transforms");
+    host.update_enemies(view, 317);
+    const auto heartbeat = take(host);
+    require(!heartbeat.reliable && heartbeat.bytes.size() == 20,
+            "an otherwise stationary roster sends only its small heartbeat header");
 }
 
 // Provides a decoded stock normal melee state without accessing Unreal.
@@ -1123,14 +1170,17 @@ void validates_enemy_hit_intents() {
     deliver(host, A, hatchet);
     require(host.take_enemy_hits().empty(), "a reliable replay cannot apply a completed swing twice");
     require(hits[0].machete && !guest.confirm_enemy_hit({hits[0], 2}) &&
-            !host.confirm_enemy_hit({hits[0], 9}) && host.confirm_enemy_hit({hits[0], 2}),
-            "only a native host confirmation can send a bounded stock impact cue");
+            !host.confirm_enemy_hit({hits[0], 9}) && !host.confirm_enemy_hit({hits[0], 2, 3}) &&
+            host.confirm_enemy_hit({hits[0], 2, 2}), "only bounded stock feedback can follow a native host confirmation");
     const auto confirmation = take(host);
     auto forged_cue = confirmation;
-    forged_cue.bytes.back() = 9;
+    forged_cue.bytes[forged_cue.bytes.size() - 2] = 9;
+    auto forged_blood = confirmation;
+    forged_blood.bytes.back() = 3;
     auto wrong_target = confirmation;
     wrong_target.bytes[1 + sizeof(std::uint32_t) + sizeof(MapId)] = 8;
     deliver(guest, Host, forged_cue);
+    deliver(guest, Host, forged_blood);
     deliver(guest, Host, wrong_target);
     deliver(guest, B, confirmation);
     require(guest.take_confirmed_enemy_hits().empty(), "bad cues, mismatched targets and non-host senders are ignored");
@@ -1138,8 +1188,8 @@ void validates_enemy_hit_intents() {
     deliver(guest, Host, confirmation);
     const auto heard = guest.take_confirmed_enemy_hits();
     require(confirmation.reliable && confirmation.peer == A && heard.size() == 1 && heard.front().hit.enemy == 7 &&
-            heard.front().hit.attack == 1 && heard.front().cue == 2,
-            "a confirmed native hit produces one reliable contact sound for its attacker");
+            heard.front().hit.attack == 1 && heard.front().cue == 2 && heard.front().blood == 2,
+            "a confirmed native hit produces one reliable impact receipt for its attacker");
 
     host.update(sample(First), 500);
     auto upgraded = melee_player(2, true);
@@ -1253,10 +1303,7 @@ void replicates_enemy_actions() {
     phase->position = 0.2f;
     view.enemies[0].animation = phase;
     host.update_enemies(view, 100);
-    const auto motion = take(host);
-    require(!motion.reliable && motion.bytes.size() == 84 && !host.next_packet(),
-            "movement and phase-only changes do not send reliable animation updates");
-    deliver(guest, Host, motion);
+    require(!host.next_packet(), "phase-only changes do not send a packet for stationary enemies");
 
     auto rate = std::make_shared<ActionAnimation>(*phase);
     rate->play_rate = 1.5f;
@@ -1466,6 +1513,70 @@ void bounds_enemy_damage_backlog() {
     require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
 }
 
+// Verifies exact loot deltas, ordered delivery, and a fresh baseline after entering the world.
+void replicates_loot_deltas() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    const auto here = sample(First);
+    host.update(here, 0);
+    first.update(here, 0);
+    second.update(sample(Second), 0);
+    net.flush();
+
+    const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    const std::string other = "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat";
+    LootView view{First, {{9, LootKind::ground, 0, mesh, here.pose},
+                          {10, LootKind::ground, 0, other, sample(First, 70).pose}}, {14}};
+    host.update_loot(view);
+    const auto baseline = take(host);
+    require(baseline.reliable && baseline.peer == A && !host.next_packet(), "loot begins with one same-map baseline");
+    deliver(first, Host, baseline);
+
+    view.items[0].pose.x = 22;
+    host.update_loot(view); // Keep this delta queued while the next native change arrives.
+    view.depleted_mines.push_back(19);
+    host.update_loot(view);
+    const auto move = take(host);
+    const auto mines = take(host);
+    require(move.reliable && move.bytes.size() == 45 && mines.reliable && mines.bytes.size() == 29 && !host.next_packet(),
+            "a changed pose sends only its ID and pose, and mining sends no loot rows");
+    deliver(first, Host, mines);
+    require(first.visible_loot().items[0].pose.x == 0 && first.visible_loot().depleted_mines.size() == 1,
+            "a delta cannot apply ahead of its reliable base revision");
+    deliver(first, Host, move);
+    deliver(first, Host, mines);
+    deliver(first, Host, baseline);
+    require(first.visible_loot().items[0].pose.x == 22 && first.visible_loot().items[1].mesh == other &&
+            first.visible_loot().depleted_mines == view.depleted_mines, "ordered deltas preserve unchanged assets and reject replay");
+
+    view.items[1] = {11, LootKind::ground, 0, other, sample(First, 50).pose};
+    host.update_loot(view);
+    deliver(first, Host, take(host));
+    require(first.visible_loot().items.size() == 2 && first.visible_loot().items[1].id == 11,
+            "one delta can add a source and remove another");
+    second.update(here, 100);
+    net.flush();
+    require(second.visible_loot().items.size() == 2 && second.visible_loot().items[0].pose.x == 22 &&
+            second.visible_loot().depleted_mines == view.depleted_mines, "a new map visit receives the latest complete baseline");
+
+    require(first.submit_loot_claim(9), "guest can claim a source previously moved by delta");
+    net.flush();
+    require(host.take_loot_claims().size() == 1 && host.send_loot_grant({A, First, 9, {{3915, 1, -1}}}),
+            "the host commits the native pickup");
+    deliver(first, Host, take(host)); // Grant precedes the reliable removal in this case.
+    require(first.take_loot_grants().size() == 1 && first.visible_loot().items.size() == 1,
+            "a grant hides a source immediately while retaining the authoritative delta base");
+    deliver(first, Host, take(host));
+    deliver(second, Host, take(host));
+    view.items[1].pose.x = 77;
+    host.update_loot(view);
+    net.flush();
+    require(first.visible_loot().items[0].pose.x == 77 && second.visible_loot().items.size() == 1 &&
+            second.visible_loot().items[0].pose.x == 77, "both viewers remain synchronized after grant-before-removal");
+}
+
 // Exercises the reliable loot view, claims racing for one source, and a single idempotent grant.
 void shares_loot_with_one_winner() {
     Network net{A, B, C};
@@ -1601,6 +1712,7 @@ int main() {
     bounded_outbox();
     full_party();
     large_enemy_roster();
+    sparse_enemy_motion();
     shared_enemies();
     validates_enemy_hit_intents();
     replicates_enemy_actions();
@@ -1608,5 +1720,6 @@ int main() {
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
     shares_loot_with_one_winner();
+    replicates_loot_deltas();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

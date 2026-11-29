@@ -1,4 +1,4 @@
-// Plays the stock carve pose on the existing player graph and returns the authored cut time.
+/// Plays the stock carve pose on the existing player graph and returns the authored cut time.
 float play_stock_dismantle(AActor* player, bool backpack) {
     auto* body = object_field(player, L"Mesh");
     auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
@@ -17,7 +17,7 @@ float play_stock_dismantle(AActor* player, bool backpack) {
     if (!length || std::abs(sample->clip_end - *length) > 0.01f || object_field(clip, L"Skeleton") != skeleton ||
         enemy_flag(clip, L"bEnableRootMotion").value_or(true)) return 0.0f;
 
-    // The retail sequence contains only the two cosmetic audio notifies.
+    /// The retail sequence contains only the two cosmetic audio notifies.
     const auto clip_notifies = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 4);
     if (clip_notifies.count != 2) return 0.0f;
     for (int index = 0; index < clip_notifies.count; ++index) {

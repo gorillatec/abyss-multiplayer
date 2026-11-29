@@ -1,4 +1,4 @@
-    // Identifies one stock authored pickup in the host's native map state.
+    /// Identifies one stock authored pickup in the host's native map state.
     struct QuestPickup {
         UObject* state{}; // GimmickState from this loaded world's game instance.
         std::int32_t map{}; // The game's own map number, not the network map key.
@@ -6,7 +6,7 @@
         std::int32_t item{}; // Award selected from the stock host actor.
     };
 
-    // Reads the stock placed-item flag, or enters its normal picked state on the host.
+    /// Reads the stock placed-item flag, or enters its normal picked state on the host.
     static std::optional<bool> placed_pickup_flag(const QuestPickup& pickup, bool pick = false) {
         auto* call = function(pick ? L"/Script/MadeInAbyss.MIAGimmickState:SetPlacedItemState" :
                                      L"/Script/MadeInAbyss.MIAGimmickState:GetPlacedItemState", 3, 16);
@@ -27,7 +27,7 @@
         return flag->GetPropertyValueInContainer(frame.data());
     }
 
-    // Accepts only the base pickup Blueprint loaded from a stock placed map package.
+    /// Accepts only the base pickup Blueprint loaded from a stock placed map package.
     static std::optional<QuestPickup> quest_pickup(AActor* actor, UWorld* world, bool require_available = true) {
         if (!usable(actor) || !usable(world) || actor->GetWorld() != world ||
             actor->GetClassPrivate()->GetPathName() != GroundClass || !actor->HasAnyFlags(RF_WasLoaded) ||
@@ -45,7 +45,7 @@
         return picked && (!require_available || !*picked) ? std::optional{pickup} : std::nullopt;
     }
 
-    // Completes one real host pickup without running its local inventory or equip animation.
+    /// Completes one real host pickup without running its local inventory or equip animation.
     static bool consume_quest_pickup(AActor* actor, const QuestPickup& pickup) {
         if (!usable(actor) || object_field(actor, L"InteractingCharacter") || !interactable(actor)) return false;
         const auto current = quest_pickup(actor, actor->GetWorld());
@@ -62,7 +62,7 @@
     }
 
 public:
-    // Mirrors the stock item-obtained event after a verified grant to the possessed recipient.
+    /// Mirrors the stock item-obtained event after a verified grant to the possessed recipient.
     static bool apply_quest_receipt(AActor* player, std::uint32_t item) {
         if (!usable(player) || !item || item > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) return false;
         auto* controller = object_field(player, L"Controller");

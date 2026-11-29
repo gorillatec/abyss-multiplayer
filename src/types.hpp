@@ -10,45 +10,45 @@
 
 namespace abyss {
 
-// Authenticated Steam user identity.
+/// Authenticated Steam user identity.
 using PeerId = std::uint64_t;
 
-// Stable identity of a loaded map. Zero denotes travel or a non-playable world.
+/// Stable identity of a loaded map. Zero denotes travel or a non-playable world.
 using MapId = std::uint64_t;
 
-// The game's two campaigns use separate host checkpoint files.
+/// The game's two campaigns use separate host checkpoint files.
 enum class Campaign : std::uint8_t { unknown, hello, deep };
 
-// Linear velocity along the Unreal world axes in centimeters per second.
+/// Linear velocity along the Unreal world axes in centimeters per second.
 struct Velocity {
-    float x{}; // Speed along the world X axis.
-    float y{}; // Speed along the world Y axis.
-    float z{}; // Speed along the world Z axis.
+    float x{}; ///< Speed along the world X axis.
+    float y{}; ///< Speed along the world Y axis.
+    float z{}; ///< Speed along the world Z axis.
 };
 
-// Unreal world coordinates in centimeters, with facing in degrees.
+/// Unreal world coordinates in centimeters, with facing in degrees.
 struct Pose {
-    float x{}; // Position along the world X axis.
-    float y{}; // Position along the world Y axis.
-    float z{}; // Height along the world Z axis.
-    float yaw{}; // Heading around the world Z axis.
-    Velocity velocity{}; // Velocity at the time of this authoritative sample.
+    float x{}; ///< Position along the world X axis.
+    float y{}; ///< Position along the world Y axis.
+    float z{}; ///< Height along the world Z axis.
+    float yaw{}; ///< Heading around the world Z axis.
+    Velocity velocity{}; ///< Velocity at the time of this authoritative sample.
 };
 
-// Stock mesh slots replicated only when entering view or changing equipment.
+/// Stock mesh slots replicated only when entering view or changing equipment.
 enum class MeshSlot : std::size_t { body, face, hair, hat, tops, bottoms, gloves, boots, backpack, count };
 
-// Unreal asset paths resolved on the receiving machine.
+/// Unreal asset paths resolved on the receiving machine.
 struct CharacterAppearance {
-    std::array<std::string, static_cast<std::size_t>(MeshSlot::count)> meshes; // Empty entries are unused slots.
-    // Compares outfit contents so equivalent captures do not resend.
+    std::array<std::string, static_cast<std::size_t>(MeshSlot::count)> meshes; ///< Empty entries are unused slots.
+    /// Compares outfit contents so equivalent captures do not resend.
     bool operator==(const CharacterAppearance& other) const { return meshes == other.meshes; }
 };
 
-// Bounds the relative key for stock Seeker locomotion blend spaces.
+/// Bounds the relative key for stock Seeker locomotion blend spaces.
 inline constexpr std::size_t MaxHeldStanceLength = 96;
 
-// Validates the optional folder and stock Seeker locomotion asset name.
+/// Validates the optional folder and stock Seeker locomotion asset name.
 inline bool valid_held_stance(std::string_view key) {
     if (key.empty()) {
         return true;
@@ -71,16 +71,16 @@ inline bool valid_held_stance(std::string_view key) {
            (ends_with("_IdleWalk") || ends_with("_IdleWalkRun") || ends_with("_IdleWalkRun_Bkpk"));
 }
 
-// A stock item mesh, hand-relative transform, and optional locomotion stance.
+/// A stock item mesh, hand-relative transform, and optional locomotion stance.
 struct HeldItemAppearance {
-    std::string mesh; // Object path resolved on the receiver.
-    std::string socket; // Attachment point on the human skeleton.
-    std::array<float, 3> location{}; // Relative X, Y, Z in centimeters.
-    std::array<float, 3> rotation{}; // Relative pitch, yaw, roll in degrees.
+    std::string mesh; ///< Object path resolved on the receiver.
+    std::string socket; ///< Attachment point on the human skeleton.
+    std::array<float, 3> location{}; ///< Relative X, Y, Z in centimeters.
+    std::array<float, 3> rotation{}; ///< Relative pitch, yaw, roll in degrees.
     std::array<float, 3> scale{1, 1, 1};
-    bool skeletal{}; // Selects the receiver's visual-only component class.
-    std::string stance; // Stock blend space key, or empty for regular locomotion.
-    // Compares stable equipment state rather than a component pointer.
+    bool skeletal{}; ///< Selects the receiver's visual-only component class.
+    std::string stance; ///< Stock blend space key, or empty for regular locomotion.
+    /// Compares stable equipment state rather than a component pointer.
     bool operator==(const HeldItemAppearance& other) const {
         return mesh == other.mesh && socket == other.socket && location == other.location &&
                rotation == other.rotation && scale == other.scale && skeletal == other.skeletal &&
@@ -88,17 +88,17 @@ struct HeldItemAppearance {
     }
 };
 
-// A stock visual sequence captured when an action starts or changes.
+/// A stock visual sequence captured when an action starts or changes.
 struct ActionAnimation {
-    std::string asset; // Sequence path, with no gameplay behavior attached.
-    std::uint32_t instance{}; // Distinguishes repeated uses of the same sequence.
-    float position{}; // Seconds into the sequence at capture.
+    std::string asset; ///< Sequence path, with no gameplay behavior attached.
+    std::uint32_t instance{}; ///< Distinguishes repeated uses of the same sequence.
+    float position{}; ///< Seconds into the sequence at capture.
     float play_rate{1.0f};
-    float clip_start{}; // Start of the authored montage segment in sequence seconds.
-    float clip_end{}; // Last pose in the segment, which can be shorter than the asset.
-    float blend_out{}; // Authored duration for fading from this action into locomotion.
+    float clip_start{}; ///< Start of the authored montage segment in sequence seconds.
+    float clip_end{}; ///< Last pose in the segment, which can be shorter than the asset.
+    float blend_out{}; ///< Authored duration for fading from this action into locomotion.
     bool looping{};
-    // A fresh descriptor is sent only when playback state changes.
+    /// A fresh descriptor is sent only when playback state changes.
     bool operator==(const ActionAnimation& other) const {
         return asset == other.asset && instance == other.instance && position == other.position &&
                play_rate == other.play_rate && clip_start == other.clip_start && clip_end == other.clip_end &&
@@ -106,23 +106,23 @@ struct ActionAnimation {
     }
 };
 
-// Stock character particle systems can follow the body or its held-item visual.
+/// Stock character particle systems can follow the body or its held-item visual.
 enum class EffectAnchor : std::uint8_t { body, held_item };
 
-// One cosmetic emitter captured on activation, with optional animation-trail sockets.
+/// One cosmetic emitter captured on activation, with optional animation-trail sockets.
 struct CharacterEffect {
-    std::string asset; // Stock ParticleSystem object path.
-    std::string socket; // Empty attaches to the component origin.
-    std::string trail_start; // Both trail sockets are empty for an ordinary emitter.
+    std::string asset; ///< Stock ParticleSystem object path.
+    std::string socket; ///< Empty attaches to the component origin.
+    std::string trail_start; ///< Both trail sockets are empty for an ordinary emitter.
     std::string trail_end;
-    std::array<float, 3> location{}; // Attachment-relative XYZ in centimeters.
-    std::array<float, 3> rotation{}; // Attachment-relative pitch, yaw, and roll in degrees.
+    std::array<float, 3> location{}; ///< Attachment-relative XYZ in centimeters.
+    std::array<float, 3> rotation{}; ///< Attachment-relative pitch, yaw, and roll in degrees.
     std::array<float, 3> scale{1, 1, 1};
-    std::uint32_t instance{}; // Changes only for a new activation.
+    std::uint32_t instance{}; ///< Changes only for a new activation.
     EffectAnchor anchor{};
     std::uint8_t trail_width_mode{};
     float trail_width{1};
-    // A retained active effect does not need another message.
+    /// A retained active effect does not need another message.
     bool operator==(const CharacterEffect& other) const {
         return asset == other.asset && socket == other.socket && trail_start == other.trail_start &&
                trail_end == other.trail_end && location == other.location && rotation == other.rotation &&
@@ -131,11 +131,11 @@ struct CharacterEffect {
     }
 };
 
-inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; // Shipped item particle packages.
+inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; ///< Shipped item particle packages.
 inline constexpr std::string_view StockAssaultParticle =
-    "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Assault_01.PS_Chr0001_Assault_01"; // Authored pickaxe and machete movement burst.
+    "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Assault_01.PS_Chr0001_Assault_01"; ///< Authored pickaxe and machete movement burst.
 
-// These stock bursts are authored by attack notifies. The action owns their playback.
+/// These stock bursts are authored by attack notifies. The action owns their playback.
 inline bool authored_swing_burst(std::string_view path) {
     if (path == StockAssaultParticle) return true;
     constexpr std::array<std::string_view, 11> assets{
@@ -162,7 +162,7 @@ inline bool authored_swing_burst(std::string_view path) {
     return false;
 }
 
-// Stock item bursts and audited hit particles can use the human @00 root bone.
+/// Stock item bursts and audited hit particles can use the human @00 root bone.
 inline bool uses_stock_root_socket(const CharacterEffect& effect) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Effects/Common/Blood/";
     const std::string_view path = effect.asset;
@@ -178,109 +178,112 @@ inline bool uses_stock_root_socket(const CharacterEffect& effect) {
     return asset == "PS_Blood_S.PS_Blood_S" || asset == "PS_Blood_M.PS_Blood_M" || asset == "PS_Blood_L.PS_Blood_L";
 }
 
-// The current small set of active cosmetic emitters for a player.
+/// The current small set of active cosmetic emitters for a player.
 struct CharacterEffects {
     std::vector<CharacterEffect> active;
     bool operator==(const CharacterEffects& other) const { return active == other.active; }
 };
 
-// Health displayed for one session participant.
+/// Health displayed for one session participant.
 struct PlayerHealth {
-    float current{}; // Latest reported health, including zero.
-    float maximum{}; // Active maximum health.
+    float current{}; ///< Latest reported health, including zero.
+    float maximum{}; ///< Active maximum health.
 
-    // A repeated sample does not require another message.
+    /// A repeated sample does not require another message.
     bool operator==(const PlayerHealth& other) const {
         return current == other.current && maximum == other.maximum;
     }
 };
 
-// The living player's native stats carried with a position checkpoint.
+/// The living player's native stats carried with a position checkpoint.
 struct PlayerVitals {
-    float health{}; // A zero value represents a death and is not persisted.
-    float satiety{}; // Current food level.
-    float stamina{}; // Current stamina.
+    float health{}; ///< A zero value represents a death and is not persisted.
+    float satiety{}; ///< Current food level.
+    float stamina{}; ///< Current stamina.
 
-    // Compares the three independently saved values.
+    /// Compares the three independently saved values.
     bool operator==(const PlayerVitals& other) const {
         return health == other.health && satiety == other.satiety && stamina == other.stamina;
     }
 };
 
-inline constexpr float PlayerVitalsLimit = 10'000.0f; // Bounds saved values above stock ranges.
+inline constexpr float PlayerVitalsLimit = 10'000.0f; ///< Bounds saved values above stock ranges.
 
-// Rejects out-of-range and nonfinite values before any persistence or restore.
+/// Rejects out-of-range and nonfinite values before any persistence or restore.
 inline bool valid_player_vitals(PlayerVitals value) {
     return value.health > 0.0f && value.health <= PlayerVitalsLimit &&
            value.satiety >= 0.0f && value.satiety <= PlayerVitalsLimit &&
            value.stamina >= 0.0f && value.stamina <= PlayerVitalsLimit;
 }
 
-// An authenticated remote participant's latest health.
+/// An authenticated remote participant's latest health.
 struct PeerHealth {
-    PeerId peer{}; // Stable Steam identity, independent of map.
-    PlayerHealth health{}; // Read-only health for display.
-    std::shared_ptr<const std::wstring> display_name{}; // Resolved locally through Steam for the HUD.
+    PeerId peer{}; ///< Stable Steam identity, independent of map.
+    PlayerHealth health{}; ///< Read-only health for display.
+    std::shared_ptr<const std::wstring> display_name{}; ///< Resolved locally through Steam for the HUD.
 };
 
-inline constexpr std::size_t MaxSharedEnemies = 24; // One bounded roster for the party's active encounters.
-inline constexpr std::size_t MaxEnemyMeshPath = 128; // Stock enemy mesh packages fit in one roster row.
-inline constexpr std::size_t MaxSessionPayload = 4096; // Fits a complete reliable roster without fragmentation in the mod.
+inline constexpr std::size_t MaxSharedEnemies = 24; ///< One bounded roster for the party's active encounters.
+inline constexpr std::size_t MaxEnemyMeshPath = 128; ///< Stock enemy mesh packages fit in one roster row.
+inline constexpr std::size_t MaxSessionPayload = 4096; ///< Fits a complete reliable roster without fragmentation in the mod.
 
-// A display snapshot of an enemy simulated by the host.
+/// A display snapshot of an enemy simulated by the host.
 struct EnemyVisual {
-    std::uint32_t id{}; // Lifetime identity allocated by the host.
-    std::string mesh; // Exact cooked SkeletalMesh object path.
-    Pose pose{}; // World transform of the visible mesh.
-    PlayerHealth health{}; // Stock health read on the host's game thread.
-    std::shared_ptr<const ActionAnimation> animation{}; // Current host playback segment, shared only on change.
+    std::uint32_t id{}; ///< Lifetime identity allocated by the host.
+    std::string mesh; ///< Exact cooked SkeletalMesh object path.
+    Pose pose{}; ///< World transform of the visible mesh.
+    PlayerHealth health{}; ///< Stock health read on the host's game thread.
+    std::shared_ptr<const ActionAnimation> animation{}; ///< Current host playback segment, shared only on change.
 };
 
-// A roster applies only to one playable map. Zero clears the roster.
+/// A roster applies only to one playable map. Zero clears the roster.
 struct EnemyView {
     MapId map{};
     std::vector<EnemyVisual> enemies;
 };
 
-// A guest reports contact from one stock melee action against one host enemy.
+/// A guest reports contact from one stock melee action against one host enemy.
 struct EnemyHit {
-    std::uint32_t enemy{}; // Identity from the current host roster.
-    std::uint32_t attack{}; // Identity of the guest's active reliable action.
+    std::uint32_t enemy{}; ///< Identity from the current host roster.
+    std::uint32_t attack{}; ///< Identity of the guest's active reliable action.
 };
 
-// The host reconstructs these inputs after accepting a hit from the authenticated peer.
+/// The host reconstructs these inputs after accepting a hit from the authenticated peer.
 struct GuestEnemyHit {
     PeerId peer{};
     MapId map{};
     EnemyHit hit;
-    Pose attacker; // Authenticated guest presence used for the world-space check.
-    float damage{}; // Base offense selected on the host from the supported stock weapon.
-    std::uint32_t appearance{}; // Host-issued lifetime of this guest's current appearance.
-    bool machete{}; // Weapon family validated against the active stock swing.
+    Pose attacker; ///< Authenticated guest presence used for the world-space check.
+    float damage{}; ///< Base offense selected on the host from the supported stock weapon.
+    std::uint32_t appearance{}; ///< Host-issued lifetime of this guest's current appearance.
+    bool machete{}; ///< Weapon family validated against the active stock swing.
 };
 
-inline constexpr std::uint8_t MaxEnemyContactCue = 8; // Bounded stock impact cue index.
+inline constexpr std::uint8_t MaxEnemyContactCue = 8; ///< Bounded stock impact cue index.
+inline constexpr std::uint8_t MaxEnemyContactBlood = 2; ///< Ordinary and insect stock blood particles.
 
-// Describes one stock impact heard by the player who landed the strike.
-struct EnemyHitSound {
-    EnemyHit hit; // Attack ID also deduplicates the reliable receipt.
-    std::uint8_t cue{}; // Index with no network-supplied asset path.
+/// Describes one stock impact presented to the player who landed the strike.
+struct EnemyHitConfirmation {
+    EnemyHit hit; ///< Attack ID also deduplicates the reliable receipt.
+    std::uint8_t cue{}; ///< Index with no network-supplied asset path.
+    std::uint8_t blood{}; ///< Zero if the native enemy has no recognized blood particle.
 };
 
-// Retains the session identity while a confirmed native hit leaves the game thread.
-struct HostEnemyHitSound {
+/// Retains the session identity while a confirmed native hit leaves the game thread.
+struct HostEnemyHitConfirmation {
     GuestEnemyHit strike;
     std::uint8_t cue{};
+    std::uint8_t blood{};
 };
 
-// One confirmed stock enemy hit, routed only to its target by the host.
+/// One confirmed stock enemy hit, routed only to its target by the host.
 struct EnemyDamage {
-    std::uint32_t serial{}; // Reliable per-guest receipt identity.
-    std::uint32_t enemy{}; // Host roster actor that caused the hit.
-    float amount{}; // Observed health loss on the native host target.
+    std::uint32_t serial{}; ///< Reliable per-guest receipt identity.
+    std::uint32_t enemy{}; ///< Host roster actor that caused the hit.
+    float amount{}; ///< Observed health loss on the native host target.
 };
 
-// A confirmed receipt moving from the host's game thread to its session.
+/// A confirmed receipt moving from the host's game thread to its session.
 struct HostEnemyDamage {
     PeerId peer{};
     MapId map{};
@@ -288,50 +291,52 @@ struct HostEnemyDamage {
     float amount{};
 };
 
-// Shared loot uses a compact reliable roster separate from movement.
+/// Shared loot uses a compact reliable roster separate from movement.
 inline constexpr std::size_t MaxSharedLoot = 16;
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
-inline constexpr std::size_t MaxDepletedMines = 128; // Bounds each map's reliable stock mining snapshot.
-enum class LootKind : std::uint8_t { ground = 1, corpse = 2, gather = 3 }; // Gathering uses its own stock action label.
+inline constexpr std::size_t MaxDepletedMines = 128; ///< Bounds each map's reliable stock mining snapshot.
+enum class LootKind : std::uint8_t { ground = 1, corpse = 2, gather = 3 }; ///< Gathering uses its own stock action label.
 
-// Carries the dead skeletal mesh's pose independently of its stock interaction actor.
+/// Carries the dead skeletal mesh's pose independently of its stock interaction actor.
 struct LootBodyTransform {
     std::array<float, 3> position{};
-    std::array<float, 3> rotation{}; // Pitch, yaw and roll in the stock component's world space.
+    std::array<float, 3> rotation{}; ///< Pitch, yaw and roll in the stock component's world space.
     bool operator==(const LootBodyTransform& other) const {
         return position == other.position && rotation == other.rotation;
     }
 };
 
-// A display-only copy of a stock loot source on the host's map.
+/// A display-only copy of a stock loot source on the host's map.
 struct LootVisual {
-    std::uint32_t id{}; // Never reused within the host instance.
+    std::uint32_t id{}; ///< Never reused within the host instance.
     LootKind kind{};
-    std::uint32_t enemy{}; // Links a corpse to an existing death visual when available.
-    std::string mesh; // Canonical stock static or skeletal mesh.
-    Pose pose{}; // Authoritative stock interaction anchor.
-    std::optional<LootBodyTransform> body{}; // Present only for the visual pose of a carcass.
+    std::uint32_t enemy{}; ///< Links a corpse to an existing death visual when available.
+    std::string mesh; ///< Canonical stock static or skeletal mesh.
+    Pose pose{}; ///< Authoritative stock interaction anchor.
+    std::optional<LootBodyTransform> body{}; ///< Present only for the visual pose of a carcass.
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
                pose.x == other.pose.x && pose.y == other.pose.y && pose.z == other.pose.z && pose.yaw == other.pose.yaw;
     }
 };
 
+/// Snapshot of shared loot and depleted stock mining points for one map.
 struct LootView {
     MapId map{};
-    std::vector<LootVisual> items;
-    std::vector<std::uint16_t> depleted_mines{}; // Stock mining indices whose host interaction is finished.
+    std::vector<LootVisual> items; ///< Current display-only loot roster.
+
+    std::vector<std::uint16_t> depleted_mines{}; ///< Stock mining indices whose host interaction is finished.
 };
 
-// Native inventory data determined on the host.
+/// Native inventory data determined on the host.
 struct LootStack {
     std::uint32_t item{};
     std::uint32_t amount{};
-    std::int32_t work{}; // Stock durability or other work value.
+    std::int32_t work{}; ///< Stock durability or other work value.
 };
 
-// A same-map claim reconstructed from an authenticated guest's last pose.
+/// A same-map claim reconstructed from an authenticated guest's last pose.
 struct GuestLootClaim {
     PeerId peer{};
     MapId map{};
@@ -340,7 +345,7 @@ struct GuestLootClaim {
     Pose claimant{};
 };
 
-// A committed result. Only the claiming player receives its inventory grant.
+/// A committed result. Only the claiming player receives its inventory grant.
 struct LootGrant {
     PeerId peer{};
     MapId map{};
@@ -348,7 +353,7 @@ struct LootGrant {
     std::vector<LootStack> items;
 };
 
-// Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
+/// Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
 inline bool stock_enemy_mesh(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
     const auto slash = path.rfind('/');
@@ -362,16 +367,16 @@ inline bool stock_enemy_mesh(std::string_view path) {
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
 }
 
-// Resolves the authored animation family for the stock enemy mesh.
+/// Resolves the authored animation family for the stock enemy mesh.
 inline std::string_view stock_enemy_animation_family(std::string_view mesh) {
     constexpr std::string_view Hammerbeak =
         "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
-    // BP_1050Tuchibashi replaces the body but inherits the 1160 animation assets.
+    /// BP_1050Tuchibashi replaces the body but inherits the 1160 animation assets.
     if (mesh == Hammerbeak) return "/Game/MadeInAbyss/Enemies/1160Onituchibashi";
     return stock_enemy_mesh(mesh) ? mesh.substr(0, mesh.find("/Meshes/")) : std::string_view{};
 }
 
-// Enemy playback stays within the audited stock animation family.
+/// Enemy playback stays within the audited stock animation family.
 inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) {
     constexpr std::string_view Animations = "/Animations/";
     const auto root = stock_enemy_animation_family(mesh);
@@ -388,42 +393,42 @@ inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) 
            clip.substr(slash + 1, dot - slash - 1) == clip.substr(dot + 1);
 }
 
-// Snapshot of the local controlled pawn.
+/// Snapshot of the local controlled pawn.
 struct LocalPlayer {
-    MapId map{}; // Current playable map.
-    Pose pose{}; // Local pawn transform to publish.
-    std::uint32_t level{}; // Native travel destination, or zero for an unsupported map.
-    Campaign campaign{}; // Active game mode, used to scope checkpoint files.
-    std::shared_ptr<const CharacterAppearance> appearance_assets{}; // Cached local outfit.
-    std::shared_ptr<const HeldItemAppearance> held_item{}; // Current visual equipment.
-    std::shared_ptr<const ActionAnimation> action_animation{}; // Current action, if any.
-    std::shared_ptr<const CharacterEffects> effects{}; // Cached visual emitters.
-    std::optional<PlayerHealth> health{}; // Unknown until the game provides a valid sample.
-    std::shared_ptr<const std::string> locomotion_animation{}; // Stock clip selected for the current gait.
-    std::optional<PlayerVitals> vitals{}; // Current native stats when all three are available.
+    MapId map{}; ///< Current playable map.
+    Pose pose{}; ///< Local pawn transform to publish.
+    std::uint32_t level{}; ///< Native travel destination, or zero for an unsupported map.
+    Campaign campaign{}; ///< Active game mode, used to scope checkpoint files.
+    std::shared_ptr<const CharacterAppearance> appearance_assets{}; ///< Cached local outfit.
+    std::shared_ptr<const HeldItemAppearance> held_item{}; ///< Current visual equipment.
+    std::shared_ptr<const ActionAnimation> action_animation{}; ///< Current action, if any.
+    std::shared_ptr<const CharacterEffects> effects{}; ///< Cached visual emitters.
+    std::optional<PlayerHealth> health{}; ///< Unknown until the game provides a valid sample.
+    std::shared_ptr<const std::string> locomotion_animation{}; ///< Stock clip selected for the current gait.
+    std::optional<PlayerVitals> vitals{}; ///< Current native stats when all three are available.
 };
 
-// Durable player location and optional native stats. Resuming clears velocity.
+/// Durable player location and optional native stats. Resuming clears velocity.
 struct PlayerCheckpoint {
-    MapId map{}; // Map identity expected after travel.
-    std::uint32_t level{}; // Native game destination.
-    Campaign campaign{}; // Mode that must be active before applying the location.
-    Pose pose{}; // Saved position and facing.
-    std::optional<PlayerVitals> vitals{}; // Last valid living sample, when available.
+    MapId map{}; ///< Map identity expected after travel.
+    std::uint32_t level{}; ///< Native game destination.
+    Campaign campaign{}; ///< Mode that must be active before applying the location.
+    Pose pose{}; ///< Saved position and facing.
+    std::optional<PlayerVitals> vitals{}; ///< Last valid living sample, when available.
 };
 
-// Last presentation pose of a peer authorized for this map.
+/// Last presentation pose of a peer authorized for this map.
 struct RemotePlayer {
-    PeerId peer{}; // Stable identity used to retain the visual across snapshots.
-    MapId map{}; // Map authorized by the host for this visual.
-    Pose pose{}; // Target for the in-game visual.
-    std::uint32_t appearance{}; // Host-assigned generation for this map presence.
-    std::uint16_t sequence{}; // Latest accepted motion sample within that generation.
-    std::shared_ptr<const CharacterAppearance> appearance_assets{}; // The peer's stock outfit.
+    PeerId peer{}; ///< Stable identity used to retain the visual across snapshots.
+    MapId map{}; ///< Map authorized by the host for this visual.
+    Pose pose{}; ///< Target for the in-game visual.
+    std::uint32_t appearance{}; ///< Host-assigned generation for this map presence.
+    std::uint16_t sequence{}; ///< Latest accepted motion sample within that generation.
+    std::shared_ptr<const CharacterAppearance> appearance_assets{}; ///< The peer's stock outfit.
     std::shared_ptr<const HeldItemAppearance> held_item{};
     std::shared_ptr<const ActionAnimation> action_animation{};
     std::shared_ptr<const CharacterEffects> effects{};
-    std::shared_ptr<const std::string> locomotion_animation{}; // Peer-selected stock locomotion clip path.
+    std::shared_ptr<const std::string> locomotion_animation{}; ///< Peer-selected stock locomotion clip path.
 };
 
 } // namespace abyss

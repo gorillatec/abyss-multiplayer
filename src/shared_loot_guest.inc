@@ -3,6 +3,12 @@ class SharedLootDisplay {
     static constexpr float SpawnRange = 3600.0f; // Stream nearby replicas before their stock interaction can be reached.
     static constexpr float KeepRange = 4200.0f; // Prevent source churn at the streaming boundary.
 
+    /// One local stock pickup, with a material clock only used for carcasses.
+    struct Display {
+        FWeakObjectPtr actor;
+        EnemyDeathAppearance death;
+    };
+
     /// Measures range from the stock pickup anchor.
     static float distance_from(const LootVisual& item, Pose player) {
         const auto dx = item.pose.x - player.x;
@@ -19,6 +25,7 @@ public:
         float closest = Reach * Reach;
         std::uint32_t id{};
         for (const auto& item : view.items) {
+            if (item.corpse_fade_ms) continue;
             const auto distance = distance_from(item, player);
             if (distance < closest) {
                 closest = distance;
@@ -42,19 +49,25 @@ public:
         const auto mirrored = [&](const LootVisual& item) {
             return item.enemy && enemies.visual_enemy(item.enemy, world);
         };
-        std::erase_if(display_, [&](const auto& entry) {
-            auto* actor = static_cast<AActor*>(entry.second.Get());
-            const auto* item = find_item(entry.first);
-            if (item && distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) &&
-                usable(actor) && actor->GetWorld() == world) return false;
-            if (usable(actor)) actor->K2_DestroyActor();
-            return true;
-        });
+        for (auto entry = display_.begin(); entry != display_.end();) {
+            auto* actor = static_cast<AActor*>(entry->second.actor.Get());
+            const auto* item = find_item(entry->first);
+            auto& death = entry->second.death;
+            const bool retained = item ? distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) :
+                death.fading(now);
+            if (retained && usable(actor) && actor->GetWorld() == world) {
+                if (!item || item->kind == LootKind::corpse) death.update(actor, now, item ? item->corpse_fade_ms : 0, true);
+                ++entry;
+            } else {
+                if (usable(actor)) actor->K2_DestroyActor();
+                entry = display_.erase(entry);
+            }
+        }
         std::erase_if(unavailable_, [&](const auto id) { return !find_item(id); });
         if (now >= renew_at_) {
             renew_at_ = now + 3000;
             for (const auto& [id, entry] : display_) {
-                if (auto* actor = static_cast<AActor*>(entry.Get()); usable(actor)) renew(actor);
+                if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) renew(actor);
             }
         }
         if (now < spawn_at_) return;
@@ -62,6 +75,7 @@ public:
         const LootVisual* nearest_source{};
         float nearest_distance = SpawnRange * SpawnRange;
         for (const auto& item : view.items) {
+            if (item.corpse_fade_ms) continue; // An unseen corpse must not pop into existence just to fade.
             const auto distance = distance_from(item, player);
             if (distance >= nearest_distance) continue;
             if (display_.contains(item.id) || std::find(unavailable_.begin(), unavailable_.end(), item.id) != unavailable_.end() ||
@@ -73,7 +87,9 @@ public:
         if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
-                display_.emplace(nearest_source->id, identity);
+                Display visual{identity};
+                if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true);
+                display_.emplace(nearest_source->id, std::move(visual));
                 return;
             }
             actor->K2_DestroyActor();
@@ -85,7 +101,7 @@ public:
     /// Hides only the prompt currently borrowed by this module.
     void clear() {
         for (const auto& [id, entry] : display_) {
-            if (auto* actor = static_cast<AActor*>(entry.Get()); usable(actor)) actor->K2_DestroyActor();
+            if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) actor->K2_DestroyActor();
         }
         display_.clear();
         unavailable_.clear();
@@ -134,7 +150,7 @@ private:
         return seek_sequence(playback, std::max(0.0f, *duration - 0.015f));
     }
 
-    std::unordered_map<std::uint32_t, FWeakObjectPtr> display_; // Only host roster entries may create displays.
+    std::unordered_map<std::uint32_t, Display> display_; // Only host roster entries may create displays.
     std::vector<std::uint32_t> unavailable_; // Failed stock assets are not reloaded every frame.
     ULONGLONG renew_at_{};
     ULONGLONG spawn_at_{};

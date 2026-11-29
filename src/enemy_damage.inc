@@ -64,8 +64,14 @@ FWeakObjectPtr enemy_identity(AActor* actor) {
     return identity;
 }
 
+/// The world-space point and surface direction used in a confirmed stock hit.
+struct StockHitPoint {
+    std::array<float, 3> point{}, normal{};
+};
+
 /// Applies an admitted normal hit through the game's stock point-damage path.
-bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controller, Pose source, float amount) {
+bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controller, Pose source, float amount,
+                              StockHitPoint* contact = nullptr) {
     auto* collider = object_field(victim, L"CapsuleComponent");
     auto* capsule_class = static_cast<UClass*>(find(L"/Script/Engine.CapsuleComponent"));
     if (!usable(victim) || !finite(source) || !std::isfinite(amount) || amount <= 0.0f ||
@@ -167,15 +173,17 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     library->ProcessEvent(apply, apply_frame.data());
     auto* current = target.Get();
     const auto after = native_float(current, health_path);
-    return after && *after < *before;
+    if (!after || !(*after < *before)) return false;
+    if (contact) *contact = {point, normal};
+    return true;
 }
 
 /// Uses native companion attribution when available. Man-toyers also accept stock damage without a causer.
-bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit) {
+bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit, StockHitPoint& contact) {
     if (!usable(enemy) || !ordinary_enemy_damage_target(enemy)) return false;
     if (!companion) {
         // Retail MIAEnemyBase::CalcDamage applies normal damage to 1180 with a null causer.
-        return stock_man_toyer(enemy) && apply_stock_point_damage(enemy, nullptr, nullptr, hit.attacker, hit.damage);
+        return stock_man_toyer(enemy) && apply_stock_point_damage(enemy, nullptr, nullptr, hit.attacker, hit.damage, &contact);
     }
     constexpr auto CompanionClass =
         L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
@@ -184,7 +192,7 @@ bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit)
            companion->GetClassPrivate()->GetPathName() == CompanionClass &&
            !enemy_flag(companion, L"bPlayableCharacter").value_or(true) &&
            !object_field(companion, L"Controller") &&
-           apply_stock_point_damage(enemy, companion, nullptr, actor_pose(companion), hit.damage);
+           apply_stock_point_damage(enemy, companion, nullptr, actor_pose(companion), hit.damage, &contact);
 }
 
 /// The stock generic damage path handles a valid hit even if its visual source retired before arrival.

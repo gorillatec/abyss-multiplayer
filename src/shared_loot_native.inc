@@ -27,6 +27,7 @@ class SharedLootNative {
         LootVisual visual; // Frozen geometry for this published source ID.
         bool consumed{};
         std::optional<std::vector<LootStack>> rolled; // A retry must not reroll corpse materials.
+        ULONGLONG fade_until{}; // Printed only after the native enemy's exact fade timeline starts.
     };
 
     /// Saved visibility and collision state for a carcass source mesh.
@@ -183,6 +184,28 @@ private:
         const auto idle = stock_number(defaults, L"InteractionPhase");
         return idle && *idle != CorpseCutting && *idle != CorpseFinished &&
                stock_number(corpse, L"InteractionPhase") == idle && !object_field(corpse, L"InteractingCharacter");
+    }
+
+    /// Reads only the exact published enemy's stock destruction timeline.
+    static std::uint16_t native_corpse_fade(AActor* enemy) {
+        if (!usable(enemy)) return 0;
+        auto* owner = find(L"/Game/MadeInAbyss/Core/Characters/Enemy/BP_EnemyCoreLogic.BP_EnemyCoreLogic_C");
+        auto* field = scalar(enemy, L"TimeLineDeadFadeOut", L"ObjectProperty", sizeof(UObject*),
+                             enemy->GetClassPrivate()->GetPropertiesSize());
+        if (!usable(owner) || !field || field->GetOwnerVariant().ToUObject() != owner) return 0;
+        auto* timeline = *field->ContainerPtrToValuePtr<UObject*>(enemy);
+        auto* type = find(L"/Script/Engine.TimelineComponent");
+        if (!usable(timeline) || !usable(type) || timeline->GetClassPrivate() != type || timeline->GetOuterPrivate() != enemy) return 0;
+        auto* playing = function(L"/Script/Engine.TimelineComponent:IsPlaying", 1, 8);
+        auto* result = playing ? scalar(playing, L"ReturnValue", L"BoolProperty", 1, playing->GetParmsSize()) : nullptr;
+        if (!result || playing->GetOuterPrivate() != type) return 0;
+        alignas(8) std::array<std::byte, 8> frame{};
+        timeline->ProcessEvent(playing, frame.data());
+        if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data())) return 0;
+        const auto length = native_float(timeline, L"/Script/Engine.TimelineComponent:GetTimelineLength");
+        const auto elapsed = native_float(timeline, L"/Script/Engine.TimelineComponent:GetPlaybackPosition");
+        if (!length || *length != 1.0f || !elapsed || *elapsed < 0.0f || *elapsed >= *length) return 0;
+        return static_cast<std::uint16_t>(std::ceil((*length - *elapsed) * MaxCorpseFadeMs));
     }
 
     /// Reads the stock actor interaction gate without starting the interaction.
@@ -441,9 +464,21 @@ public:
         }
         if (now < next_host_sample_) return std::nullopt;
         next_host_sample_ = now + SampleInterval;
-        std::erase_if(sources_, [world](const auto& entry) {
+        for (auto& entry : sources_) {
+            auto& source = entry.second;
+            auto* enemy = static_cast<AActor*>(source.corpse.Get());
+            if (source.kind != SourceKind::corpse || source.fade_until || !usable(enemy) || enemy->GetWorld() != world) continue;
+            if (const auto remaining = native_corpse_fade(enemy)) {
+                source.consumed = true;
+                source.fade_until = now + remaining;
+                if (auto* mesh = object_field(enemy, L"Mesh")) {
+                    if (auto body = corpse_body(enemy, mesh)) source.visual.body = *body;
+                }
+            }
+        }
+        std::erase_if(sources_, [world, now](const auto& entry) {
             auto* actor = entry.second.actor.Get();
-            return !usable(actor) || actor->GetWorld() != world;
+            return entry.second.fade_until <= now && (!usable(actor) || actor->GetWorld() != world);
         });
         const auto local = actor_pose(player);
         const auto* corpse_type = find(CorpseClass);
@@ -481,12 +516,14 @@ public:
             if (distance > ViewRange * ViewRange) return;
             if (carcass) {
                 auto* enemy = corpse_enemy(actor, world);
-                if (!enemy || !corpse_ready(actor)) return;
+                if (!enemy) return;
                 const auto id = enemies.live_enemy_id(enemy);
                 const Candidate candidate{actor, enemy, SourceKind::corpse, 0, 0, id, pose, distance};
                 const auto source = sources_.find(actor);
                 const bool known = source != sources_.end() && same_source(source->second, candidate);
                 if (known ? source->second.consumed : !id && !ordinary_enemy(enemy, world)) return;
+                // Keep an already displayed body through the host's stock dismantle animation.
+                if (!corpse_ready(actor) && (!known || stock_number(actor, L"InteractionPhase") != CorpseCutting)) return;
                 candidates.push_back(candidate);
                 return;
             }
@@ -510,6 +547,12 @@ public:
         });
         LootView view{map, {}};
         view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
+        for (const auto& entry : sources_) {
+            const auto& source = entry.second;
+            if (source.fade_until <= now || view.items.size() >= MaxSharedLoot) continue;
+            view.items.push_back(source.visual);
+            view.items.back().corpse_fade_ms = static_cast<std::uint16_t>(source.fade_until - now);
+        }
         for (const auto& entry : candidates) {
             if (view.items.size() >= MaxSharedLoot) break;
             auto source = sources_.find(entry.actor);
@@ -565,6 +608,7 @@ public:
             LootGrant grant{claim.peer, claim.map, claim.id, *source.rolled};
             if (!consume_corpse(actor, enemy)) return decline("Host could not finalize the stock carcass.");
             source.consumed = true;
+            next_host_sample_ = 0; // Publish witnessed visual retirement before the corresponding grant.
             return grant;
         }
         if (source.kind == SourceKind::fish) {

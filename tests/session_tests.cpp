@@ -1620,6 +1620,74 @@ void bounds_enemy_damage_backlog() {
     require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
 }
 
+// Routes verified cosmetic impacts without echoing the strike or applying damage on observers.
+void shares_hit_effects_with_observers() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& striker = net.sessions[A];
+    auto& observer = net.sessions[B];
+    auto& away = net.sessions[C];
+    host.update(sample(First), 0);
+    striker.update(sample(First), 0);
+    observer.update(sample(First), 0);
+    away.update(sample(Second), 0);
+    net.flush();
+    const EnemyView enemies{First, {{7,
+        "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body", sample(First).pose, {50, 50}}}};
+    host.update_enemies(enemies, 0);
+    net.flush();
+
+    const SharedHitEffect impact{First, 7, {-30, 40, 150}, {-20, 10, 0}, 2, 1, 3};
+    require(!striker.send_shared_hit_effect(impact) && host.send_shared_hit_effect(impact, A),
+            "only the host can share a cosmetic effect");
+    const auto packet = take(host);
+    require(packet.reliable && packet.peer == B && packet.bytes.size() == 48 && !host.next_packet(),
+            "one small one-shot goes only to the same-map observer");
+    deliver(away, Host, packet);
+    deliver(observer, A, packet);
+    deliver(host, B, packet);
+    auto unreliable = packet;
+    unreliable.reliable = false;
+    deliver(observer, Host, unreliable);
+    require(away.take_shared_hit_effects().empty() && observer.take_shared_hit_effects().empty() &&
+            striker.take_shared_hit_effects().empty() && host.take_shared_hit_effects().empty(),
+            "off-map, untrusted, wrong-direction and unreliable impacts are ignored");
+
+    auto invalid = packet;
+    invalid.bytes[23] = 4; // Unrecognized spark index.
+    deliver(observer, Host, invalid);
+    require(observer.take_shared_hit_effects().empty(), "invalid variants do not advance the receiver serial");
+    deliver(observer, Host, packet);
+    deliver(observer, Host, packet);
+    const auto received = observer.take_shared_hit_effects();
+    require(received.size() == 1 && received[0].map == impact.map && received[0].enemy == impact.enemy &&
+            received[0].point == impact.point && received[0].rotation == impact.rotation &&
+            received[0].cue == impact.cue && received[0].blood == impact.blood && received[0].spark == impact.spark &&
+            observer.take_enemy_damage().empty(), "reliable hit feedback is deduplicated and never modifies damage");
+
+    require(host.send_shared_hit_effect(impact, A), "a second stock impact may follow the same enemy");
+    const auto previous_visit = take(host);
+    deliver(observer, Host, previous_visit);
+    observer.update(sample(Second), 17);
+    require(observer.take_shared_hit_effects().empty(), "travel clears queued effects for the prior visit");
+    net.flush();
+    observer.update(sample(First), 34);
+    net.flush();
+    host.update(sample(First), 34);
+    host.update_enemies(enemies, 34);
+    net.flush();
+    deliver(observer, Host, previous_visit);
+    require(observer.take_shared_hit_effects().empty(), "a delayed effect cannot cross a map revisit");
+
+    auto nonfinite = impact;
+    nonfinite.point[0] = std::numeric_limits<float>::infinity();
+    require(!host.send_shared_hit_effect(nonfinite), "an invalid point cannot be sent by the host");
+    for (int index = 0; index < 8; ++index) {
+        require(host.send_shared_hit_effect(impact, A), "bounded one-shot fits the network slot");
+    }
+    require(!host.send_shared_hit_effect(impact, A) && !host.overflowed(), "cosmetic effects cannot flood the reliable queue");
+}
+
 // Exercises the expanded host-only loot payload without increasing the guest's pickup backlog.
 void large_loot_window() {
     Network net{A, B};
@@ -1856,6 +1924,57 @@ void shares_loot_with_one_winner() {
     host.update(sample(Second), 1200);
     net.flush();
     require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");
+}
+
+// A native corpse remains visible during its one-shot host fade but cannot be claimed.
+void replicates_corpse_fade() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& claimant = net.sessions[A];
+    auto& observer = net.sessions[B];
+    const auto here = sample(First);
+    host.update(here, 0);
+    claimant.update(here, 0);
+    observer.update(here, 0);
+    net.flush();
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
+    LootView corpse{First, {{1, LootKind::corpse, 9, mesh, here.pose}}};
+    host.update_loot(corpse);
+    net.flush();
+    require(claimant.submit_loot_claim(1), "an authenticated live carcass is initially claimable");
+    net.flush();
+    require(host.take_loot_claims().size() == 1, "remote dismantle creates one native claim");
+
+    corpse.items[0].corpse_fade_ms = 875;
+    host.update_loot(corpse);
+    const auto fade_for_claimant = take(host);
+    const auto fade_for_observer = take(host);
+    require(host.send_loot_grant({A, First, 1, {{3915, 1, -1}}}), "a verified native carve still grants its inventory");
+    deliver(claimant, Host, take(host)); // Preserve the old visual even if inventory arrives first.
+    require(claimant.take_loot_grants().size() == 1 && claimant.visible_loot().items.size() == 1,
+            "inventory receipt does not prematurely remove the carcass visual");
+    deliver(claimant, Host, fade_for_claimant);
+    deliver(observer, Host, fade_for_observer);
+    require(claimant.visible_loot().items[0].corpse_fade_ms == 875 &&
+            observer.visible_loot().items[0].corpse_fade_ms == 875 && !observer.submit_loot_claim(1),
+            "claimant and observer retain the same authoritative noninteractive fading body");
+    corpse.items[0].corpse_fade_ms = 625;
+    host.update_loot(corpse);
+    require(!host.next_packet(), "the host does not stream a fading corpse's timer");
+    host.update_loot({First, {}});
+    net.flush();
+    require(claimant.visible_loot().items.empty() && observer.visible_loot().items.empty(),
+            "authoritative fade completion removes the carcass from every viewer");
+
+    corpse.items[0].id = 2;
+    corpse.items[0].corpse_fade_ms = 0;
+    host.update_loot(corpse);
+    net.flush();
+    corpse.items[0].corpse_fade_ms = 750;
+    host.update_loot(corpse); // The same native transition is used when the host carves it locally.
+    net.flush();
+    require(observer.visible_loot().items.size() == 1 && observer.visible_loot().items[0].corpse_fade_ms == 750 &&
+            !observer.submit_loot_claim(2), "host-local pickup starts the same reliable fade without an inventory event");
 }
 
 // Projectile visuals use small reliable events and stay within one authenticated world appearance.
@@ -2124,9 +2243,11 @@ int main() {
     replicates_airborne_enemy_death();
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
+    shares_hit_effects_with_observers();
     shares_loot_with_one_winner();
     large_loot_window();
     replicates_loot_deltas();
+    replicates_corpse_fade();
     replicates_stock_projectiles();
     requests_stock_spawns();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");

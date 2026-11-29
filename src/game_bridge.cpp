@@ -3229,6 +3229,30 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
 }
 
 #include "enemy_vine_aim.inc"
+#include "enemy_death_material.inc"
+
+/// Plays the stock body darkening and the host's one-second removal fade on the local clock.
+class EnemyDeathAppearance {
+    static constexpr ULONGLONG Duration = 1000; // Both stock enemy curves are one second.
+    EnemyDeathMaterial material_; // Only this replica's material state.
+    ULONGLONG dark_until_{}; // Starts at death or is already settled on a late corpse spawn.
+    ULONGLONG fade_until_{}; // Set only by a verified native fade in the shared loot view.
+
+public:
+    /// Keeps the current body until an already received fade finishes.
+    bool fading(ULONGLONG now) const { return now < fade_until_; }
+
+    /// Applies the exact linear authored curves without replaying their gameplay events.
+    void update(AActor* actor, ULONGLONG now, std::uint16_t remaining = 0, bool settled = false) {
+        if (!dark_until_) dark_until_ = settled ? now : now + Duration;
+        if (remaining && !fade_until_) fade_until_ = now + std::min<ULONGLONG>(remaining, Duration);
+        const auto fraction = [now](ULONGLONG end) {
+            return now < end ? static_cast<float>(end - now) / Duration : 0.0f;
+        };
+        material_.apply(object_field(actor, L"SkeletalMeshComponent"), std::lerp(0.3f, 1.0f, fraction(dark_until_)),
+                        fade_until_ ? fraction(fade_until_) : 1.0f);
+    }
+};
 
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
@@ -3271,6 +3295,7 @@ class EnemyMirror {
         float sound_phase{-1.0f}; // Last phase considered for audio.
         std::shared_ptr<const ActionAnimation> corpse_animation; // Terminal pose if the death used multiple clips.
         bool corpse_checked{}; // Resolve the terminal clip once when ownership passes to loot.
+        EnemyDeathAppearance death_appearance; // Local rendering of stock corpse material curves.
     };
 public:
     /// Shares stock enemies already in the host world near any party member on that map.
@@ -3548,9 +3573,7 @@ public:
             normal = {owner.x - contact.point[0], owner.y - contact.point[1], owner.z - contact.point[2]};
         }
         /// The base weapon Blueprint rotates the impact normal +90 degrees in pitch before spawning blood.
-        const auto horizontal = std::hypot(normal[2], normal[1]);
-        contact.blood_rotation = {std::atan2(normal[0], horizontal) / DegreesToRadians,
-                                  std::atan2(normal[1], -normal[2]) / DegreesToRadians, 0};
+        contact.blood_rotation = stock_blood_rotation(normal);
         contact.expires = now + 1000; // Bounded by the matching reliable receipt's shorter session lifetime.
         return contact;
     }
@@ -3577,7 +3600,8 @@ public:
                 });
                 if (item != loot->items.end()) corpse = &*item;
             }
-            if (!usable(actor) || actor->GetWorld() != world || (found == desired.end() && !corpse)) {
+            const bool finishing = loot && loot->map == map && replica.death_appearance.fading(now);
+            if (!usable(actor) || actor->GetWorld() != world || (found == desired.end() && !corpse && !finishing)) {
                 if (log && stock_silkfang_mesh(replica.mesh)) {
                     log(found == desired.end() ? "The host Silkfang left the guest enemy view." :
                                                 "The guest had to recreate its host Silkfang visual.");
@@ -3586,6 +3610,7 @@ public:
                 it = replicas_.erase(it);
             } else {
                 if (corpse) present_corpse(actor, replica, *corpse, blend, now, log);
+                else if (found == desired.end() && finishing) replica.death_appearance.update(actor, now);
                 ++it;
             }
         }
@@ -3689,6 +3714,7 @@ private:
     /// Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
     void present_corpse(AActor* actor, Replica& replica, const LootVisual& corpse,
                         float blend, ULONGLONG now, GameBridge::Log log) {
+        replica.death_appearance.update(actor, now, corpse.corpse_fade_ms, corpse.corpse_fade_ms != 0);
         if (!replica.corpse_checked) {
             replica.corpse_checked = true;
             auto* mesh = object_field(object_field(actor, L"SkeletalMeshComponent"), L"SkeletalMesh");
@@ -4196,6 +4222,8 @@ struct GameBridge::Impl {
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
     std::vector<HostEnemyHitConfirmation> host_hit_confirmations; // Approved local guest impact cues.
     std::vector<EnemyHitConfirmation> incoming_hit_confirmations; // Guest impact cues awaiting the game thread.
+    std::vector<GameBridge::WitnessedHit> witnessed_hits; // Host effects pending same-map delivery.
+    std::vector<SharedHitEffect> observed_hits; // Authenticated cosmetic feedback awaiting the guest tick.
     MapId incoming_hit_confirmation_map{};
     MapId incoming_damage_map{}; // Each batch belongs to the world observed by the session.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
@@ -4732,6 +4760,8 @@ struct GameBridge::Impl {
         incoming_enemy_damage.clear();
         host_hit_confirmations.clear();
         incoming_hit_confirmations.clear();
+        witnessed_hits.clear();
+        observed_hits.clear();
         incoming_hit_confirmation_map = 0;
         incoming_damage_map = 0;
         host_loot.reset();
@@ -5369,6 +5399,7 @@ struct GameBridge::Impl {
         std::vector<RemotePlayer> remotes;
         std::vector<GuestSpawnRequest> spawn_requests;
         std::vector<StockProjectileEvent> remote_projectiles;
+        std::vector<SharedHitEffect> remote_hits;
         std::vector<StockProjectileEvent> stock_projectiles;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
@@ -5378,7 +5409,10 @@ struct GameBridge::Impl {
             spawn_requests.swap(pending_spawn_requests);
             if (enemy_host && enemy_authority_map == map && std::any_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
                 return peer.peer == enemy_host && peer.map == map && peer.appearance == incoming_projectile_appearance;
-            })) remote_projectiles.swap(incoming_projectiles);
+            })) {
+                remote_projectiles.swap(incoming_projectiles);
+                remote_hits.swap(observed_hits);
+            }
         }
         if (guest_triggers_host_spawns.load()) {
             if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests, log)) {
@@ -5453,6 +5487,12 @@ struct GameBridge::Impl {
                                   remote_projectiles, now, log);
         update_shared_loot(actor, world, pose, remotes, now, hosting);
         if (shared_world) {
+            for (const auto& effect : remote_hits) {
+                if (effect.map != map) continue;
+                play_stock_impact(actor, effect);
+                auto* enemy = enemy_mirror.visual_enemy(effect.enemy, world);
+                if (enemy) play_stock_contact(enemy, effect.cue);
+            }
             for (const auto& impact : hit_confirmations) {
                 auto* enemy = enemy_mirror.visual_enemy(impact.hit.enemy, world);
                 if (play_stock_contact(enemy ? enemy : actor, impact.cue) && log) {
@@ -5462,7 +5502,8 @@ struct GameBridge::Impl {
                     return guess.expires > now && guess.hit.attack == impact.hit.attack && guess.hit.enemy == impact.hit.enemy;
                 });
                 if (contact != melee_contacts.end()) {
-                    if (play_stock_impact(actor, *contact, impact.blood) && log) {
+                    const SharedHitEffect effect{map, impact.hit.enemy, contact->point, contact->blood_rotation, 0, impact.blood, 1};
+                    if (play_stock_impact(actor, effect) && log) {
                         log("Guest played stock melee impact particles at confirmed contact.");
                     }
                     contact->expires = 0;
@@ -5607,7 +5648,7 @@ struct GameBridge::Impl {
                 const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
                 if (dismantle) {
                     const bool owns_source = !dismantle->id || (!stock && std::any_of(view->items.begin(), view->items.end(), [&](const LootVisual& row) {
-                        return row.id == dismantle->id &&
+                        return row.id == dismantle->id && !row.corpse_fade_ms &&
                                std::hypot(row.pose.x - pose.x, row.pose.y - pose.y, row.pose.z - pose.z) < 220.0f;
                     }));
                     if (!dismantle_movement.owns(player) || !owns_source) {
@@ -5718,10 +5759,15 @@ struct GameBridge::Impl {
             } else {
                 const auto cue = stock_contact_cue(enemy, hit.machete);
                 const auto blood = stock_enemy_blood(enemy); // Read before a lethal hit can retire the actor.
-                if (apply_enemy_hit(enemy, companion, hit)) {
+                StockHitPoint contact;
+                if (apply_enemy_hit(enemy, companion, hit, contact)) {
                     next_enemy_capture = 0;
+                    const SharedHitEffect effect{map, hit.hit.enemy, contact.point, stock_blood_rotation(contact.normal), cue, blood, 1};
+                    play_stock_impact(host, effect); // The host applied damage directly, outside the stock weapon effect.
+                    play_stock_contact(usable(enemy) ? enemy : host, cue);
                     const std::lock_guard<std::mutex> lock(mailbox);
                     if (host_hit_confirmations.size() < MaxPendingEnemyHits) host_hit_confirmations.push_back({hit, cue, blood});
+                    if (witnessed_hits.size() < MaxPendingEnemyHits) witnessed_hits.push_back({effect, hit.peer});
                     if (log) log(companion ? "Host applied a guest melee hit through its combat proxy." :
                                              "Host applied a guest melee hit to a Man-toyer without a combat proxy.");
                 } else if (log) {
@@ -5921,6 +5967,35 @@ struct GameBridge::Impl {
         catch (...) { /* The next host tick can still retire the unobserved instance. */ }
     }
 
+    /// Relays the host's native melee cue without re-playing it for the host.
+    void on_stock_hit(UObject* weapon, UFunction* event, void* frame) noexcept {
+        if (!active.load() || !enemy_capture.load() || game_thread.load() != GetCurrentThreadId() ||
+            !map || !weapon || !event || !frame) return;
+        static const FName hit(L"BP_OnHit", FNAME_Add);
+        if (event->GetNamePrivate() != hit || event->GetNumParms() != 4) return;
+        try {
+            constexpr auto Stock =
+                L"/Game/MadeInAbyss/Core/Items/Holding/BP_HoldingItem_MeleeWeaponBase.BP_HoldingItem_MeleeWeaponBase_C:BP_OnHit";
+            if (event != find(Stock) || !usable(weapon) || !weapon->IsA(static_cast<UClass*>(event->GetOuterPrivate()))) return;
+            auto* owner = object_field(weapon, L"Owner");
+            auto* controller = object_field(owner, L"Controller");
+            auto* manager = object_field(owner, L"HoldingItemManagerComponent");
+            if (!owner || !controller || object_field(controller, L"Pawn") != owner ||
+                object_field(manager, L"CurrentHoldingItem") != weapon || !locally_controlled(controller)) return;
+            auto* victim = scalar(event, L"inDamagedActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
+            auto* target = victim ? *victim->ContainerPtrToValuePtr<AActor*>(frame) : nullptr;
+            if (!usable(target) || target->GetWorld() != owner->GetWorld()) return;
+            const auto id = enemy_mirror.live_enemy_id(target);
+            if (!id) return;
+            if (const auto effect = capture_stock_weapon_hit(weapon, event, frame, target, map, id)) {
+                const std::lock_guard<std::mutex> lock(mailbox);
+                if (witnessed_hits.size() < MaxPendingEnemyHits) witnessed_hits.push_back({*effect, 0});
+            }
+        } catch (...) {
+            // A missed visual cue cannot interrupt the original hit.
+        }
+    }
+
     /// Contains bridge exceptions within the UE4SS lifecycle callback.
     void on_tick(AActor* actor) noexcept {
         const auto thread = GetCurrentThreadId();
@@ -5982,6 +6057,7 @@ void GameBridge::start() {
                 }
             }
             shared->on_footstep(notify, frame, false);
+            shared->on_stock_hit(receiver, notify, frame);
             try { shared->watch_guest_target_damage(receiver, notify, frame, false); }
             catch (...) { shared->native_enemy_receipt.reset(); }
         }, options(L"Observe stock events before dispatch"));
@@ -6036,6 +6112,8 @@ void GameBridge::stop() {
     impl_->incoming_enemy_damage.clear();
     impl_->host_hit_confirmations.clear();
     impl_->incoming_hit_confirmations.clear();
+    impl_->witnessed_hits.clear();
+    impl_->observed_hits.clear();
     impl_->incoming_hit_confirmation_map = 0;
     impl_->incoming_damage_map = 0;
     impl_->host_loot.reset();
@@ -6092,7 +6170,7 @@ std::optional<bool> GameBridge::take_restore_result() {
 }
 
 void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health,
-                                 std::vector<StockProjectileEvent> projectiles) {
+                                 std::vector<StockProjectileEvent> projectiles, std::vector<SharedHitEffect> hits) {
     if (!impl_->active.load()) {
         return;
     }
@@ -6106,12 +6184,17 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
     const auto appearance = host != players.end() ? host->appearance : 0;
     if (appearance != impl_->incoming_projectile_appearance) {
         impl_->incoming_projectiles.clear();
+        impl_->observed_hits.clear();
         impl_->incoming_projectile_appearance = appearance;
     }
     if (appearance) {
         for (auto& event : projectiles) {
             if (impl_->incoming_projectiles.size() >= MaxStockProjectiles * 2) break;
             if (event.map == host->map) impl_->incoming_projectiles.push_back(std::move(event));
+        }
+        for (const auto& effect : hits) {
+            if (impl_->observed_hits.size() >= MaxPendingEnemyHits) break;
+            if (effect.map == host->map) impl_->observed_hits.push_back(effect);
         }
     }
     impl_->desired = std::move(players);
@@ -6151,6 +6234,7 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
     if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != authority_map) {
         impl_->local_spawn_notices.clear();
         impl_->incoming_projectiles.clear();
+        impl_->observed_hits.clear();
         impl_->incoming_projectile_appearance = 0;
     }
     impl_->enemy_host = connected ? host : 0;
@@ -6160,6 +6244,7 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->accepted_hits.clear();
         impl_->pending_spawn_requests.clear();
         impl_->outgoing_projectiles.clear();
+        impl_->witnessed_hits.clear();
     }
     if (!connected) {
         impl_->local_hits.clear();
@@ -6213,6 +6298,11 @@ std::vector<HostEnemyDamage> GameBridge::take_host_enemy_damage() {
 std::vector<HostEnemyHitConfirmation> GameBridge::take_host_hit_confirmations() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     return std::exchange(impl_->host_hit_confirmations, {});
+}
+
+std::vector<GameBridge::WitnessedHit> GameBridge::take_witnessed_hits() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->witnessed_hits, {});
 }
 
 std::vector<StockProjectileEvent> GameBridge::take_host_projectiles() {

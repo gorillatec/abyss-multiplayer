@@ -52,6 +52,52 @@ struct GuestMeleeContact {
     ULONGLONG expires{};
 };
 
+/// Converts the hit normal using the stock weapon Blueprint's +90-degree pitch rotation.
+std::array<float, 3> stock_blood_rotation(const std::array<float, 3>& normal) {
+    return {std::atan2(normal[0], std::hypot(normal[2], normal[1])) / DegreesToRadians,
+            std::atan2(normal[1], -normal[2]) / DegreesToRadians, 0};
+}
+
+/// Copies one stock hit without retaining the native event frame or running the attack.
+std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFunction* call, void* frame,
+                                                       AActor* target, MapId map, std::uint32_t enemy) {
+    auto* hit_type = static_cast<UScriptStruct*>(find(L"/Script/Engine.HitResult"));
+    auto* attack_type = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.AttackResult"));
+    if (!usable(hit_type) || !usable(attack_type)) return std::nullopt;
+    auto* hit = enemy_hit_result(call, L"inHitResult", hit_type);
+    auto* attack = enemy_hit_result(call, L"inAttackResult", attack_type);
+    const auto hit_size = static_cast<std::size_t>(hit_type->GetStructureSize());
+    const auto attack_size = static_cast<std::size_t>(attack_type->GetStructureSize());
+    auto* point = scalar(hit_type, L"ImpactPoint", L"StructProperty", sizeof(StockHitPoint::point), hit_size);
+    auto* normal = scalar(hit_type, L"ImpactNormal", L"StructProperty", sizeof(StockHitPoint::normal), hit_size);
+    auto* kind = scalar(attack_type, L"WeaponKind", L"EnumProperty", 1, attack_size);
+    if (!kind) kind = scalar(attack_type, L"WeaponKind", L"ByteProperty", 1, attack_size);
+    auto* critical = scalar(attack_type, L"bCritical", L"BoolProperty", 1, attack_size);
+    if (!hit || !attack || !point || !normal || !kind || !critical) return std::nullopt;
+    auto* stats = attack->ContainerPtrToValuePtr<void>(frame);
+    const auto family = *kind->ContainerPtrToValuePtr<std::uint8_t>(stats);
+    if (family != 1 && family != 6) return std::nullopt; // SDK EWeaponKind Pickel or Machete.
+
+    auto* test = function(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase:IsInvincible", 2, 16);
+    if (!test || !weapon->IsA(static_cast<UClass*>(test->GetOuterPrivate()))) return std::nullopt;
+    auto* input = scalar(test, L"Target", L"ObjectProperty", sizeof(UObject*), test->GetParmsSize());
+    auto* output = scalar(test, L"ReturnValue", L"BoolProperty", 1, test->GetParmsSize());
+    if (!input || !output) return std::nullopt;
+    alignas(16) std::array<std::byte, 16> native{};
+    *input->ContainerPtrToValuePtr<UObject*>(native.data()) = target;
+    weapon->ProcessEvent(test, native.data());
+    const bool blocked = static_cast<FBoolProperty*>(output)->GetPropertyValueInContainer(native.data());
+    const bool critical_hit = static_cast<FBoolProperty*>(critical)->GetPropertyValueInContainer(stats);
+
+    using Vector = std::array<float, 3>;
+    auto* sample = hit->ContainerPtrToValuePtr<void>(frame);
+    return SharedHitEffect{map, enemy, *point->ContainerPtrToValuePtr<Vector>(sample),
+        stock_blood_rotation(*normal->ContainerPtrToValuePtr<Vector>(sample)),
+        blocked ? std::uint8_t{} : stock_contact_cue(target, family == 6),
+        blocked ? std::uint8_t{} : stock_enemy_blood(target),
+        static_cast<std::uint8_t>(blocked ? 3 : critical_hit ? 2 : 1)};
+}
+
 /// Creates a stock world-space Cascade emitter with engine-managed cleanup.
 UObject* spawn_stock_particle(AActor* context, std::string_view path, const std::array<float, 3>& point,
                               const std::array<float, 3>& rotation) {
@@ -84,11 +130,18 @@ UObject* spawn_stock_particle(AActor* context, std::string_view path, const std:
     return usable(particle) ? particle : nullptr;
 }
 
-/// Plays the regular pickaxe or machete impact and the enemy's configured blood on a confirmed hit.
-bool play_stock_impact(AActor* player, const GuestMeleeContact& contact, std::uint8_t blood) {
-    constexpr std::string_view Spark = "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick01Hit01.PS_Stick01Hit01";
-    const bool spark = spawn_stock_particle(player, Spark, contact.point, {}) != nullptr;
+/// Plays the stock contact flash and the enemy's configured blood once at the witnessed hit.
+bool play_stock_impact(AActor* player, const SharedHitEffect& contact) {
+    constexpr std::array<std::string_view, 3> Sparks{
+        "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick01Hit01.PS_Stick01Hit01",
+        "/Game/MadeInAbyss/Effects/Item/Stick/PS_CriticalHit.PS_CriticalHit",
+        "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick01_Invalid.PS_Stick01_Invalid",
+    };
+    const auto variant = contact.spark;
+    const bool spark = variant && variant <= Sparks.size() &&
+        spawn_stock_particle(player, Sparks[variant - 1], contact.point, {});
+    const auto blood = contact.blood;
     const bool spray = blood && blood <= StockContactBlood.size() &&
-        spawn_stock_particle(player, StockContactBlood[blood - 1], contact.point, contact.blood_rotation);
+        spawn_stock_particle(player, StockContactBlood[blood - 1], contact.point, contact.rotation);
     return spark || spray;
 }

@@ -5,6 +5,8 @@ struct EnemyGuestTarget {
     MapId map{};
 };
 
+constexpr float GuestThreatRadius = 2000.0f; // Admission prefilter only. The stock tree controls the attack range.
+
 /// Accepts damage attribution only from a stock enemy with ordinary placement provenance.
 bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
     auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
@@ -98,9 +100,11 @@ float guest_target_range(UObject* enemy, bool preparing = false) {
     }
     constexpr std::wstring_view Stinger =
         L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
-    /// Known stock trees may wait to publish their BTAsset during native spawn initialization.
+    /// Hammerbeak uses checked authored points and the same stock pawn for its attack.
+    if (stock_hammerbeak_target_candidate(enemy)) return GuestThreatRadius;
+    /// Known Party-aware trees may wait to publish their BTAsset during initialization.
     return type == VineBinderClass || type == TallVineBinderClass || type == Stinger || stock_party_target(enemy) ?
-        2000.0f : 0.0f;
+        GuestThreatRadius : 0.0f;
 }
 
 /// Confines normal guest combat to numbered gameplay worlds outside host-controlled events.
@@ -191,6 +195,16 @@ class EnemyGuestTargets {
             values->GetElementSize() != sizeof(UObject*) || prop->GetOwnerVariant().ToUObject() != find(GameModeClass)) return nullptr;
         auto* slots = prop->ContainerPtrToValuePtr<FScriptArray>(mode);
         return slots->GetData() && slots->Num() >= 2 && slots->Num() <= 16 ? slots : nullptr;
+    }
+
+    /// GetParty calls this stock virtual status check before considering any target.
+    static bool living_party_member(AActor* pawn) {
+        auto* call = function(L"/Script/MadeInAbyss.MIACharacterBase:GetIsDead", 1, 8);
+        auto* result = call ? scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
+        if (!usable(pawn) || !result || !pawn->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+        alignas(16) std::array<std::byte, 8> frame{}; // Checked return-only native function.
+        pawn->ProcessEvent(call, frame.data());
+        return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
     }
 
     /// Changes one existing slot only when the current occupant matches the expected pointer.
@@ -453,7 +467,7 @@ class EnemyGuestTargets {
         admission_stage_ = "stock capsule or health";
         const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!target->GetActorEnableCollision() || !stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
-            !hp || !std::isfinite(*hp) || *hp <= 0.0f) return nullptr;
+            !hp || *hp <= 0.0f || !living_party_member(target)) return nullptr;
         admission_stage_ = "initial mesh visibility";
         if (!hide_visuals(target)) return nullptr;
         admission_stage_ = "stock Seeker animation";
@@ -523,8 +537,7 @@ class EnemyGuestTargets {
         const auto dy = pose.y - guest_pose.y;
         const auto dz = pose.z - guest_pose.z;
         const auto squared = dx * dx + dy * dy + dz * dz; // Cheap proximity check ahead of tree and ownership reads.
-        constexpr float MaxCombatRadius = 2000.0f;
-        if (squared > MaxCombatRadius * MaxCombatRadius || !stock_ambient_guest_damage_source(enemy, world)) return false;
+        if (squared > GuestThreatRadius * GuestThreatRadius || !stock_ambient_guest_damage_source(enemy, world)) return false;
         const auto range = guest_target_range(enemy, preparing);
         if (range <= 0.0f || squared > range * range) return false;
         const auto hp = native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
@@ -764,7 +777,7 @@ public:
             const auto target = active_target();
             if (!target) { clear(); return; }
             const auto hp = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-            if (!hp || !std::isfinite(*hp) || *hp < minimum_health_ ||
+            if (!hp || *hp < minimum_health_ || !living_party_member(target->pawn) ||
                 !target->pawn->GetActorEnableCollision() || object_field(target->pawn, L"Controller")) {
                 refuse_presence();
                 clear();

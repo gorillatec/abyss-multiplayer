@@ -33,6 +33,12 @@ bool ordinary_enemy_damage_target(AActor* enemy) {
     return false;
 }
 
+/// Recognizes the stock Man-toyer damage receiver and Party-targeting behavior.
+bool stock_man_toyer(UObject* enemy) {
+    return usable(enemy) && enemy->GetClassPrivate()->GetPathName() ==
+        L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C";
+}
+
 /// Validates a reflected HitResult argument before sharing it between stock calls.
 FProperty* enemy_hit_result(UFunction* call, const wchar_t* name, UScriptStruct* type) {
     auto* property = scalar(call, name, L"StructProperty", type->GetStructureSize(), call->GetParmsSize());
@@ -164,15 +170,20 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     return after && *after < *before;
 }
 
-/// Keeps native damage attribution on the guest's matched host-owned companion.
+/// Uses native companion attribution when available. Man-toyers also accept stock damage without a causer.
 bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit) {
+    if (!usable(enemy) || !ordinary_enemy_damage_target(enemy)) return false;
+    if (!companion) {
+        // Retail MIAEnemyBase::CalcDamage applies normal damage to 1180 with a null causer.
+        return stock_man_toyer(enemy) && apply_stock_point_damage(enemy, nullptr, nullptr, hit.attacker, hit.damage);
+    }
     constexpr auto CompanionClass =
         L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
     auto* world = usable(companion) ? companion->GetWorld() : nullptr;
-    return usable(world) && usable(enemy) && enemy != companion && enemy->GetWorld() == world &&
+    return usable(world) && enemy != companion && enemy->GetWorld() == world &&
            companion->GetClassPrivate()->GetPathName() == CompanionClass &&
            !enemy_flag(companion, L"bPlayableCharacter").value_or(true) &&
-           !object_field(companion, L"Controller") && ordinary_enemy_damage_target(enemy) &&
+           !object_field(companion, L"Controller") &&
            apply_stock_point_damage(enemy, companion, nullptr, actor_pose(companion), hit.damage);
 }
 

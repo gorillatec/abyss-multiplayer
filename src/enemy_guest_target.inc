@@ -9,13 +9,22 @@ struct EnemyGuestTarget {
 float guest_target_range(UObject* enemy) {
     if (!usable(enemy)) return 0.0f;
     const auto type = enemy->GetClassPrivate()->GetPathName(); // Compare the live class, including its cooked package.
-    if (type == L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C") {
+    if (stock_man_toyer(enemy)) {
         return 650.0f; // Stock acquisition is 500 cm, with a short attack margin.
     }
     constexpr std::wstring_view Stinger =
         L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
     /// These stock trees select Party targets and retain their own attack distances and rules.
     return type == VineBinderClass || type == TallVineBinderClass || type == Stinger ? 2000.0f : 0.0f;
+}
+
+/// Confines normal guest combat to audited gameplay worlds outside host-controlled events.
+bool guest_combat_world(AActor* host, UWorld* world) {
+    auto* controller = object_field(host, L"Controller");
+    if (!controller || !usable(world) || host->GetWorld() != world ||
+        enemy_flag(controller, L"bIsEventPlay").value_or(true)) return false;
+    const auto path = world->GetPathName();
+    return path.starts_with(L"/Game/MadeInAbyss/Maps/04/") || path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
 }
 
 /// Gives one admitted guest an invisible native target while preserving the real local pawn.
@@ -53,6 +62,7 @@ class EnemyGuestTargets {
     FUObjectItem* pawn_item_{}; // Releases the exact Party occupant even if it is pending kill.
     bool began_spawn_{}; // Distinguishes a blocked placement from an unsafe partial construction.
     const char* admission_stage_{}; // Last stock check reached before an attempted admission failed.
+    const char* last_admission_blocker_{}; // Logs a repeated prerequisite failure once per uninterrupted attempt.
     float minimum_health_{}; // Stops exposing a damaged dummy to the native death path.
     float target_health_{}; // Last measured native HP of the active companion.
     std::vector<AdmissionFailure> admission_failures_; // At most one failure record per present guest.
@@ -279,15 +289,19 @@ class EnemyGuestTargets {
 
     /// Uses one exact deferred stock construction and rejects occupied placement.
     AActor* spawn(AActor* host, UWorld* world, Pose pose) {
+        admission_stage_ = "stock host animation";
         auto* source_animation = stock_player_animation(host); // Wait for live gameplay animation before constructing a proxy.
         if (!source_animation) return nullptr;
+        admission_stage_ = "stock sequence pawn class";
         auto* type = sequence_type();
         auto* base = static_cast<UClass*>(find(PlayerClass));
+        auto* cdo = usable(type) ? type->GetClassDefaultObject().Get() : nullptr;
+        if (!usable(cdo) || !usable(base) || !cdo->IsA(base)) return nullptr;
+        admission_stage_ = "native deferred spawn contract";
         auto* library = find(L"/Script/Engine.Default__GameplayStatics");
         auto* begin = function(L"/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass", 6, 96, true);
         auto* finish = function(L"/Script/Engine.GameplayStatics:FinishSpawningActor", 3, 80, true);
-        auto* cdo = usable(type) ? type->GetClassDefaultObject().Get() : nullptr;
-        if (!usable(cdo) || !usable(base) || !cdo->IsA(base) || !usable(library) || !begin || !finish ||
+        if (!usable(library) || !begin || !finish ||
             begin->GetOuterPrivate() != library->GetClassPrivate() || finish->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
         const auto half_yaw = pose.yaw * DegreesToRadians * 0.5f; // UE4.25 float quaternion.
         const FTransform::FTransform_AsPre500 transform{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
@@ -307,6 +321,7 @@ class EnemyGuestTargets {
         std::memcpy(initial->ContainerPtrToValuePtr<void>(opening.data()), &transform, sizeof(transform));
         *collision->ContainerPtrToValuePtr<std::uint8_t>(opening.data()) =
             static_cast<std::uint8_t>(ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButDontSpawnIfColliding);
+        admission_stage_ = "stock spawn placement";
         library->ProcessEvent(begin, opening.data());
         auto* target = *output->ContainerPtrToValuePtr<AActor*>(opening.data());
         if (!usable(target) || target == host || target->GetClassPrivate() != type || target->GetWorld() != world) return nullptr;
@@ -537,19 +552,29 @@ class EnemyGuestTargets {
         target->K2_DestroyActor();
     }
 
+    /// Reports the stock prerequisite without logging on every repeated attempt.
+    void report_admission_block(const char* reason) {
+        if (!log_ || last_admission_blocker_ == reason) return;
+        last_admission_blocker_ = reason;
+        char line[112];
+        std::snprintf(line, sizeof(line), "Host could not safely admit a native guest target (%s).", reason);
+        log_(line);
+    }
+
     /// Uses a vacant nonzero Party slot and preserves all existing stock members.
     void admit(AActor* host, UWorld* world, const RemotePlayer& peer) {
         auto* mode = authority_mode(host, world);
+        if (!mode) return report_admission_block("native game mode");
         auto* slots = party(mode);
-        if (!slots) return;
+        if (!slots) return report_admission_block("native Party layout");
         auto* entries = static_cast<UObject**>(slots->GetData());
-        if (entries[0] != host) return;
+        if (entries[0] != host) return report_admission_block("host Party slot");
         const auto* selected = std::find(entries + 1, entries + slots->Num(), nullptr);
-        if (selected == entries + slots->Num()) return;
+        if (selected == entries + slots->Num()) return report_admission_block("no vacant Party slot");
         host_ = enemy_identity(host);
         mode_ = enemy_identity(mode);
         auto* capsule = stock_capsule(host);
-        if (host_.Get() != host || mode_.Get() != mode || !capsule) return;
+        if (host_.Get() != host || mode_.Get() != mode || !capsule) return report_admission_block("host pawn identity or capsule");
         host_capsule_ = capsule;
         guest_ = peer.peer;
         map_ = peer.map;
@@ -567,19 +592,16 @@ class EnemyGuestTargets {
                     admission_stage_ = "native Party slot";
                     if (exchange_slot(mode, host, slot_, nullptr, target)) {
                         state_ = State::active;
+                        last_admission_blocker_ = nullptr;
                         if (log_) log_("Host admitted one invisible guest target for native combat.");
                         return;
                     }
                 }
             }
         }
+        report_admission_block(admission_stage_);
         if (began_spawn_) {
             refuse_presence(true);
-            if (log_) {
-                char line[112]; // The failed guard is only reported once per spawn attempt.
-                std::snprintf(line, sizeof(line), "Host could not safely admit a native guest target (%s).", admission_stage_);
-                log_(line);
-            }
         } else {
             next_census_ = game_time_ms() + 2000; // The stock placement can become clear as the guest moves.
         }
@@ -621,13 +643,7 @@ public:
                 return failure.matches(peer.peer, peer.map, peer.appearance);
             });
         });
-        auto* controller = object_field(host, L"Controller");
-        const bool local_gameplay = controller && usable(world) && host->GetWorld() == world && map &&
-            !stock_menu_flag(controller, L"bIsEventPlay");
-        /// Limit this path to the two fields with audited ordinary combat encounters.
-        const auto world_path = local_gameplay ? world->GetPathName() : std::wstring{};
-        const bool playable = world_path.starts_with(L"/Game/MadeInAbyss/Maps/04/") ||
-                              world_path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
+        const bool playable = map && guest_combat_world(host, world);
         const auto permitted = [map](const RemotePlayer& peer) {
             return peer.peer && peer.map == map && peer.appearance && finite(peer.pose);
         };
@@ -667,7 +683,11 @@ public:
             if (!hide_visuals(target->pawn) || !set_pose(target->pawn, peer->pose)) { refuse_presence(); clear(); }
             return;
         }
-        if (!playable || peers.empty() || now < next_census_) return;
+        if (peers.empty() || now < next_census_) return;
+        if (!playable) {
+            if (melee_peer) report_admission_block("host combat world unavailable");
+            return;
+        }
         next_census_ = now + CensusInterval;
         for (const auto& peer : peers) {
             const bool refused = std::any_of(admission_failures_.begin(), admission_failures_.end(), [&](const auto& failure) {

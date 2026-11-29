@@ -272,14 +272,18 @@ bool install_gate() {
     return installed;
 }
 
-/// Recover the scope of stock enemy sublevels while the spawner's world is still linking.
-bool ordinary_cooked_spawner(AActor* spawner) {
+/// Verifies that a spawner is an actual loaded placement even while its world is still linking.
+bool cooked_spawn_placement(AActor* spawner) {
     constexpr auto rejected = static_cast<EObjectFlags>(RF_NeedLoad | RF_BeginDestroyed | RF_FinishDestroyed |
                                                         RF_ClassDefaultObject | RF_ArchetypeObject);
     auto* item = spawner ? spawner->GetObjectItem() : nullptr;
-    if (!item || item->GetUObject() != spawner || !item->IsValid(false) ||
-        !spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(rejected)) return false;
+    return item && item->GetUObject() == spawner && item->IsValid(false) && spawner->HasAnyFlags(RF_WasLoaded) &&
+           !spawner->HasAnyFlags(rejected);
+}
 
+/// Recovers the scope of stock enemy sublevels while the spawner's world is still linking.
+bool ordinary_cooked_spawner(AActor* spawner) {
+    if (!cooked_spawn_placement(spawner)) return false;
     const auto path = spawner->GetPathName();
     if (!std::wstring_view(path).starts_with(MapDirectory)) return false;
     const auto relative = std::wstring_view(path).substr(MapDirectory.size());
@@ -288,6 +292,27 @@ bool ordinary_cooked_spawner(AActor* spawner) {
         relative[0] < L'0' || relative[0] > L'9' || relative[1] < L'0' || relative[1] > L'9') return false;
     const auto level = static_cast<std::uint32_t>((relative[0] - L'0') * 10 + relative[1] - L'0');
     return level <= 50 && supported_level(level) && ordinary_spawner_definition(spawner);
+}
+
+/// Recovers Deep-mode identity during early creation before the sublevel has a usable gameplay world.
+bool silkfang_cooked_spawner(AActor* spawner) {
+    static const FName map04_name(L"Spawn_Gokouge", FNAME_Add);
+    static const FName map07_name(L"BP_SpawnGokouge", FNAME_Add);
+    if (!cooked_spawn_placement(spawner)) return false;
+    const auto name = spawner->GetNamePrivate();
+    if ((name != map04_name && name != map07_name) || !silkfang_spawner_definition(spawner, spawner->GetPathName()) ||
+        silkfang_qte_in_progress(spawner)) return false;
+
+    auto* defaults = find(L"/Script/MadeInAbyss.Default__MIAGameInstance");
+    auto* get = function(L"/Script/MadeInAbyss.MIAGameInstance:GetGameInstance", 1, 16, true);
+    if (!usable(defaults) || !get || get->GetOuterPrivate() != defaults->GetClassPrivate()) return false;
+    auto* result = scalar(get, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), get->GetParmsSize());
+    if (!result) return false;
+    alignas(16) std::array<std::byte, 16> frame{};
+    defaults->ProcessEvent(get, frame.data());
+    auto* instance = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+    return usable(instance) && instance->IsA(defaults->GetClassPrivate()) &&
+           !enemy_flag(instance, L"bIsHelloMode").value_or(true);
 }
 
 /// Unknown callers and stock scripted spawners retain the original native behavior.
@@ -305,13 +330,13 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
             auto* world = usable(spawner) ? spawner->GetWorld() : nullptr;
             if (usable(world)) {
                 /// The exact Deep Silkfang remains a stock encounter on the host alone.
-                if (role == GuestRole && shared_silkfang_spawner(spawner, world)) return false;
+                if (role == GuestRole && shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner)) return false;
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
                 if (package.starts_with(MapDirectory) && travel_level(package) &&
                     ordinary_spawner(spawner, world)) return false;
             }
-            if (role == GuestRole && ordinary_cooked_spawner(spawner)) return false;
+            if (role == GuestRole && (silkfang_cooked_spawner(spawner) || ordinary_cooked_spawner(spawner))) return false;
         } catch (...) {
             /// Missing reflection and unsupported worlds leave stock gameplay intact.
         }

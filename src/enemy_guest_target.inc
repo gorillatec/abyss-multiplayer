@@ -121,6 +121,16 @@ bool guest_combat_world(AActor* host, UWorld* world) {
     return level && level != 60 && package.substr(package.rfind(L'/') + 1) == std::wstring_view(path).substr(dot + 1);
 }
 
+/// Reads the persistent world's stock fatal floor without changing any settings.
+std::optional<float> stock_kill_z(UWorld* world) {
+    auto* level = object_field(world, L"PersistentLevel");
+    auto* settings = object_field(level, L"WorldSettings");
+    auto* type = static_cast<UClass*>(find(L"/Script/Engine.WorldSettings"));
+    if (!settings || !usable(type) || !settings->IsA(type) || settings->GetWorld() != world) return std::nullopt;
+    const auto floor = animation_field<float>({settings->GetClassPrivate(), settings}, L"KillZ", L"FloatProperty");
+    return floor && std::isfinite(*floor) ? floor : std::nullopt;
+}
+
 /// Gives one admitted guest an invisible native target while preserving the real local pawn.
 class EnemyGuestTargets {
     static constexpr auto SequenceClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
@@ -132,6 +142,8 @@ class EnemyGuestTargets {
     static constexpr ULONGLONG AwaitingCleanup = std::numeric_limits<ULONGLONG>::max();
     static constexpr float RetryClearance = 140.0f; // Clears two stock 60 cm capsule half-heights.
     static constexpr float NewPlacementDistance = 100.0f; // Reopen a blocked admission after the guest moves.
+    static constexpr float WorldEdge = 1048576.0f; // UE4.25 HALF_WORLD_MAX, before the proxy capsule margin.
+    static constexpr float WorldMargin = RetryClearance; // Keep the whole stock capsule above a fatal plane.
 
     /// Tracks admission and native teardown phases for the temporary Party occupant.
     enum class State { empty, active, retiring, destroying };
@@ -407,8 +419,42 @@ class EnemyGuestTargets {
                object_field(actor, L"RootComponent") == capsule ? capsule : nullptr;
     }
 
+    /// Prevents a mirrored transform from placing a combat proxy in Unreal's world-bound death path.
+    static bool safe_position(const Pose& pose, float floor) {
+        constexpr float limit = WorldEdge - WorldMargin;
+        return finite(pose) && std::abs(pose.x) < limit && std::abs(pose.y) < limit && std::abs(pose.z) < limit &&
+               pose.z > floor + WorldMargin;
+    }
+
+    /// Leaves all native hit shapes and animation intact while position is driven by authenticated poses.
+    static bool isolate_movement(AActor* pawn) {
+        auto* movement = object_field(pawn, L"CharacterMovement");
+        auto* movement_type = static_cast<UClass*>(find(L"/Script/Engine.CharacterMovementComponent"));
+        auto* tick = function(L"/Script/Engine.ActorComponent:SetComponentTickEnabled", 1, 8);
+        auto* ticking = function(L"/Script/Engine.ActorComponent:IsComponentTickEnabled", 1, 8);
+        if (!movement || movement->GetOuterPrivate() != pawn || !usable(movement_type) || !tick || !ticking ||
+            !movement->IsA(movement_type) ||
+            !movement->IsA(static_cast<UClass*>(tick->GetOuterPrivate())) ||
+            tick->GetOuterPrivate() != ticking->GetOuterPrivate()) return false;
+        auto* enabled = static_cast<FBoolProperty*>(scalar(tick, L"bEnabled", L"BoolProperty", 1, tick->GetParmsSize()));
+        auto* result = static_cast<FBoolProperty*>(scalar(ticking, L"ReturnValue", L"BoolProperty", 1, ticking->GetParmsSize()));
+        if (!enabled || !result) return false;
+        alignas(8) std::array<std::byte, 8> frame{};
+        movement->ProcessEvent(ticking, frame.data());
+        if (result->GetPropertyValueInContainer(frame.data())) {
+            frame.fill(std::byte{});
+            enabled->SetPropertyValueInContainer(frame.data(), false);
+            movement->ProcessEvent(tick, frame.data());
+            frame.fill(std::byte{});
+            movement->ProcessEvent(ticking, frame.data());
+        }
+        return !result->GetPropertyValueInContainer(frame.data());
+    }
+
     /// Uses one exact deferred stock construction and rejects occupied placement.
-    AActor* spawn(AActor* host, UWorld* world, Pose pose) {
+    AActor* spawn(AActor* host, UWorld* world, Pose pose, float floor) {
+        admission_stage_ = "safe guest position";
+        if (!safe_position(pose, floor)) return nullptr;
         admission_stage_ = "stock host animation";
         auto* source_animation = stock_player_animation(host); // Wait for live gameplay animation before constructing a proxy.
         if (!source_animation) return nullptr;
@@ -489,6 +535,8 @@ class EnemyGuestTargets {
         if (!bind_stock_animation(target, source_animation)) return nullptr;
         admission_stage_ = "bound mesh visibility";
         if (!hide_visuals(target)) return nullptr;
+        admission_stage_ = "isolated combat pawn movement";
+        if (!safe_position(actor_pose(target), floor) || !isolate_movement(target)) return nullptr;
         target_health_ = *hp;
         minimum_health_ = std::max(1.0f, *hp * 0.35f);
         return target;
@@ -695,7 +743,7 @@ class EnemyGuestTargets {
     }
 
     /// Uses a vacant nonzero Party slot and preserves all existing stock members.
-    void admit(AActor* host, UWorld* world, const RemotePlayer& peer, bool retry_placement) {
+    void admit(AActor* host, UWorld* world, const RemotePlayer& peer, bool retry_placement, float floor) {
         auto* mode = authority_mode(host, world);
         if (!mode) return report_admission_block("native game mode");
         auto* slots = party(mode);
@@ -716,7 +764,7 @@ class EnemyGuestTargets {
         state_ = State::retiring; // Retain responsibility for any pawn even if later readiness fails.
         auto placement = peer.pose;
         if (retry_placement) placement.z += RetryClearance;
-        auto* target = spawn(host, world, placement);
+        auto* target = spawn(host, world, placement, floor);
         if (target) admission_stage_ = "stock item ownership";
         if (target && independent_items(target, host)) {
             admission_stage_ = "host capsule movement ignore";
@@ -725,7 +773,7 @@ class EnemyGuestTargets {
                 movement_ignored_ = true;
                 if (move_ignore(capsule, target, true)) {
                     admission_stage_ = "native Party slot";
-                    if ((!retry_placement || set_pose(target, peer.pose)) &&
+                    if ((!retry_placement || (safe_position(peer.pose, floor) && set_pose(target, peer.pose))) &&
                         exchange_slot(mode, host, slot_, nullptr, target)) {
                         state_ = State::active;
                         last_admission_blocker_ = nullptr;
@@ -747,6 +795,14 @@ class EnemyGuestTargets {
     }
 
 public:
+    /// Matches only the mod-owned sequence pawn, including native initialization and retirement callbacks.
+    bool owns_pawn(UObject* object) const {
+        if (state_ == State::empty || !object || !pawn_item_ || !pawn_.SerialNumbersMatch(pawn_item_) ||
+            pawn_item_->GetUObject() != object) return false;
+        auto* type = sequence_type();
+        return usable(type) && object->GetClassPrivate() == type;
+    }
+
     /// Returns the exact live Party recipient for a host damage callback on the game thread.
     std::optional<EnemyGuestTarget> active_target() const {
         if (state_ != State::active) return std::nullopt;
@@ -785,9 +841,10 @@ public:
             const auto& blocked = *failure.blocked_at;
             return std::hypot(peer->pose.x - blocked.x, peer->pose.y - blocked.y, peer->pose.z - blocked.z) >= NewPlacementDistance;
         });
-        const bool playable = map && guest_combat_world(host, world);
-        const auto permitted = [map](const RemotePlayer& peer) {
-            return peer.peer && peer.map == map && peer.appearance && finite(peer.pose);
+        const auto floor = map && guest_combat_world(host, world) ? stock_kill_z(world) : std::nullopt;
+        const bool playable = floor.has_value();
+        const auto permitted = [map, &floor](const RemotePlayer& peer) {
+            return peer.peer && peer.map == map && peer.appearance && peer.combat_alive && floor && safe_position(peer.pose, *floor);
         };
         if (state_ == State::active) {
             if (!playable || host_.Get() != host || map_ != map) { clear(); return; }
@@ -822,7 +879,10 @@ public:
             } else {
                 lease_until_ = now + LeaseGrace;
             }
-            if (!hide_visuals(target->pawn) || !set_pose(target->pawn, peer->pose)) { refuse_presence(); clear(); }
+            if (!hide_visuals(target->pawn) || !isolate_movement(target->pawn) || !set_pose(target->pawn, peer->pose)) {
+                refuse_presence();
+                clear();
+            }
             return;
         }
         if (peers.empty() || now < next_census_) return;
@@ -838,7 +898,7 @@ public:
             const bool refused = failure != admission_failures_.end() && (!failure->retry_at || now < failure->retry_at);
             if (!refused && permitted(peer) &&
                 (melee_peer ? peer.peer == melee_peer : find_threat(host, world, peer.pose, true))) {
-                admit(host, world, peer, failure != admission_failures_.end() && failure->blocked_at.has_value());
+                admit(host, world, peer, failure != admission_failures_.end() && failure->blocked_at.has_value(), *floor);
                 if (state_ == State::active) lease_until_ = now + LeaseGrace;
                 return;
             }

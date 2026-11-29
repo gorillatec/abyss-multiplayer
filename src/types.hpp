@@ -596,6 +596,7 @@ struct RemotePlayer {
     std::shared_ptr<const ActionAnimation> action_animation{};
     std::shared_ptr<const CharacterEffects> effects{};
     std::shared_ptr<const std::string> locomotion_animation{}; ///< Peer-selected stock locomotion clip path.
+    bool combat_alive{true}; ///< Derived from authenticated health already sent for this peer.
 };
 
 } // namespace abyss

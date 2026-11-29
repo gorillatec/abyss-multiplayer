@@ -62,6 +62,7 @@ constexpr ULONGLONG RestoreTimeout = 30000; // Bound the wait for a playable paw
 constexpr ULONGLONG RestorePawnReady = 250; // Give the newly possessed pawn time to finish setup.
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxPendingEnemyHits = 8; // A few accepted contacts can wait for the next game tick.
+constexpr std::size_t MaxPendingSpawnRequests = 16; // Bound spawn handoffs independently of the enemy roster.
 constexpr ULONGLONG EnemyPoseRate = 60; // Matches the session's network motion tick.
 constexpr ULONGLONG GuestStrikeLifetime = 750; // Allow one proxy admission pass before a strike expires.
 constexpr float DegreesToRadians = 0.01745329251994329577f;
@@ -3111,6 +3112,10 @@ bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
 
 #include "enemy_damage.inc"
 #include "shared_hit_feedback.inc"
+
+/// Reports a vetted local duplicate from the guest's native reconciliation pass.
+void notice_existing_guest_spawn(AActor* actor);
+
 #include "guest_enemy_view.inc"
 #include "enemy_guest_target.inc"
 #include "guest_spawn_executor.inc"
@@ -3185,6 +3190,17 @@ bool stock_silkfang_mesh(std::string_view mesh) {
     return mesh.starts_with("/Game/MadeInAbyss/Enemies/1070Gokouge/");
 }
 
+/// Logs the shared ID when an audited encounter enters the native or visual roster.
+void report_encounter(GameBridge::Log log, const char* action, std::string_view mesh, std::uint32_t id) {
+    if (!log) return;
+    const char* species = stock_silkfang_mesh(mesh) ? "Silkfang" :
+        mesh.starts_with("/Game/MadeInAbyss/Enemies/1180Fuchiitachi/") ? "Man-toyer" : nullptr;
+    if (!species) return;
+    char line[96];
+    std::snprintf(line, sizeof(line), "%s %s with shared enemy ID %u.", action, species, id);
+    log(line);
+}
+
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
     /// Keeps the host clip identity and uses the stock montage playhead only when a transition changes.
@@ -3229,7 +3245,7 @@ class EnemyMirror {
 public:
     /// Shares stock enemies already in the host world near any party member on that map.
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
-                      const std::vector<RemotePlayer>& observers, ULONGLONG now) {
+                      const std::vector<RemotePlayer>& observers, ULONGLONG now, GameBridge::Log log) {
         next_animation_sample_ = now + 50;
         constexpr float GroundRange = 4500.0f; // Same-map interest for ordinary ground enemies, in centimeters.
         constexpr float BirdRange = 6000.0f; // Give stock flyers room to remain visible while above the party.
@@ -3324,6 +3340,7 @@ public:
                     ++next_id_;
                 }
                 sources_.push_back({EffectIdentity(candidate.actor), identity, next_id_, {}});
+                report_encounter(log, "Host published", candidate.mesh, next_id_);
                 source = std::prev(sources_.end());
             }
             if (source->death_until > now) continue;
@@ -3530,7 +3547,7 @@ public:
                     next_spawn_ = now + 150; // Spread cold asset loads across frames.
                     if (spawn(world, enemy, log)) {
                         spawn_retries_.erase(enemy.id);
-                        if (log && stock_silkfang_mesh(enemy.mesh)) log("Guest displayed a host Silkfang.");
+                        report_encounter(log, "Guest displayed host", enemy.mesh, enemy.id);
                         if (log && !reported_) {
                             reported_ = true;
                             log("Host enemy visual created on the current map.");
@@ -4060,10 +4077,13 @@ struct GameBridge::Impl {
     std::atomic<bool> session_running{false}; // Multiplayer menus keep this shared world running.
     std::atomic<bool> enemy_capture{false}; // The host only scans while a guest shares its map.
     std::atomic<bool> guest_triggers_host_spawns{false}; // Enabled only for the verified shipping executable.
+    std::atomic<bool> guest_reports_stock_spawns{false}; // The installed gate can intercept local stock creation.
     SpawnRole spawn_role{SpawnRole::idle}; // Authenticated role, guarded by the mailbox.
     bool spawn_gate_ready{}; // Checked native hook, guarded by the mailbox.
     bool spawn_gate_attempted{}; // The game thread attempts installation once.
     std::shared_ptr<const EnemyView> local_enemy_view; // Published only when game-thread capture changes.
+    std::vector<SpawnNotice> local_spawn_notices; // Native guest requests waiting for the session pump.
+    std::vector<GuestSpawnRequest> pending_spawn_requests; // Authenticated requests waiting for the game thread.
     EnemyView desired_enemies; // Snapshot from the host, published through the mailbox.
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
     MapId enemy_authority_map{}; // Reliable world lease, independent of render heartbeat freshness.
@@ -4604,6 +4624,8 @@ struct GameBridge::Impl {
         std::lock_guard<std::mutex> lock(mailbox);
         local.reset();
         local_enemy_view = {};
+        local_spawn_notices.clear();
+        pending_spawn_requests.clear();
         local_hits.clear();
         accepted_hits.clear();
         host_enemy_damage.clear();
@@ -5173,6 +5195,7 @@ struct GameBridge::Impl {
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
             if (bound_thread == thread) {
+                discard_guest_spawn_notices();
                 if (pawn_hint) {
                     sync_stock_menu_pause(static_cast<AActor*>(pawn_identity.Get()));
                     clear_world();
@@ -5251,16 +5274,18 @@ struct GameBridge::Impl {
         auto locomotion = local_locomotion_animation(actor, now); // Current stock locomotion loop.
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
+        std::vector<GuestSpawnRequest> spawn_requests;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
+            spawn_requests.swap(pending_spawn_requests);
         }
         if (guest_triggers_host_spawns.load()) {
-            if (guest_spawn_authority.update(actor, world, map, remotes, now)) {
+            if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests)) {
                 next_enemy_capture = 0;
-                if (log) log("Guest proximity triggered a real queued host spawn.");
+                if (log) log("Guest activity triggered a real queued host spawn.");
             }
         } else {
             guest_spawn_authority.clear();
@@ -5269,7 +5294,7 @@ struct GameBridge::Impl {
         update_guest_combat(actor, world, remotes, now, hosting);
         if (hosting && now >= next_enemy_capture) {
             next_enemy_capture = now + 200;
-            enemies_sample = enemy_mirror.capture(actor, world, map, pose, remotes, now);
+            enemies_sample = enemy_mirror.capture(actor, world, map, pose, remotes, now, log);
         } else if (hosting) {
             enemies_sample = enemy_mirror.refresh(world, now);
         }
@@ -5350,7 +5375,19 @@ struct GameBridge::Impl {
         }
         const auto previous_local_enemies = guest_enemy_view.count();
         const auto previous_spawners = guest_enemy_view.spawner_count();
-        guest_enemy_view.update(actor, world, shared_world, now);
+        guest_enemy_view.update(actor, world, shared_world, guest_reports_stock_spawns.load(), now);
+        if (shared_world) {
+            const auto notices = take_guest_spawn_notices();
+            if (!notices.empty()) {
+                const std::lock_guard<std::mutex> lock(mailbox);
+                for (const auto& notice : notices) {
+                    if (notice.level != level || local_spawn_notices.size() >= MaxPendingSpawnRequests) continue;
+                    if (std::none_of(local_spawn_notices.begin(), local_spawn_notices.end(), [&](const SpawnNotice& row) {
+                        return row.map == map && row.placement == notice.spawner;
+                    })) local_spawn_notices.push_back({map, notice.spawner});
+                }
+            }
+        }
         if (log && guest_enemy_view.spawner_count() != previous_spawners) {
             char line[80];
             std::snprintf(line, sizeof(line), "Guest ordinary spawners paused: %zu", guest_enemy_view.spawner_count());
@@ -5679,6 +5716,7 @@ struct GameBridge::Impl {
         const bool hosting = role == SpawnRole::host;
         set_guest_spawn_gate(hosting, role == SpawnRole::guest, game_thread.load());
         guest_triggers_host_spawns.store(hosting && spawn_gate_ready);
+        guest_reports_stock_spawns.store(role == SpawnRole::guest && spawn_gate_ready);
     }
 
     /// Installs on a known game-thread hook and preserves stock behavior on unsupported builds.
@@ -5829,6 +5867,8 @@ void GameBridge::stop() {
     impl_->desired_health.clear();
     impl_->desired_enemies = {};
     impl_->local_enemy_view = {};
+    impl_->local_spawn_notices.clear();
+    impl_->pending_spawn_requests.clear();
     impl_->local_hits.clear();
     impl_->accepted_hits.clear();
     impl_->host_enemy_damage.clear();
@@ -5932,11 +5972,15 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
     impl_->enemy_capture.store(capture);
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->desired_enemies = connected ? view : EnemyView{};
+    if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != authority_map) {
+        impl_->local_spawn_notices.clear();
+    }
     impl_->enemy_host = connected ? host : 0;
     impl_->enemy_authority_map = connected ? authority_map : 0;
     if (!capture) {
         impl_->local_enemy_view = {};
         impl_->accepted_hits.clear();
+        impl_->pending_spawn_requests.clear();
     }
     if (!connected) {
         impl_->local_hits.clear();
@@ -5946,6 +5990,20 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->incoming_hit_confirmations.clear();
         impl_->incoming_hit_confirmation_map = 0;
         impl_->incoming_damage_map = 0;
+    }
+}
+
+std::vector<GameBridge::SpawnNotice> GameBridge::take_spawn_notices() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->local_spawn_notices, {});
+}
+
+void GameBridge::queue_spawn_requests(std::vector<GuestSpawnRequest> requests) {
+    if (requests.empty()) return;
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    for (const auto& request : requests) {
+        if (impl_->pending_spawn_requests.size() >= MaxPendingSpawnRequests) break;
+        impl_->pending_spawn_requests.push_back(request);
     }
 }
 

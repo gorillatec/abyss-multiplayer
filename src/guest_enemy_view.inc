@@ -1,6 +1,7 @@
-/// Recognizes the roaming raids audited in the stock Map04 and Map07 enemy sublevels.
+/// Recognizes the roaming raids audited in the stock enemy sublevels.
 bool ambient_raid_spawner(UObject* spawner) {
     constexpr std::wstring_view placements[] = {
+        L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.SpawnRaid_FuchiitachiG",
         L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.SpawnRaid_ChouW",
         L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.SpawnRaid_FuchiitachiG",
         L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.SpawnRaid_ChouW",
@@ -60,22 +61,27 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
 
 constexpr std::wstring_view SilkfangClass =
     L"/Game/MadeInAbyss/Enemies/1070Gokouge/AI/BP_1070Gokouge.BP_1070Gokouge_C";
-constexpr auto SilkfangMap04Spawner =
-    L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Gokouge";
-constexpr auto SilkfangMap07Spawner =
-    L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.BP_SpawnGokouge";
 
-/// The Deep-mode random encounters are separate from the quest and cinematic Silkfang placements.
-const wchar_t* silkfang_encounter_placement(UWorld* world) {
-    if (!usable(world)) return nullptr;
-    const auto path = world->GetPathName();
-    if (path == L"/Game/MadeInAbyss/Maps/04/Map04.Map04") return SilkfangMap04Spawner;
-    return path == L"/Game/MadeInAbyss/Maps/07/Map07.Map07" ? SilkfangMap07Spawner : nullptr;
-}
+/// Keys a world encounter by its exact authored placement, excluding Map03's D200420 story encounter.
+struct SilkfangPlacement {
+    std::wstring_view world;
+    const wchar_t* spawner;
+};
+constexpr SilkfangPlacement SilkfangPlacements[] = {
+    {L"/Game/MadeInAbyss/Maps/03/Map03.Map03",
+     L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Gokouge_A"},
+    {L"/Game/MadeInAbyss/Maps/03/Map03.Map03",
+     L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Gokouge_B"},
+    {L"/Game/MadeInAbyss/Maps/04/Map04.Map04",
+     L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Gokouge"},
+    {L"/Game/MadeInAbyss/Maps/07/Map07.Map07",
+     L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.BP_SpawnGokouge"},
+};
 
 /// Identifies the exact cooked single-species encounter without inspecting its mutable spawn conditions.
 bool silkfang_spawner_definition(UObject* spawner, std::wstring_view placement) {
-    if (!spawner || (placement != SilkfangMap04Spawner && placement != SilkfangMap07Spawner)) return false;
+    if (!spawner || std::none_of(std::begin(SilkfangPlacements), std::end(SilkfangPlacements),
+        [placement](const SilkfangPlacement& source) { return placement == source.spawner; })) return false;
     auto* type = spawner->GetClassPrivate();
     if (!usable(type) || type->GetPathName() != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" ||
         type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple")) return false;
@@ -90,9 +96,12 @@ bool silkfang_spawner_definition(UObject* spawner, std::wstring_view placement) 
 
 /// Matches the live Deep encounter while leaving all stock host spawn conditions in control.
 bool shared_silkfang_spawner(UObject* spawner, UWorld* world) {
-    const auto* placement = silkfang_encounter_placement(world);
-    return placement && usable(spawner) && spawner->GetWorld() == world && spawner->GetPathName() == placement &&
-           silkfang_spawner_definition(spawner, placement) && player_campaign(world) == Campaign::deep;
+    if (!usable(world) || !usable(spawner) || spawner->GetWorld() != world) return false;
+    const auto world_path = world->GetPathName();
+    const auto spawn_path = spawner->GetPathName();
+    return std::any_of(std::begin(SilkfangPlacements), std::end(SilkfangPlacements), [&](const SilkfangPlacement& source) {
+        return source.world == world_path && spawn_path == source.spawner;
+    }) && silkfang_spawner_definition(spawner, spawn_path) && player_campaign(world) == Campaign::deep;
 }
 
 /// Reads the stock spawner's bounded resident list without changing its spawn state.
@@ -115,24 +124,38 @@ bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
     return std::find(entries, entries + count, actor) != entries + count;
 }
 
-/// Publishes only the native world creature, excluding its stock QTE or story sequence actors.
-bool shared_silkfang(AActor* actor, UWorld* world) {
+/// Finds only the native world creature's owner, excluding stock story or sequence actors.
+AActor* silkfang_enemy_spawner(AActor* actor, UWorld* world) {
     if (!usable(actor) || actor->GetClassPrivate()->GetPathName() != SilkfangClass ||
-        actor->GetWorld() != world || enemy_flag(actor, L"bSpawnSequence").value_or(true)) return false;
+        !usable(world) || actor->GetWorld() != world || enemy_flag(actor, L"bSpawnSequence").value_or(true)) return nullptr;
     auto* owner = object_field(actor, L"OwnerSpawner");
-    if (owner) return shared_silkfang_spawner(owner, world);
-    const auto* placement = silkfang_encounter_placement(world);
-    auto* spawner = placement ? find(placement) : nullptr;
-    return shared_silkfang_spawner(spawner, world) && spawner_tracks_enemy(spawner, actor);
+    if (owner) return shared_silkfang_spawner(owner, world) ? static_cast<AActor*>(owner) : nullptr;
+    const auto world_path = world->GetPathName();
+    for (const auto& placement : SilkfangPlacements) {
+        if (placement.world != world_path) continue;
+        auto* spawner = find(placement.spawner);
+        if (shared_silkfang_spawner(spawner, world) && spawner_tracks_enemy(spawner, actor)) {
+            return static_cast<AActor*>(spawner);
+        }
+    }
+    return nullptr;
+}
+
+/// Publishes only the exact Deep world encounter.
+bool shared_silkfang(AActor* actor, UWorld* world) {
+    return silkfang_enemy_spawner(actor, world) != nullptr;
+}
+
+/// The stock sequence lifecycle clears this field when the current QTE finishes.
+bool silkfang_has_no_qte(AActor* actor) {
+    auto* sequence = scalar(actor, L"QteSequencePlayer", L"ObjectProperty", sizeof(UObject*),
+                            actor->GetClassPrivate()->GetPropertiesSize());
+    return sequence && !*sequence->ContainerPtrToValuePtr<UObject*>(actor);
 }
 
 /// Allows a local Silkfang to be suspended only outside its live stock QTE.
 bool view_only_silkfang(AActor* actor, UWorld* world) {
-    if (!shared_silkfang(actor, world)) return false;
-    /// The stock sequence lifecycle clears this field on finishing. IsPlayQTE is its initializer.
-    auto* sequence = scalar(actor, L"QteSequencePlayer", L"ObjectProperty", sizeof(UObject*),
-                            actor->GetClassPrivate()->GetPropertiesSize());
-    return sequence && !*sequence->ContainerPtrToValuePtr<UObject*>(actor);
+    return shared_silkfang(actor, world) && silkfang_has_no_qte(actor);
 }
 
 /// A retained stock Silkfang can still own a QTE that must finish under the native game.
@@ -162,6 +185,8 @@ constexpr std::wstring_view VineBinderClass =
     L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C";
 constexpr std::wstring_view TallVineBinderClass =
     L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1410Tsurufurisou.BP_1410Tsurufurisou_C";
+constexpr std::wstring_view ManToyerWorldClass =
+    L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C";
 
 /// Binds each exact stock plant to its own passive sleep montage.
 const wchar_t* stock_vine_sleep(AActor* actor) {
@@ -173,8 +198,9 @@ const wchar_t* stock_vine_sleep(AActor* actor) {
         L"/Game/MadeInAbyss/Enemies/1410Tsurufurisou/Montages/AM_1410_Sleep.AM_1410_Sleep" : nullptr;
 }
 
-/// Recovers provenance only when the exact cooked placement actually tracks this live plant.
-bool placed_vine_spawn(AActor* candidate, UWorld* world) {
+/// Recovers ownership only when the exact cooked placement tracks this native enemy.
+AActor* placed_ordinary_spawner(AActor* candidate, UWorld* world) {
+    constexpr std::wstring_view map03 = L"/Game/MadeInAbyss/Maps/03/Map03.Map03";
     constexpr std::wstring_view map04 = L"/Game/MadeInAbyss/Maps/04/Map04.Map04";
     constexpr std::wstring_view map07 = L"/Game/MadeInAbyss/Maps/07/Map07.Map07";
     /// Associates a cooked enemy placement with its world and expected class.
@@ -184,31 +210,53 @@ bool placed_vine_spawn(AActor* candidate, UWorld* world) {
         const wchar_t* spawner;
     };
     constexpr Placement placements[] = {
+        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_A"},
+        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_B"},
+        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_C"},
+        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_D"},
+        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_E"},
+        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_F"},
+        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.SpawnRaid_FuchiitachiG"},
         {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri1"},
         {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri2"},
         {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri3"},
         {map07, TallVineBinderClass, L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.Spawn_TsurufuriTate_A"},
         {map07, VineBinderClass, L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.Spawn_TsurufuriTate_B"},
     };
-    if (!usable(world)) return false;
     const auto type = candidate->GetClassPrivate()->GetPathName();
-    if (type != VineBinderClass && type != TallVineBinderClass) return false;
+    if (type != ManToyerWorldClass && type != VineBinderClass && type != TallVineBinderClass) return nullptr;
     const auto world_path = world->GetPathName();
     for (const auto& placement : placements) {
         if (placement.world != world_path || placement.enemy_class != type) continue;
         auto* spawner = find(placement.spawner);
-        if (usable(spawner) && ordinary_spawner(spawner, world) && spawner_tracks_enemy(spawner, candidate)) return true;
+        if (usable(spawner) && ordinary_spawner(spawner, world) && spawner_tracks_enemy(spawner, candidate)) {
+            return static_cast<AActor*>(spawner);
+        }
     }
-    return false;
+    return nullptr;
 }
 
 /// A non-ordinary explicit owner remains authoritative and cannot be replaced by a fallback.
-bool ordinary_enemy(AActor* candidate, UWorld* world) {
-    if (!usable(candidate) || candidate->GetWorld() != world || enemy_flag(candidate, L"bSpawnSequence").value_or(true)) {
-        return false;
-    }
+AActor* ordinary_enemy_spawner(AActor* candidate, UWorld* world) {
+    if (!usable(candidate) || !usable(world) || candidate->GetWorld() != world ||
+        enemy_flag(candidate, L"bSpawnSequence").value_or(true)) return nullptr;
+    static const FName silkfang(L"BP_1070Gokouge_C", FNAME_Add);
+    if (candidate->GetClassPrivate()->GetNamePrivate() == silkfang) return nullptr;
     auto* owner = object_field(candidate, L"OwnerSpawner");
-    return owner ? ordinary_spawner(owner, world) : placed_vine_spawn(candidate, world);
+    if (owner) return ordinary_spawner(owner, world) ? static_cast<AActor*>(owner) : nullptr;
+    return placed_ordinary_spawner(candidate, world);
+}
+
+/// Recognizes the same stock provenance for host capture, combat and guest suppression.
+bool ordinary_enemy(AActor* candidate, UWorld* world) {
+    return ordinary_enemy_spawner(candidate, world) != nullptr;
+}
+
+/// Exposes verified provenance for a natural guest encounter already created by the stock game.
+AActor* authoritative_spawn_source(AActor* enemy, UWorld* world) {
+    if (auto* ordinary = ordinary_enemy_spawner(enemy, world)) return ordinary;
+    auto* silkfang = silkfang_enemy_spawner(enemy, world);
+    return silkfang && silkfang_has_no_qte(enemy) ? silkfang : nullptr;
 }
 
 /// Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
@@ -446,12 +494,18 @@ class GuestEnemyView {
             return;
         }
         actor->SetActorEnableCollision(false);
-        if (saved.vine && api.collision(actor).value_or(true)) {
+        if (api.collision(actor).value_or(true)) {
             restore(api, saved);
             saved_.pop_back();
             return;
         }
         actor->SetActorHiddenInGame(true);
+        if (!enemy_flag(actor, L"bHidden").value_or(false)) {
+            restore(api, saved);
+            saved_.pop_back();
+            return;
+        }
+        notice_existing_guest_spawn(actor);
     }
 
     /// Releases the tick lease for a live spawner without changing its spawn stack or timers.
@@ -503,8 +557,8 @@ public:
         }
     }
 
-    /// Holds ordinary local AI and spawners during the authenticated same-map host lease.
-    void update(AActor* player, UWorld* world, bool shared_world, ULONGLONG now) {
+    /// Keeps guest-side native enemies inert while the audited gate observes natural spawn attempts.
+    void update(AActor* player, UWorld* world, bool shared_world, bool intercepting_spawns, ULONGLONG now) {
         if (!shared_world || !usable(player) || !usable(world)) {
             clear();
             return;
@@ -513,7 +567,11 @@ public:
         if (now < next_scan_) return;
         world_ = world;
         next_scan_ = now + 250;
-        if (!update_spawners(player, world)) {
+        if (intercepting_spawns) {
+            // A live gate blocks creation but lets stock spawner logic decide when to request it.
+            for (const auto& saved : spawners_) restore_spawner(saved);
+            spawners_.clear();
+        } else if (!update_spawners(player, world)) {
             clear();
             return;
         }

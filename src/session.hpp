@@ -65,6 +65,11 @@ public:
     /// Hands authenticated, non-duplicate damage events to the guest game thread.
     std::vector<EnemyDamage> take_enemy_damage();
 
+    /// Reports a naturally detected stock placement for the same-map host to validate.
+    bool submit_spawn_request(std::uint64_t placement);
+    /// Hands only fresh authenticated detection events to the host game thread.
+    std::vector<GuestSpawnRequest> take_spawn_requests();
+
     /// Reliably publishes the host's current loot sources without sending motion updates.
     void update_loot(const LootView& view);
     const LootView& visible_loot() const;
@@ -115,6 +120,19 @@ private:
         std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
     };
 
+    /// Keeps a small sliding window of unique detection requests per peer.
+    struct SpawnBudget {
+        /// One placement already requested in the current time window.
+        struct Entry {
+            std::uint64_t placement{};
+            std::uint64_t time{};
+        };
+        std::array<Entry, 4> recent{}; // Allows nearby stock placements to trigger together.
+
+        /// Admits one distinct placement until the earlier requests expire.
+        bool reserve(std::uint64_t placement, std::uint64_t now);
+    };
+
     /// A host-assigned appearance ID distinguishes reconnects and map re-entry.
     struct Guest {
         Presence presence{};
@@ -131,6 +149,7 @@ private:
         std::uint32_t damage_serial{}; // Host-issued event order for this connected viewer.
         std::uint32_t loot_revision{}; // Latest reliable loot baseline or delta queued for this map visit.
         std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
+        SpawnBudget spawn_budget; // Incoming natural detection limit for the authenticated guest.
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -211,6 +230,12 @@ private:
     void receive_enemy_action(const std::uint8_t* bytes, std::size_t size, bool reliable);
     /// Checks one guest request against host state before selecting damage locally.
     void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    /// Accepts only a reliable request from a current guest with a fresh validated position.
+    void receive_spawn_request(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    /// Removes detections attributed to one peer before its presence changes.
+    void clear_peer_spawns(PeerId peer);
+    /// Releases current-world detections and any unsent requests on travel.
+    void clear_spawn_requests();
 
     /// Sends one appearance baseline or the exact changes from its preceding revision.
     void send_loot(PeerId peer, Guest& guest, const LootView* previous = nullptr, std::uint32_t previous_revision = 0);
@@ -274,6 +299,14 @@ private:
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
     std::vector<EnemyHitConfirmation> confirmed_hits_; // Successful guest swings awaiting presentation.
     std::deque<std::pair<EnemyHit, std::uint64_t>> unconfirmed_hits_; // Exact swings awaiting a fresh host receipt.
+
+    /// A request can age while the session pump waits for the host game thread.
+    struct QueuedSpawn {
+        GuestSpawnRequest request;
+        std::uint64_t received_at{};
+    };
+    SpawnBudget local_spawn_budget_; // Bounded guest reports for the current local map.
+    std::vector<QueuedSpawn> spawn_requests_; // Host's pending validated detection events.
 
     LootView loot_; // Last checked native view or complete authenticated delta base.
     LootView displayed_loot_; // Filters locally committed claims before their host removal arrives.

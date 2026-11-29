@@ -1,5 +1,11 @@
 #pragma comment(lib, "bcrypt.lib")
 
+/// A suppressed stock creation can identify its exact authored placement only.
+struct NativeGuestSpawnNotice {
+    std::uint32_t level{};
+    std::uint64_t spawner{};
+};
+
 namespace guest_spawn_native {
 
 using Execute = bool (*)(AActor*, bool); // Win64 this pointer, restore flag, and bool result.
@@ -164,6 +170,24 @@ std::atomic<std::uint64_t> gate_policy{}; // Thread id and role in one network-p
 std::atomic<Execute> gate_original{}; // Trampoline lifetime extends until process exit.
 std::atomic<bool> gate_installed{};
 std::mutex gate_install_mutex; // Coordinates original-byte and owned-patch checks with installation.
+std::atomic<std::uint64_t> notice_generation{}; // Invalidates game-thread notices on role changes.
+
+/// A short cooldown absorbs repeated native attempts on the same unchanged queue.
+struct NoticeSlot {
+    NativeGuestSpawnNotice notice{};
+    ULONGLONG next_at{};
+    bool pending{};
+};
+
+thread_local std::array<NoticeSlot, 16> notices{};
+thread_local std::uint64_t observed_notice_generation{};
+
+void refresh_notice_generation() {
+    const auto generation = notice_generation.load();
+    if (generation == observed_notice_generation) return;
+    notices = {};
+    observed_notice_generation = generation;
+}
 
 /// Applies the spawn gate only to the verified stock executor call.
 bool intercept_spawn(AActor* spawner, bool restore) noexcept;
@@ -281,27 +305,56 @@ bool cooked_spawn_placement(AActor* spawner) {
            !spawner->HasAnyFlags(rejected);
 }
 
-/// Recovers the scope of stock enemy sublevels while the spawner's world is still linking.
-bool ordinary_cooked_spawner(AActor* spawner) {
-    if (!cooked_spawn_placement(spawner)) return false;
-    const auto path = spawner->GetPathName();
-    if (!std::wstring_view(path).starts_with(MapDirectory)) return false;
-    const auto relative = std::wstring_view(path).substr(MapDirectory.size());
+/// Reads a supported stock enemy sublevel from an authored object path.
+std::uint32_t cooked_spawn_level(std::wstring_view path) {
+    if (!path.starts_with(MapDirectory)) return 0;
+    const auto relative = path.substr(MapDirectory.size());
     if (relative.size() < 3 || !relative.substr(2).starts_with(L"/Enemies/") ||
         relative.find(L":PersistentLevel.") == std::wstring_view::npos ||
-        relative[0] < L'0' || relative[0] > L'9' || relative[1] < L'0' || relative[1] > L'9') return false;
+        relative[0] < L'0' || relative[0] > L'9' || relative[1] < L'0' || relative[1] > L'9') return 0;
     const auto level = static_cast<std::uint32_t>((relative[0] - L'0') * 10 + relative[1] - L'0');
-    return level <= 50 && supported_level(level) && ordinary_spawner_definition(spawner);
+    return level <= 50 && supported_level(level) ? level : 0;
+}
+
+/// Matches the map key's FNV-1a normalization for the full authored placement path.
+std::uint64_t placement_key(std::wstring_view path) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (const auto ch : path) {
+        const auto lower = ch >= L'A' && ch <= L'Z' ? ch + (L'a' - L'A') : ch;
+        hash = (hash ^ static_cast<unsigned>(lower)) * 1099511628211ull;
+    }
+    return hash ? hash : 1;
+}
+
+/// Queues the placement, never its actor pointer, class, or location.
+void record_spawn_notice(AActor* spawner) {
+    if (!cooked_spawn_placement(spawner)) return;
+    const auto path = spawner->GetPathName();
+    const auto level = cooked_spawn_level(path);
+    if (!level) return;
+    refresh_notice_generation();
+    const auto key = placement_key(path);
+    const auto now = game_time_ms();
+    auto slot = std::find_if(notices.begin(), notices.end(), [key](const NoticeSlot& entry) {
+        return entry.notice.spawner == key;
+    });
+    if (slot == notices.end()) {
+        slot = std::find_if(notices.begin(), notices.end(), [now](const NoticeSlot& entry) {
+            return !entry.pending && now >= entry.next_at;
+        });
+    }
+    if (slot != notices.end() && !slot->pending && now >= slot->next_at) *slot = {{level, key}, now + 500, true};
+}
+
+/// Recovers the scope of stock enemy sublevels while the spawner's world is still linking.
+bool ordinary_cooked_spawner(AActor* spawner) {
+    return cooked_spawn_placement(spawner) && cooked_spawn_level(spawner->GetPathName()) && ordinary_spawner_definition(spawner);
 }
 
 /// Recovers Deep-mode identity during early creation before the sublevel has a usable gameplay world.
 bool silkfang_cooked_spawner(AActor* spawner) {
-    static const FName map04_name(L"Spawn_Gokouge", FNAME_Add);
-    static const FName map07_name(L"BP_SpawnGokouge", FNAME_Add);
     if (!cooked_spawn_placement(spawner)) return false;
-    const auto name = spawner->GetNamePrivate();
-    if ((name != map04_name && name != map07_name) || !silkfang_spawner_definition(spawner, spawner->GetPathName()) ||
-        silkfang_qte_in_progress(spawner)) return false;
+    if (!silkfang_spawner_definition(spawner, spawner->GetPathName()) || silkfang_qte_in_progress(spawner)) return false;
 
     auto* defaults = find(L"/Script/MadeInAbyss.Default__MIAGameInstance");
     auto* get = function(L"/Script/MadeInAbyss.MIAGameInstance:GetGameInstance", 1, 16, true);
@@ -330,13 +383,21 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
             auto* world = usable(spawner) ? spawner->GetWorld() : nullptr;
             if (usable(world)) {
                 /// The exact Deep Silkfang remains a stock encounter on the host alone.
-                if (role == GuestRole && shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner)) return false;
+                if (role == GuestRole && shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner)) {
+                    if (!restore) record_spawn_notice(spawner);
+                    return false;
+                }
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
-                if (package.starts_with(MapDirectory) && travel_level(package) &&
-                    ordinary_spawner(spawner, world)) return false;
+                if (package.starts_with(MapDirectory) && travel_level(package) && ordinary_spawner(spawner, world)) {
+                    if (role == GuestRole && !restore) record_spawn_notice(spawner);
+                    return false;
+                }
             }
-            if (role == GuestRole && (silkfang_cooked_spawner(spawner) || ordinary_cooked_spawner(spawner))) return false;
+            if (role == GuestRole && (silkfang_cooked_spawner(spawner) || ordinary_cooked_spawner(spawner))) {
+                if (!restore) record_spawn_notice(spawner);
+                return false;
+            }
         } catch (...) {
             /// Missing reflection and unsupported worlds leave stock gameplay intact.
         }
@@ -401,7 +462,7 @@ struct ReadyLease {
     std::uint8_t previous;
 
     ~ReadyLease() {
-        if (item->GetUObject() == spawner && identity.SerialNumbersMatch(item)) *readiness = previous;
+        if (readiness && item->GetUObject() == spawner && identity.SerialNumbersMatch(item)) *readiness = previous;
         running_spawner = nullptr;
         allow_one_spawn = false;
     }
@@ -421,8 +482,47 @@ bool install_guest_spawn_gate() {
 void set_guest_spawn_gate(bool hosting, bool guest, DWORD game_thread) {
     using namespace guest_spawn_native;
     const unsigned role = hosting == guest ? 0u : hosting ? HostRole : GuestRole;
-    gate_policy.store(gate_installed.load() && game_thread && role ?
-                      (static_cast<std::uint64_t>(game_thread) << 2) | role : 0);
+    const auto next = gate_installed.load() && game_thread && role ?
+        (static_cast<std::uint64_t>(game_thread) << 2) | role : 0;
+    if (gate_policy.exchange(next) != next) notice_generation.fetch_add(1);
+}
+
+/// Returns the same small stock token for the host's own placement.
+std::uint64_t guest_spawn_placement_key(AActor* spawner) {
+    using namespace guest_spawn_native;
+    if (!cooked_spawn_placement(spawner)) return 0;
+    const auto path = spawner->GetPathName();
+    return cooked_spawn_level(path) ? placement_key(path) : 0;
+}
+
+/// Reconciles a stock enemy discovered and suspended after its creation was missed.
+void notice_existing_guest_spawn(AActor* actor) {
+    using namespace guest_spawn_native;
+    const auto guest_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | GuestRole;
+    if (gate_policy.load() != guest_policy || !usable(actor)) return;
+    auto* source = authoritative_spawn_source(actor, actor->GetWorld());
+    if (source) record_spawn_notice(source);
+}
+
+/// Hands pending guest notices to the game bridge once per stock attempt.
+std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices() {
+    using namespace guest_spawn_native;
+    refresh_notice_generation();
+    const auto guest_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | GuestRole;
+    if (gate_policy.load() != guest_policy) return {};
+    std::vector<NativeGuestSpawnNotice> pending;
+    const auto now = game_time_ms();
+    for (auto& entry : notices) {
+        if (!entry.pending) continue;
+        if (now < entry.next_at + 1500) pending.push_back(entry.notice);
+        entry.pending = false;
+    }
+    return pending;
+}
+
+/// Drops callbacks accumulated for a world the game thread has already left.
+void discard_guest_spawn_notices() {
+    guest_spawn_native::notices = {};
 }
 
 /// May run on the network pump before enabling the stock host suppression policy.
@@ -436,19 +536,27 @@ bool guest_spawn_executor_ready() {
     return false;
 }
 
-/// Reads only a current stock queue on the game thread; callers also enforce ordinary spawner scope.
-bool has_queued_guest_spawn(AActor* spawner) {
-    return guest_spawn_native::verified_executor().entry && guest_spawn_native::state(spawner).queue;
+/// Reads only a current stock queue on the game thread; a Silkfang must already be ready in stock logic.
+bool has_queued_guest_spawn(AActor* spawner, bool require_stock_ready = false, bool vacant_only = false) {
+    using namespace guest_spawn_native;
+    if (!verified_executor().entry) return false;
+    const auto snapshot = state(spawner);
+    return snapshot.queue && (!vacant_only || snapshot.spawned->Num() == 0) &&
+        (!require_stock_ready || *(reinterpret_cast<const std::uint8_t*>(spawner) + ReadyOffset) == 1);
 }
 
 /// Executes one original spawn record and confirms that the stock owner accepted the live enemy.
-bool activate_guest_spawn(AActor* spawner) {
+bool activate_guest_spawn(AActor* spawner, bool silkfang = false) {
     using namespace guest_spawn_native;
     const auto& executor = verified_executor();
     const auto host_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole;
     if (running_spawner || gate_policy.load() != host_policy || !guest_spawn_executor_ready()) return false;
     const auto before = state(spawner);
-    if (!before.queue || before.spawned->Num() >= QueueLimit || !ordinary_spawner(spawner, before.world)) return false;
+    if (!before.queue || before.spawned->Num() >= QueueLimit) return false;
+    if (silkfang) {
+        if (before.spawned->Num() != 0 || !shared_silkfang_spawner(spawner, before.world) ||
+            silkfang_qte_in_progress(spawner)) return false;
+    } else if (!ordinary_spawner(spawner, before.world)) return false;
     auto* destroying = function(L"/Script/Engine.Actor:IsActorBeingDestroyed", 1, 8);
     auto* out = destroying ? scalar(destroying, L"ReturnValue", L"BoolProperty", 1, destroying->GetParmsSize()) : nullptr;
     if (!out) return false;
@@ -462,19 +570,19 @@ bool activate_guest_spawn(AActor* spawner) {
     if (identity.Get() != spawner || !item || spawner->GetWorld() != before.world ||
         VirtualQuery(readiness, &field_page, sizeof(field_page)) != sizeof(field_page) ||
         field_page.State != MEM_COMMIT || (field_page.Protect & PAGE_GUARD) ||
-        (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1) return false;
+        (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1 || (silkfang && !*readiness)) return false;
     const auto queued = before.queue->Num();
     const auto live = before.spawned->Num();
     {
-        const ReadyLease restore{spawner, identity, item, readiness, *readiness};
+        const ReadyLease restore{spawner, identity, item, silkfang ? nullptr : readiness, *readiness};
         running_spawner = spawner;
         allow_one_spawn = true;
-        *readiness = 1;
+        if (!silkfang) *readiness = 1; // Stock Silkfang readiness and quest selection keep full authority.
         const auto execute = reinterpret_cast<Execute>(executor.entry);
         if (!execute(spawner, false)) return false;
     }
     if (identity.Get() != spawner || !usable(spawner) || spawner->GetWorld() != before.world ||
         before.queue->Num() != queued - 1 || before.spawned->Num() != live + 1 || !before.spawned->GetData()) return false;
     auto* actor = static_cast<AActor**>(before.spawned->GetData())[live];
-    return usable(actor) && actor->GetWorld() == before.world && object_field(actor, L"OwnerSpawner") == spawner;
+    return usable(actor) && actor->GetWorld() == before.world && authoritative_spawn_source(actor, before.world) == spawner;
 }

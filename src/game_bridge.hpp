@@ -14,6 +14,12 @@ public:
     /// Receives short bridge diagnostics on the calling thread.
     using Log = void (*)(const char*);
 
+    /// One natural stock spawn observed on the guest's current map.
+    struct SpawnNotice {
+        MapId map{};
+        std::uint64_t placement{}; // Identity of a cooked stock spawner.
+    };
+
     /// Creates a bridge without touching Unreal before UE4SS initialization.
     explicit GameBridge(Log log = nullptr);
     /// Ends sampling and queues game-thread cleanup.
@@ -40,6 +46,10 @@ public:
     /// Sets enemy sharing and queues any view supplied by the authenticated host.
     void publish_enemies(bool connected, bool capture, PeerId host, MapId authority_map,
                          const EnemyView& view);
+    /// Moves guest stock spawn requests to the session pump.
+    std::vector<SpawnNotice> take_spawn_notices();
+    /// Hands authenticated guest requests to the host's stock spawner owner.
+    void queue_spawn_requests(std::vector<GuestSpawnRequest> requests);
     /// Drains the local guest's newly observed weapon contacts.
     std::vector<EnemyHit> take_local_enemy_hits();
     /// Queues the host's validated hit requests for the game thread.

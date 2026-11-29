@@ -291,6 +291,15 @@ struct HostEnemyDamage {
     float amount{};
 };
 
+/// A reliable guest detection event, authenticated before reaching the host game thread.
+struct GuestSpawnRequest {
+    PeerId peer{};
+    MapId map{};
+    std::uint64_t placement{}; ///< Canonical stock placement hash; the host resolves the real actor.
+    std::uint32_t appearance{}; ///< Current host-issued appearance of the requesting guest.
+    Pose claimant; ///< Reconstructed from the authenticated reliable movement stream.
+};
+
 /// Shared loot uses a compact reliable roster separate from movement.
 inline constexpr std::size_t MaxSharedLoot = 128; // The host's bounded nearby loot window.
 inline constexpr std::size_t MaxHostLootPayload = 32 * 1024; // Only reliable host loot snapshots and deltas.

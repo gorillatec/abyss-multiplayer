@@ -1751,6 +1751,97 @@ void shares_loot_with_one_winner() {
     require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");
 }
 
+// A natural guest detection is a bounded same-world request carrying only a placement key.
+void requests_stock_spawns() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& off_map = net.sessions[B];
+    auto& other_campaign = net.sessions[C];
+    auto here = sample(First, 37);
+    here.campaign = Campaign::deep;
+    auto away = sample(Second);
+    away.campaign = Campaign::deep;
+    auto different = here;
+    different.campaign = Campaign::hello;
+    constexpr std::uint64_t Placement = 0x123456789abcdef0ULL;
+    host.update(here, 0);
+    guest.update(here, 0);
+    off_map.update(away, 0);
+    other_campaign.update(different, 0);
+    net.flush();
+    require(!guest.submit_spawn_request(Placement), "spawns require the authenticated host world baseline");
+    host.update_enemies({First, {}}, 0);
+    net.flush();
+    require(!host.submit_spawn_request(Placement) && !guest.submit_spawn_request(0) &&
+            !off_map.submit_spawn_request(Placement) && !other_campaign.submit_spawn_request(Placement),
+            "only an authorized same-world guest can request a nonzero stock placement");
+
+    require(guest.submit_spawn_request(Placement) && !guest.submit_spawn_request(Placement),
+            "repeat guest detections coalesce within the rate window");
+    const auto pose = take(guest);
+    const auto detection = take(guest);
+    require(pose.peer == Host && pose.reliable && detection.peer == Host && detection.reliable &&
+            detection.bytes.size() == 25 && !guest.next_packet(),
+            "one compact reliable detection follows the authenticated position sample");
+    host.update(here, 501);
+    deliver(host, A, detection);
+    require(host.take_spawn_requests().empty(), "the host rejects requests based on a stale position");
+    deliver(host, A, pose);
+    auto malformed = detection;
+    malformed.reliable = false;
+    deliver(host, A, malformed);
+    for (const std::size_t offset : {1u, 5u, 9u}) {
+        malformed = detection;
+        malformed.bytes[offset] ^= 0x80;
+        deliver(host, A, malformed);
+    }
+    malformed = detection;
+    malformed.bytes.push_back(1);
+    deliver(host, A, malformed);
+    deliver(host, B, detection);
+    deliver(host, C, detection);
+    deliver(host, 99, detection);
+    deliver(guest, Host, detection);
+    require(host.take_spawn_requests().empty() && guest.take_spawn_requests().empty(),
+            "wrong direction, world, lifetime or transport cannot submit a spawn");
+
+    deliver(host, A, detection);
+    deliver(host, A, detection);
+    const auto received = host.take_spawn_requests();
+    require(received.size() == 1 && received.front().peer == A && received.front().map == First &&
+            received.front().placement == Placement && received.front().appearance && received.front().claimant.x == 37,
+            "the host delivers one exact placement and reconstructs requester identity and position");
+    deliver(host, A, detection);
+    require(host.take_spawn_requests().empty(), "draining detections does not permit immediate replay");
+
+    for (std::uint64_t index = 1; index <= 4; ++index) {
+        auto request = detection;
+        request.bytes[17] = static_cast<std::uint8_t>(Placement + index);
+        deliver(host, A, request);
+    }
+    require(host.take_spawn_requests().size() == 3, "host accepts at most four distinct placements per guest per window");
+    require(guest.submit_spawn_request(Placement + 1) && guest.submit_spawn_request(Placement + 2) &&
+            guest.submit_spawn_request(Placement + 3) && !guest.submit_spawn_request(Placement + 4),
+            "the guest also bounds outgoing detections");
+    net.flush();
+
+    host.update(here, 1600);
+    guest.update(here, 1600);
+    require(guest.submit_spawn_request(Placement), "a later stock detection can be retried");
+    net.flush();
+    host.update(here, 2101);
+    require(host.take_spawn_requests().empty(), "queued spawns expire before native dispatch");
+
+    guest.update(here, 2700);
+    host.update(here, 2700);
+    require(guest.submit_spawn_request(Placement + 1), "a fresh detection can be queued before travel");
+    net.flush();
+    guest.update(away, 2701);
+    net.flush();
+    require(host.take_spawn_requests().empty(), "guest travel cancels an already-queued spawn");
+}
+
 } // namespace
 
 // Runs the focused multiplayer protocol and routing checks.
@@ -1783,5 +1874,6 @@ int main() {
     shares_loot_with_one_winner();
     large_loot_window();
     replicates_loot_deltas();
+    requests_stock_spawns();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");
 }

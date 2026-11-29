@@ -229,16 +229,36 @@ std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t it
     return std::max(0, *result->ContainerPtrToValuePtr<std::int32_t>(frame.data()));
 }
 
+// Distinguishes confirmed inventory writes from a pending or unreadable result.
+enum class StockLootResult { waiting, granted, unverified };
+
+// Uses the same on-screen receipt as a stock pickup, after a native count increase.
+void show_stock_loot_receipt(AActor* player, std::uint32_t item) {
+    auto* controller = object_field(player, L"Controller");
+    if (!controller || object_field(controller, L"Pawn") != player || controller->GetClassPrivate()->GetPathName() !=
+        L"/Game/MadeInAbyss/Core/GameModes/BP_AbyssPlayerController.BP_AbyssPlayerController_C") return;
+    auto* call = controller->GetFunctionByNameInChain(L"SetGetItemLog");
+    if (!usable(call) || call->GetNumParms() != 2 || call->GetParmsSize() > 8) return;
+    auto* id = scalar(call, L"ItemId", L"IntProperty", 4, call->GetParmsSize());
+    auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
+    if (!id || !result) return;
+    alignas(16) std::array<std::byte, 8> frame{};
+    *id->ContainerPtrToValuePtr<std::uint32_t>(frame.data()) = item;
+    controller->ProcessEvent(call, frame.data());
+}
+
 // Applies the verified stock list to the locally possessed player, retaining items until they fit.
-bool apply_stock_loot(AActor* player, LootGrant& grant) {
+StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::Log log) {
     auto* check = function(L"/Script/MadeInAbyss.MIAPlayerBase:CanAddItems", 2, 32);
     auto* add = function(L"/Script/MadeInAbyss.MIAPlayerBase:AddItems", 1, 32);
     auto* type = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.MIAItem"));
     auto* make = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:MakeMIAItem", 4, 64, true);
     auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
-    if (!usable(type) || !make || !usable(library) || make->GetOuterPrivate() != library->GetClassPrivate()) return false;
+    if (!usable(type) || !make || !usable(library) || make->GetOuterPrivate() != library->GetClassPrivate()) {
+        return StockLootResult::waiting;
+    }
     const auto stride = type->GetStructureSize(); // The installed retail struct includes a fourth dword.
-    if (stride < 12 || stride > 48) return false;
+    if (stride < 12 || stride > 48) return StockLootResult::waiting;
     const auto list_field = [&](UFunction* call) -> FProperty* {
         if (!call || !player->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return nullptr;
         auto* array = scalar(call, L"List", L"ArrayProperty", sizeof(FScriptArray), call->GetParmsSize());
@@ -249,20 +269,24 @@ bool apply_stock_loot(AActor* player, LootGrant& grant) {
     };
     auto* list_param = list_field(check);
     auto* result = check ? scalar(check, L"ReturnValue", L"BoolProperty", 1, check->GetParmsSize()) : nullptr;
-    if (!list_param || !list_field(add) || !result || grant.items.empty() || grant.items.size() > MaxLootStacks) return false;
+    if (!list_param || !list_field(add) || !result || grant.items.empty() || grant.items.size() > MaxLootStacks) {
+        return StockLootResult::waiting;
+    }
     const auto make_size = make->GetParmsSize();
     auto* id = scalar(make, L"ID", L"IntProperty", 4, make_size);
     if (!id) id = scalar(make, L"Id", L"IntProperty", 4, make_size);
     auto* count = scalar(make, L"Num", L"IntProperty", 4, make_size);
     auto* work = scalar(make, L"Work", L"IntProperty", 4, make_size);
     auto* item_result = scalar(make, L"ReturnValue", L"StructProperty", stride, make_size);
-    if (!id || !count || !work || !item_result || static_cast<FStructProperty*>(item_result)->GetStruct() != type) return false;
+    if (!id || !count || !work || !item_result || static_cast<FStructProperty*>(item_result)->GetStruct() != type) {
+        return StockLootResult::waiting;
+    }
 
     std::unordered_map<std::uint32_t, std::int32_t> before; // Duplicate stock rows share one quantity check.
     for (const auto& item : grant.items) {
         if (before.contains(item.item)) continue;
         const auto quantity = stock_item_quantity(player, item.item);
-        if (!quantity) return false;
+        if (!quantity) return StockLootResult::waiting;
         before.emplace(item.item, *quantity);
     }
     alignas(16) std::array<std::byte, 32> frame{};
@@ -280,19 +304,33 @@ bool apply_stock_loot(AActor* player, LootGrant& grant) {
         std::memcpy(entry, item_result->ContainerPtrToValuePtr<void>(native.data()), stride);
     }
     player->ProcessEvent(check, frame.data());
-    if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data())) return false;
+    if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data())) return StockLootResult::waiting;
     player->ProcessEvent(add, frame.data());
+    bool verified = true; // An unreadable write must never be credited or blindly replayed.
     for (auto& [item, quantity] : before) {
         const auto current = stock_item_quantity(player, item);
-        // An unreadable post-state must never cause a second native grant.
-        quantity = current ? std::max(0, *current - quantity) : std::numeric_limits<std::int32_t>::max();
+        if (!current) {
+            verified = false;
+            quantity = 0;
+            continue;
+        }
+        if (*current > quantity) {
+            show_stock_loot_receipt(player, item);
+            if (log) {
+                char line[100];
+                std::snprintf(line, sizeof(line), "Guest verified shared item %u quantity %d -> %d.", item, quantity, *current);
+                log(line);
+            }
+        }
+        quantity = std::max(0, *current - quantity);
     }
-    std::erase_if(grant.items, [&](LootStack& item) {
+    if (!verified) return StockLootResult::unverified;
+    for (auto& item : grant.items) {
         auto& granted = before.at(item.item);
         const auto amount = std::min(item.amount, static_cast<std::uint32_t>(granted));
         item.amount -= amount;
         granted -= static_cast<std::int32_t>(amount);
-        return item.amount == 0;
-    });
-    return grant.items.empty();
+    }
+    std::erase_if(grant.items, [](const LootStack& item) { return item.amount == 0; });
+    return grant.items.empty() ? StockLootResult::granted : StockLootResult::waiting;
 }

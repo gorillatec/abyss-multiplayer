@@ -172,25 +172,40 @@ std::atomic<bool> gate_installed{};
 std::mutex gate_install_mutex; // Coordinates original-byte and owned-patch checks with installation.
 std::atomic<std::uint64_t> notice_generation{}; // Invalidates game-thread notices on role changes.
 
-/// A short cooldown absorbs repeated native attempts on the same unchanged queue.
+/// A suppressed queue stays in stock memory, so send its placement only once per world visit.
 struct NoticeSlot {
     NativeGuestSpawnNotice notice{};
-    ULONGLONG next_at{};
-    bool pending{};
+    FWeakObjectPtr source{}; // The exact authored placement until local territory confirms the encounter.
+    ULONGLONG next_probe{};
+    ULONGLONG next_territory{};
+    bool needs_ready{};
+    bool latched{};
 };
 
-thread_local std::array<NoticeSlot, 16> notices{};
+thread_local std::array<NoticeSlot, 128> notices{};
+thread_local std::size_t notice_count{};
+thread_local std::size_t notice_cursor{};
+thread_local ULONGLONG next_notice_scan{};
+thread_local UWorld* notice_world{};
 thread_local std::uint64_t observed_notice_generation{};
+
+void clear_notices() {
+    notice_count = 0;
+    notice_cursor = 0;
+    next_notice_scan = 0;
+    notice_world = nullptr;
+}
 
 void refresh_notice_generation() {
     const auto generation = notice_generation.load();
     if (generation == observed_notice_generation) return;
-    notices = {};
+    clear_notices();
     observed_notice_generation = generation;
 }
 
 /// Applies the spawn gate only to the verified stock executor call.
 bool intercept_spawn(AActor* spawner, bool restore) noexcept;
+bool natural_spawn_ready(AActor* spawner);
 
 /// An indirect RIP-relative jump preserves the original argument and scratch registers.
 void absolute_jump(std::uint8_t* destination, std::uintptr_t address) {
@@ -327,23 +342,43 @@ std::uint64_t placement_key(std::wstring_view path) {
 }
 
 /// Queues the placement, never its actor pointer, class, or location.
-void record_spawn_notice(AActor* spawner) {
+void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
     if (!cooked_spawn_placement(spawner)) return;
+    auto* world = spawner->GetWorld();
+    if (!usable(world)) return;
     const auto path = spawner->GetPathName();
     const auto level = cooked_spawn_level(path);
-    if (!level) return;
+    const auto name = world->GetPathName();
+    if (!level || level != travel_level(std::wstring_view(name).substr(0, name.find(L'.')))) return;
     refresh_notice_generation();
-    const auto key = placement_key(path);
-    const auto now = game_time_ms();
-    auto slot = std::find_if(notices.begin(), notices.end(), [key](const NoticeSlot& entry) {
-        return entry.notice.spawner == key;
-    });
-    if (slot == notices.end()) {
-        slot = std::find_if(notices.begin(), notices.end(), [now](const NoticeSlot& entry) {
-            return !entry.pending && now >= entry.next_at;
-        });
+    if (notice_world != world) {
+        clear_notices();
+        notice_world = world;
     }
-    if (slot != notices.end() && !slot->pending && now >= slot->next_at) *slot = {{level, key}, now + 500, true};
+    const auto key = placement_key(path);
+    const auto end = notices.begin() + notice_count;
+    auto slot = std::find_if(notices.begin(), end, [key](const NoticeSlot& entry) { return entry.notice.spawner == key; });
+    if (slot == end) {
+        if (notice_count == notices.size()) return;
+        slot = notices.begin() + notice_count++;
+        *slot = NoticeSlot{{level, key}};
+    }
+    if (slot->latched) return;
+    if (slot->source.Get() == spawner) {
+        if (!require_native_ready) slot->needs_ready = false; // Reconciliation saw a real stock creation.
+        return;
+    }
+    if (require_native_ready) {
+        const auto now = game_time_ms();
+        if (now < slot->next_probe) return;
+        slot->next_probe = now + 250;
+        if (!natural_spawn_ready(spawner)) return;
+    }
+    const auto identity = enemy_identity(spawner);
+    if (identity.Get() != spawner) return;
+    slot->source = identity;
+    slot->needs_ready = require_native_ready;
+    slot->next_territory = 0;
 }
 
 /// Recovers the scope of stock enemy sublevels while the spawner's world is still linking.
@@ -384,18 +419,18 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
             if (usable(world)) {
                 /// The exact Deep Silkfang remains a stock encounter on the host alone.
                 if (role == GuestRole && shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner)) {
-                    if (!restore) record_spawn_notice(spawner);
+                    if (!restore) record_spawn_notice(spawner, /*require_native_ready=*/true);
                     return false;
                 }
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
                 if (package.starts_with(MapDirectory) && travel_level(package) && ordinary_spawner(spawner, world)) {
-                    if (role == GuestRole && !restore) record_spawn_notice(spawner);
+                    if (role == GuestRole && !restore) record_spawn_notice(spawner, /*require_native_ready=*/true);
                     return false;
                 }
             }
             if (role == GuestRole && (silkfang_cooked_spawner(spawner) || ordinary_cooked_spawner(spawner))) {
-                if (!restore) record_spawn_notice(spawner);
+                if (!restore) record_spawn_notice(spawner, /*require_native_ready=*/true);
                 return false;
             }
         } catch (...) {
@@ -429,10 +464,10 @@ struct State {
     FScriptArray* spawned{};
 };
 
-State state(AActor* spawner) {
+State state(AActor* spawner, bool require_begun = true) {
     if (!usable(spawner)) return {};
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(spawner);
-    if ((bytes[ActorPlayOffset] & ActorPlayMask) != ActorPlayStarted) return {};
+    if (require_begun && (bytes[ActorPlayOffset] & ActorPlayMask) != ActorPlayStarted) return {};
     auto* world = spawner->GetWorld();
     auto* level = spawner->GetLevel();
     auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
@@ -440,17 +475,26 @@ State state(AActor* spawner) {
         base->GetPropertiesSize() != SpawnerBytes || !spawner->IsA(base) || !object_field(spawner, L"RootComponent")) return {};
     auto* queue = stock_array(spawner, base, L"SpawnStack", 0x2B0, L"StructProperty", 12,
                               L"/Script/MadeInAbyss.SpawnEnemyInfo");
+    auto* spawned = stock_array(spawner, base, L"SpawnedList", 0x2A0, L"ObjectProperty", sizeof(UObject*));
+    if (!queue || !spawned) return {};
+    if (!queue->Num()) return {world, queue, spawned};
     auto* enemies = stock_array(spawner, base, L"SpawnEnemies", 0x220, L"ClassProperty", sizeof(UClass*));
     auto* sizes = stock_array(spawner, base, L"EnemySizeInfos", 0x268, L"StructProperty", 0,
                               L"/Script/MadeInAbyss.EnemySizeInfo");
-    auto* spawned = stock_array(spawner, base, L"SpawnedList", 0x2A0, L"ObjectProperty", sizeof(UObject*));
-    if (!queue || !queue->Num() || !enemies || !sizes || !sizes->Num() || !spawned) return {};
+    if (!enemies || !sizes || !sizes->Num()) return {};
     const auto index = *static_cast<const std::uint8_t*>(queue->GetData());
     if (index >= enemies->Num() || index >= sizes->Num()) return {};
     auto* selected = static_cast<UObject**>(enemies->GetData())[index];
     auto* enemy_base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
     auto* cdo = usable(selected) && selected->IsA<UClass>() ? static_cast<UClass*>(selected)->GetClassDefaultObject().Get() : nullptr;
     return usable(cdo) && usable(enemy_base) && cdo->IsA(enemy_base) ? State{world, queue, spawned} : State{};
+}
+
+/// The retail executor exits before attempting a spawn when its queue or readiness is empty.
+bool natural_spawn_ready(AActor* spawner) {
+    const auto snapshot = state(spawner, false); // Registration can invoke the executor during stock BeginPlay.
+    return snapshot.queue && snapshot.queue->Num() > 0 &&
+        *(reinterpret_cast<const std::uint8_t*>(spawner) + ReadyOffset) == 1;
 }
 
 /// Restores the leased readiness byte only while it still belongs to our exact live object.
@@ -469,6 +513,22 @@ struct ReadyLease {
 };
 
 } // namespace guest_spawn_native
+
+/// Uses the exact stock territory shape and radius for both request author and host validation.
+bool stock_spawn_territory_contains(AActor* spawner, const Pose& pose) {
+    if (!finite(pose)) return false;
+    auto* call = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);
+    if (!call || !spawner->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+    const auto size = call->GetParmsSize();
+    auto* point = scalar(call, L"TargetLocation", L"StructProperty", 3 * sizeof(float), size);
+    auto* offset = scalar(call, L"Offset", L"FloatProperty", sizeof(float), size);
+    auto* result = static_cast<FBoolProperty*>(scalar(call, L"ReturnValue", L"BoolProperty", 1, size));
+    if (!point || !offset || !result) return false;
+    alignas(16) std::array<std::byte, 32> frame{};
+    *point->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {pose.x, pose.y, pose.z};
+    spawner->ProcessEvent(call, frame.data());
+    return result->GetPropertyValueInContainer(frame.data());
+}
 
 /// Installs on the first known game-thread pump, before any network role is armed.
 bool install_guest_spawn_gate() {
@@ -504,25 +564,37 @@ void notice_existing_guest_spawn(AActor* actor) {
     if (source) record_spawn_notice(source);
 }
 
-/// Hands pending guest notices to the game bridge once per stock attempt.
-std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices() {
+/// Reports a pending stock attempt once the possessed guest actually enters its native territory.
+std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices(const Pose& pose) {
     using namespace guest_spawn_native;
     refresh_notice_generation();
     const auto guest_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | GuestRole;
-    if (gate_policy.load() != guest_policy) return {};
-    std::vector<NativeGuestSpawnNotice> pending;
     const auto now = game_time_ms();
-    for (auto& entry : notices) {
-        if (!entry.pending) continue;
-        if (now < entry.next_at + 1500) pending.push_back(entry.notice);
-        entry.pending = false;
+    if (gate_policy.load() != guest_policy || !notice_count || now < next_notice_scan) return {};
+    next_notice_scan = now + 50;
+    std::vector<NativeGuestSpawnNotice> pending;
+    constexpr std::size_t DrainLimit = 4;
+    constexpr std::size_t TerritoryBudget = 8;
+    for (std::size_t scanned = 0, checked = 0;
+         scanned < notice_count && checked < TerritoryBudget && pending.size() < DrainLimit; ++scanned) {
+        auto& entry = notices[notice_cursor++ % notice_count];
+        if (entry.latched || now < entry.next_territory) continue;
+        auto* source = static_cast<AActor*>(entry.source.Get());
+        if (!usable(source) || source->GetWorld() != notice_world) continue;
+        ++checked;
+        entry.next_territory = now + 200;
+        if (!stock_spawn_territory_contains(source, pose) ||
+            (entry.needs_ready && !natural_spawn_ready(source))) continue;
+        pending.push_back(entry.notice);
+        entry.latched = true;
+        entry.source = FWeakObjectPtr{};
     }
     return pending;
 }
 
 /// Drops callbacks accumulated for a world the game thread has already left.
 void discard_guest_spawn_notices() {
-    guest_spawn_native::notices = {};
+    guest_spawn_native::clear_notices();
 }
 
 /// May run on the network pump before enabling the stock host suppression policy.
@@ -536,13 +608,28 @@ bool guest_spawn_executor_ready() {
     return false;
 }
 
-/// Reads only a current stock queue on the game thread; a Silkfang must already be ready in stock logic.
-bool has_queued_guest_spawn(AActor* spawner, bool require_stock_ready = false, bool vacant_only = false) {
+/// Reads only a current stock queue on the game thread.
+bool has_queued_guest_spawn(AActor* spawner) {
     using namespace guest_spawn_native;
     if (!verified_executor().entry) return false;
     const auto snapshot = state(spawner);
-    return snapshot.queue && (!vacant_only || snapshot.spawned->Num() == 0) &&
-        (!require_stock_ready || *(reinterpret_cast<const std::uint8_t*>(spawner) + ReadyOffset) == 1);
+    return snapshot.queue && snapshot.queue->Num() > 0;
+}
+
+/// Separately reports an occupied source or a missing stock queue without mutating either.
+enum class RequestedSpawnStatus { unavailable, resident, waiting, queued };
+
+RequestedSpawnStatus requested_guest_spawn_status(AActor* spawner, bool require_stock_ready) {
+    using namespace guest_spawn_native;
+    if (!verified_executor().entry) return RequestedSpawnStatus::unavailable;
+    const auto snapshot = state(spawner);
+    if (!snapshot.queue) return RequestedSpawnStatus::unavailable;
+    if (snapshot.spawned->Num() != 0) return RequestedSpawnStatus::resident;
+    if (snapshot.queue->Num() == 0) return RequestedSpawnStatus::unavailable;
+    if (require_stock_ready && *(reinterpret_cast<const std::uint8_t*>(spawner) + ReadyOffset) != 1) {
+        return RequestedSpawnStatus::waiting;
+    }
+    return RequestedSpawnStatus::queued;
 }
 
 /// Executes one original spawn record and confirms that the stock owner accepted the live enemy.
@@ -552,7 +639,7 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false) {
     const auto host_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole;
     if (running_spawner || gate_policy.load() != host_policy || !guest_spawn_executor_ready()) return false;
     const auto before = state(spawner);
-    if (!before.queue || before.spawned->Num() >= QueueLimit) return false;
+    if (!before.queue || !before.queue->Num() || before.spawned->Num() >= QueueLimit) return false;
     if (silkfang) {
         if (before.spawned->Num() != 0 || !shared_silkfang_spawner(spawner, before.world) ||
             silkfang_qte_in_progress(spawner)) return false;

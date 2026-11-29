@@ -5,6 +5,90 @@ struct EnemyGuestTarget {
     MapId map{};
 };
 
+/// Accepts damage attribution only from a stock enemy with ordinary placement provenance.
+bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
+    auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+    return usable(enemy) && usable(base) && enemy->IsA(base) &&
+           enemy->GetClassPrivate()->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/") &&
+           ordinary_enemy(enemy, world);
+}
+
+/// Finds the stock target key selected by a Party-aware native service.
+bool party_target_key(UObject* service, UClass* type) {
+    auto* field = service->GetPropertyByNameInChain(L"Observed");
+    if (!field || field->GetOwnerVariant().ToUObject() != type ||
+        field->GetClass().GetFName().ToString() != L"StructProperty") return false;
+    auto* selector = static_cast<FStructProperty*>(field)->GetStruct().Get();
+    if (!usable(selector) || selector->GetPathName() != L"/Script/AIModule.BlackboardKeySelector" ||
+        scalar(service, L"Observed", L"StructProperty", selector->GetStructureSize(), type->GetPropertiesSize()) != field) return false;
+    const auto key = animation_field<FName>({selector, field->ContainerPtrToValuePtr<void>(service)},
+                                           L"SelectedKeyName", L"NameProperty");
+    static const FName target_actor(L"TargetActor", FNAME_Add);
+    return key && *key == target_actor;
+}
+
+/// Reads the stock tree without evaluating it or altering any AI state.
+bool reads_party_target(UObject* tree) {
+    auto* composite = static_cast<UClass*>(find(L"/Script/AIModule.BTCompositeNode"));
+    auto* service_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindTerritoryTarget"));
+    auto* root = object_field(tree, L"RootNode");
+    if (!usable(composite) || !usable(service_type) || !root) return false;
+    std::array<UObject*, 128> pending{root}; // Caps the walk before examining any authored tree links.
+    std::size_t count = 1;
+    bool party_target{};
+    for (std::size_t index = 0; index < count; ++index) {
+        auto* node = pending[index];
+        if (!usable(node) || !node->IsA(composite) || node->GetOuterPrivate() != tree) return false;
+        auto* type = node->GetClassPrivate();
+        auto* field = scalar(node, L"Services", L"ArrayProperty", sizeof(FScriptArray), type->GetPropertiesSize());
+        auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+        if (!inner || inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UObject*) ||
+            inner->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
+        const auto* services = field->ContainerPtrToValuePtr<FScriptArray>(node);
+        auto* entries = static_cast<UObject* const*>(services->GetData());
+        if (services->Num() < 0 || services->Num() > 32 || (services->Num() && !entries)) return false;
+        for (int i = 0; i < services->Num(); ++i) {
+            auto* service = entries[i];
+            if (!usable(service) || service->GetClassPrivate() != service_type || service->GetOuterPrivate() != tree ||
+                !party_target_key(service, service_type)) continue;
+            if (enemy_flag(service, L"bPlayerOnly").value_or(true)) return false;
+            party_target = true;
+        }
+        const auto children = animation_rows({type, node}, L"Children", L"/Script/AIModule.BTCompositeChild", 64);
+        for (int i = 0; i < children.count; ++i) {
+            const auto child = animation_field<UObject*>(children.row(i), L"ChildComposite", L"ObjectProperty");
+            if (!child) return false;
+            if (*child) {
+                if (count == pending.size()) return false;
+                pending[count++] = *child;
+            }
+        }
+    }
+    return party_target;
+}
+
+/// Caches the verified capability per loaded stock tree on the game thread.
+bool stock_party_target(UObject* enemy) {
+    auto* tree = object_field(enemy, L"BTAsset");
+    auto* tree_type = static_cast<UClass*>(find(L"/Script/AIModule.BehaviorTree"));
+    if (!tree || !usable(tree_type) || tree->GetClassPrivate() != tree_type) return false;
+    /// Weak handles prevent a new tree from inheriting a previous world's decision.
+    struct CacheEntry {
+        FWeakObjectPtr tree;
+        bool targets_party{};
+    };
+    static thread_local std::array<CacheEntry, 32> cache{};
+    static thread_local std::size_t next{};
+    for (auto& entry : cache) if (entry.tree.Get() == tree) return entry.targets_party;
+    const auto path = tree->GetPathName();
+    if (!path.starts_with(L"/Game/MadeInAbyss/Enemies/") || path.find(L"/AI/BT_") == std::wstring::npos) return false;
+    const auto targets_party = reads_party_target(tree);
+    auto& entry = cache[next++ % cache.size()]; // Replace the oldest cached tree at capacity.
+    entry.tree = tree;
+    entry.targets_party = targets_party;
+    return targets_party;
+}
+
 /// Limits guest combat to stock enemies that select an actor from the native Party.
 float guest_target_range(UObject* enemy, bool preparing = false) {
     if (!usable(enemy)) return 0.0f;
@@ -14,18 +98,22 @@ float guest_target_range(UObject* enemy, bool preparing = false) {
     }
     constexpr std::wstring_view Stinger =
         L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
-    /// These stock trees select Party targets and retain their own attack distances and rules.
-    return type == VineBinderClass || type == TallVineBinderClass || type == Stinger ? 2000.0f : 0.0f;
+    /// Known stock trees may wait to publish their BTAsset during native spawn initialization.
+    return type == VineBinderClass || type == TallVineBinderClass || type == Stinger || stock_party_target(enemy) ?
+        2000.0f : 0.0f;
 }
 
-/// Confines normal guest combat to audited gameplay worlds outside host-controlled events.
+/// Confines normal guest combat to numbered gameplay worlds outside host-controlled events.
 bool guest_combat_world(AActor* host, UWorld* world) {
     auto* controller = object_field(host, L"Controller");
     if (!controller || !usable(world) || host->GetWorld() != world ||
         enemy_flag(controller, L"bIsEventPlay").value_or(true)) return false;
     const auto path = world->GetPathName();
-    return path == L"/Game/MadeInAbyss/Maps/03/Map03.Map03" ||
-           path.starts_with(L"/Game/MadeInAbyss/Maps/04/") || path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
+    const auto dot = path.find(L'.');
+    if (dot == std::wstring::npos || !path.starts_with(MapDirectory)) return false;
+    const auto package = std::wstring_view(path).substr(0, dot);
+    const auto level = travel_level(package);
+    return level && level != 60 && package.substr(package.rfind(L'/') + 1) == std::wstring_view(path).substr(dot + 1);
 }
 
 /// Gives one admitted guest an invisible native target while preserving the real local pawn.
@@ -429,14 +517,16 @@ class EnemyGuestTargets {
 
     /// Tests the current stock encounter without touching the enemy's targeting logic.
     static bool nearby_threat(AActor* enemy, UWorld* world, Pose guest_pose, bool preparing = false) {
-        const auto range = guest_target_range(enemy, preparing);
-        if (range <= 0.0f || enemy->GetWorld() != world ||
-            !ordinary_enemy(enemy, world) || enemy_flag(enemy, L"bHidden").value_or(true)) return false;
+        if (!usable(enemy) || enemy->GetWorld() != world || enemy_flag(enemy, L"bHidden").value_or(true)) return false;
         const auto pose = actor_pose(enemy);
         const auto dx = pose.x - guest_pose.x;
         const auto dy = pose.y - guest_pose.y;
         const auto dz = pose.z - guest_pose.z;
-        if (dx * dx + dy * dy + dz * dz > range * range) return false;
+        const auto squared = dx * dx + dy * dy + dz * dz; // Cheap proximity check ahead of tree and ownership reads.
+        constexpr float MaxCombatRadius = 2000.0f;
+        if (squared > MaxCombatRadius * MaxCombatRadius || !stock_ambient_guest_damage_source(enemy, world)) return false;
+        const auto range = guest_target_range(enemy, preparing);
+        if (range <= 0.0f || squared > range * range) return false;
         const auto hp = native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         return hp && *hp > 0.0f;
     }

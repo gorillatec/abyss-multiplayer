@@ -29,7 +29,7 @@
 
     /// Accepts a verified floor pickup loaded from a stock placed map package.
     static std::optional<QuestPickup> quest_pickup(AActor* actor, UWorld* world, bool require_available = true) {
-        if (!usable(actor) || !usable(world) || actor->GetWorld() != world ||
+        if (!usable(actor) || !usable(world) || pickup_world(actor) != world ||
             !physical_pickup_class(actor->GetClassPrivate()->GetPathName()) || !actor->HasAnyFlags(RF_WasLoaded) ||
             !actor->GetPathName().starts_with(MapDirectory) || !enemy_flag(actor, L"bInAdvance").value_or(false)) {
             return std::nullopt;
@@ -49,7 +49,7 @@
     /// Completes one real host pickup without running its local inventory or equip animation.
     static bool consume_quest_pickup(AActor* actor, const QuestPickup& pickup) {
         if (!usable(actor) || object_field(actor, L"InteractingCharacter") || !interactable(actor)) return false;
-        const auto current = quest_pickup(actor, actor->GetWorld());
+        const auto current = quest_pickup(actor, pickup_world(actor));
         if (!current || current->state != pickup.state || current->map != pickup.map ||
             current->index != pickup.index || current->item != pickup.item) return false;
         const auto prior = hide(actor); // Reserve against the host's own stock interaction while changing state.
@@ -122,7 +122,7 @@ private:
     /// Stock markers omit the parent destruction callback that normally removes a dropped record.
     static std::optional<bool> consume_marking_drop(AActor* actor, const Drop& drop) {
         if (!usable(actor) || actor->GetClassPrivate()->GetPathName() != MarkingPickupClass) return std::nullopt;
-        const auto current = ground(actor, actor->GetWorld());
+        const auto current = ground(actor, pickup_world(actor));
         if (!current || current->state != drop.state || current->index != drop.index || current->item != drop.item) return false;
         auto* remove = function(L"/Script/MadeInAbyss.MIAGimmickState:RemoveDroppedItemState", 1, 8);
         auto* index = remove ? scalar(remove, L"Index", L"IntProperty", sizeof(drop.index), remove->GetParmsSize()) : nullptr;

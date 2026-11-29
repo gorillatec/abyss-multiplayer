@@ -51,12 +51,12 @@
 
     /// Distinguishes one idle, generated fruit from floor drops or scripted reward actors.
     static std::optional<TreeApple> tree_apple(AActor* apple, UWorld* world) {
-        if (!usable(apple) || apple->GetWorld() != world || apple->HasAnyFlags(RF_WasLoaded) ||
+        if (!usable(apple) || pickup_world(apple) != world || apple->HasAnyFlags(RF_WasLoaded) ||
             apple->GetClassPrivate()->GetPathName() != DroppedAppleClass || stock_number(apple, L"ItemId") != AppleItem ||
             stock_number(apple, L"GimmickIndex") != 0 || stock_number(apple, L"InteractionPhase") != 0 ||
             object_field(apple, L"InteractingCharacter") || !stock_idle(apple)) return std::nullopt;
         auto* tree = apple_tree(apple);
-        if (!tree || tree->GetWorld() != world || !tree->HasAnyFlags(RF_WasLoaded)) return std::nullopt;
+        if (!tree || pickup_world(tree) != world || !tree->HasAnyFlags(RF_WasLoaded)) return std::nullopt;
         const auto world_path = world->GetPathName();
         const auto parent = world_path.rfind(L'/');
         const auto path = tree->GetPathName();

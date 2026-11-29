@@ -80,7 +80,7 @@
 
     /// Keeps important rewards and dynamic scripted lookalikes outside the ordinary resource path.
     static std::optional<Gather> gather(AActor* actor, UWorld* world, bool require_available = true) {
-        if (!usable(actor) || !usable(world) || actor->GetWorld() != world ||
+        if (!usable(actor) || !usable(world) || pickup_world(actor) != world ||
             !gathering_class(actor->GetClassPrivate()) || stock_number(actor, L"LureItemID") != 0 ||
             !enemy_flag(actor, L"bAddible").value_or(false)) return std::nullopt;
         const auto survey = enemy_flag(actor, L"bSurveyCountup");
@@ -100,8 +100,8 @@
         const Gather resource{state, *map, *index, *item, *survey};
         if (require_available) {
             const auto collected = gathering_state(resource);
-            // Only the native collection state indicates consumption; the host's view can hide this mesh.
-            if (!collected || *collected > 0 || object_field(actor, L"InteractingCharacter") ||
+            // The stock manager uses -1 for an unselected placement and positive values for consumption.
+            if (collected != 0 || object_field(actor, L"InteractingCharacter") ||
                 !interactable(actor)) return std::nullopt;
         }
         return resource;
@@ -120,7 +120,7 @@
 
     /// Commits the host's native record before awarding the stock base quantity to the guest.
     static bool consume_gather(AActor* actor, const Gather& resource) {
-        const auto current = usable(actor) ? gather(actor, actor->GetWorld()) : std::nullopt;
+        const auto current = usable(actor) ? gather(actor, pickup_world(actor)) : std::nullopt;
         if (!current || current->state != resource.state || current->map != resource.map ||
             current->index != resource.index || current->item != resource.item || current->survey != resource.survey) return false;
         auto* enabled = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
@@ -186,7 +186,7 @@ private:
 
     /// Restricts the read to the effective retail stone and crystal placements using the legacy logic.
     static std::optional<MiningNode> mining_node(AActor* actor, UWorld* world) {
-        if (!usable(actor) || actor->GetWorld() != world) return std::nullopt;
+        if (!usable(actor) || pickup_world(actor) != world) return std::nullopt;
         constexpr std::wstring_view Stone = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint.BP_GM_MiningPoint_C";
         constexpr std::wstring_view Crystal = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint_Crystal.BP_GM_MiningPoint_Crystal_C";
         auto* type = actor->GetClassPrivate();
@@ -298,7 +298,7 @@ private:
     void clear_mining() {
         for (auto& [index, lease] : mining_leases_) {
             auto* actor = static_cast<AActor*>(lease.actor.Get());
-            const auto node = usable(actor) ? mining_node(actor, actor->GetWorld()) : std::nullopt;
+            const auto node = usable(actor) ? mining_node(actor, pickup_world(actor)) : std::nullopt;
             if (!node || node->index != index || node->depleted) continue;
             restore_mining_rock(*node, lease);
             auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());

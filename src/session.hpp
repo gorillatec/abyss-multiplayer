@@ -65,6 +65,13 @@ public:
     /// Hands authenticated, non-duplicate damage events to the guest game thread.
     std::vector<EnemyDamage> take_enemy_damage();
 
+    /// Publishes one native projectile visual to authenticated viewers of this encounter.
+    bool publish_projectile_spawn(MapId map, const StockProjectileSpawn& spawn);
+    /// Ends a launched visual for the same appearances that received it.
+    bool publish_projectile_stop(MapId map, const StockProjectileStop& stop);
+    /// Drains ordered guest presentation events without affecting combat state.
+    std::vector<StockProjectileEvent> take_projectile_events();
+
     /// Reports a naturally detected stock placement for the same-map host to validate.
     bool submit_spawn_request(std::uint64_t placement);
     /// Hands only fresh authenticated detection events to the host game thread.
@@ -237,6 +244,13 @@ private:
     /// Releases current-world detections and any unsent requests on travel.
     void clear_spawn_requests();
 
+    /// Resolves one host-only visual packet against the current reliable world scope.
+    void receive_projectile(const std::uint8_t* bytes, std::size_t size);
+    /// Releases active visuals and undelivered events for the outgoing encounter.
+    void clear_projectiles();
+    /// Keeps projectile traffic below the reliable session's general queue budget.
+    bool can_queue_projectiles(std::size_t viewers, bool spawning) const;
+
     /// Sends one appearance baseline or the exact changes from its preceding revision.
     void send_loot(PeerId peer, Guest& guest, const LootView* previous = nullptr, std::uint32_t previous_revision = 0);
     /// Clears the active host loot revision and notifies guests.
@@ -299,6 +313,15 @@ private:
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
     std::vector<EnemyHitConfirmation> confirmed_hits_; // Successful guest swings awaiting presentation.
     std::deque<std::pair<EnemyHit, std::uint64_t>> unconfirmed_hits_; // Exact swings awaiting a fresh host receipt.
+
+    /// Remembers a launch long enough to match its stop without a continuous feed.
+    struct ProjectileLife {
+        std::uint64_t expires{}; ///< Local monotonic deadline including brief stop grace.
+        std::vector<std::pair<PeerId, std::uint32_t>> viewers{}; ///< Host-only viewer IDs and appearances at launch.
+    };
+    std::map<std::uint32_t, ProjectileLife> projectiles_; // Active launches on this side of the session.
+    std::uint32_t last_projectile_spawn_{}; // Monotone ID rejects replays after stop or expiry.
+    std::vector<StockProjectileEvent> projectile_events_; // Bounded guest inbox in reliable wire order.
 
     /// A request can age while the session pump waits for the host game thread.
     struct QueuedSpawn {

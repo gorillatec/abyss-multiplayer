@@ -3121,6 +3121,8 @@ void notice_existing_guest_spawn(AActor* actor);
 #include "enemy_guest_target.inc"
 #include "guest_spawn_executor.inc"
 #include "guest_spawn_authority.inc"
+#include "enemy_projectile_capture.inc"
+#include "enemy_projectile_display.inc"
 
 /// Computes a sphere-to-body test from the world's current stock component bounds.
 float box_distance_squared(const ActorBox& box, const std::array<float, 3>& point) {
@@ -3173,13 +3175,15 @@ bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) 
     return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-/// Selects the compatible terminal pose, including the stock Stinger's three-part death.
+constexpr std::string_view HammerbeakAnimationFamily = "/Game/MadeInAbyss/Enemies/1160Onituchibashi";
+
+/// Selects the compatible terminal pose for both single-clip and multi-part stock deaths.
 UObject* stock_corpse_sequence(UObject* mesh, std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
     const auto family = stock_enemy_animation_family(path);
     if (family.size() < Root.size() + 4) return nullptr;
-    const auto name = "A_" + std::string(family.substr(Root.size(), 4)) +
-        (family == "/Game/MadeInAbyss/Enemies/1210Hachidori" ? "_Die_End" : "_Die");
+    const bool has_landing_clip = family == HammerbeakAnimationFamily || family == "/Game/MadeInAbyss/Enemies/1210Hachidori";
+    const auto name = "A_" + std::string(family.substr(Root.size(), 4)) + (has_landing_clip ? "_Die_End" : "_Die");
     const auto asset = std::string(family) + "/Animations/" + name + "." + name;
     auto* clip = load_typed_asset(asset, L"/Script/Engine.AnimSequence", L"AnimSequence");
     auto* skeleton = object_field(mesh, L"Skeleton");
@@ -3356,7 +3360,7 @@ public:
         return view;
     }
 
-    /// Reads only the already-shared living actors between the slower world censuses.
+    /// Samples the meshes already in the roster, including a bird still falling after death.
     std::optional<EnemyView> refresh(UWorld* world, ULONGLONG now) {
         if (captured_.enemies.empty()) return std::nullopt;
         const auto slot = now * EnemyPoseRate / 1000;
@@ -3370,12 +3374,20 @@ public:
                                     query->GetParmsSize()) : nullptr;
         bool changed = false; // Reuse the last snapshot while all poses and actions are unchanged.
         for (auto& enemy : captured_.enemies) {
-            if (enemy.health.current <= 0.0f) continue;
+            const bool falling = stock_airborne_enemy_death(enemy); // Static corpses use the loot transform.
+            if (enemy.health.current <= 0.0f && !falling) continue;
             const auto source = std::find_if(sources_.begin(), sources_.end(),
                 [&](const Source& row) { return row.id == enemy.id; });
-            if (source == sources_.end() || source->death_until) continue;
+            if (source == sources_.end() ||
+                (source->death_until && (!falling || source->death_until <= now))) continue;
             auto* actor = static_cast<AActor*>(source->live.Get());
             if (!usable(actor) || actor->GetWorld() != world) continue;
+            if (falling && sample_action) {
+                const auto prior = enemy.animation; // Check for the stock landing before sending another fall pose.
+                record_death(*source, enemy, world, now);
+                changed |= enemy.animation != prior;
+                if (!stock_airborne_enemy_death(enemy)) continue;
+            }
             auto* body = object_field(actor, L"Mesh");
             if (body && result) {
                 alignas(16) std::array<std::byte, 64> frame{}; // One native call reads both position and rotation.
@@ -3391,7 +3403,7 @@ public:
                     changed = true;
                 }
             }
-            if (sample_action) {
+            if (sample_action && !falling) {
                 sample_animation(actor, object_field(body, L"SkeletalMesh"), enemy.mesh, source->animation);
                 if (enemy.animation != source->animation.descriptor) {
                     enemy.animation = source->animation.descriptor;
@@ -3765,31 +3777,41 @@ private:
         }
     }
 
-    /// The stock death montage provides one reliable visual clip for this already-shared native enemy.
+    /// Publishes stock death clips while the native enemy finishes its existing death and loot flow.
     static void record_death(Source& source, EnemyVisual& previous, UWorld* world, ULONGLONG now) {
-        if (source.death_until || previous.health.current <= 0.0f) return;
+        const bool hammerbeak = stock_enemy_animation_family(previous.mesh) == HammerbeakAnimationFamily;
+        if (source.death_until && (!hammerbeak || source.death_until <= now)) return;
         auto* actor = static_cast<AActor*>(source.live.Get());
         if (!usable(actor) || actor->GetWorld() != world) return;
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!health || *health > 0.0f) return;
 
         auto* montage = animation_object(actor, L"/Script/MadeInAbyss.MIAEnemyBase:GetDeadMontage");
-        const auto sample = sample_montage(montage, 0.0f, 1.0f);
-        if (!sample || sample->looping || sample->rate <= 0.0f) return;
+        const bool bird_fall = hammerbeak && usable(montage) && montage->GetPathName() ==
+            L"/Game/MadeInAbyss/Enemies/1160Onituchibashi/Montages/AM_1160_Die.AM_1160_Die";
+        auto sample = bird_fall ? capture_action(actor) : std::nullopt;
+        if (sample && sample->montage != montage) sample.reset(); // The interrupted attack is not a death clip.
+        if (!sample && !source.death_until) sample = sample_montage(montage, 0.0f, 1.0f);
+        if (!sample || sample->rate <= 0.0f) return;
         const auto mesh = object_field(object_field(actor, L"Mesh"), L"SkeletalMesh");
         const auto skeleton = object_field(mesh, L"Skeleton");
         const auto asset = item_name(sample->sequence->GetPathName());
+        const bool falling = bird_fall && asset.ends_with("/A_1160_Die_Loop.A_1160_Die_Loop");
         const auto duration = (sample->clip_end - sample->clip_start) / sample->rate;
-        if (!skeleton || object_field(sample->sequence, L"Skeleton") != skeleton ||
+        if ((sample->looping && !falling) || !skeleton || object_field(sample->sequence, L"Skeleton") != skeleton ||
             !stock_enemy_animation(previous.mesh, asset) || !std::isfinite(duration) ||
             duration <= 0.0f || duration > 15.0f) return;
 
+        // The stock montage loops its section rather than repeating the sequence inside that segment.
+        if (source.death_until && previous.animation && previous.animation->asset == asset) return;
         if (++source.animation.instance == 0) ++source.animation.instance;
         previous.health.current = 0.0f;
         previous.animation = std::make_shared<ActionAnimation>(ActionAnimation{asset, source.animation.instance,
-            sample->clip_start, sample->rate, sample->clip_start, sample->clip_end, 0.0f, false});
-        /// Leave time for the reliable action to arrive and enter its visual blend.
-        source.death_until = now + static_cast<ULONGLONG>(std::ceil(duration * 1000.0f)) + 400;
+            sample->position, sample->rate, sample->clip_start, sample->clip_end, 0.0f, falling});
+        // Stock landing chooses the final section. Keep the previous visual until that phase or its bounded timeout.
+        const bool awaiting_landing = bird_fall && !asset.ends_with("/A_1160_Die_End.A_1160_Die_End");
+        const auto hold = awaiting_landing ? 7.0f : duration; // Authored duration of AM_1160_Die.
+        source.death_until = now + static_cast<ULONGLONG>(std::ceil(hold * 1000.0f)) + 400;
     }
 
     /// Selects a nearby authored BlendSpace sample for the stock enemy's current movement input.
@@ -4118,6 +4140,11 @@ struct GameBridge::Impl {
     EnemyGuestTargets guest_targets; // Host owns the native AI target and the stock party lease.
     HammerbeakGuestTarget hammerbeak_target; // Owns only eligible bird target substitutions on the host.
     GuestSpawnAuthority guest_spawn_authority; // Current same-map permissions for real stock host spawners.
+    EnemyProjectileCapture projectile_capture; // Observes real host projectiles on the game thread.
+    EnemyProjectileDisplay projectile_display; // Guest-only visual effects without stock projectile actors.
+    std::vector<StockProjectileEvent> outgoing_projectiles;
+    std::vector<StockProjectileEvent> incoming_projectiles;
+    std::uint32_t incoming_projectile_appearance{}; // Matches the host appearance in the same party snapshot.
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
     std::vector<HostEnemyHitConfirmation> host_hit_confirmations; // Approved local guest impact cues.
@@ -4584,6 +4611,8 @@ struct GameBridge::Impl {
         hammerbeak_target.clear();
         guest_targets.clear();
         guest_spawn_authority.clear();
+        projectile_capture.clear();
+        projectile_display.clear();
         pending_proxy_hits.clear();
         loot_native.clear();
         loot_display.clear();
@@ -4647,6 +4676,9 @@ struct GameBridge::Impl {
         local_enemy_view = {};
         local_spawn_notices.clear();
         pending_spawn_requests.clear();
+        outgoing_projectiles.clear();
+        incoming_projectiles.clear();
+        incoming_projectile_appearance = 0;
         local_hits.clear();
         accepted_hits.clear();
         host_enemy_damage.clear();
@@ -5296,12 +5328,17 @@ struct GameBridge::Impl {
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
         std::vector<GuestSpawnRequest> spawn_requests;
+        std::vector<StockProjectileEvent> remote_projectiles;
+        std::vector<StockProjectileEvent> stock_projectiles;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
             spawn_requests.swap(pending_spawn_requests);
+            if (enemy_host && enemy_authority_map == map && std::any_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
+                return peer.peer == enemy_host && peer.map == map && peer.appearance == incoming_projectile_appearance;
+            })) remote_projectiles.swap(incoming_projectiles);
         }
         if (guest_triggers_host_spawns.load()) {
             if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests, log)) {
@@ -5313,6 +5350,14 @@ struct GameBridge::Impl {
         }
         const bool hosting = enemy_capture.load();
         update_guest_combat(actor, world, remotes, now, hosting);
+        if (hosting) {
+            const auto record = [&](const auto& event) {
+                if (stock_projectiles.size() < MaxStockProjectiles * 2) stock_projectiles.push_back({map, event});
+            };
+            projectile_capture.tick(world, now, record, record);
+        } else {
+            projectile_capture.clear();
+        }
         if (hosting && now >= next_enemy_capture) {
             next_enemy_capture = now + 200;
             enemies_sample = enemy_mirror.capture(actor, world, map, pose, remotes, now, log);
@@ -5334,6 +5379,10 @@ struct GameBridge::Impl {
             local_at = now;
             if (enemies_sample) {
                 local_enemy_view = std::make_shared<EnemyView>(std::move(*enemies_sample));
+            }
+            for (const auto& event : stock_projectiles) {
+                if (outgoing_projectiles.size() >= MaxStockProjectiles * 2) break;
+                outgoing_projectiles.push_back(event);
             }
             if (enemy_authority_map == map) {
                 host = enemy_host;
@@ -5360,6 +5409,8 @@ struct GameBridge::Impl {
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();
+        projectile_display.update(actor, map, shared_world ? host : 0, shared_world ? host_player->appearance : 0,
+                                  remote_projectiles, now, log);
         update_shared_loot(actor, world, pose, remotes, now, hosting);
         if (shared_world) {
             for (const auto& impact : hit_confirmations) {
@@ -5812,12 +5863,22 @@ struct GameBridge::Impl {
             return;
         }
         try {
+            if (enemy_capture.load()) projectile_capture.observe(actor);
             guest_enemy_view.actor_started(actor);
             loot_native.actor_started(actor);
         } catch (...) {
             /// The next game-thread pawn tick retries discovery through the ordinary world scan.
         }
         busy.clear();
+    }
+
+    /// Reads only the exact host projectile terminal event on the game thread.
+    void on_projectile_end(UObject* receiver, UFunction* event) noexcept {
+        if (!active.load() || !enemy_capture.load() || game_thread.load() != GetCurrentThreadId() || !receiver || !event) return;
+        static const FName destroyed(L"ReceiveDestroyed", FNAME_Add);
+        if (event->GetNamePrivate() != destroyed) return;
+        try { projectile_capture.observe_end(receiver, event); }
+        catch (...) { /* The next host tick can still retire the unobserved instance. */ }
     }
 
     /// Contains bridge exceptions within the UE4SS lifecycle callback.
@@ -5887,6 +5948,7 @@ void GameBridge::start() {
         if (event_pre != Hook::ERROR_ID) {
             event_post = Hook::RegisterProcessEventPostCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
                 shared->on_footstep(notify, frame, true);
+                shared->on_projectile_end(receiver, notify);
                 try { shared->watch_guest_target_damage(receiver, notify, frame, true); }
                 catch (...) { shared->native_enemy_receipt.reset(); }
                 shared->after_stock_menu(receiver, notify);
@@ -5925,6 +5987,9 @@ void GameBridge::stop() {
     impl_->local_enemy_view = {};
     impl_->local_spawn_notices.clear();
     impl_->pending_spawn_requests.clear();
+    impl_->outgoing_projectiles.clear();
+    impl_->incoming_projectiles.clear();
+    impl_->incoming_projectile_appearance = 0;
     impl_->local_hits.clear();
     impl_->accepted_hits.clear();
     impl_->host_enemy_damage.clear();
@@ -5986,7 +6051,8 @@ std::optional<bool> GameBridge::take_restore_result() {
     return std::exchange(impl_->restore_result, std::nullopt);
 }
 
-void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health) {
+void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health,
+                                 std::vector<StockProjectileEvent> projectiles) {
     if (!impl_->active.load()) {
         return;
     }
@@ -5994,6 +6060,20 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
         players.resize(MaxGuests);
     }
     std::lock_guard<std::mutex> lock(impl_->mailbox);
+    const auto host = std::find_if(players.begin(), players.end(), [&](const RemotePlayer& peer) {
+        return impl_->enemy_host && peer.peer == impl_->enemy_host && peer.map == impl_->enemy_authority_map;
+    });
+    const auto appearance = host != players.end() ? host->appearance : 0;
+    if (appearance != impl_->incoming_projectile_appearance) {
+        impl_->incoming_projectiles.clear();
+        impl_->incoming_projectile_appearance = appearance;
+    }
+    if (appearance) {
+        for (auto& event : projectiles) {
+            if (impl_->incoming_projectiles.size() >= MaxStockProjectiles * 2) break;
+            if (event.map == host->map) impl_->incoming_projectiles.push_back(std::move(event));
+        }
+    }
     impl_->desired = std::move(players);
     impl_->desired_health = std::move(health);
 }
@@ -6030,6 +6110,8 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
     impl_->desired_enemies = connected ? view : EnemyView{};
     if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != authority_map) {
         impl_->local_spawn_notices.clear();
+        impl_->incoming_projectiles.clear();
+        impl_->incoming_projectile_appearance = 0;
     }
     impl_->enemy_host = connected ? host : 0;
     impl_->enemy_authority_map = connected ? authority_map : 0;
@@ -6037,6 +6119,7 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->local_enemy_view = {};
         impl_->accepted_hits.clear();
         impl_->pending_spawn_requests.clear();
+        impl_->outgoing_projectiles.clear();
     }
     if (!connected) {
         impl_->local_hits.clear();
@@ -6090,6 +6173,11 @@ std::vector<HostEnemyDamage> GameBridge::take_host_enemy_damage() {
 std::vector<HostEnemyHitConfirmation> GameBridge::take_host_hit_confirmations() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     return std::exchange(impl_->host_hit_confirmations, {});
+}
+
+std::vector<StockProjectileEvent> GameBridge::take_host_projectiles() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->outgoing_projectiles, {});
 }
 
 void GameBridge::queue_enemy_hit_confirmations(MapId map, std::vector<EnemyHitConfirmation> impacts) {

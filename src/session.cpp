@@ -105,12 +105,14 @@ bool valid_stock_path(std::string_view path) {
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath ||
         (item.corpse_fade_ms && (item.kind != LootKind::corpse || item.corpse_fade_ms > MaxCorpseFadeMs))) return false;
-    if (carve_loot(item.kind)) {
+    if (separate_loot_pose(item.kind)) {
         if (item.body) {
             for (const auto value : item.body->position) if (!valid_scalar(value, CoordinateLimit)) return false;
             for (const auto angle : item.body->rotation) if (!valid_scalar(angle, 360.0f)) return false;
         }
         if (item.kind == LootKind::corpse) return item.mesh.empty() ? item.enemy != 0 : stock_enemy_mesh(item.mesh);
+        if (item.kind == LootKind::ground_skeletal) return !item.enemy && item.body && item.mesh == StockAppleMesh;
+        if (item.kind == LootKind::gather_marker) return !item.enemy && item.body && item.mesh == StockBaitMarker;
         return !item.enemy && item.body && stock_fish_mesh(item.mesh);
     }
     const std::string_view mesh = item.mesh;
@@ -2076,7 +2078,7 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
         append_scalar(bytes, item.pose.y);
         append_scalar(bytes, item.pose.z);
         append_scalar(bytes, item.pose.yaw);
-        if (carve_loot(item.kind)) {
+        if (separate_loot_pose(item.kind)) {
             append(bytes, static_cast<std::uint8_t>((item.body ? 1 : 0) | (item.corpse_fade_ms ? 2 : 0)));
             if (item.body) {
                 for (const auto value : item.body->position) append_scalar(bytes, value);
@@ -2160,7 +2162,7 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
         if (!reader.scalar(item.pose.x, CoordinateLimit) ||
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||
             !reader.scalar(item.pose.yaw, YawLimit)) return;
-        if (carve_loot(item.kind)) {
+        if (separate_loot_pose(item.kind)) {
             std::uint8_t flags{};
             if (!reader.read(flags) || flags > (item.kind == LootKind::corpse ? 3 : 1)) return;
             if (flags & 1) {
@@ -2265,6 +2267,7 @@ bool Session::send_loot_grant(const LootGrant& grant) {
     const bool awarded = !grant.items.empty(); // An empty result releases a declined claim for retry.
     if (role_ != SessionRole::host || !grant.id || !grant.map || grant.map != local_.map || grant.map != loot_.map ||
         overflowed_ || grant.items.size() > MaxLootStacks || (awarded && committed_loot_.count(grant.id)) ||
+        (grant.survey && grant.items.size() != 1) ||
         !std::all_of(grant.items.begin(), grant.items.end(), valid_loot_stack)) return false;
     const auto found = guests_.find(grant.peer);
     if (found == guests_.end() || found->second.presence.map != grant.map || found->second.presence.campaign != local_.campaign ||
@@ -2279,6 +2282,7 @@ bool Session::send_loot_grant(const LootGrant& grant) {
         append(bytes, stack.amount);
         append(bytes, static_cast<std::uint32_t>(stack.work));
     }
+    if (grant.survey) append(bytes, std::uint8_t{1}); // Ordinary grants keep their existing payload size.
     enqueue(grant.peer, true, std::move(bytes));
     if (overflowed_) return false;
     found->second.loot_requests.erase(grant.id);
@@ -2317,7 +2321,11 @@ void Session::receive_loot_grant(const std::uint8_t* bytes, std::size_t size) {
         if (!reader.read(stack.item) || !reader.read(stack.amount) || !reader.read(stack.work) || !valid_loot_stack(stack)) return;
         grant.items.push_back(stack);
     }
-    if (!reader.empty()) return;
+    if (!reader.empty()) {
+        std::uint8_t survey{};
+        if (count != 1 || !reader.read(survey) || survey != 1 || !reader.empty()) return;
+        grant.survey = true;
+    }
     loot_requests_.erase(grant.id);
     if (!count) return;
     committed_loot_.insert(grant.id);

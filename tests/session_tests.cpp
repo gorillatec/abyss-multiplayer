@@ -1620,6 +1620,39 @@ void bounds_enemy_damage_backlog() {
     require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
 }
 
+// Carries one stock survey completion only with its verified claimant inventory grant.
+void shares_gather_survey_receipt() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& observer = net.sessions[B];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    observer.update(sample(First), 0);
+    net.flush();
+    const LootView view{First, {{9, LootKind::gather, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/051/S_Gm051_katakukisou01.S_Gm051_katakukisou01", sample(First).pose}}};
+    host.update_loot(view);
+    net.flush();
+    require(guest.submit_loot_claim(9), "guest can claim an authored stock resource");
+    net.flush();
+    require(host.take_loot_claims().size() == 1 && !host.send_loot_grant({A, First, 9, {}, true}) &&
+            host.send_loot_grant({A, First, 9, {{3201, 1, -1}}, true}),
+            "one stock survey completion requires a committed inventory item");
+    const auto receipt = take(host);
+    require(receipt.peer == A && receipt.reliable && receipt.bytes.size() == 31, "survey uses only one extra receipt byte");
+    auto invalid = receipt;
+    invalid.bytes.back() = 2; // Only the known completion flag is valid.
+    deliver(guest, Host, invalid);
+    require(guest.take_loot_grants().empty(), "a malformed survey flag cannot consume the pending claim");
+    deliver(guest, Host, receipt);
+    deliver(guest, Host, receipt);
+    net.flush();
+    const auto grants = guest.take_loot_grants();
+    require(grants.size() == 1 && grants.front().survey && grants.front().items.front().item == 3201 &&
+            observer.take_loot_grants().empty(), "only the claimant receives the survey once");
+}
+
 // Routes the exact native Silkfang bind and release only to its victim's current visit.
 void routes_silkfang_trap() {
     Network net{A, B};
@@ -1978,6 +2011,57 @@ void shares_loot_with_one_winner() {
     require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");
 }
 
+// A stock skeletal pickup shares its visual transform and uses the ordinary one-winner claim path.
+void shares_stock_pickup_assets() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    const auto here = sample(First);
+    host.update(here, 0);
+    first.update(here, 0);
+    second.update(here, 0);
+    net.flush();
+
+    const LootBodyTransform fruit_pose{{10, 12, 125}, {15, 25, 35}};
+    const LootVisual fruit{1, LootKind::ground_skeletal, 0, std::string(StockAppleMesh), here.pose, fruit_pose};
+    const LootView view{First, {fruit}};
+    host.update_loot(view);
+    net.flush();
+    require(first.visible_loot().items == view.items && second.visible_loot().items == view.items &&
+            !carve_loot(first.visible_loot().items[0].kind), "both guests get the stock apple mesh and Pick up anchor");
+    host.update_loot(view);
+    require(!host.next_packet(), "an unchanged fruit sends no movement updates");
+    auto moved = view;
+    moved.items[0].pose.x += 20;
+    moved.items[0].body->position[0] += 20;
+    moved.items[0].body->rotation[0] += 5;
+    host.update_loot(moved);
+    net.flush();
+    require(first.visible_loot().items == moved.items && second.visible_loot().items == moved.items,
+            "an actual move updates the same pickup and its separate stock mesh pose");
+    require(first.submit_loot_claim(1) && second.submit_loot_claim(1), "both viewers can attempt the same pickup");
+    net.flush();
+    require(host.take_loot_claims().size() == 2 && host.send_loot_grant({A, First, 1, {{3901, 1, -1}}}) &&
+            !host.send_loot_grant({B, First, 1, {{3901, 1, -1}}}), "one stock apple produces one grant");
+    net.flush();
+    require(first.take_loot_grants().size() == 1 && second.take_loot_grants().empty() &&
+            first.visible_loot().items.empty() && second.visible_loot().items.empty(), "collection removes the apple for everyone");
+
+    auto unsupported = fruit;
+    unsupported.id = 2;
+    unsupported.mesh = "/Game/MadeInAbyss/Items/AnyMesh.AnyMesh";
+    host.update_loot({First, {unsupported}});
+    net.flush();
+    require(first.visible_loot().items.empty(), "skeletal pickup must use the verified stock apple asset");
+
+    const LootVisual bait{3, LootKind::gather_marker, 0, std::string(StockBaitMarker), here.pose, fruit_pose};
+    host.update_loot({First, {bait}});
+    net.flush();
+    require(first.visible_loot().items == std::vector<LootVisual>{bait} && first.submit_loot_claim(3),
+            "stock bait marker has its own world pose and a claimable gathering anchor");
+}
+
 // A native corpse remains visible during its one-shot host fade but cannot be claimed.
 void replicates_corpse_fade() {
     Network net{A, B};
@@ -2306,8 +2390,10 @@ int main() {
     routes_silkfang_trap();
     shares_hit_effects_with_observers();
     shares_loot_with_one_winner();
+    shares_gather_survey_receipt();
     large_loot_window();
     replicates_loot_deltas();
+    shares_stock_pickup_assets();
     replicates_corpse_fade();
     replicates_stock_projectiles();
     requests_stock_spawns();

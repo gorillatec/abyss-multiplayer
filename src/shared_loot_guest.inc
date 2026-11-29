@@ -7,6 +7,7 @@ class SharedLootDisplay {
     struct Display {
         FWeakObjectPtr actor;
         EnemyDeathAppearance death;
+        LootBodyTransform placement; // Last successfully applied stock visual transform.
     };
 
     /// Measures range from the stock pickup anchor.
@@ -15,6 +16,19 @@ class SharedLootDisplay {
         const auto dy = item.pose.y - player.y;
         const auto dz = item.pose.z - player.z;
         return dx * dx + dy * dy + dz * dz;
+    }
+
+    /// Uses a separate component pose when the stock visual and interaction anchor differ.
+    static LootBodyTransform visual_pose(const LootVisual& item) {
+        return item.body.value_or(LootBodyTransform{{item.pose.x, item.pose.y, item.pose.z}, {0, item.pose.yaw, 0}});
+    }
+
+    /// Moves an inert pickup only when the host changes its placement.
+    static bool place(AActor* actor, const LootBodyTransform& placement) {
+        const auto& [point, rotation] = placement;
+        FHitResult hit{};
+        return actor->K2_SetActorLocationAndRotation({point[0], point[1], point[2]},
+            {rotation[0], rotation[1], rotation[2]}, false, hit, true);
     }
 
 public:
@@ -57,6 +71,10 @@ public:
             const bool retained = item ? distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) :
                 death.fading(now);
             if (retained && usable(actor) && actor->GetWorld() == world) {
+                if (item) {
+                    const auto placement = visual_pose(*item);
+                    if (placement != entry->second.placement && place(actor, placement)) entry->second.placement = placement;
+                }
                 if (!item || item->kind == LootKind::corpse) {
                     death.update(actor, now, item ? item->corpse_fade_ms : 0, item && !item->corpse_fade_ms, log);
                 }
@@ -90,7 +108,7 @@ public:
         if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
-                Display visual{identity};
+                Display visual{identity, {}, visual_pose(*nearest_source)};
                 if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
                 display_.emplace(nearest_source->id, std::move(visual));
                 return;
@@ -112,33 +130,37 @@ public:
     }
 
 private:
-    /// Uses a stock floor pickup mesh or the final stock death pose of a carcass.
+    /// Uses a stock mesh or a stock collection marker on an inert actor.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
-        const bool skeletal = carve_loot(item.kind);
-        auto* mesh = skeletal ? load_typed_asset(item.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") :
-                              load_typed_asset(item.mesh, L"/Script/Engine.StaticMesh", L"StaticMesh");
-        auto* type = static_cast<UClass*>(find(skeletal ? MeshActorClass : L"/Script/Engine.StaticMeshActor"));
-        auto pose = item.pose; // Ground pickups still render at their stock interaction anchor.
-        if (skeletal && item.body) {
-            const auto& [point, rotation] = *item.body;
-            pose = {point[0], point[1], point[2], rotation[1]};
-        }
-        auto* actor = mesh && usable(type) ? spawn_actor(world, type, pose) : nullptr;
+        const bool marker = item.kind == LootKind::gather_marker;
+        const bool skeletal = skeletal_loot(item.kind);
+        auto* mesh = marker ? nullptr : skeletal ? load_typed_asset(item.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") :
+                                                  load_typed_asset(item.mesh, L"/Script/Engine.StaticMesh", L"StaticMesh");
+        const bool skeletal_actor = skeletal || marker; // A marker attaches to this actor's owned root and retires with it.
+        auto* type = static_cast<UClass*>(find(skeletal_actor ? MeshActorClass : L"/Script/Engine.StaticMeshActor"));
+        const auto placement = visual_pose(item);
+        const auto& [point, rotation] = placement;
+        const Pose pose{point[0], point[1], point[2], rotation[1]};
+        auto* actor = (mesh || marker) && usable(type) ? spawn_actor(world, type, pose) : nullptr;
         if (!usable(actor)) return nullptr;
         actor->SetActorEnableCollision(false);
         actor->SetActorTickEnabled(false);
-        if (skeletal && item.body) {
-            const auto& rotation = item.body->rotation;
-            FHitResult hit{};
-            if (!actor->K2_SetActorLocationAndRotation({pose.x, pose.y, pose.z},
-                    {rotation[0], rotation[1], rotation[2]}, false, hit, true)) {
-                actor->K2_DestroyActor();
-                return nullptr;
-            }
+        if (item.body && !place(actor, placement)) {
+            actor->K2_DestroyActor();
+            return nullptr;
         }
-        auto* component = object_field(actor, skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
-        const bool ready = component && (skeletal ? bind_mesh(component, mesh) : bind_item_static_mesh(component, mesh)) &&
-            (item.kind != LootKind::corpse || corpse_pose(component, mesh, item.mesh));
+        auto* component = object_field(actor, skeletal_actor ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
+        bool ready{};
+        if (marker && component && item.mesh == StockBaitMarker && make_movable(component)) {
+            CharacterEffect effect;
+            effect.asset = item.mesh;
+            effect.instance = item.id;
+            RemoteEffectSlot marker_slot;
+            ready = spawn_remote_effect(marker_slot, actor, effect);
+        } else if (component && mesh) {
+            ready = (skeletal ? bind_mesh(component, mesh) : bind_item_static_mesh(component, mesh)) &&
+                (item.kind != LootKind::corpse || corpse_pose(component, mesh, item.mesh));
+        }
         if (ready && renew(actor)) return actor;
         actor->K2_DestroyActor();
         return nullptr;
@@ -249,7 +271,8 @@ private:
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
         auto* text = text_parameter(convert, L"ReturnValue");
         if (!activate || !label || !input || !text) return false;
-        const FString name{carve_loot(kind) ? L"Dismantle" : kind == LootKind::gather ? L"Gather" : L"Pick up"};
+        const bool gathering = kind == LootKind::gather || kind == LootKind::gather_marker;
+        const FString name{carve_loot(kind) ? L"Dismantle" : gathering ? L"Gather" : L"Pick up"};
         alignas(16) std::array<std::byte, 48> conversion{};
         alignas(16) std::array<std::byte, 48> frame{}; // Zero is stock EGimmickInput::Activate.
         input->InitializeValue_InContainer(conversion.data());
@@ -373,6 +396,7 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
         }
         const auto important = SharedLootNative::important_item(static_cast<std::int32_t>(item.item));
         if (!important) return StockLootResult::waiting;
+        if (grant.survey && (*important || grant.items.size() != 1)) return StockLootResult::unverified;
         if (*important && item.amount != 1) return StockLootResult::unverified;
         const auto quantity = stock_item_quantity(player, item.item, *important);
         if (!quantity) return StockLootResult::waiting;
@@ -383,6 +407,7 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
         return owned.important && owned.quantity != 0; // A prior local quest receipt satisfies this unique item.
     });
     if (grant.items.empty()) return StockLootResult::granted;
+    if (grant.survey && !SharedLootNative::gather_survey_receipt(player, false)) return StockLootResult::waiting;
     alignas(16) std::array<std::byte, 32> frame{};
     const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
     const std::unique_ptr<FScriptArray, decltype(destroy)> list{::new (frame.data()) FScriptArray{}, destroy};
@@ -411,6 +436,10 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
             continue;
         }
         if (*current > quantity) {
+            if (grant.survey) {
+                verified &= SharedLootNative::gather_survey_receipt(player, true);
+                grant.survey = false; // A backpack retry cannot count the same stock node again.
+            }
             SharedLootNative::apply_quest_receipt(player, item);
             show_stock_loot_receipt(player, item);
             if (log) {

@@ -2,6 +2,7 @@
     struct Gather {
         UObject* state{}; // The current game instance owns the stock gathering records.
         std::int32_t map{}, index{}, item{}; // Authored save keys and inventory item.
+        bool survey{}; // The stock node counts this successful gather toward a survey.
     };
 
     /// Uses the same map and index fields as the shipped gathering Blueprint.
@@ -33,37 +34,72 @@
         return mesh && usable(type) && mesh->IsA(type) && object_field(mesh, L"StaticMesh") ? mesh : nullptr;
     }
 
-    /// Quest counters, important rewards, and bait or scripted variants remain native to each game.
-    static std::optional<Gather> gather(AActor* actor, UWorld* world, bool require_available = true) {
-        if (!usable(actor) || !usable(world) || actor->GetWorld() != world) return std::nullopt;
-        auto* type = actor->GetClassPrivate();
-        auto* parent = find(L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C");
-        if (!usable(parent) || type->GetSuperClass() != parent) return std::nullopt;
+    static constexpr auto GatheringClass = L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C";
+    static constexpr auto BaitGatheringClass =
+        L"/Game/MadeInAbyss/Core/Gimmicks/BP_GM_ItemCollectingBaitBase.BP_GM_ItemCollectingBaitBase_C";
+    static constexpr auto GatherMarkerComponent = L"/Script/Engine.ParticleSystemComponent";
+
+    /// Matches the regular stock gathering Blueprints and their audited bait-only subclass.
+    static bool gathering_class(UClass* type) {
+        auto* parent = find(GatheringClass);
+        if (!usable(parent) || !usable(type)) return false;
+        auto* base = type->GetSuperClass();
+        auto* bait = base != parent ? find(BaitGatheringClass) : nullptr;
+        if (base != parent && (!usable(bait) || base != bait || base->GetSuperClass() != parent)) return false;
         constexpr std::wstring_view Prefix = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_ItemCollecting";
         const auto path = type->GetPathName();
         const std::wstring_view exact = path;
-        if (!exact.starts_with(Prefix)) return std::nullopt;
+        if (!exact.starts_with(Prefix)) return false;
         const auto suffix = exact.substr(Prefix.size());
         constexpr std::wstring_view ClassPrefix = L".BP_GM_ItemCollecting";
         if (suffix.size() != 3 + ClassPrefix.size() + 3 + 2 || suffix.substr(3, ClassPrefix.size()) != ClassPrefix ||
             suffix.substr(0, 3).find_first_not_of(L"0123456789") != std::wstring_view::npos ||
-            suffix.substr(3 + ClassPrefix.size(), 3) != suffix.substr(0, 3) || !suffix.ends_with(L"_C") ||
-            enemy_flag(actor, L"bSurveyCountup").value_or(true) || stock_number(actor, L"LureItemID") != 0) {
-            return std::nullopt;
-        }
+            suffix.substr(3 + ClassPrefix.size(), 3) != suffix.substr(0, 3) || !suffix.ends_with(L"_C")) return false;
+        const auto number = suffix.substr(0, 3);
+        return base == parent || number == L"047" || number == L"067" || number == L"068" || number == L"069";
+    }
+
+    /// Some stock bait nodes are visible only through their authored collection-point emitter.
+    static UObject* gather_marker(AActor* actor) {
+        auto* bait = find(BaitGatheringClass);
+        auto* type = actor->GetClassPrivate();
+        if (!usable(bait) || type->GetSuperClass() != bait || !gathering_class(type)) return nullptr;
+        auto* component = object_field(actor, L"PS_CollectionPoint");
+        auto* component_type = static_cast<UClass*>(find(GatherMarkerComponent));
+        auto* particle = object_field(component, L"Template");
+        return usable(component_type) && component && component->IsA(component_type) &&
+            component->GetOuterPrivate() == actor && particle &&
+            item_name(particle->GetPathName()) == StockBaitMarker ? component : nullptr;
+    }
+
+    /// Uses only the stock game instance that owns this world's survey counters.
+    static UFunction* stock_survey_method(UObject* game) {
+        auto* call = function(L"/Script/MadeInAbyss.MIAGameInstance:SetQuestSurveyCountup", 0, 8);
+        return call && usable(game) && game->IsA(static_cast<UClass*>(call->GetOuterPrivate())) ? call : nullptr;
+    }
+
+    /// Keeps important rewards and dynamic scripted lookalikes outside the ordinary resource path.
+    static std::optional<Gather> gather(AActor* actor, UWorld* world, bool require_available = true) {
+        if (!usable(actor) || !usable(world) || actor->GetWorld() != world ||
+            !gathering_class(actor->GetClassPrivate()) || stock_number(actor, L"LureItemID") != 0 ||
+            !enemy_flag(actor, L"bAddible").value_or(false)) return std::nullopt;
+        const auto survey = enemy_flag(actor, L"bSurveyCountup");
+        if (!survey || (*survey && (!actor->HasAnyFlags(RF_WasLoaded) ||
+                                    !actor->GetPathName().starts_with(MapDirectory)))) return std::nullopt;
         auto* game = object_field(world, L"OwningGameInstance");
         auto* state = object_field(game, L"GimmickState");
         auto* state_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAGimmickState"));
         const auto map = stock_number(game, L"PlayMapNo");
         const auto index = stock_number(actor, L"GimmickIndex");
         const auto item = stock_number(actor, L"ItemId");
-        auto* mesh = gather_mesh(actor);
+        auto* visual = gather_mesh(actor);
+        if (!visual) visual = gather_marker(actor);
         if (!state || !usable(state_type) || !state->IsA(state_type) || !map || *map <= 0 ||
-            !index || *index <= 0 || !item || !ordinary_item(*item) || !mesh) return std::nullopt;
+            !index || *index <= 0 || !item || !ordinary_item(*item) || !visual) return std::nullopt;
 
-        const Gather resource{state, *map, *index, *item};
+        const Gather resource{state, *map, *index, *item, *survey};
         if (require_available && (object_field(actor, L"InteractingCharacter") || !interactable(actor) ||
-            !visible_part(mesh) || gathering_state(resource) != 0)) {
+            !visible_part(visual) || gathering_state(resource) != 0)) {
             return std::nullopt;
         }
         return resource;
@@ -84,7 +120,7 @@
     static bool consume_gather(AActor* actor, const Gather& resource) {
         const auto current = usable(actor) ? gather(actor, actor->GetWorld()) : std::nullopt;
         if (!current || current->state != resource.state || current->map != resource.map ||
-            current->index != resource.index || current->item != resource.item) return false;
+            current->index != resource.index || current->item != resource.item || current->survey != resource.survey) return false;
         auto* enabled = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
         if (!enabled || !gathering_state(resource, true) || gathering_state(resource) != 1) return false;
         static_cast<FBoolProperty*>(enabled)->SetPropertyValueInContainer(actor, false);
@@ -109,6 +145,20 @@
         return true;
     }
 
+public:
+    /// Applies one verified remote gathering completion on the collecting player's stock journal.
+    static bool gather_survey_receipt(AActor* player, bool apply) {
+        if (!usable(player)) return false;
+        auto* controller = object_field(player, L"Controller");
+        if (!controller || object_field(controller, L"Pawn") != player || !locally_controlled(controller)) return false;
+        auto* game = object_field(player->GetWorld(), L"OwningGameInstance");
+        auto* survey = stock_survey_method(game);
+        if (!survey) return false;
+        if (apply) game->ProcessEvent(survey, nullptr);
+        return true;
+    }
+
+private:
     /// A stock mining node is addressed by its authored current-map index.
     struct MiningNode {
         std::int32_t index{};

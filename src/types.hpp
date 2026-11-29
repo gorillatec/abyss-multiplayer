@@ -366,12 +366,31 @@ inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
 inline constexpr std::size_t MaxDepletedMines = 128; ///< Bounds each map's reliable stock mining snapshot.
-enum class LootKind : std::uint8_t { ground = 1, corpse = 2, gather = 3, fish = 4 }; ///< Stock presentation and interaction family.
+/// Stock presentation and interaction family.
+enum class LootKind : std::uint8_t {
+    ground = 1, corpse = 2, gather = 3, fish = 4, ground_skeletal = 5, gather_marker = 6
+};
 
 /// Identifies stock skeletal pickup sources cut before their items are awarded.
 inline bool carve_loot(LootKind kind) {
     return kind == LootKind::corpse || kind == LootKind::fish;
 }
+
+/// Stock fruit uses a skeletal mesh and follows the ordinary Pick up interaction.
+inline bool skeletal_loot(LootKind kind) {
+    return carve_loot(kind) || kind == LootKind::ground_skeletal;
+}
+
+/// These sources place their model or marker independently from the action prompt.
+inline bool separate_loot_pose(LootKind kind) {
+    return skeletal_loot(kind) || kind == LootKind::gather_marker;
+}
+
+/// Cooked floor and tree apple model.
+inline constexpr std::string_view StockAppleMesh = "/Game/MadeInAbyss/Items/3901Apple/SK_3901Apple.SK_3901Apple";
+/// Cooked gathering marker shared by the regular bait subclasses.
+inline constexpr std::string_view StockBaitMarker =
+    "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_Point_Bait.PS_Collection_Point_Bait";
 
 /// Matches the skeletal assets referenced by the stock catch and fillet Blueprints.
 inline bool stock_fish_mesh(std::string_view path) {
@@ -389,7 +408,7 @@ inline bool stock_fish_mesh(std::string_view path) {
     return false;
 }
 
-/// Carries the dead skeletal mesh's pose independently of its stock interaction actor.
+/// Carries a skeletal mesh's pose independently of its stock interaction actor.
 struct LootBodyTransform {
     std::array<float, 3> position{};
     std::array<float, 3> rotation{}; ///< Pitch, yaw and roll in the stock component's world space.
@@ -405,7 +424,7 @@ struct LootVisual {
     std::uint32_t enemy{}; ///< Links a corpse to an existing death visual when available.
     std::string mesh; ///< Canonical stock static or skeletal mesh.
     Pose pose{}; ///< Authoritative stock interaction anchor.
-    std::optional<LootBodyTransform> body{}; ///< Present only for the visual pose of a carcass.
+    std::optional<LootBodyTransform> body{}; ///< Separate pose for a skeletal pickup or bait marker.
     std::uint16_t corpse_fade_ms{}; ///< Remaining native fade, or zero while the source can be claimed.
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
@@ -444,6 +463,7 @@ struct LootGrant {
     MapId map{};
     std::uint32_t id{};
     std::vector<LootStack> items;
+    bool survey{}; ///< One ordinary stock gathering completion for the claimant's survey.
 };
 
 /// Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.

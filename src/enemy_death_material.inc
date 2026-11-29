@@ -1,68 +1,137 @@
 /// Applies the cooked UCel corpse color and opacity to one mod-owned skeletal mesh.
 class EnemyDeathMaterial {
-    /// A checked native mesh setter and its two reflected arguments.
+    /// A checked native MID setter and its two reflected arguments.
     struct Setter {
-        UFunction* call{}; // UMeshComponent's dynamic material parameter setter.
-        FProperty* key{}; // ParameterName, a reflected FName.
-        FProperty* value{}; // ParameterValue, a reflected float or UE4.25 FVector.
+        UFunction* call{};
+        FProperty* key{}; // ParameterName is an FName.
+        FProperty* value{}; // Value is a float or FLinearColor.
     };
 
+    /// An installed slot and the exact dynamic material created for this body.
+    struct Slot {
+        std::int32_t index{};
+        EffectIdentity material;
+    };
+
+    static constexpr std::int32_t MaxSlots = 32; // Bound stock material discovery.
+    std::vector<Slot> slots_; // Empty until the corpse first needs a tint or opacity change.
     EffectIdentity bound_; // Identity of the original inert body, never dereferenced by the cache.
-    bool checked_{}; // Validate ownership and stock material slots once.
+    bool checked_{}; // Try binding only once per visual.
     float tint_{1.0f}; // Last applied RGB multiplier.
     float alpha_{1.0f}; // Last applied effect alpha.
 
-    /// Binds the stock Blueprint-callable setter without assuming native offsets.
+    /// Binds a stock Blueprint-callable setter without assuming native offsets.
     static Setter parameter(const wchar_t* path, std::wstring_view kind, std::size_t width) {
         auto* call = function(path, 2, 24);
         if (!call) return {};
         const auto size = call->GetParmsSize();
         auto* key = scalar(call, L"ParameterName", L"NameProperty", sizeof(FName), size);
-        auto* value = scalar(call, L"ParameterValue", kind, width, size);
+        auto* value = scalar(call, L"Value", kind, width, size);
         return key && value ? Setter{call, key, value} : Setter{};
     }
 
-    /// Writes through UE's setter, which installs and reuses component-local dynamic material instances.
+    /// Reads the actual slot, including a static override or the stock asset's fallback.
+    static UObject* material_at(UObject* body, std::int32_t index) {
+        auto* getter = function(L"/Script/Engine.PrimitiveComponent:GetMaterial", 2, 16);
+        if (!getter || !body->IsA(static_cast<UClass*>(getter->GetOuterPrivate()))) return nullptr;
+        const auto size = getter->GetParmsSize();
+        auto* arg = scalar(getter, L"ElementIndex", L"IntProperty", sizeof(index), size);
+        auto* result = scalar(getter, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+        if (!arg || !result) return nullptr;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *arg->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = index;
+        body->ProcessEvent(getter, frame.data());
+        auto* material = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+        return usable(material) ? material : nullptr;
+    }
+
+    /// Installs private dynamic instances for compatible stock slots without inheriting shared dynamics.
+    bool bind(UObject* body, UClass* dynamic) {
+        auto* skeletal = static_cast<UClass*>(find(L"/Script/Engine.SkeletalMeshComponent"));
+        auto* mesh = object_field(body, L"SkeletalMesh");
+        auto* count = function(L"/Script/Engine.PrimitiveComponent:GetNumMaterials", 1, 8);
+        auto* create = function(L"/Script/Engine.PrimitiveComponent:CreateDynamicMaterialInstance", 4, 32);
+        if (!usable(skeletal) || !body->IsA(skeletal) || !mesh || !stock_enemy_mesh(item_name(mesh->GetPathName())) ||
+            !count || !create || count->GetOuterPrivate() != create->GetOuterPrivate() ||
+            !body->IsA(static_cast<UClass*>(create->GetOuterPrivate()))) return false;
+        auto* total = scalar(count, L"ReturnValue", L"IntProperty", sizeof(std::int32_t), count->GetParmsSize());
+        const auto size = create->GetParmsSize();
+        auto* arg = scalar(create, L"ElementIndex", L"IntProperty", sizeof(std::int32_t), size);
+        auto* source = scalar(create, L"SourceMaterial", L"ObjectProperty", sizeof(UObject*), size);
+        auto* name = scalar(create, L"OptionalName", L"NameProperty", sizeof(FName), size);
+        auto* result = scalar(create, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+        if (!total || !arg || !source || !name || !result) return false;
+
+        alignas(16) std::array<std::byte, 32> frame{};
+        body->ProcessEvent(count, frame.data());
+        const auto length = *total->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+        if (length <= 0 || length > MaxSlots) return false;
+        slots_.reserve(length);
+        for (std::int32_t index = 0; index < length; ++index) {
+            auto* material = material_at(body, index);
+            if (!material) continue;
+            if (!material->IsA(dynamic)) {
+                frame.fill(std::byte{}); // A null SourceMaterial uses the current resolved stock slot.
+                *arg->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = index;
+                body->ProcessEvent(create, frame.data());
+                material = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+            }
+            if (usable(material) && material->IsA(dynamic) && material->GetOuterPrivate() == body &&
+                material_at(body, index) == material) slots_.push_back({index, EffectIdentity(material)});
+        }
+        bound_ = EffectIdentity(body);
+        return !slots_.empty();
+    }
+
+    /// Writes the exact UCel parameter on a private MID.
     template <class T>
-    static void set(UObject* body, const Setter& setter, FName key, const T& value) {
+    static void set(UObject* material, const Setter& setter, FName key, const T& value) {
         alignas(16) std::array<std::byte, 24> frame{};
         *setter.key->ContainerPtrToValuePtr<FName>(frame.data()) = key;
         *setter.value->ContainerPtrToValuePtr<T>(frame.data()) = value;
-        body->ProcessEvent(setter.call, frame.data());
+        material->ProcessEvent(setter.call, frame.data());
     }
 
 public:
     /// Changes the stock tint and fade only when the caller's visual clocks advance.
-    void apply(UObject* body, float tint, float alpha) {
+    void apply(UObject* body, float tint, float alpha, GameBridge::Log log = nullptr) {
         if (!std::isfinite(tint) || !std::isfinite(alpha)) return;
         tint = std::clamp(tint, 0.0f, 1.0f);
         alpha = std::clamp(alpha, 0.0f, 1.0f);
         if ((tint == tint_ && alpha == alpha_) || !usable(body)) return;
 
-        using Color = std::array<float, 3>; // UMeshComponent expands FVector to FLinearColor with alpha 1.
-        static const auto color = parameter(L"/Script/Engine.MeshComponent:SetVectorParameterValueOnMaterials",
+        using Color = std::array<float, 4>; // Stock UE4.25 FLinearColor is four floats.
+        static const auto color = parameter(L"/Script/Engine.MaterialInstanceDynamic:SetVectorParameterValue",
                                             L"StructProperty", sizeof(Color));
-        static const auto opacity = parameter(L"/Script/Engine.MeshComponent:SetScalarParameterValueOnMaterials",
+        static const auto opacity = parameter(L"/Script/Engine.MaterialInstanceDynamic:SetScalarParameterValue",
                                               L"FloatProperty", sizeof(float));
-        if (!color.call || !opacity.call) return;
         if (!checked_) {
             checked_ = true;
-            auto* skeletal = static_cast<UClass*>(find(L"/Script/Engine.SkeletalMeshComponent"));
-            auto* mesh = object_field(body, L"SkeletalMesh");
-            auto* overrides = scalar(body, L"OverrideMaterials", L"ArrayProperty", sizeof(FScriptArray),
-                                     body->GetClassPrivate()->GetPropertiesSize());
-            // Starting with only the asset's stock slots precludes inheriting anyone else's dynamic material.
-            if (!usable(skeletal) || !body->IsA(skeletal) || !mesh || !stock_enemy_mesh(item_name(mesh->GetPathName())) ||
-                !overrides || overrides->GetOwnerVariant().ToUObject() != color.call->GetOuterPrivate() ||
-                overrides->ContainerPtrToValuePtr<FScriptArray>(body)->Num() != 0) return;
-            bound_ = EffectIdentity(body);
+            auto* dynamic = static_cast<UClass*>(find(L"/Script/Engine.MaterialInstanceDynamic"));
+            auto* color_type = color.value ? static_cast<FStructProperty*>(color.value)->GetStruct().Get() : nullptr;
+            if (!usable(dynamic) || !color.call || !opacity.call || color.call->GetOuterPrivate() != dynamic ||
+                opacity.call->GetOuterPrivate() != dynamic || !usable(color_type) ||
+                color_type->GetPathName() != L"/Script/CoreUObject.LinearColor") {
+                if (log) log("Guest stock corpse material functions were unavailable.");
+                return;
+            }
+            if (!bind(body, dynamic)) {
+                if (log) log("Guest could not bind an owned stock material for the corpse.");
+                return;
+            }
+            if (log) log("Guest bound stock corpse material effects.");
         }
-        if (!bound_.matches(body)) return;
+        if (slots_.empty() || !bound_.matches(body)) return;
 
         static const FName effect_color(L"EffectColor", FNAME_Add);
         static const FName effect_alpha(L"EffectAlpha", FNAME_Add);
-        if (tint != tint_) set(body, color, effect_color, Color{tint, tint, tint});
-        if (alpha != alpha_) set(body, opacity, effect_alpha, alpha);
+        for (const auto& slot : slots_) {
+            auto* material = slot.material.weak.Get();
+            if (!material) material = material_at(body, slot.index);
+            if (!usable(material) || !slot.material.matches(material) || material->GetOuterPrivate() != body) continue;
+            if (tint != tint_) set(material, color, effect_color, Color{tint, tint, tint, 1.0f});
+            if (alpha != alpha_) set(material, opacity, effect_alpha, alpha);
+        }
         tint_ = tint;
         alpha_ = alpha;
     }

@@ -36,7 +36,8 @@ public:
     }
 
     /// Reconciles display-only loot actors with the authoritative same-map roster.
-    void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies, ULONGLONG now) {
+    void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies, ULONGLONG now,
+              GameBridge::Log log) {
         if (view.map != map) {
             clear();
             return;
@@ -56,7 +57,9 @@ public:
             const bool retained = item ? distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) :
                 death.fading(now);
             if (retained && usable(actor) && actor->GetWorld() == world) {
-                if (!item || item->kind == LootKind::corpse) death.update(actor, now, item ? item->corpse_fade_ms : 0, true);
+                if (!item || item->kind == LootKind::corpse) {
+                    death.update(actor, now, item ? item->corpse_fade_ms : 0, item && !item->corpse_fade_ms, log);
+                }
                 ++entry;
             } else {
                 if (usable(actor)) actor->K2_DestroyActor();
@@ -88,7 +91,7 @@ public:
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
                 Display visual{identity};
-                if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true);
+                if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
                 display_.emplace(nearest_source->id, std::move(visual));
                 return;
             }

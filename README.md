@@ -14,7 +14,7 @@ Shared encounters show up to 24 supported roaming enemies from the host world wi
 
 On the supported retail build, a guest's natural stock spawn sends one reliable placement request per visit after entering the stock territory. The host checks its own copy of the spawner and the guest's territory before creating a shared enemy from the stock queue. Ordinary roaming spawners can also respond to same-map guest proximity. Ambient Silkfang follows the host's stock quest conditions, and the separate story encounter stays under the original game. Supported Party-aware animals use a hidden stock companion pawn for the guest. Ordinary Hammerbeaks can also select it at their stock attack points when the guest qualifies. The host forwards confirmed native damage, including damage from a verified stock projectile's owner. The combat path currently has one guest pawn at a time.
 
-Guest Vine-stoppers use the stock flower aiming layer. Vine-stopper seeds and ambient Silkfang strands use the host's launch and removal events. Silkfang also plays its stock shot particles from the shared attack animation.
+Guest Vine-stoppers use the stock flower aiming layer. Vine-stopper seeds and ambient Silkfang strands use the host's launch and removal events. Silkfang also plays its stock shot particles from the shared attack animation. When a stock ambient strand catches a guest, the host relays the bind and release to that player's stock trap behavior.
 
 Supported stock pickaxes and hatchets can report normal melee contact to the host. The host validates the target and swing, applies stock item damage through that guest's hidden party pawn, and shares the enemy's resulting health. Same-map players see the stock contact effect for the host's and guests' supported hits.
 

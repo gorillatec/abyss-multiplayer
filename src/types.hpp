@@ -302,6 +302,22 @@ struct HostEnemyDamage {
     float amount{};
 };
 
+inline constexpr std::uint16_t MaxSilkfangBindMs = 30000; ///< Bounded by the stock web lifetime.
+
+/// One native web bind for its victim, or the release of that exact bind.
+struct SilkfangTrap {
+    MapId map{};
+    std::uint32_t id{}; ///< Host sequence rejects duplicate and stale binds.
+    std::uint16_t duration_ms{}; ///< Zero releases an existing bind.
+};
+
+/// Routes the native trap only to the leased companion's authenticated player.
+struct HostSilkfangTrap {
+    PeerId peer{};
+    std::uint32_t appearance{}; ///< The exact party lease handling the stock contact.
+    SilkfangTrap trap;
+};
+
 inline constexpr std::size_t MaxStockProjectiles = 16; ///< Active stock effects in one host world.
 inline constexpr std::uint16_t MaxStockProjectileLifetimeMs = 3000; ///< Native Vine-stopper seed lifetime.
 inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Silkfang ground strand lifetime.

@@ -3,6 +3,7 @@ struct EnemyGuestTarget {
     AActor* pawn{}; // Valid only on the game thread during this Party lease.
     PeerId peer{};
     MapId map{};
+    std::uint32_t appearance{}; // Authenticated visit owning the active Party slot.
 };
 
 constexpr float GuestThreatRadius = 2000.0f; // Admission prefilter only. The stock tree controls the attack range.
@@ -756,7 +757,7 @@ public:
         if (!usable(pawn) || !usable(host) || !slots || slot_ <= 0 || slot_ >= slots->Num() ||
             pawn->GetWorld() != host->GetWorld() || pawn->GetWorld() != mode->GetWorld()) return std::nullopt;
         const auto* entries = static_cast<UObject**>(slots->GetData());
-        return entries[0] == host && entries[slot_] == pawn ? std::optional{EnemyGuestTarget{pawn, guest_, map_}} :
+        return entries[0] == host && entries[slot_] == pawn ? std::optional{EnemyGuestTarget{pawn, guest_, map_, appearance_}} :
                                                             std::nullopt;
     }
 

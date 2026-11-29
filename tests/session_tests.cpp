@@ -1620,6 +1620,58 @@ void bounds_enemy_damage_backlog() {
     require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
 }
 
+// Routes the exact native Silkfang bind and release only to its victim's current visit.
+void routes_silkfang_trap() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& victim = net.sessions[A];
+    auto& observer = net.sessions[B];
+    host.update(sample(First), 0);
+    victim.update(sample(First), 0);
+    observer.update(sample(First), 0);
+    net.flush();
+    const EnemyView world{First};
+    host.update_enemies(world, 0);
+    net.flush();
+    const auto visits = host.visible_remotes();
+    const auto appearance = std::find_if(visits.begin(), visits.end(), [](const auto& row) {
+        return row.peer == A;
+    })->appearance;
+    const HostSilkfangTrap bind{A, appearance, {First, 1, 2500}};
+    require(!victim.send_silkfang_trap(bind) && host.send_silkfang_trap(bind), "only the host can send a stock web bind");
+    const auto start = take(host);
+    require(start.reliable && start.peer == A && start.bytes.size() == 19 && !host.next_packet(),
+            "Silkfang bind is a compact one-shot for its victim");
+    deliver(victim, B, start);
+    require(victim.take_silkfang_traps().empty() && observer.take_silkfang_traps().empty(),
+            "other peers cannot spoof or receive the victim's bind");
+    deliver(victim, Host, start);
+    deliver(victim, Host, start);
+    const auto began = victim.take_silkfang_traps();
+    require(began.size() == 1 && began[0].map == First && began[0].id == 1 && began[0].duration_ms == 2500,
+            "a confirmed bind retains the exact native duration and rejects replay");
+    require(host.send_silkfang_trap({A, appearance, {First, 2, 0}}), "a mismatched release can be delivered for validation");
+    deliver(victim, Host, take(host));
+    require(victim.take_silkfang_traps().empty(), "a release cannot clear a different bind");
+    require(host.send_silkfang_trap({A, appearance, {First, 1, 0}}), "host can release the exact bind");
+    deliver(victim, Host, take(host));
+    const auto ended = victim.take_silkfang_traps();
+    require(ended.size() == 1 && ended[0].id == 1 && !ended[0].duration_ms, "only the matching bind is released");
+    require(host.send_silkfang_trap({A, appearance, {First, 3, 2500}}), "host can send a later bind");
+    const auto old = take(host);
+    deliver(victim, Host, old);
+    victim.update(sample(Second), 17);
+    require(victim.take_silkfang_traps().empty(), "travel clears the previous bind inbox");
+    net.flush();
+    victim.update(sample(First), 34);
+    net.flush();
+    host.update_enemies(world, 34);
+    net.flush();
+    require(!host.send_silkfang_trap(bind), "the host cannot send a bind from the victim's previous appearance");
+    deliver(victim, Host, old);
+    require(victim.take_silkfang_traps().empty(), "a delayed stock bind cannot cross the viewer epoch");
+}
+
 // Routes verified cosmetic impacts without echoing the strike or applying damage on observers.
 void shares_hit_effects_with_observers() {
     Network net{A, B, C};
@@ -1945,16 +1997,17 @@ void replicates_corpse_fade() {
     net.flush();
     require(host.take_loot_claims().size() == 1, "remote dismantle creates one native claim");
 
-    corpse.items[0].corpse_fade_ms = 875;
-    host.update_loot(corpse);
-    const auto fade_for_claimant = take(host);
-    const auto fade_for_observer = take(host);
     require(host.send_loot_grant({A, First, 1, {{3915, 1, -1}}}), "a verified native carve still grants its inventory");
-    deliver(claimant, Host, take(host)); // Preserve the old visual even if inventory arrives first.
+    net.flush(); // The grant can reach the session pump before native publishes its fade.
     require(claimant.take_loot_grants().size() == 1 && claimant.visible_loot().items.size() == 1,
             "inventory receipt does not prematurely remove the carcass visual");
-    deliver(claimant, Host, fade_for_claimant);
-    deliver(observer, Host, fade_for_observer);
+    host.update_loot(corpse); // An older active row can still be in the game-thread mailbox.
+    net.flush();
+    require(observer.visible_loot().items.size() == 1,
+            "an observer keeps the body until its authoritative fade starts");
+    corpse.items[0].corpse_fade_ms = 875;
+    host.update_loot(corpse);
+    net.flush();
     require(claimant.visible_loot().items[0].corpse_fade_ms == 875 &&
             observer.visible_loot().items[0].corpse_fade_ms == 875 && !observer.submit_loot_claim(1),
             "claimant and observer retain the same authoritative noninteractive fading body");
@@ -1975,6 +2028,13 @@ void replicates_corpse_fade() {
     net.flush();
     require(observer.visible_loot().items.size() == 1 && observer.visible_loot().items[0].corpse_fade_ms == 750 &&
             !observer.submit_loot_claim(2), "host-local pickup starts the same reliable fade without an inventory event");
+
+    corpse.items[0].id = 3; // An enemy can fade without ever publishing a dismantleable source.
+    host.update_loot(corpse);
+    net.flush();
+    require(observer.visible_loot().items.size() == 1 && observer.visible_loot().items[0].id == 3 &&
+            observer.visible_loot().items[0].corpse_fade_ms == 750 && !observer.submit_loot_claim(3),
+            "an observed stock fade can arrive without an earlier claimable corpse");
 }
 
 // Projectile visuals use small reliable events and stay within one authenticated world appearance.
@@ -2243,6 +2303,7 @@ int main() {
     replicates_airborne_enemy_death();
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
+    routes_silkfang_trap();
     shares_hit_effects_with_observers();
     shares_loot_with_one_winner();
     large_loot_window();

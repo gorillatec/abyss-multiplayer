@@ -14,13 +14,15 @@ namespace {
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
-    enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop
+    enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect
 };
 
 /// Seven guests leaves room for the host in a party of eight.
 constexpr std::size_t MaxGuests = 7;
 constexpr std::size_t MaxOutbox = 256; // Fits a new enemy roster and clip state for all seven guests.
 constexpr std::size_t MaxPendingEnemyDamage = 16; // Damage events are bounded independently of pose and roster state.
+constexpr std::uint8_t MaxHitEffectsPerSlot = 8; // Stock impacts are cosmetic and may be dropped under load.
+constexpr std::size_t MaxQueuedHitEffects = 32; // Count each viewer's packet against the reliable queue.
 constexpr std::size_t MaxPendingProjectileEvents = MaxStockProjectiles * 2; // One launch and one stop per active effect.
 constexpr std::size_t MaxQueuedProjectilePackets = 64; // Cosmetic traffic cannot fill the reliable session queue.
 constexpr std::uint64_t ProjectileStopGraceMs = 1000; // Allows a native end near the lifetime deadline to settle.
@@ -76,6 +78,14 @@ bool valid_health(PlayerHealth health) {
            health.current >= 0.0f && health.current <= health.maximum;
 }
 
+/// Validates only the known stock presentation choices and a finite world transform.
+bool valid_shared_hit_effect(const SharedHitEffect& effect) {
+    if (!effect.map || !effect.enemy || (!effect.cue && !effect.blood && !effect.spark) ||
+        effect.cue > MaxEnemyContactCue || effect.blood > MaxEnemyContactBlood || effect.spark > 3) return false;
+    return std::all_of(effect.point.begin(), effect.point.end(), [](float point) { return valid_scalar(point, CoordinateLimit); }) &&
+           std::all_of(effect.rotation.begin(), effect.rotation.end(), [](float angle) { return valid_scalar(angle, 360.0f); });
+}
+
 /// Matches the stock Vine-stopper's authored aiming limits.
 bool valid_vine_aim(const std::array<std::int8_t, 2>& aim) {
     return std::abs(aim[0]) <= 90 && std::abs(aim[1]) <= 45;
@@ -92,7 +102,8 @@ bool valid_stock_path(std::string_view path) {
 
 /// Limits network visuals to canonical stock item and corpse packages.
 bool valid_loot_visual(const LootVisual& item) {
-    if (!item.id || item.mesh.size() > MaxLootMeshPath) return false;
+    if (!item.id || item.mesh.size() > MaxLootMeshPath ||
+        (item.corpse_fade_ms && (item.kind != LootKind::corpse || item.corpse_fade_ms > MaxCorpseFadeMs))) return false;
     if (carve_loot(item.kind)) {
         if (item.body) {
             for (const auto value : item.body->position) if (!valid_scalar(value, CoordinateLimit)) return false;
@@ -118,6 +129,11 @@ bool valid_loot_visual(const LootVisual& item) {
 /// A source's asset and link need no repetition when only its pose changes.
 bool same_loot_description(const LootVisual& first, const LootVisual& second) {
     return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy && first.mesh == second.mesh;
+}
+
+/// A running fade does not require repeated timing updates for existing viewers.
+bool same_loot_body_state(const LootVisual& first, const LootVisual& second) {
+    return first.body == second.body && (first.corpse_fade_ms != 0) == (second.corpse_fade_ms != 0);
 }
 
 /// Looks up a source in a validated roster sorted by host ID.
@@ -738,6 +754,7 @@ void Session::on_peer_left(PeerId peer) {
         last_projectile_spawn_ = 0;
         clear_loot();
         received_damage_serial_ = 0;
+        received_shared_hit_serial_ = 0;
         peer_health_.clear();
         local_health_.reset();
         reported_vitals_.reset();
@@ -1369,7 +1386,8 @@ void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roste
         /// A coalesced roster must establish authority before pending damage and visual events.
         std::stable_partition(outbox_.begin(), outbox_.end(), [viewer](const Pending& pending) {
             const auto kind = static_cast<Kind>(pending.packet.bytes.front());
-            return pending.packet.peer != viewer || (kind != Kind::enemy_damage && !projectile_packet(kind));
+            return pending.packet.peer != viewer ||
+                   (kind != Kind::enemy_damage && kind != Kind::shared_hit_effect && !projectile_packet(kind));
         });
     }
 }
@@ -1390,6 +1408,7 @@ void Session::clear_enemies() {
     enemy_hits_.clear();
     enemy_damage_.clear();
     confirmed_hits_.clear();
+    shared_hit_effects_.clear();
     clear_projectiles();
     unconfirmed_hits_.clear();
     enemy_sequence_ = 0;
@@ -1407,7 +1426,7 @@ void Session::clear_enemies() {
     if (had_view) {
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
             const auto kind = static_cast<Kind>(pending.packet.bytes.front());
-            return kind == Kind::enemy_damage || kind == Kind::enemy_hit_confirmed;
+            return kind == Kind::enemy_damage || kind == Kind::enemy_hit_confirmed || kind == Kind::shared_hit_effect;
         }), outbox_.end());
         advance(enemy_revision_);
         for (auto& [peer, guest] : guests_) {
@@ -1467,6 +1486,7 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         if (map != enemies_.map) {
             enemy_damage_.clear();
             confirmed_hits_.clear();
+            shared_hit_effects_.clear();
             unconfirmed_hits_.clear();
             clear_projectiles();
         }
@@ -1656,6 +1676,51 @@ bool Session::confirm_enemy_hit(const HostEnemyHitConfirmation& impact) {
 
 std::vector<EnemyHitConfirmation> Session::take_confirmed_enemy_hits() {
     return std::exchange(confirmed_hits_, {});
+}
+
+bool Session::send_shared_hit_effect(const SharedHitEffect& effect, PeerId exclude) {
+    if (role_ != SessionRole::host || overflowed_ || !valid_shared_hit_effect(effect) ||
+        effect.map != local_.map || effect.map != enemies_.map) return false;
+    const auto slot = now_ms_ * MotionRateHz / 1000;
+    if (shared_hit_slot_ != slot) {
+        shared_hit_slot_ = slot;
+        shared_hits_sent_ = 0;
+    }
+    if (shared_hits_sent_ >= MaxHitEffectsPerSlot) return false;
+
+    const auto eligible = [&](const auto& entry) {
+        const auto& [peer, guest] = entry;
+        return peer != exclude && guest.presence.map == effect.map && guest.presence.campaign == local_.campaign &&
+               guest.enemy_revision;
+    };
+    const auto viewers = static_cast<std::size_t>(std::count_if(guests_.begin(), guests_.end(), eligible));
+    const auto queued = static_cast<std::size_t>(std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+        return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::shared_hit_effect);
+    }));
+    if (!viewers || queued + viewers > MaxQueuedHitEffects || outbox_.size() + viewers >= MaxOutbox) return false;
+
+    const auto serial = advance(shared_hit_serial_);
+    ++shared_hits_sent_;
+    for (const auto& entry : guests_) {
+        if (!eligible(entry)) continue;
+        const auto& [peer, guest] = entry;
+        auto bytes = packet(Kind::shared_hit_effect);
+        append(bytes, guest.presence.epoch);
+        append(bytes, effect.map);
+        append(bytes, serial);
+        append(bytes, effect.enemy);
+        append(bytes, effect.cue);
+        append(bytes, effect.blood);
+        append(bytes, effect.spark);
+        for (const auto value : effect.point) append_scalar(bytes, value);
+        for (const auto value : effect.rotation) append_scalar(bytes, value);
+        enqueue(peer, true, std::move(bytes));
+    }
+    return true;
+}
+
+std::vector<SharedHitEffect> Session::take_shared_hit_effects() {
+    return std::exchange(shared_hit_effects_, {});
 }
 
 bool Session::send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount) {
@@ -1906,8 +1971,8 @@ void Session::update_loot(const LootView& view) {
     for (std::size_t index = 0; index < count; ++index) {
         const auto& item = view.items[index];
         const auto pose = valid_sample(item.pose);
-        if (!pose || !valid_loot_visual(item) || committed_loot_.count(item.id)) continue;
-        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body});
+        if (!pose || !valid_loot_visual(item) || (!item.corpse_fade_ms && committed_loot_.count(item.id))) continue;
+        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body, item.corpse_fade_ms});
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
     std::stable_sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) {
@@ -1932,7 +1997,7 @@ void Session::update_loot(const LootView& view) {
     const bool unchanged = next.map == loot_.map && next.depleted_mines == loot_.depleted_mines &&
         std::equal(next.items.begin(), next.items.end(), loot_.items.begin(), loot_.items.end(),
             [](const LootVisual& first, const LootVisual& second) {
-                return same_loot_description(first, second) && first.body == second.body && !changed(first.pose, second.pose);
+                return same_loot_description(first, second) && same_loot_body_state(first, second) && !changed(first.pose, second.pose);
             });
     LootView previous; // Needed only when a new revision advances the shared native view.
     const auto previous_revision = loot_revision_;
@@ -1940,6 +2005,11 @@ void Session::update_loot(const LootView& view) {
         previous = std::move(loot_);
         loot_ = std::move(next);
         advance(loot_revision_);
+    } else {
+        // A newly eligible viewer gets the remaining fade without restarting existing viewers.
+        for (std::size_t index = 0; index < next.items.size(); ++index) {
+            loot_.items[index].corpse_fade_ms = next.items[index].corpse_fade_ms;
+        }
     }
     for (auto& [peer, guest] : guests_) {
         if (guest.presence.map == loot_.map && guest.presence.campaign == local_.campaign &&
@@ -1959,7 +2029,7 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
     for (const auto& item : loot_.items) {
         const auto* prior = delta ? find_loot_source(previous->items, item.id) : nullptr;
         const bool describe = !prior || !same_loot_description(item, *prior);
-        if (!describe && item.body == prior->body && !changed(item.pose, prior->pose)) continue;
+        if (!describe && same_loot_body_state(item, *prior) && !changed(item.pose, prior->pose)) continue;
         ++bytes[rows];
         append(bytes, item.id);
         append(bytes, static_cast<std::uint8_t>(describe));
@@ -1973,11 +2043,12 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
         append_scalar(bytes, item.pose.z);
         append_scalar(bytes, item.pose.yaw);
         if (carve_loot(item.kind)) {
-            append(bytes, static_cast<std::uint8_t>(item.body.has_value()));
+            append(bytes, static_cast<std::uint8_t>((item.body ? 1 : 0) | (item.corpse_fade_ms ? 2 : 0)));
             if (item.body) {
                 for (const auto value : item.body->position) append_scalar(bytes, value);
                 for (const auto angle : item.body->rotation) append_scalar(bytes, angle);
             }
+            if (item.corpse_fade_ms) append(bytes, item.corpse_fade_ms);
         }
     }
     const auto removals = bytes.size(); // Sorted removed IDs need no item data.
@@ -2056,13 +2127,14 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||
             !reader.scalar(item.pose.yaw, YawLimit)) return;
         if (carve_loot(item.kind)) {
-            std::uint8_t has_body{};
-            if (!reader.read(has_body) || has_body > 1) return;
-            if (has_body) {
+            std::uint8_t flags{};
+            if (!reader.read(flags) || flags > (item.kind == LootKind::corpse ? 3 : 1)) return;
+            if (flags & 1) {
                 auto& body = item.body.emplace();
                 for (auto& value : body.position) if (!reader.scalar(value, CoordinateLimit)) return;
                 for (auto& angle : body.rotation) if (!reader.scalar(angle, 360.0f)) return;
             }
+            if ((flags & 2) && (!reader.read(item.corpse_fade_ms) || !item.corpse_fade_ms)) return;
         }
         if (!valid_loot_visual(item)) return;
         previous_id = item.id;
@@ -2105,7 +2177,8 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
     loot_ = std::move(next);
     displayed_loot_ = loot_;
     displayed_loot_.items.erase(std::remove_if(displayed_loot_.items.begin(), displayed_loot_.items.end(),
-        [&](const auto& item) { return committed_loot_.count(item.id); }), displayed_loot_.items.end());
+        [&](const auto& item) { return item.kind != LootKind::corpse && committed_loot_.count(item.id); }),
+        displayed_loot_.items.end());
     loot_revision_ = revision;
 }
 
@@ -2119,7 +2192,7 @@ bool Session::submit_loot_claim(std::uint32_t id) {
         !loot_.map || loot_.map != local_.map || loot_requests_.size() >= MaxPendingLootPerPeer ||
         loot_requests_.count(id) || committed_loot_.count(id)) return false;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
-    if (source == loot_.items.end() || !close_to_loot(*latest_local_pose_, source->pose)) return false;
+    if (source == loot_.items.end() || source->corpse_fade_ms || !close_to_loot(*latest_local_pose_, source->pose)) return false;
     /// A reliable current pose allows stationary players to pick up items without a movement heartbeat.
     send_local_pose(*latest_local_pose_, true);
     last_motion_ms_ = now_ms_;
@@ -2145,7 +2218,7 @@ void Session::receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* 
         !reader.read(epoch) || epoch != guest.presence.epoch || !reader.read(map) || map != loot_.map ||
         !reader.read(id) || !reader.empty() || guest.loot_requests.count(id) || committed_loot_.count(id)) return;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
-    if (source == loot_.items.end() || !close_to_loot(guest.presence.pose, source->pose)) return;
+    if (source == loot_.items.end() || source->corpse_fade_ms || !close_to_loot(guest.presence.pose, source->pose)) return;
     loot_claims_.push_back({peer, map, id, guest.appearance, guest.presence.pose});
     guest.loot_requests.insert(id);
 }
@@ -2179,7 +2252,7 @@ bool Session::send_loot_grant(const LootGrant& grant) {
         committed_loot_.insert(grant.id);
         const auto removed = std::find_if(loot_.items.begin(), loot_.items.end(),
             [&](const auto& item) { return item.id == grant.id; });
-        if (removed != loot_.items.end()) {
+        if (removed != loot_.items.end() && !removed->corpse_fade_ms) {
             const auto previous = loot_; // A committed removal does not need to wait for the next native sample.
             const auto previous_revision = loot_revision_;
             loot_.items.erase(removed);
@@ -2214,7 +2287,7 @@ void Session::receive_loot_grant(const std::uint8_t* bytes, std::size_t size) {
     if (!count) return;
     committed_loot_.insert(grant.id);
     displayed_loot_.items.erase(std::remove_if(displayed_loot_.items.begin(), displayed_loot_.items.end(),
-        [&](const auto& item) { return item.id == grant.id; }), displayed_loot_.items.end());
+        [&](const auto& item) { return item.id == grant.id && item.kind != LootKind::corpse; }), displayed_loot_.items.end());
     loot_grants_.push_back(std::move(grant));
 }
 
@@ -2230,7 +2303,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     auto& guest = found->second;
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
-    if (enemy_packet(kind) || kind == Kind::enemy_damage || projectile_packet(kind)) {
+    if (enemy_packet(kind) || kind == Kind::enemy_damage || kind == Kind::shared_hit_effect || projectile_packet(kind)) {
         return;
     }
     if (loot_packet(kind)) {
@@ -2293,7 +2366,9 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             [peer](const auto& pending) { return pending.peer == peer; }), loot_claims_.end());
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
             const auto opcode = static_cast<Kind>(pending.packet.bytes.front());
-            return pending.packet.peer == peer && (opcode == Kind::enemy_damage || loot_packet(opcode) || projectile_packet(opcode));
+            return pending.packet.peer == peer &&
+                   (opcode == Kind::enemy_damage || opcode == Kind::shared_hit_effect ||
+                    loot_packet(opcode) || projectile_packet(opcode));
         }), outbox_.end());
         guest.presence = next;
         guest.appearance = next.map ? advance(appearance_counter_) : 0;
@@ -2443,6 +2518,21 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         const bool fresh = now_ms_ - sent->second <= EnemyHitActionAgeMs;
         unconfirmed_hits_.erase(sent);
         if (fresh && confirmed_hits_.size() < MaxPendingEnemyDamage) confirmed_hits_.push_back(impact);
+        return;
+    }
+    if (kind == Kind::shared_hit_effect) {
+        std::uint32_t epoch{}, serial{};
+        SharedHitEffect effect{};
+        if (!reliable || !local_.map || enemy_authority_map() != local_.map ||
+            !reader.read(epoch) || epoch != local_.epoch || !reader.read(effect.map) || effect.map != local_.map ||
+            !reader.read(serial) || !newer_epoch(serial, received_shared_hit_serial_) ||
+            !reader.read(effect.enemy) || !reader.read(effect.cue) || !reader.read(effect.blood) ||
+            !reader.read(effect.spark)) return;
+        for (auto& value : effect.point) if (!reader.scalar(value, CoordinateLimit)) return;
+        for (auto& value : effect.rotation) if (!reader.scalar(value, 360.0f)) return;
+        if (!reader.empty() || !valid_shared_hit_effect(effect)) return;
+        received_shared_hit_serial_ = serial;
+        if (shared_hit_effects_.size() < MaxQueuedHitEffects) shared_hit_effects_.push_back(effect);
         return;
     }
     if (kind == Kind::enemy_action) {

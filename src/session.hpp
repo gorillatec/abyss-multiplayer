@@ -60,6 +60,10 @@ public:
     bool confirm_enemy_hit(const HostEnemyHitConfirmation& impact);
     /// Consumes confirmed impacts for presentation by the local guest.
     std::vector<EnemyHitConfirmation> take_confirmed_enemy_hits();
+    /// Shares a stock cosmetic impact with same-map viewers other than its local striker.
+    bool send_shared_hit_effect(const SharedHitEffect& effect, PeerId exclude = 0);
+    /// Consumes host-authenticated visual only impacts for the local guest.
+    std::vector<SharedHitEffect> take_shared_hit_effects();
     /// Reports one native, host-observed enemy hit to its same-map guest.
     bool send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount);
     /// Hands authenticated, non-duplicate damage events to the guest game thread.
@@ -313,6 +317,11 @@ private:
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
     std::vector<EnemyHitConfirmation> confirmed_hits_; // Successful guest swings awaiting presentation.
     std::deque<std::pair<EnemyHit, std::uint64_t>> unconfirmed_hits_; // Exact swings awaiting a fresh host receipt.
+    std::uint64_t shared_hit_slot_{}; // Most recent 60 Hz send budget slot.
+    std::uint8_t shared_hits_sent_{}; // Effects admitted in that slot, independent of viewer count.
+    std::uint32_t shared_hit_serial_{}; // Ordered host broadcasts for the current session.
+    std::uint32_t received_shared_hit_serial_{}; // Last verified cosmetic impact from this host.
+    std::vector<SharedHitEffect> shared_hit_effects_; // Bounded guest inbox awaiting the game thread.
 
     /// Remembers a launch long enough to match its stop without a continuous feed.
     struct ProjectileLife {

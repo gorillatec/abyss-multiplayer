@@ -278,6 +278,15 @@ struct HostEnemyHitConfirmation {
     std::uint8_t blood{};
 };
 
+/// Presents one confirmed host impact without applying damage to any replica.
+struct SharedHitEffect {
+    MapId map{};
+    std::uint32_t enemy{}; ///< Stock enemy identity used for optional spatial sound.
+    std::array<float, 3> point{}, rotation{}; ///< Host-verified world point and blood rotation.
+    std::uint8_t cue{}, blood{}; ///< Indices into the stock sound and blood tables.
+    std::uint8_t spark{}; ///< Zero for none, or a normal, critical, or blocked stock spark.
+};
+
 /// One confirmed stock enemy hit, routed only to its target by the host.
 struct EnemyDamage {
     std::uint32_t serial{}; ///< Reliable per-guest receipt identity.
@@ -339,6 +348,7 @@ inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display win
 inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session codec and transport size check.
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
+inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
 inline constexpr std::size_t MaxDepletedMines = 128; ///< Bounds each map's reliable stock mining snapshot.
 enum class LootKind : std::uint8_t { ground = 1, corpse = 2, gather = 3, fish = 4 }; ///< Stock presentation and interaction family.
 
@@ -380,9 +390,11 @@ struct LootVisual {
     std::string mesh; ///< Canonical stock static or skeletal mesh.
     Pose pose{}; ///< Authoritative stock interaction anchor.
     std::optional<LootBodyTransform> body{}; ///< Present only for the visual pose of a carcass.
+    std::uint16_t corpse_fade_ms{}; ///< Remaining native fade, or zero while the source can be claimed.
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
-               pose.x == other.pose.x && pose.y == other.pose.y && pose.z == other.pose.z && pose.yaw == other.pose.yaw;
+               corpse_fade_ms == other.corpse_fade_ms && pose.x == other.pose.x && pose.y == other.pose.y &&
+               pose.z == other.pose.z && pose.yaw == other.pose.yaw;
     }
 };
 

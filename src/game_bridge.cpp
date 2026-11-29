@@ -3119,7 +3119,7 @@ float box_distance_squared(const ActorBox& box, const std::array<float, 3>& poin
     return distance;
 }
 
-/// Tests the host's live visibility from the proxy, excluding the two ends of the attack.
+/// Tests live visibility from the authenticated attacker position, ignoring the verified combat actors.
 bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) {
     constexpr float Reach = 275.0f; // Broad upper bound in centimeters before the stock visibility trace.
     const std::array<float, 3> origin{attacker.x, attacker.y, attacker.z};
@@ -3152,9 +3152,10 @@ bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) 
     const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
     const std::unique_ptr<FScriptArray, decltype(destroy)> list{
         ::new (ignored->ContainerPtrToValuePtr<void*>(frame.data())) FScriptArray{}, destroy};
-    const std::array<AActor*, 3> exclusions{host, proxy, enemy}; // A proxy capsule must never block its own swing.
-    list->Add(static_cast<int>(exclusions.size()), sizeof(AActor*), alignof(AActor*));
-    std::copy(exclusions.begin(), exclusions.end(), static_cast<AActor**>(list->GetData()));
+    const std::array<AActor*, 3> exclusions{host, enemy, proxy}; // A proxy capsule must never block its own swing.
+    const int exclusion_count = proxy ? 3 : 2;
+    list->Add(exclusion_count, sizeof(AActor*), alignof(AActor*));
+    std::copy_n(exclusions.begin(), exclusion_count, static_cast<AActor**>(list->GetData()));
     library->ProcessEvent(query, frame.data());
     return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
@@ -3170,6 +3171,11 @@ UObject* stock_corpse_sequence(UObject* mesh, std::string_view path) {
     auto* clip = load_typed_asset(asset, L"/Script/Engine.AnimSequence", L"AnimSequence");
     auto* skeleton = object_field(mesh, L"Skeleton");
     return skeleton && object_field(clip, L"Skeleton") == skeleton ? clip : nullptr;
+}
+
+/// Matches the visible stock Silkfang package used by the shared encounter.
+bool stock_silkfang_mesh(std::string_view mesh) {
+    return mesh.starts_with("/Game/MadeInAbyss/Enemies/1070Gokouge/");
 }
 
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
@@ -3434,7 +3440,7 @@ public:
         std::array<float, 3> normal{}; // Outward direction from the body toward the weapon sample.
         for (const auto& [id, replica] : replicas_) {
             /// The stock Silkfang QTE belongs to the host; its world creature is shown to guests.
-            if (replica.health.current <= 0.0f || replica.mesh.starts_with("/Game/MadeInAbyss/Enemies/1070Gokouge/")) continue;
+            if (replica.health.current <= 0.0f || stock_silkfang_mesh(replica.mesh)) continue;
             auto* body = static_cast<AActor*>(replica.actor.Get());
             if (!usable(body)) {
                 continue;
@@ -3492,6 +3498,10 @@ public:
                 if (item != loot->items.end()) corpse = &*item;
             }
             if (!usable(actor) || actor->GetWorld() != world || (found == desired.end() && !corpse)) {
+                if (log && stock_silkfang_mesh(replica.mesh)) {
+                    log(found == desired.end() ? "The host Silkfang left the guest enemy view." :
+                                                "The guest had to recreate its host Silkfang visual.");
+                }
                 retire(replica);
                 it = replicas_.erase(it);
             } else {
@@ -3513,6 +3523,7 @@ public:
                     next_spawn_ = now + 150; // Spread cold asset loads across frames.
                     if (spawn(world, enemy, log)) {
                         spawn_retries_.erase(enemy.id);
+                        if (log && stock_silkfang_mesh(enemy.mesh)) log("Guest displayed a host Silkfang.");
                         if (log && !reported_) {
                             reported_ = true;
                             log("Host enemy visual created on the current map.");
@@ -5453,7 +5464,7 @@ struct GameBridge::Impl {
         }
     }
 
-    /// Uses one native pawn for both directions, and expires a strike if its matching pawn cannot be leased.
+    /// Prefers the native combat pawn and allows audited normal Man-toyer damage while admission is blocked.
     void update_guest_combat(AActor* host, UWorld* world, const std::vector<RemotePlayer>& remotes,
                              ULONGLONG now, bool hosting) {
         if (!hosting) {
@@ -5492,25 +5503,27 @@ struct GameBridge::Impl {
         guest_targets.update(host, world, map, remotes, now, log, melee_peer);
         if (pending_proxy_hits.empty() || !enemy_capture.load()) return;
         const auto target = guest_targets.active_target();
-        if (!target || target->map != map) return;
+        const bool fallback_allowed = guest_combat_world(host, world);
 
         std::erase_if(pending_proxy_hits, [&](const auto& strike) {
             const auto& hit = strike.hit;
-            if (hit.peer != target->peer) return false;
             auto* enemy = enemy_mirror.live_enemy(world, hit.hit.enemy);
-            const auto proxy = actor_pose(target->pawn); // The matched companion still owns native damage attribution.
+            auto* companion = target && target->map == map && hit.peer == target->peer ? target->pawn : nullptr;
+            if (!companion && (!fallback_allowed || !stock_man_toyer(enemy))) return false;
             const auto& origin = hit.attacker; // The authenticated pose at receipt omits later render and proxy drift.
-            if (!enemy || !finite(proxy) || std::hypot(proxy.x - origin.x, proxy.y - origin.y, proxy.z - origin.z) > 220.0f ||
-                !reachable_enemy(host, target->pawn, enemy, origin)) {
+            const auto causer = companion ? actor_pose(companion) : origin;
+            if (!enemy || !finite(causer) || std::hypot(causer.x - origin.x, causer.y - origin.y, causer.z - origin.z) > 220.0f ||
+                !reachable_enemy(host, companion, enemy, origin)) {
                 if (log) log("Host guest strike did not pass live reach and visibility.");
             } else {
                 const auto cue = stock_contact_cue(enemy, hit.machete);
                 const auto blood = stock_enemy_blood(enemy); // Read before a lethal hit can retire the actor.
-                if (apply_enemy_hit(enemy, target->pawn, hit)) {
+                if (apply_enemy_hit(enemy, companion, hit)) {
                     next_enemy_capture = 0;
                     const std::lock_guard<std::mutex> lock(mailbox);
                     if (host_hit_confirmations.size() < MaxPendingEnemyHits) host_hit_confirmations.push_back({hit, cue, blood});
-                    if (log) log("Host applied a guest melee hit through its combat proxy.");
+                    if (log) log(companion ? "Host applied a guest melee hit through its combat proxy." :
+                                             "Host applied a guest melee hit to a Man-toyer without a combat proxy.");
                 } else if (log) {
                     log("Host guest strike left native enemy HP unchanged.");
                 }

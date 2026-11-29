@@ -60,38 +60,39 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
 
 constexpr std::wstring_view SilkfangClass =
     L"/Game/MadeInAbyss/Enemies/1070Gokouge/AI/BP_1070Gokouge.BP_1070Gokouge_C";
+constexpr auto SilkfangMap04Spawner =
+    L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Gokouge";
+constexpr auto SilkfangMap07Spawner =
+    L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.BP_SpawnGokouge";
 
 /// The Deep-mode random encounters are separate from the quest and cinematic Silkfang placements.
 const wchar_t* silkfang_encounter_placement(UWorld* world) {
     if (!usable(world)) return nullptr;
     const auto path = world->GetPathName();
-    if (path == L"/Game/MadeInAbyss/Maps/04/Map04.Map04") {
-        return L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Gokouge";
-    }
-    return path == L"/Game/MadeInAbyss/Maps/07/Map07.Map07" ?
-        L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.BP_SpawnGokouge" : nullptr;
+    if (path == L"/Game/MadeInAbyss/Maps/04/Map04.Map04") return SilkfangMap04Spawner;
+    return path == L"/Game/MadeInAbyss/Maps/07/Map07.Map07" ? SilkfangMap07Spawner : nullptr;
 }
 
-/// Matches the two single-resident authored encounters without bypassing their stock spawn conditions.
-bool shared_silkfang_spawner(UObject* spawner, UWorld* world) {
-    const auto* placement = silkfang_encounter_placement(world);
-    if (!placement || !usable(spawner) || spawner->GetWorld() != world || spawner->GetPathName() != placement ||
-        player_campaign(world) != Campaign::deep) return false;
+/// Identifies the exact cooked single-species encounter without inspecting its mutable spawn conditions.
+bool silkfang_spawner_definition(UObject* spawner, std::wstring_view placement) {
+    if (!spawner || (placement != SilkfangMap04Spawner && placement != SilkfangMap07Spawner)) return false;
     auto* type = spawner->GetClassPrivate();
     if (!usable(type) || type->GetPathName() != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" ||
-        type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple") ||
-        !enemy_flag(spawner, L"bInvokeEvent").value_or(false) || enemy_flag(spawner, L"bEventBattle").value_or(true) ||
-        !enemy_flag(spawner, L"bCheckStopRandomSpawn").value_or(false) ||
-        enemy_flag(spawner, L"bInfiniteSpawn").value_or(true)) return false;
-    const auto size = type->GetPropertiesSize();
-    auto* residents = scalar(spawner, L"StartInhabitNum", L"IntProperty", sizeof(std::int32_t), size);
-    auto* classes = scalar(spawner, L"SpawnEnemies", L"ArrayProperty", sizeof(FScriptArray), size);
+        type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple")) return false;
+    auto* classes = scalar(spawner, L"SpawnEnemies", L"ArrayProperty", sizeof(FScriptArray), type->GetPropertiesSize());
     auto* inner = classes ? static_cast<FArrayProperty*>(classes)->GetInner() : nullptr;
-    if (!residents || *residents->ContainerPtrToValuePtr<std::int32_t>(spawner) != 1 || !inner ||
-        inner->GetClass().GetFName().ToString() != L"ClassProperty" || inner->GetElementSize() != sizeof(UClass*)) return false;
+    if (!inner || inner->GetClass().GetFName().ToString() != L"ClassProperty" || inner->GetElementSize() != sizeof(UClass*)) return false;
     const auto* selected = classes->ContainerPtrToValuePtr<FScriptArray>(spawner);
     auto* const* entries = static_cast<UClass* const*>(selected->GetData());
-    return entries && selected->Num() == 1 && usable(entries[0]) && entries[0]->GetPathName() == SilkfangClass;
+    return entries && selected->Num() == 1 && selected->Max() >= selected->Num() &&
+           usable(entries[0]) && entries[0]->GetPathName() == SilkfangClass;
+}
+
+/// Matches the live Deep encounter while leaving all stock host spawn conditions in control.
+bool shared_silkfang_spawner(UObject* spawner, UWorld* world) {
+    const auto* placement = silkfang_encounter_placement(world);
+    return placement && usable(spawner) && spawner->GetWorld() == world && spawner->GetPathName() == placement &&
+           silkfang_spawner_definition(spawner, placement) && player_campaign(world) == Campaign::deep;
 }
 
 /// Reads the stock spawner's bounded resident list without changing its spawn state.
@@ -134,20 +135,27 @@ bool view_only_silkfang(AActor* actor, UWorld* world) {
     return sequence && !*sequence->ContainerPtrToValuePtr<UObject*>(actor);
 }
 
-/// Lets the guest pause the exact shared spawn without interrupting an in-progress local stock QTE.
-bool guest_paused_spawner(AActor* spawner, UWorld* world) {
-    if (ordinary_spawner(spawner, world)) return true;
-    if (!shared_silkfang_spawner(spawner, world)) return false;
+/// A retained stock Silkfang can still own a QTE that must finish under the native game.
+bool silkfang_qte_in_progress(UObject* spawner) {
     const auto* spawned = stock_spawned_enemies(spawner);
-    if (!spawned) return false;
+    if (!spawned) return true;
     const auto* residents = static_cast<UObject* const*>(spawned->GetData());
     for (std::int32_t index = 0; index < spawned->Num(); ++index) {
         auto* resident = residents[index];
         if (!usable(resident)) continue;
         if (resident->GetClassPrivate()->GetPathName() != SilkfangClass ||
-            !view_only_silkfang(static_cast<AActor*>(resident), world)) return false;
+            enemy_flag(resident, L"bSpawnSequence").value_or(true)) return true;
+        auto* sequence = scalar(resident, L"QteSequencePlayer", L"ObjectProperty", sizeof(UObject*),
+                                resident->GetClassPrivate()->GetPropertiesSize());
+        if (!sequence || *sequence->ContainerPtrToValuePtr<UObject*>(resident)) return true;
     }
-    return true;
+    return false;
+}
+
+/// Lets the guest pause the exact shared spawn without interrupting an in-progress local stock QTE.
+bool guest_paused_spawner(AActor* spawner, UWorld* world) {
+    return ordinary_spawner(spawner, world) ||
+           (shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner));
 }
 
 constexpr std::wstring_view VineBinderClass =

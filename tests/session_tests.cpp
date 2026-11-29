@@ -1122,6 +1122,24 @@ void validates_enemy_hit_intents() {
             "the host ties stock hatchet damage to the verified appearance across a roster change");
     deliver(host, A, hatchet);
     require(host.take_enemy_hits().empty(), "a reliable replay cannot apply a completed swing twice");
+    require(hits[0].machete && !guest.confirm_enemy_hit({hits[0], 2}) &&
+            !host.confirm_enemy_hit({hits[0], 9}) && host.confirm_enemy_hit({hits[0], 2}),
+            "only a native host confirmation can send a bounded stock impact cue");
+    const auto confirmation = take(host);
+    auto forged_cue = confirmation;
+    forged_cue.bytes.back() = 9;
+    auto wrong_target = confirmation;
+    wrong_target.bytes[1 + sizeof(std::uint32_t) + sizeof(MapId)] = 8;
+    deliver(guest, Host, forged_cue);
+    deliver(guest, Host, wrong_target);
+    deliver(guest, B, confirmation);
+    require(guest.take_confirmed_enemy_hits().empty(), "bad cues, mismatched targets and non-host senders are ignored");
+    deliver(guest, Host, confirmation);
+    deliver(guest, Host, confirmation);
+    const auto heard = guest.take_confirmed_enemy_hits();
+    require(confirmation.reliable && confirmation.peer == A && heard.size() == 1 && heard.front().hit.enemy == 7 &&
+            heard.front().hit.attack == 1 && heard.front().cue == 2,
+            "a confirmed native hit produces one reliable contact sound for its attacker");
 
     host.update(sample(First), 500);
     auto upgraded = melee_player(2, true);
@@ -1472,6 +1490,8 @@ void shares_loot_with_one_winner() {
                           {11, LootKind::ground, 0, "/Game/Other/Bad.Bad", position.pose},
                           {12, LootKind::ground, 0, mesh, sample(First, 400).pose},
                           {13, LootKind::ground, 0, mesh, position.pose, body}}};
+    view.depleted_mines = {21, 10, 21, 0};
+    view.items.push_back({14, LootKind::gather, 0, "/Game/MadeInAbyss/Maps/Gimmicks/053/S_053.S_053", position.pose});
     host.update_loot(view);
     const auto first_roster = take(host);
     const auto second_roster = take(host);
@@ -1479,12 +1499,19 @@ void shares_loot_with_one_winner() {
             !host.next_packet(), "a reliable loot roster reaches only the current map and campaign");
     deliver(first, B, first_roster);
     require(first.visible_loot().items.empty(), "a guest cannot publish loot");
+    auto malformed_mines = first_roster;
+    malformed_mines.bytes.resize(malformed_mines.bytes.size() - 1);
+    deliver(first, Host, malformed_mines);
+    require(first.visible_loot().items.empty(), "a partial mining record cannot update any loot in the view");
     deliver(first, Host, first_roster);
     deliver(second, Host, second_roster);
-    require(first.visible_loot().items.size() == 3 && other.visible_loot().items.empty(),
+    require(first.visible_loot().items.size() == 4 && other.visible_loot().items.empty(),
             "loot filters untrusted assets and supports a corpse linked to a known visual");
     require(first.visible_loot().items[1].body == body && first.visible_loot().items[1].pose.x == position.pose.x,
             "the corpse's full pose is delivered independently of the interaction anchor");
+    require(first.visible_loot().items.back().kind == LootKind::gather &&
+            first.visible_loot().depleted_mines == std::vector<std::uint16_t>({10, 21}),
+            "authored gathering and canonical mining completion reach the same map in the reliable roster");
     host.update_loot(view);
     require(!host.next_packet(), "unchanged loot sends no per-tick traffic");
     require(!first.submit_loot_claim(12) && !other.submit_loot_claim(9), "far or unauthorised guests cannot claim loot");
@@ -1498,7 +1525,7 @@ void shares_loot_with_one_winner() {
     deliver(first, B, decline);
     require(!first.submit_loot_claim(9), "a forged decline cannot reset a pending request");
     deliver(first, Host, decline);
-    require(first.take_loot_grants().empty() && first.visible_loot().items.size() == 3,
+    require(first.take_loot_grants().empty() && first.visible_loot().items.size() == 4,
             "an authenticated decline grants nothing and leaves the source available");
 
     require(first.submit_loot_claim(9) && second.submit_loot_claim(9) && !first.submit_loot_claim(9),
@@ -1523,7 +1550,7 @@ void shares_loot_with_one_winner() {
     const auto grant = take(host); // Hold the inventory packet to exercise removal arriving first.
     deliver(first, Host, take(host));
     deliver(second, Host, take(host));
-    require(first.visible_loot().items.size() == 2 && second.visible_loot().items.size() == 2 && !host.next_packet(),
+    require(first.visible_loot().items.size() == 3 && second.visible_loot().items.size() == 3 && !host.next_packet(),
             "committing loot removes it for the winner and losing claimant without waiting for another native view");
     host.update_loot(view);
     require(!host.next_packet(), "a stale native view cannot republish a committed source");
@@ -1536,7 +1563,7 @@ void shares_loot_with_one_winner() {
     const auto received = first.take_loot_grants();
     require(received.size() == 1 && received.front().peer == A && received.front().id == 9 &&
             received.front().items.size() == 2 && received.front().items[0].work == -1 &&
-            received.front().items[1].work == 53 && first.visible_loot().items.size() == 2 &&
+            received.front().items[1].work == 53 && first.visible_loot().items.size() == 3 &&
             second.take_loot_grants().empty(), "the winner independently deduplicates an exact native item grant");
 
     first.update(sample(Second), 1000);
@@ -1545,7 +1572,8 @@ void shares_loot_with_one_winner() {
     require(first.visible_loot().items.empty() && first.take_loot_grants().empty(), "travel clears loot and rejects an old grant");
     other.update(position, 1100);
     net.flush();
-    require(other.visible_loot().items.size() == 2, "a guest gets the latest loot immediately upon entering its campaign");
+    require(other.visible_loot().items.size() == 3 && other.visible_loot().depleted_mines.size() == 2,
+            "a guest gets the current loot and mining state upon entering its campaign");
     host.update(sample(Second), 1200);
     net.flush();
     require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");

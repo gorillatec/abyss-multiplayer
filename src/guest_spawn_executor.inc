@@ -301,6 +301,8 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
         try {
             auto* world = usable(spawner) ? spawner->GetWorld() : nullptr;
             if (usable(world)) {
+                // The exact Deep Silkfang remains a stock encounter on the host alone.
+                if (role == GuestRole && shared_silkfang_spawner(spawner, world)) return false;
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
                 if (package.starts_with(MapDirectory) && travel_level(package) &&

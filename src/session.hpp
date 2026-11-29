@@ -55,6 +55,9 @@ public:
     bool submit_enemy_hit(EnemyHit hit);
     // Hands the host's verified requests to its game thread and clears the inbox.
     std::vector<GuestEnemyHit> take_enemy_hits();
+    // Confirms native enemy HP loss to the guest who landed the strike.
+    bool confirm_enemy_hit(const HostEnemyHitSound& sound);
+    std::vector<EnemyHitSound> take_confirmed_enemy_hits();
     // Reports one native, host-observed enemy hit to its same-map guest.
     bool send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount);
     // Hands authenticated, non-duplicate damage events to the guest game thread.
@@ -251,6 +254,8 @@ private:
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
     std::uint32_t received_damage_serial_{}; // Last valid damage event from the connected host.
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.
+    std::vector<EnemyHitSound> confirmed_hits_; // Successful guest swings awaiting local audio.
+    std::deque<std::pair<EnemyHit, std::uint64_t>> unconfirmed_hits_; // Exact swings awaiting a fresh host receipt.
 
     LootView loot_; // Last checked host roster or authenticated guest view.
     std::uint32_t loot_revision_{}; // Reliable revision for the current host world.

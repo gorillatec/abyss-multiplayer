@@ -98,9 +98,11 @@
             !index || *index <= 0 || !item || !ordinary_item(*item) || !visual) return std::nullopt;
 
         const Gather resource{state, *map, *index, *item, *survey};
-        if (require_available && (object_field(actor, L"InteractingCharacter") || !interactable(actor) ||
-            !visible_part(visual) || gathering_state(resource) != 0)) {
-            return std::nullopt;
+        if (require_available) {
+            const auto collected = gathering_state(resource);
+            // The stock initialization treats only a positive state as consumed.
+            if (!collected || *collected > 0 || object_field(actor, L"InteractingCharacter") ||
+                !interactable(actor) || !visible_part(visual)) return std::nullopt;
         }
         return resource;
     }

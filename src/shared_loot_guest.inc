@@ -12,10 +12,7 @@ class SharedLootDisplay {
 
     /// Measures range from the stock pickup anchor.
     static float distance_from(const LootVisual& item, Pose player) {
-        const auto dx = item.pose.x - player.x;
-        const auto dy = item.pose.y - player.y;
-        const auto dz = item.pose.z - player.z;
-        return dx * dx + dy * dy + dz * dz;
+        return loot_distance_squared(player, item.pose);
     }
 
     /// Uses a separate component pose when the stock visual and interaction anchor differ.
@@ -32,23 +29,6 @@ class SharedLootDisplay {
     }
 
 public:
-    /// Uses one interaction radius for a guest's key press and host-side validation.
-    static std::uint32_t nearest(const LootView& view, MapId map, Pose player) {
-        if (view.map != map) return 0;
-        constexpr float Reach = 220.0f;
-        float closest = Reach * Reach;
-        std::uint32_t id{};
-        for (const auto& item : view.items) {
-            if (item.corpse_fade_ms) continue;
-            const auto distance = distance_from(item, player);
-            if (distance < closest) {
-                closest = distance;
-                id = item.id;
-            }
-        }
-        return id;
-    }
-
     /// Reconciles display-only loot actors with the authoritative same-map roster.
     void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies, ULONGLONG now,
               GameBridge::Log log) {

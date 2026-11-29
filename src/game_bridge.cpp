@@ -4265,7 +4265,7 @@ struct GameBridge::Impl {
     std::vector<LootGrant> incoming_loot_grants; // Bounded mailbox into the guest game thread.
     std::vector<LootGrant> pending_loot_inventory; // Confirmed stock grants waiting for backpack capacity.
     ULONGLONG next_loot_inventory{}; // A full backpack is checked at a low rate.
-    bool reported_loot_{}; // Confirms one visible host source per visited map.
+    bool reported_loot_{}; // Confirms a claimable floor pickup per visited map.
     ULONGLONG next_enemy_capture{}; // Limits game-world enemy discovery to five times per second.
     std::uint32_t last_contact_attack{}; // One target per physical swing on the guest.
     std::array<GuestMeleeContact, MaxPendingEnemyHits> melee_contacts{}; // Bounded recent world-space contacts.
@@ -5617,6 +5617,11 @@ struct GameBridge::Impl {
         const bool shortcut = (input & 1u) != 0;
         const bool interact_key = (input & 2u) != 0;
         const auto prompted = std::exchange(stock_loot_request, 0);
+        const auto has_pickups = [](const LootView& stock) {
+            return std::any_of(stock.items.begin(), stock.items.end(), [](const LootVisual& item) {
+                return !carve_loot(item.kind);
+            });
+        };
         for (auto& grant : incoming) pending_loot_inventory.push_back(std::move(grant));
         if (!pending_loot_inventory.empty() && now >= next_loot_inventory) {
             next_loot_inventory = now + 300;
@@ -5646,9 +5651,9 @@ struct GameBridge::Impl {
                 }
             }
             auto stock = loot_native.capture(player, world, map, remotes, enemy_mirror, now);
-            if (stock && !stock->items.empty() && log && !reported_loot_) {
+            if (stock && log && !reported_loot_ && has_pickups(*stock)) {
                 reported_loot_ = true;
-                log("Host found a stock shared loot source.");
+                log("Host found a claimable stock pickup.");
             }
             if (stock || !grants.empty()) {
                 const std::lock_guard<std::mutex> lock(mailbox);
@@ -5667,15 +5672,15 @@ struct GameBridge::Impl {
             if (input && log) log("Host loot is unavailable on the guest's current map.");
         }
         else {
-            if (!view->items.empty() && log && !reported_loot_) {
+            if (log && !reported_loot_ && has_pickups(*view)) {
                 reported_loot_ = true;
-                log("Guest received the host's shared loot view.");
+                log("Guest received claimable stock pickups from the host.");
             }
             loot_display.show(world, map, pose, *view, enemy_mirror, now, log);
             auto* controller = object_field(player, L"Controller");
             if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
                 !stock_menu_flag(controller, L"bOpenedSystemMenu") && !stock_menu_flag(controller, L"bIsEventPlay")) {
-                const auto nearby = loot_display.nearest(*view, map, pose);
+                const auto nearby = nearest_loot(*view, map, pose);
                 const auto item = std::find_if(view->items.begin(), view->items.end(),
                     [nearby](const LootVisual& row) { return row.id == nearby; });
                 auto* interaction = object_field(player, L"GimmickInteraction");
@@ -5683,8 +5688,7 @@ struct GameBridge::Impl {
                 const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
                 if (dismantle) {
                     const bool owns_source = !dismantle->id || (!stock && std::any_of(view->items.begin(), view->items.end(), [&](const LootVisual& row) {
-                        return row.id == dismantle->id && !row.corpse_fade_ms &&
-                               std::hypot(row.pose.x - pose.x, row.pose.y - pose.y, row.pose.z - pose.z) < 220.0f;
+                        return row.id == dismantle->id && !row.corpse_fade_ms && close_to_loot(pose, row.pose);
                     }));
                     if (!dismantle_movement.owns(player) || !owns_source) {
                         cancel_dismantle();
@@ -5721,8 +5725,22 @@ struct GameBridge::Impl {
                     const std::lock_guard<std::mutex> lock(mailbox);
                     local_loot_request = claim;
                 } else if (input && log) {
-                    log(stock && !shortcut ? "Guest deferred shared pickup to the current stock interaction." :
-                                             "No shared loot within reach.");
+                    if (stock && !shortcut) {
+                        log("Guest deferred shared pickup to the current stock interaction.");
+                    } else {
+                        float closest = std::numeric_limits<float>::infinity();
+                        for (const auto& row : view->items) {
+                            if (!row.corpse_fade_ms) closest = std::min(closest, loot_distance_squared(pose, row.pose));
+                        }
+                        char text[100];
+                        if (std::isfinite(closest)) {
+                            std::snprintf(text, sizeof(text), "Nearest shared loot is %.0f cm away. Reach is %.0f cm.",
+                                          std::sqrt(closest), LootClaimReachCm);
+                            log(text);
+                        } else {
+                            log("The host has no claimable loot in the current view.");
+                        }
+                    }
                 }
             } else {
                 cancel_dismantle();

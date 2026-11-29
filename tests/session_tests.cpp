@@ -2011,6 +2011,31 @@ void shares_loot_with_one_winner() {
     require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");
 }
 
+// Client selection and authoritative claiming agree at a recorded Grand Bridge Way approach.
+void pickup_reach_matches_host() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    const Pose anchor{2680.0f, -160.0f, 1327.679f};
+    auto standing = sample(First);
+    standing.pose = {2644.046f, 55.352f, 1362.449f}; // The last v0.1.59 guest checkpoint.
+    host.update(sample(First), 0);
+    guest.update(standing, 0);
+    net.flush();
+    const LootView view{First, {{16, LootKind::gather, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/052/S_Gm052_RedPG01.S_Gm052_RedPG01", anchor}}};
+    host.update_loot(view);
+    net.flush();
+    const auto selected = nearest_loot(guest.visible_loot(), First, standing.pose);
+    require(selected == 16 && guest.submit_loot_claim(selected),
+            "the guest can select and claim the source from 221 cm");
+    net.flush();
+    require(host.take_loot_claims().size() == 1, "the host accepts the same pickup reach");
+    require(nearest_loot(view, First, {anchor.x + LootClaimReachCm, anchor.y, anchor.z}) == 16 &&
+            !nearest_loot(view, First, {anchor.x + LootClaimReachCm + 1, anchor.y, anchor.z}) &&
+            !nearest_loot(view, Second, standing.pose), "pickup reach is inclusive and scoped to the current map");
+}
+
 // A stock skeletal pickup shares its visual transform and uses the ordinary one-winner claim path.
 void shares_stock_pickup_assets() {
     Network net{A, B};
@@ -2394,6 +2419,7 @@ int main() {
     large_loot_window();
     replicates_loot_deltas();
     shares_stock_pickup_assets();
+    pickup_reach_matches_host();
     replicates_corpse_fade();
     replicates_stock_projectiles();
     requests_stock_spawns();

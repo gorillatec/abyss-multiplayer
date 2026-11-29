@@ -441,6 +441,36 @@ struct LootView {
     std::vector<std::uint16_t> depleted_mines{}; ///< Stock mining indices whose host interaction is finished.
 };
 
+/// Applies the same boundary to the guest's selection and the host's claim.
+inline constexpr float LootClaimReachCm = 250.0f;
+
+/// Measures distance from a pickup's interaction anchor.
+inline float loot_distance_squared(const Pose& player, const Pose& anchor) {
+    const auto x = player.x - anchor.x, y = player.y - anchor.y, z = player.z - anchor.z;
+    return x * x + y * y + z * z;
+}
+
+/// Checks pickup reach against the current authenticated pose.
+inline bool close_to_loot(const Pose& player, const Pose& anchor) {
+    return loot_distance_squared(player, anchor) <= LootClaimReachCm * LootClaimReachCm;
+}
+
+/// Finds the closest claimable host source, including the boundary itself.
+inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player) {
+    if (view.map != map) return 0;
+    float closest = LootClaimReachCm * LootClaimReachCm;
+    std::uint32_t id{};
+    for (const auto& item : view.items) {
+        if (item.corpse_fade_ms) continue;
+        const auto distance = loot_distance_squared(player, item.pose);
+        if (distance <= closest) {
+            closest = distance;
+            id = item.id;
+        }
+    }
+    return id;
+}
+
 /// Native inventory data determined on the host.
 struct LootStack {
     std::uint32_t item{};

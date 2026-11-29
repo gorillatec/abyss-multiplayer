@@ -32,7 +32,6 @@ constexpr std::size_t MaxPendingLootGrants = MaxPendingLootPerPeer;
 constexpr std::uint64_t LootClaimPoseAgeMs = 500; // Require the companion's recent authenticated position.
 constexpr std::uint64_t SpawnFreshnessMs = 500; // Age limit for both the validated position and its queued detection.
 constexpr std::uint64_t SpawnWindowMs = 1000; // Groups near-simultaneous detections and filters repeated native notifications.
-constexpr float LootClaimReachCm = 250.0f; // Broad bound; the host rechecks the native source before consuming it.
 constexpr float MaxEnemyDamage = 1'000.0f; // Bounds one native hit notification.
 constexpr std::size_t MaxPacket = MaxSessionPayload;
 constexpr std::size_t MaxAssetPath = 192;
@@ -150,12 +149,6 @@ const LootVisual* find_loot_source(const std::vector<LootVisual>& items, std::ui
 bool valid_loot_stack(const LootStack& stack) {
     return stack.item > 0 && stack.item <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
            stack.amount > 0 && stack.amount <= 1000 && stack.work >= -1;
-}
-
-/// Checks the player's position without trusting anything supplied in the loot request itself.
-bool close_to_loot(const Pose& player, const Pose& source) {
-    const auto x = player.x - source.x, y = player.y - source.y, z = player.z - source.z;
-    return x * x + y * y + z * z <= LootClaimReachCm * LootClaimReachCm;
 }
 
 /// A locomotion clip names an exact object in a stock character animation package.

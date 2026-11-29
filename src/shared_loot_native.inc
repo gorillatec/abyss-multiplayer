@@ -13,7 +13,6 @@ class SharedLootNative {
         L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_OttobusFecal.BP_GM_OttobusFecal_C";
     static constexpr ULONGLONG SampleInterval = 250;
     static constexpr float ViewRange = 6000.0f; // Discover world loot up to 60 m from a same-map player.
-    static constexpr float ClaimRange = 250.0f;
 
     /// Keeps the separate native stock records distinct even when they share one display kind.
     enum class SourceKind { corpse, drop, gather, placed, fish, fruit };
@@ -95,6 +94,7 @@ class SharedLootNative {
         auto* call = actor->GetFunctionByNameInChain(L"IsInteractable");
         if (!usable(call) || call->GetNumParms() != 2 || call->GetParmsSize() > 8) return std::nullopt;
         auto* input = scalar(call, L"gimmickInput", L"EnumProperty", 1, call->GetParmsSize());
+        if (!input) input = scalar(call, L"gimmickInput", L"ByteProperty", 1, call->GetParmsSize());
         auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
         if (!input || !result) return std::nullopt;
         alignas(16) std::array<std::byte, 8> frame{}; // EGimmickInput::Activate.
@@ -308,14 +308,6 @@ private:
 #include "shared_pickup_drops.inc"
 #include "shared_pickup_fish.inc"
 #include "shared_tree_apples.inc"
-
-    /// Computes squared world distance for loot range checks.
-    static float distance_squared(const Pose& a, const Pose& b) {
-        const auto dx = a.x - b.x;
-        const auto dy = a.y - b.y;
-        const auto dz = a.z - b.z;
-        return dx * dx + dy * dy + dz * dz;
-    }
 
     /// Calls the exact stock cutter's GetItems and copies only its verified inventory fields.
     static std::optional<std::vector<LootStack>> carve_items(AActor* corpse) {
@@ -568,9 +560,9 @@ public:
             }
             const auto pose = actor_pose(actor);
             if (!finite(pose)) return;
-            auto distance = distance_squared(pose, local);
+            auto distance = loot_distance_squared(pose, local);
             for (const auto& peer : peers) {
-                if (peer.map == map && finite(peer.pose)) distance = std::min(distance, distance_squared(pose, peer.pose));
+                if (peer.map == map && finite(peer.pose)) distance = std::min(distance, loot_distance_squared(pose, peer.pose));
             }
             if (distance > ViewRange * ViewRange) return;
             if (carcass) {
@@ -671,7 +663,7 @@ public:
             return decline("Host declined shared loot because its native actor was unavailable.");
         }
         const auto pose = actor_pose(actor);
-        if (!finite(pose) || distance_squared(pose, claim.claimant) > ClaimRange * ClaimRange) {
+        if (!finite(pose) || !close_to_loot(claim.claimant, pose)) {
             return decline("Host declined shared loot because the native source was out of reach.");
         }
         if (source.kind == SourceKind::corpse) {

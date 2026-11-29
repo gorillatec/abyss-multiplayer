@@ -16,7 +16,7 @@ While hosting on the supported retail build, the stock game creates a queued roa
 
 Supported stock pickaxes and hatchets can report normal melee contact to the host. The host validates the target and swing, applies stock item damage through that guest's hidden party pawn, and shares the enemy's resulting health.
 
-The host owns ordinary enemy carcasses and verified stock drops backed by the game's saved dropped-item records. Only one player can collect each shared source. Guests display host loot, suppress their local copies of those two families while on the shared map, and receive the stock reward in their backpack. Authored gathering and quest pickups follow the game's local rules.
+The host owns supported floor pickups, ordinary gathering nodes, caught fish, and ordinary enemy carcasses. The host publishes up to 128 nearby sources, and only one player can collect each source. Guests see the host's stock assets and use the stock reward path. Dismantling uses the host's interaction anchor and locks the guest's movement input through the stock animation. Tree-attached fruit and scripted event rewards use their original local interactions.
 
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` inside the UE4SS directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 

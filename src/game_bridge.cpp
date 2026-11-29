@@ -3551,6 +3551,17 @@ public:
                 continue;
             }
             if (defeated) actor->SetActorEnableCollision(false);
+            if (replica.health.current <= 0.0f && loot && loot->map == map) {
+                const auto corpse = std::find_if(loot->items.begin(), loot->items.end(), [&](const LootVisual& row) {
+                    return row.kind == LootKind::corpse && row.enemy == enemy.id && row.mesh == replica.mesh;
+                });
+                if (corpse != loot->items.end()) {
+                    // The stock carcass keeps the same body while its interaction actor supplies a separate anchor.
+                    if (!replica.corpse_checked) present_animation(actor, replica, enemy.animation, now, log);
+                    present_corpse(actor, replica, *corpse, blend, now, log);
+                    continue;
+                }
+            }
             present_animation(actor, replica, enemy.animation, now, log);
             const auto& current = replica.pose;
             const auto& target = replica.target;
@@ -4074,11 +4085,12 @@ struct GameBridge::Impl {
     std::uint32_t stock_loot_request{}; // Exact prompted ID from a stock action on the game thread.
     /// Tracks a local stock dismantle animation until its loot claim is issued.
     struct DismantleRequest {
-        FWeakObjectPtr player; // The local pawn that began this stock animation.
-        std::uint32_t id{}; // Only this corpse can be claimed after the cut.
+        std::uint32_t id{}; // Cleared after dispatch, while the animation still owns movement.
         ULONGLONG cut_at{};
+        ULONGLONG ends_at{};
     };
-    std::optional<DismantleRequest> dismantle; // Cosmetic animation precedes the reliable claim.
+    DismantleMovementLock dismantle_movement; // Stock controller input is locked through the complete carve.
+    std::optional<DismantleRequest> dismantle; // The stock cut marker precedes the end of the stock animation.
     std::optional<LootView> host_loot; // Mailbox snapshot from the latest checked world scan.
     std::shared_ptr<const LootView> desired_loot; // Mailbox snapshot from the authenticated host.
     std::uint32_t local_loot_request{}; // Chosen on the game thread from the current host view.
@@ -4127,6 +4139,7 @@ struct GameBridge::Impl {
     Log log{};
     bool registered{};
     std::array<Hook::GlobalCallbackId, 5> callbacks{}; // Own only this bridge's loader registrations.
+    std::atomic<Hook::GlobalCallbackId> cleanup_tick{}; // Retains the existing tick long enough to unlock on the game thread.
     std::atomic<bool> active{false};
     std::atomic<DWORD> game_thread{0};
 
@@ -4510,6 +4523,12 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Releases only the controller movement lock acquired by this dismantle.
+    void cancel_dismantle() {
+        dismantle_movement.release();
+        dismantle.reset();
+    }
+
     /// Clears the previous map even if a network frame is still in flight.
     void clear_world() {
         menu_session_running = false;
@@ -4521,7 +4540,7 @@ struct GameBridge::Impl {
         loot_native.clear();
         loot_display.clear();
         loot_prompt.clear();
-        dismantle.reset();
+        cancel_dismantle();
         next_loot_inventory = 0;
         reported_loot_ = false;
         stock_loot_request = 0;
@@ -5146,9 +5165,15 @@ struct GameBridge::Impl {
     /// Handles one proven local player tick. All gameplay calls stay on this thread.
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
-            if (bound_thread == thread && pawn_hint) {
-                sync_stock_menu_pause(static_cast<AActor*>(pawn_identity.Get()));
-                clear_world();
+            if (bound_thread == thread) {
+                if (pawn_hint) {
+                    sync_stock_menu_pause(static_cast<AActor*>(pawn_identity.Get()));
+                    clear_world();
+                } else {
+                    cancel_dismantle();
+                }
+                const auto callback = cleanup_tick.exchange(Hook::ERROR_ID);
+                if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(callback);
             }
             return;
         }
@@ -5196,6 +5221,7 @@ struct GameBridge::Impl {
             sync_stock_menu_pause(actor);
         }
         if (!map || restore_player(actor, world, now)) {
+            cancel_dismantle();
             guest_enemy_view.clear();
             return;
         }
@@ -5205,6 +5231,7 @@ struct GameBridge::Impl {
             pose.velocity = {velocity[0], velocity[1], velocity[2]};
         }
         if (!finite(pose)) {
+            cancel_dismantle();
             guest_enemy_view.clear();
             return;
         }
@@ -5370,7 +5397,7 @@ struct GameBridge::Impl {
             });
         }
         if (hosting) {
-            dismantle.reset();
+            cancel_dismantle();
             loot_display.clear();
             loot_prompt.clear();
             loot_native.suppress(player, world, nullptr, now);
@@ -5402,7 +5429,7 @@ struct GameBridge::Impl {
         const bool authoritative = view && view->map == map;
         loot_native.suppress(player, world, authoritative ? view.get() : nullptr, now);
         if (!authoritative) {
-            dismantle.reset();
+            cancel_dismantle();
             loot_display.clear();
             loot_prompt.clear();
             if (input && log) log("Host loot is unavailable on the guest's current map.");
@@ -5412,7 +5439,7 @@ struct GameBridge::Impl {
                 reported_loot_ = true;
                 log("Guest received the host's shared loot view.");
             }
-            loot_display.show(world, map, *view, enemy_mirror, now);
+            loot_display.show(world, map, pose, *view, enemy_mirror, now);
             auto* controller = object_field(player, L"Controller");
             if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
                 !stock_menu_flag(controller, L"bOpenedSystemMenu") && !stock_menu_flag(controller, L"bIsEventPlay")) {
@@ -5423,16 +5450,18 @@ struct GameBridge::Impl {
                 auto* current = object_field(interaction, L"CurrentGimmick");
                 const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
                 if (dismantle) {
-                    const bool within_reach = std::any_of(view->items.begin(), view->items.end(), [&](const LootVisual& row) {
+                    const bool owns_source = !dismantle->id || (!stock && std::any_of(view->items.begin(), view->items.end(), [&](const LootVisual& row) {
                         return row.id == dismantle->id &&
                                std::hypot(row.pose.x - pose.x, row.pose.y - pose.y, row.pose.z - pose.z) < 220.0f;
-                    });
-                    if (stock || !within_reach || dismantle->player.Get() != player) {
-                        dismantle.reset();
-                    } else if (now >= dismantle->cut_at) {
-                        const std::lock_guard<std::mutex> lock(mailbox);
-                        local_loot_request = dismantle->id;
-                        dismantle.reset();
+                    }));
+                    if (!dismantle_movement.owns(player) || !owns_source) {
+                        cancel_dismantle();
+                    } else {
+                        if (dismantle->id && now >= dismantle->cut_at) {
+                            const std::lock_guard<std::mutex> lock(mailbox);
+                            local_loot_request = std::exchange(dismantle->id, 0);
+                        }
+                        if (now >= dismantle->ends_at) cancel_dismantle();
                     }
                     return;
                 }
@@ -5440,15 +5469,22 @@ struct GameBridge::Impl {
                 const bool selected_prompt = prompted && prompted == nearby;
                 const auto claim = shortcut || (!stock && (interact_key || selected_prompt)) ? nearby : 0;
                 if (claim) {
-                    if (item != view->items.end() && item->kind == LootKind::corpse) {
-                        const auto identity = enemy_identity(player);
+                    if (item != view->items.end() && carve_loot(item->kind)) {
+                        if (stock || !dismantle_movement.acquire(player)) return;
                         const bool backpack = outfit && !outfit->meshes[static_cast<std::size_t>(MeshSlot::backpack)].empty();
-                        const float delay = identity.Get() == player ? play_stock_dismantle(player, backpack) : 0.0f;
-                        if (delay > 0.0f) {
-                            dismantle = DismantleRequest{identity, claim, now + static_cast<ULONGLONG>(delay * 1000.0f)};
-                            loot_prompt.clear();
+                        float duration{};
+                        const float delay = play_stock_dismantle(player, backpack, &duration);
+                        if (delay <= 0.0f) {
+                            dismantle_movement.release();
                             return;
                         }
+                        const auto dx = item->pose.x - pose.x;
+                        const auto dy = item->pose.y - pose.y;
+                        if (std::hypot(dx, dy) > 1.0f) player->K2_SetActorRotation({0, std::atan2(dy, dx) / DegreesToRadians, 0}, true);
+                        dismantle = DismantleRequest{claim, now + static_cast<ULONGLONG>(delay * 1000.0f),
+                            now + static_cast<ULONGLONG>(duration * 1000.0f)};
+                        loot_prompt.clear();
+                        return;
                     }
                     const std::lock_guard<std::mutex> lock(mailbox);
                     local_loot_request = claim;
@@ -5457,7 +5493,7 @@ struct GameBridge::Impl {
                                              "No shared loot within reach.");
                 }
             } else {
-                dismantle.reset();
+                cancel_dismantle();
                 loot_prompt.clear();
                 if (input && log) log("Guest pickup input was blocked by a stock menu or event.");
             }
@@ -5769,6 +5805,13 @@ void GameBridge::stop() {
     impl_->active.store(false);
     impl_->session_running.store(false);
     impl_->enemy_capture.store(false);
+    const auto thread = impl_->game_thread.load();
+    if (thread && thread != GetCurrentThreadId()) {
+        const auto tick = std::exchange(impl_->callbacks.front(), Hook::ERROR_ID);
+        if (tick != Hook::ERROR_ID) impl_->cleanup_tick.store(tick);
+    } else if (thread) {
+        impl_->cancel_dismantle();
+    }
     for (auto& callback : impl_->callbacks) {
         if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(std::exchange(callback, Hook::ERROR_ID));
     }
@@ -5979,7 +6022,7 @@ void GameBridge::queue_loot_claims(std::vector<GuestLootClaim> claims) {
     if (claims.empty()) return;
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     for (const auto& claim : claims) {
-        if (impl_->accepted_loot_claims.size() < MaxSharedLoot * MaxGuests) impl_->accepted_loot_claims.push_back(claim);
+        if (impl_->accepted_loot_claims.size() < MaxPendingLootPerPeer * MaxGuests) impl_->accepted_loot_claims.push_back(claim);
         else impl_->host_loot_grants.push_back({claim.peer, claim.map, claim.id, {}}); // Release a rejected pending request.
     }
 }

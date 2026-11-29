@@ -27,10 +27,10 @@
         return flag->GetPropertyValueInContainer(frame.data());
     }
 
-    /// Accepts only the base pickup Blueprint loaded from a stock placed map package.
+    /// Accepts a verified floor pickup loaded from a stock placed map package.
     static std::optional<QuestPickup> quest_pickup(AActor* actor, UWorld* world, bool require_available = true) {
         if (!usable(actor) || !usable(world) || actor->GetWorld() != world ||
-            actor->GetClassPrivate()->GetPathName() != GroundClass || !actor->HasAnyFlags(RF_WasLoaded) ||
+            !physical_pickup_class(actor->GetClassPrivate()->GetPathName()) || !actor->HasAnyFlags(RF_WasLoaded) ||
             !actor->GetPathName().starts_with(MapDirectory) || !enemy_flag(actor, L"bInAdvance").value_or(false)) {
             return std::nullopt;
         }
@@ -39,6 +39,7 @@
         const auto map = stock_number(instance, L"PlayMapNo");
         const auto index = stock_number(actor, L"GimmickIndex");
         const auto item = stock_number(actor, L"ItemId");
+        // Retail GetPlacedItemState and SetPlacedItemState both reject index zero.
         if (!state || !map || *map <= 0 || !index || *index <= 0 || !item || *item <= 0) return std::nullopt;
         const QuestPickup pickup{state, *map, *index, *item};
         const auto picked = placed_pickup_flag(pickup);
@@ -78,7 +79,7 @@ public:
         auto* context = scalar(get, L"ContextObject", L"ObjectProperty", sizeof(UObject*), size);
         auto* requested = scalar(get, L"Class", L"ClassProperty", sizeof(UClass*), size);
         auto* result = scalar(get, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
-        auto* id = scalar(obtain, L"ID", L"IntProperty", sizeof(std::int32_t), obtain->GetParmsSize());
+        auto* id = scalar(obtain, L"Id", L"IntProperty", sizeof(std::int32_t), obtain->GetParmsSize());
         if (!context || !requested || !result || !id) return false;
         alignas(16) std::array<std::byte, 32> frame{};
         *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
@@ -93,3 +94,48 @@ public:
     }
 
 private:
+    static constexpr std::wstring_view MarkingPickupClass =
+        L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MarkingItem.BP_GM_MarkingItem_C";
+
+    /// Matches stock floor classes whose pickup and persistence paths were checked.
+    static bool physical_pickup_class(std::wstring_view path) {
+        if (path == GroundClass || path == FecalClass || path == MarkingPickupClass) return true;
+        constexpr std::wstring_view root = L"/Game/MadeInAbyss/Placeables/Gimmicks/";
+        if (!path.starts_with(root)) return false;
+        const auto relative = path.substr(root.size());
+        const auto dot = relative.find(L'.');
+        if (dot == std::wstring_view::npos) return false;
+        const auto package = relative.substr(0, dot);
+        const auto slash = package.find_last_of(L'/');
+        const auto leaf = slash == std::wstring_view::npos ? package : package.substr(slash + 1);
+        const auto object = relative.substr(dot + 1);
+        if (!object.starts_with(leaf) || object.substr(leaf.size()) != L"_C") return false;
+        constexpr std::wstring_view allowed[] = {
+            L"BP_GM_LureItemBase", L"BP_GM_BeastMeat", L"BP_GM_ChickenMeat", L"BP_GM_FishGut", L"BP_GM_FishMeat",
+            L"BP_GM_HardMeat", L"BP_GM_InsectBody", L"BP_GM_LobsterMeat", L"BP_GM_SoftMeat", L"BP_GM_TailMeat",
+            L"SmokeCandleTorch/BP_GM_4362SmokeCandle", L"SmokeCandleTorch/BP_GM_4363SmokeCandle",
+            L"SmokeCandleTorch/BP_GM_4364Torch", L"SmokeCandleTorch/BP_GM_4365Torch",
+        };
+        return std::find(std::begin(allowed), std::end(allowed), package) != std::end(allowed);
+    }
+
+    /// Stock markers omit the parent destruction callback that normally removes a dropped record.
+    static std::optional<bool> consume_marking_drop(AActor* actor, const Drop& drop) {
+        if (!usable(actor) || actor->GetClassPrivate()->GetPathName() != MarkingPickupClass) return std::nullopt;
+        const auto current = ground(actor, actor->GetWorld());
+        if (!current || current->state != drop.state || current->index != drop.index || current->item != drop.item) return false;
+        auto* remove = function(L"/Script/MadeInAbyss.MIAGimmickState:RemoveDroppedItemState", 1, 8);
+        auto* index = remove ? scalar(remove, L"Index", L"IntProperty", sizeof(drop.index), remove->GetParmsSize()) : nullptr;
+        if (!index || !drop.state->IsA(static_cast<UClass*>(remove->GetOuterPrivate()))) return false;
+        const auto prior = hide(actor);
+        if (!prior) return false;
+        alignas(16) std::array<std::byte, 8> frame{};
+        *index->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = drop.index;
+        drop.state->ProcessEvent(remove, frame.data());
+        if (dropped_id(drop.state, drop.index) != 0) {
+            restore(*prior);
+            return false;
+        }
+        actor->K2_DestroyActor();
+        return true;
+    }

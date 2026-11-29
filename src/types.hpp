@@ -292,11 +292,35 @@ struct HostEnemyDamage {
 };
 
 /// Shared loot uses a compact reliable roster separate from movement.
-inline constexpr std::size_t MaxSharedLoot = 16;
+inline constexpr std::size_t MaxSharedLoot = 128; // The host's bounded nearby loot window.
+inline constexpr std::size_t MaxHostLootPayload = 32 * 1024; // Only reliable host loot snapshots and deltas.
+inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display window does not enlarge claim queues.
+inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session codec and transport size check.
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::size_t MaxDepletedMines = 128; ///< Bounds each map's reliable stock mining snapshot.
-enum class LootKind : std::uint8_t { ground = 1, corpse = 2, gather = 3 }; ///< Gathering uses its own stock action label.
+enum class LootKind : std::uint8_t { ground = 1, corpse = 2, gather = 3, fish = 4 }; ///< Stock presentation and interaction family.
+
+/// Identifies stock skeletal pickup sources cut before their items are awarded.
+inline bool carve_loot(LootKind kind) {
+    return kind == LootKind::corpse || kind == LootKind::fish;
+}
+
+/// Matches the skeletal assets referenced by the stock catch and fillet Blueprints.
+inline bool stock_fish_mesh(std::string_view path) {
+    constexpr std::string_view meshes[] = {
+        "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu",
+        "/Game/MadeInAbyss/Fishes/2040Iwana/Meshes/SK_2040_Body.SK_2040_Body",
+        "/Game/MadeInAbyss/Fishes/2070Ankou/Meshes/SK_2070_Body.SK_2070_Body",
+        "/Game/MadeInAbyss/Fishes/2100Hamashirama/Meshes/SK_2100_Body.SK_2100_Body",
+        "/Game/MadeInAbyss/Fishes/2110Piranha/Meshes/SK_2110_Body.SK_2110_Body",
+        "/Game/MadeInAbyss/Fishes/2120Zarigani/Meshes/SK_2120_Body.SK_2120_Body",
+        "/Game/MadeInAbyss/Fishes/2140Takaashigani/Meshes/SK_2140_Body.SK_2140_Body",
+        "/Game/MadeInAbyss/Fishes/2150Ryugunotsukai/Meshes/SK_2150_Body.SK_2150_Body",
+    };
+    for (const auto stock : meshes) if (stock == path) return true;
+    return false;
+}
 
 /// Carries the dead skeletal mesh's pose independently of its stock interaction actor.
 struct LootBodyTransform {

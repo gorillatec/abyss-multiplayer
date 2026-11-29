@@ -167,6 +167,20 @@ class SharedLootNative {
         return mesh ? item_name(mesh->GetPathName()) : std::string{};
     }
 
+    // Keeps the native mesh's full transform separate from the stock dismantle anchor.
+    static std::optional<LootBodyTransform> corpse_body(AActor* enemy, UObject* mesh) {
+        auto* type = static_cast<UClass*>(find(MeshComponentClass));
+        if (!usable(type) || !usable(mesh) || !mesh->IsA(type) || mesh->GetOuterPrivate() != enemy) return std::nullopt;
+        LootBodyTransform transform; // UE4's reflected FRotator stores Pitch, Yaw and Roll in order.
+        if (!components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", transform.position) ||
+            !components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", transform.rotation)) return std::nullopt;
+        const auto bounded = [](const auto& values, float limit) {
+            return std::all_of(values.begin(), values.end(), [limit](float value) { return std::abs(value) <= limit; });
+        };
+        if (!bounded(transform.position, 10'000'000.0f) || !bounded(transform.rotation, 360.0f)) return std::nullopt;
+        return transform;
+    }
+
     static std::string ground_mesh(AActor* actor) {
         auto* type = static_cast<UClass*>(find(L"/Script/Engine.StaticMeshComponent"));
         if (!usable(type)) return {};
@@ -379,14 +393,16 @@ public:
                     std::none_of(sources_.begin(), sources_.end(), [actor, enemy](const Source& source) {
                         return source.actor.Get() == actor && source.corpse.Get() == enemy && !source.consumed;
                     })) return;
-                auto mesh = mesh_path(object_field(enemy, L"Mesh"), L"SkeletalMesh");
+                auto* component = object_field(enemy, L"Mesh");
+                auto mesh = mesh_path(component, L"SkeletalMesh");
                 if (stock_enemy_mesh(mesh) && mesh.size() <= MaxLootMeshPath) {
-                    candidates.push_back({actor, enemy, {0, LootKind::corpse, id, std::move(mesh), pose}, distance});
+                    candidates.push_back({actor, enemy,
+                        {0, LootKind::corpse, id, std::move(mesh), pose, corpse_body(enemy, component)}, distance});
                 }
             } else if (ground(actor, world)) {
                 auto mesh = ground_mesh(actor);
                 if (!mesh.empty() && mesh.size() <= MaxLootMeshPath) {
-                    candidates.push_back({actor, nullptr, {0, LootKind::ground, 0, std::move(mesh), pose}, distance});
+                    candidates.push_back({actor, nullptr, {0, LootKind::ground, 0, std::move(mesh), pose, std::nullopt}, distance});
                 }
             }
         });

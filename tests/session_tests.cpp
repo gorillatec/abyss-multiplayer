@@ -1466,10 +1466,12 @@ void shares_loot_with_one_winner() {
     net.flush();
 
     const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    const LootBodyTransform body{{70.0f, 25.0f, 12.0f}, {-12.0f, 92.0f, 7.0f}};
     LootView view{First, {{9, LootKind::ground, 0, mesh, position.pose},
-                          {10, LootKind::corpse, 7, {}, position.pose},
+                          {10, LootKind::corpse, 7, {}, position.pose, body},
                           {11, LootKind::ground, 0, "/Game/Other/Bad.Bad", position.pose},
-                          {12, LootKind::ground, 0, mesh, sample(First, 400).pose}}};
+                          {12, LootKind::ground, 0, mesh, sample(First, 400).pose},
+                          {13, LootKind::ground, 0, mesh, position.pose, body}}};
     host.update_loot(view);
     const auto first_roster = take(host);
     const auto second_roster = take(host);
@@ -1481,6 +1483,8 @@ void shares_loot_with_one_winner() {
     deliver(second, Host, second_roster);
     require(first.visible_loot().items.size() == 3 && other.visible_loot().items.empty(),
             "loot filters untrusted assets and supports a corpse linked to a known visual");
+    require(first.visible_loot().items[1].body == body && first.visible_loot().items[1].pose.x == position.pose.x,
+            "the corpse's full pose is delivered independently of the interaction anchor");
     host.update_loot(view);
     require(!host.next_packet(), "unchanged loot sends no per-tick traffic");
     require(!first.submit_loot_claim(12) && !other.submit_loot_claim(9), "far or unauthorised guests cannot claim loot");

@@ -12,8 +12,10 @@ float guest_target_range(UObject* enemy) {
     if (type == L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C") {
         return 650.0f; // Stock acquisition is 500 cm, with a short attack margin.
     }
-    // The plants retain their own authored cones and attack ranges inside this admission bound.
-    return type == VineBinderClass || type == TallVineBinderClass ? 2000.0f : 0.0f;
+    constexpr std::wstring_view Stinger =
+        L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
+    // These stock trees select Party targets and retain their own attack distances and rules.
+    return type == VineBinderClass || type == TallVineBinderClass || type == Stinger ? 2000.0f : 0.0f;
 }
 
 // Gives one admitted guest an invisible native target while preserving the real local pawn.
@@ -316,19 +318,23 @@ class EnemyGuestTargets {
         alignas(16) std::array<std::byte, 80> closing{};
         *input->ContainerPtrToValuePtr<AActor*>(closing.data()) = target;
         std::memcpy(final->ContainerPtrToValuePtr<void>(closing.data()), &transform, sizeof(transform));
-        admission_stage_ = "initialized pawn isolation";
+        admission_stage_ = "initialized pawn identity";
         library->ProcessEvent(finish, closing.data());
         if (pawn_.Get() != target || *completed->ContainerPtrToValuePtr<AActor*>(closing.data()) != target ||
-            !usable(target) || target->GetWorld() != world || !independent_storage(target, host, true) ||
-            object_field(target, L"Controller") || !target->GetActorEnableCollision()) return nullptr;
+            !usable(target) || target->GetWorld() != world) return nullptr;
+        // BeginPlay may already own helpers even if a separate admission guard below fails.
         admission_stage_ = "rope helper ownership";
         rope_ = helper_identity(target, host, L"RopeActor");
         swing_ = helper_identity(target, host, L"RopeSwingHelper");
         if (object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return nullptr;
+        admission_stage_ = "initialized pawn storage";
+        if (!independent_storage(target, host, true)) return nullptr;
+        admission_stage_ = "unpossessed guest pawn";
+        if (object_field(target, L"Controller")) return nullptr;
         admission_stage_ = "stock capsule or health";
         const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-        if (!stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
+        if (!target->GetActorEnableCollision() || !stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
             !hp || !std::isfinite(*hp) || *hp <= 0.0f) return nullptr;
         admission_stage_ = "initial mesh visibility";
         if (!hide_visuals(target)) return nullptr;

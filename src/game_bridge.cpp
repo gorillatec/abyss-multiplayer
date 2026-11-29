@@ -3105,9 +3105,15 @@ bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, Player
            matches(read_gauge(status, SubGauge::stamina), saved.stamina);
 }
 
+/// Stock AActor::GetWorld uses the level's OwningWorld, including for streamed pickup actors.
+UWorld* pickup_world(AActor* actor) {
+    return static_cast<UWorld*>(object_field(actor ? actor->GetLevel() : nullptr, L"OwningWorld"));
+}
+
 /// Visits actors of a stock class in the current world and releases the engine's output array.
 template<class Visit>
-bool for_each_stock_actor(AActor* player, UWorld* world, const wchar_t* class_path, Visit visit) {
+bool for_each_stock_actor(AActor* player, UWorld* world, const wchar_t* class_path, Visit visit,
+                          UWorld* (*world_of)(AActor*) = nullptr) {
     auto* type = static_cast<UClass*>(find(class_path));
     auto* query = function(L"/Script/Engine.GameplayStatics:GetAllActorsOfClass", 3, 48, true);
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
@@ -3132,7 +3138,7 @@ bool for_each_stock_actor(AActor* player, UWorld* world, const wchar_t* class_pa
     auto* entries = static_cast<AActor**>(actors->GetData());
     for (int index = 0; entries && index < actors->Num(); ++index) {
         auto* actor = entries[index];
-        if (usable(actor) && actor->GetWorld() == world && actor->IsA(type)) {
+        if (usable(actor) && (world_of ? world_of(actor) : actor->GetWorld()) == world && actor->IsA(type)) {
             visit(actor);
         }
     }

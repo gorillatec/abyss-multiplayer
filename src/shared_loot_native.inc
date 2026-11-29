@@ -446,7 +446,7 @@ private:
 
     /// Holds one reversible visibility lease when the current guest world owns a duplicate.
     void suppress_actor(AActor* actor) {
-        if (!usable(actor) || actor->GetWorld() != guest_world_) return;
+        if (!usable(actor) || pickup_world(actor) != guest_world_) return;
         auto* dead = corpse_enemy(actor, guest_world_);
         const auto state = std::find_if(hidden_.begin(), hidden_.end(), [actor](const auto& prior) {
             return prior.actor.Get() == actor;
@@ -474,7 +474,7 @@ private:
 public:
     /// Handles only the caller-verified stock death timeline update for this native enemy.
     bool observe_fade(AActor* enemy, std::uint32_t enemy_id, ULONGLONG now) {
-        if (!usable(enemy) || !map_ || !usable(host_world_) || enemy->GetWorld() != host_world_) return false;
+        if (!usable(enemy) || !map_ || !usable(host_world_) || pickup_world(enemy) != host_world_) return false;
         const auto published = std::find_if(sources_.begin(), sources_.end(), [&](const auto& entry) {
             return entry.second.kind == SourceKind::corpse && entry.second.corpse.Get() == enemy;
         });
@@ -520,14 +520,14 @@ public:
         for (auto& entry : sources_) {
             auto& source = entry.second;
             auto* enemy = static_cast<AActor*>(source.corpse.Get());
-            if (source.kind != SourceKind::corpse || source.fade_until || !usable(enemy) || enemy->GetWorld() != world) continue;
+            if (source.kind != SourceKind::corpse || source.fade_until || !usable(enemy) || pickup_world(enemy) != world) continue;
             if (const auto remaining = native_corpse_fade(enemy)) {
                 start_corpse_fade(source, enemy, now, remaining);
             }
         }
         std::erase_if(sources_, [world, now](const auto& entry) {
             auto* actor = entry.second.actor.Get();
-            return entry.second.fade_until <= now && (!usable(actor) || actor->GetWorld() != world);
+            return entry.second.fade_until <= now && (!usable(actor) || pickup_world(static_cast<AActor*>(actor)) != world);
         });
         const auto local = actor_pose(player);
         const auto* corpse_type = find(CorpseClass);
@@ -600,7 +600,7 @@ public:
             } else if (const auto pickup = quest_pickup(actor, world)) {
                 candidates.push_back({actor, nullptr, SourceKind::placed, pickup->index, pickup->item, 0, pose, distance});
             }
-        });
+        }, pickup_world);
         if (!ok) return std::nullopt;
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
             return left.distance < right.distance;
@@ -660,7 +660,7 @@ public:
         if (found == sources_.end()) return decline("Host declined shared loot because its source had expired.");
         auto& source = found->second;
         auto* actor = static_cast<AActor*>(source.actor.Get());
-        if (!usable(actor) || actor->GetWorld() != world) {
+        if (!usable(actor) || pickup_world(actor) != world) {
             return decline("Host declined shared loot because its native actor was unavailable.");
         }
         const auto pose = actor_pose(actor);
@@ -753,7 +753,7 @@ public:
             } else {
                 suppress_actor(actor);
             }
-        });
+        }, pickup_world);
     }
 
     /// Identifies a still-selected suppressed local pickup without claiming unrelated stock actions.

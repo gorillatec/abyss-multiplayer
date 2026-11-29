@@ -6,11 +6,14 @@ class EnemyProjectileDisplay {
         "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Landing.PS_Ene1370_Landing";
     static constexpr std::string_view Unexploded =
         "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Unexploded.PS_Ene1370_Unexploded";
+    static constexpr std::string_view Strand =
+        "/Game/MadeInAbyss/Effects/Enemy/1070/PS_Ene1070_String.PS_Ene1070_String";
     static constexpr ULONGLONG StopGrace = 500; // Retain the launch ID for a late terminal event.
 
     /// A local stock emitter follows one host projectile's flight.
     struct Shot {
         std::uint32_t id{};
+        StockProjectileKind kind{}; ///< Determines whether to move the emitter or animate a fixed strand.
         FWeakObjectPtr emitter;
         Pose launch;
         ULONGLONG started{};
@@ -45,19 +48,42 @@ class EnemyProjectileDisplay {
         }
     };
 
-    /// Stops an owned particle system so Unreal can finish and remove its remaining particles.
+    /// Replays the strand Blueprint's local 0.2 → 0.5 → 0.2 tangent without moving the beam.
+    static void bend_strand(UObject* emitter, ULONGLONG elapsed_ms) {
+        auto* call = function(L"/Script/Engine.FXSystemComponent:SetVectorParameter", 2, 32);
+        if (!call || !emitter->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
+        auto* name = scalar(call, L"ParameterName", L"NameProperty", sizeof(FName), call->GetParmsSize());
+        auto* param = scalar(call, L"Param", L"StructProperty", sizeof(std::array<float, 3>), call->GetParmsSize());
+        if (!name || !param) return;
+        const auto time = static_cast<float>(elapsed_ms % 6000);
+        const auto alpha = std::clamp(1.0f - std::abs(time - 2500.0f) / 2500.0f, 0.0f, 1.0f);
+        const auto tangent = 0.2f + 0.3f * alpha * alpha * (3.0f - 2.0f * alpha);
+        static const FName key(L"Tangent", FNAME_Add);
+        alignas(16) std::array<std::byte, 32> frame{}; // FName followed by the UE4.25 vector.
+        *name->ContainerPtrToValuePtr<FName>(frame.data()) = key;
+        *param->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {tangent, tangent, tangent};
+        emitter->ProcessEvent(call, frame.data());
+    }
+
+    /// Destroys a detached flight or strand emitter and its persistent particles.
     static void retire(UObject* emitter) {
-        auto* deactivate = function(L"/Script/Engine.ActorComponent:Deactivate", 0, 8);
-        if (usable(emitter) && deactivate && emitter->IsA(static_cast<UClass*>(deactivate->GetOuterPrivate()))) {
-            emitter->ProcessEvent(deactivate, nullptr);
-        }
+        if (!usable(emitter)) return;
+        auto* destroy = function(L"/Script/Engine.ActorComponent:K2_DestroyComponent", 1, 16);
+        if (!destroy || !emitter->IsA(static_cast<UClass*>(destroy->GetOuterPrivate()))) return;
+        auto* caller = scalar(destroy, L"Object", L"ObjectProperty", sizeof(UObject*), destroy->GetParmsSize());
+        if (!caller) return;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *caller->ContainerPtrToValuePtr<UObject*>(frame.data()) = emitter;
+        emitter->ProcessEvent(destroy, frame.data());
     }
 
     std::vector<Shot> shots_; // Bounded independently of the enemy roster and gameplay actors.
     PeerId host_{};
     MapId map_{};
     std::uint32_t appearance_{}; // The host's current map appearance, including re-entry into the same map.
-    bool reported_{}; // One successful stock launch diagnostic per host appearance.
+    ULONGLONG next_tangent_{}; // Samples the local strand curve at 20 Hz.
+    bool reported_seed_{}; // One successful stock launch diagnostic per kind and appearance.
+    bool reported_strand_{};
 
 public:
     /// Removes the module's detached effects on map change or loss of host authority.
@@ -67,7 +93,8 @@ public:
         host_ = 0;
         map_ = 0;
         appearance_ = 0;
-        reported_ = false;
+        next_tangent_ = 0;
+        reported_seed_ = reported_strand_ = false;
     }
 
     /// Presents new launches and moves their stock emitters until a verified stop or expiry.
@@ -84,12 +111,13 @@ public:
         for (const auto& row : events) {
             if (row.map != map) continue;
             if (const auto* launch = std::get_if<StockProjectileSpawn>(&row.event)) {
-                if (launch->kind != StockProjectileKind::vine_seed || shots_.size() >= MaxStockProjectiles * 2 ||
+                const bool strand = launch->kind == StockProjectileKind::silkfang_strand;
+                if ((!strand && launch->kind != StockProjectileKind::vine_seed) || shots_.size() >= MaxStockProjectiles * 2 ||
                     std::any_of(shots_.begin(), shots_.end(), [&](const Shot& shot) { return shot.id == launch->id; })) continue;
                 const auto& pose = launch->pose;
                 const auto horizontal = std::hypot(pose.velocity.x, pose.velocity.y);
-                const auto pitch = std::atan2(pose.velocity.z, horizontal) / DegreesToRadians;
-                auto* emitter = spawn_stock_particle(player, Seed, {pose.x, pose.y, pose.z}, {pitch, pose.yaw, 0.0f});
+                const auto pitch = strand ? launch->strand_pitch : std::atan2(pose.velocity.z, horizontal) / DegreesToRadians;
+                auto* emitter = spawn_stock_particle(player, strand ? Strand : Seed, {pose.x, pose.y, pose.z}, {pitch, pose.yaw, 0.0f});
                 if (!emitter) continue;
                 FWeakObjectPtr identity;
                 identity = emitter;
@@ -97,33 +125,44 @@ public:
                     retire(emitter);
                     continue;
                 }
-                shots_.push_back({launch->id, identity, pose, now, now + launch->lifetime_ms});
-                if (log && !reported_) {
-                    reported_ = true;
-                    log("Guest displayed an authoritative Vine-stopper projectile.");
+                shots_.push_back({launch->id, launch->kind, identity, pose, now, now + launch->lifetime_ms});
+                if (strand) bend_strand(emitter, 0);
+                auto& reported = strand ? reported_strand_ : reported_seed_;
+                if (log && !reported) {
+                    reported = true;
+                    log(strand ? "Guest displayed an authoritative Silkfang strand." :
+                                 "Guest displayed an authoritative Vine-stopper projectile.");
                 }
             } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
                 const auto shot = std::find_if(shots_.begin(), shots_.end(), [&](const Shot& active) { return active.id == stop->id; });
                 if (shot == shots_.end()) continue;
-                auto* emitter = shot->emitter.Get();
-                if (stop->kind == StockProjectileEnd::impact || stop->kind == StockProjectileEnd::vanish) {
-                    move.to(emitter, stop->position);
+                retire(shot->emitter.Get());
+                if (shot->kind == StockProjectileKind::vine_seed &&
+                    (stop->kind == StockProjectileEnd::impact || stop->kind == StockProjectileEnd::vanish)) {
                     spawn_stock_particle(player, stop->kind == StockProjectileEnd::impact ? Landing : Unexploded,
                                          stop->position, {});
                 }
-                retire(emitter);
                 shots_.erase(shot);
             }
         }
+        const bool update_tangents = now >= next_tangent_;
+        if (update_tangents) next_tangent_ = now + 50;
         for (auto shot = shots_.begin(); shot != shots_.end();) {
             if (auto* emitter = shot->emitter.Get(); usable(emitter)) {
-                const auto elapsed = static_cast<float>(now - shot->started) * 0.001f;
-                const auto& pose = shot->launch;
-                const std::array point{pose.x + elapsed * pose.velocity.x, pose.y + elapsed * pose.velocity.y,
-                                       pose.z + elapsed * pose.velocity.z};
-                if (now >= shot->expires || !move.to(emitter, point)) {
+                if (now >= shot->expires) {
                     retire(emitter);
                     shot->emitter = FWeakObjectPtr{};
+                } else if (shot->kind == StockProjectileKind::silkfang_strand) {
+                    if (update_tangents) bend_strand(emitter, now - shot->started);
+                } else {
+                    const auto elapsed = static_cast<float>(now - shot->started) * 0.001f;
+                    const auto& pose = shot->launch;
+                    const std::array point{pose.x + elapsed * pose.velocity.x, pose.y + elapsed * pose.velocity.y,
+                                           pose.z + elapsed * pose.velocity.z};
+                    if (!move.to(emitter, point)) {
+                        retire(emitter);
+                        shot->emitter = FWeakObjectPtr{};
+                    }
                 }
             }
             if (now >= shot->expires + StopGrace) shot = shots_.erase(shot);

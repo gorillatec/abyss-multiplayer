@@ -235,6 +235,7 @@ struct EnemyVisual {
     Pose pose{}; ///< World transform of the visible mesh.
     PlayerHealth health{}; ///< Stock health read on the host's game thread.
     std::shared_ptr<const ActionAnimation> animation{}; ///< Current host playback segment, shared only on change.
+    std::array<std::int8_t, 2> vine_aim{}; ///< Vine-stopper aim yaw and pitch in whole degrees.
 };
 
 /// A roster applies only to one playable map. Zero clears the roster.
@@ -294,9 +295,10 @@ struct HostEnemyDamage {
 
 inline constexpr std::size_t MaxStockProjectiles = 16; ///< Active stock effects in one host world.
 inline constexpr std::uint16_t MaxStockProjectileLifetimeMs = 3000; ///< Native Vine-stopper seed lifetime.
+inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Silkfang ground strand lifetime.
 
 /// Identifies an approved stock visual without a network-provided asset or class path.
-enum class StockProjectileKind : std::uint8_t { vine_seed = 1 };
+enum class StockProjectileKind : std::uint8_t { vine_seed = 1, silkfang_strand = 2 };
 enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
 
 /// Starts a stock visual from the host's measured motion; gameplay stays on the host.
@@ -305,6 +307,7 @@ struct StockProjectileSpawn {
     StockProjectileKind kind{}; ///< Approved stock effect.
     Pose pose; ///< World-space launch point, heading and velocity.
     std::uint16_t lifetime_ms{}; ///< Bounded remaining display lifetime.
+    float strand_pitch{}; ///< Stock strand slant in degrees, sent only for the strand kind.
 };
 
 /// Ends an earlier launch at the host's last known world point.
@@ -436,6 +439,15 @@ inline std::string_view stock_enemy_animation_family(std::string_view mesh) {
     /// BP_1050Tuchibashi replaces the body but inherits the 1160 animation assets.
     if (mesh == Hammerbeak) return "/Game/MadeInAbyss/Enemies/1160Onituchibashi";
     return stock_enemy_mesh(mesh) ? mesh.substr(0, mesh.find("/Meshes/")) : std::string_view{};
+}
+
+/// Both stock Vine-stopper variants use this same cooked skeletal mesh.
+inline constexpr std::string_view StockVineStopperMesh =
+    "/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/Meshes/SK_1370_Body.SK_1370_Body";
+
+/// Restricts the two aim fields to the exact stock mesh.
+inline bool stock_vine_stopper_mesh(std::string_view mesh) {
+    return mesh == StockVineStopperMesh;
 }
 
 /// Enemy playback stays within the audited stock animation family.

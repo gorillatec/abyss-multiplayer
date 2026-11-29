@@ -1156,7 +1156,7 @@ bool seek_montage(MontagePlayback& playback, float phase) {
 
 /// Keeps the single-node montage slot installed and uses Unreal's native pose weights.
 bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float length, float phase, ULONGLONG now,
-                  ULONGLONG blend_ms = DefaultActionBlendMs) {
+                  ULONGLONG blend_ms = DefaultActionBlendMs, UObject* existing_graph = nullptr) {
     if (playback.disabled || !usable(body) || !usable(clip)) {
         return false;
     }
@@ -1166,7 +1166,7 @@ bool play_montage(UObject* body, MontagePlayback& playback, UObject* clip, float
     }
     constexpr float SmallRate = 1.0e-8f; // Unreal's FAnimSegment near-zero threshold.
     const float rate = *scale <= SmallRate ? 1.0f : *scale;
-    auto* current = playback.anim.Get();
+    auto* current = usable(existing_graph) ? existing_graph : playback.anim.Get();
     const bool first = !usable(current); // Only bootstrap the slot on the first playback.
     auto* start = function(L"/Script/Engine.AnimInstance:PlaySlotAnimationAsDynamicMontage", 9, 48);
     auto* pause = function(L"/Script/Engine.AnimInstance:Montage_Pause", 1, 8);
@@ -1260,10 +1260,10 @@ struct ActionSound {
     std::int32_t weapon{}; // WeaponType in the cooked action cue.
 };
 
-/// A stock one-shot weapon particle copied from the original notify.
+/// A stock one-shot particle copied from the original animation notify.
 struct ActionParticle {
     CharacterEffect effect; // Authored stock particle and relative transform.
-    float at{}; // Time in the stock swing sequence.
+    float at{}; // Time in the stock sequence.
     bool detached{}; // A world-space effect keeps its initial transform.
     bool played{}; // Each action instance may spawn this cue once.
     bool spawned{}; // Keeps the observed effect available if local spawning fails.
@@ -2080,6 +2080,12 @@ UObject* effect_component(UObject* owner, EffectAnchor anchor) {
     return component || anchor == EffectAnchor::body ? component : object_field(owner, L"StaticMeshComponent");
 }
 
+/// Restricts local Silkfang cue playback to the two stock bursts in its normal shot.
+bool stock_silkfang_burst(std::string_view path) {
+    return path == "/Game/MadeInAbyss/Effects/Enemy/1070/PS_Ene1070_Yarnshot.PS_Ene1070_Yarnshot" ||
+           path == "/Game/MadeInAbyss/Effects/Enemy/1070/PS_Ene1070_YarnCage.PS_Ene1070_YarnCage";
+}
+
 /// Rejects paths and parameters outside the stock particle visual contract.
 bool valid_remote_effect(const CharacterEffect& effect) {
     constexpr auto valid_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.";
@@ -2095,8 +2101,10 @@ bool valid_remote_effect(const CharacterEffect& effect) {
         !std::isfinite(effect.trail_width) || effect.trail_width < 0.0f || effect.trail_width > 10.0f) {
         return false;
     }
+    const bool silkfang_root = effect.anchor == EffectAnchor::body && effect.socket == "@00" &&
+        effect.trail_start.empty() && effect.trail_end.empty() && stock_silkfang_burst(effect.asset);
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
-        if (name == &effect.socket && uses_stock_root_socket(effect)) {
+        if (name == &effect.socket && (silkfang_root || uses_stock_root_socket(effect))) {
             continue;
         }
         if (name->size() > 64 ||
@@ -2288,8 +2296,9 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     return true;
 }
 
-/// Copies stock weapon bursts from the animation instead of hard-coding each weapon or combo.
-void read_action_particles(ActionPlayback& playback, UObject* clip, const ActionAnimation& action) {
+/// Copies approved stock bursts directly from the local animation.
+void read_action_particles(ActionPlayback& playback, UObject* clip, const ActionAnimation& action,
+                           bool silkfang_shot = false) {
     const auto end = action_clip_end(action, playback.length);
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
     std::size_t count{};
@@ -2309,7 +2318,9 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
         }
         CharacterEffect effect{};
         effect.asset = item_name(particle->GetPathName());
-        if (!std::string_view(effect.asset).starts_with(StockItemEffects) && effect.asset != StockAssaultParticle) {
+        const bool allowed = silkfang_shot ? stock_silkfang_burst(effect.asset) :
+            std::string_view(effect.asset).starts_with(StockItemEffects) || effect.asset == StockAssaultParticle;
+        if (!allowed) {
             continue;
         }
         effect.instance = action.instance;
@@ -2328,6 +2339,16 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
             playback.particles[count++] = ActionParticle{std::move(effect), *at, detached};
         }
     }
+}
+
+/// Plays a visual cue at most once, allowing for the original clip rate and late samples.
+bool play_action_particle(ActionParticle& cue, AActor* actor, float phase, float rate) {
+    if (cue.played || cue.effect.asset.empty() || phase < cue.at) return false;
+    cue.played = true;
+    RemoteEffectSlot particle{}; // Cascade auto-destroys the burst.
+    const auto grace = 0.18f * std::max(1.0f, rate);
+    cue.spawned = phase - cue.at <= grace && spawn_remote_effect(particle, actor, cue.effect, cue.detached);
+    return cue.spawned;
 }
 
 /// Lets the bridge report the first successful start without logging every effect.
@@ -3207,6 +3228,8 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
     log(line);
 }
 
+#include "enemy_vine_aim.inc"
+
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
     /// Keeps the host clip identity and uses the stock montage playhead only when a transition changes.
@@ -3241,6 +3264,7 @@ class EnemyMirror {
         std::shared_ptr<const ActionAnimation> animation{}; // The authoritative descriptor currently presented.
         MontagePlayback montage{}; // Paused native slot for visual crossfades.
         ActionPlayback playback{}; // Local phase clock and notify-free sequence fallback.
+        VineAimDisplay vine_aim; // Authored plant aim layer on the inert mesh only.
         std::string sound_bank{}; // Locally derived from the approved stock mesh.
         std::array<SoundMark, 12> sound_marks{}; // The current sequence's authored one-shots.
         std::size_t sound_count{};
@@ -3352,8 +3376,10 @@ public:
             if (source->death_until > now) continue;
             source->death_until = 0;
             sample_animation(candidate.actor, candidate.mesh_asset, candidate.mesh, source->animation);
+            const auto aim = stock_vine_stopper_mesh(candidate.mesh) ?
+                capture_vine_aim(object_field(candidate.actor, L"Mesh")) : std::array<std::int8_t, 2>{};
             view.enemies.push_back({source->id, std::move(candidate.mesh), candidate.pose,
-                                    candidate.health, source->animation.descriptor});
+                                    candidate.health, source->animation.descriptor, aim});
         }
         std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         captured_ = view;
@@ -3404,6 +3430,13 @@ public:
                 }
             }
             if (sample_action && !falling) {
+                if (stock_vine_stopper_mesh(enemy.mesh)) {
+                    const auto aim = capture_vine_aim(body);
+                    if (enemy.vine_aim != aim) {
+                        enemy.vine_aim = aim;
+                        changed = true;
+                    }
+                }
                 sample_animation(actor, object_field(body, L"SkeletalMesh"), enemy.mesh, source->animation);
                 if (enemy.animation != source->animation.descriptor) {
                     enemy.animation = source->animation.descriptor;
@@ -3598,6 +3631,7 @@ public:
                 continue;
             }
             if (defeated) actor->SetActorEnableCollision(false);
+            replica.vine_aim.update(actor, enemy.health.current > 0.0f ? enemy.vine_aim : std::array<std::int8_t, 2>{}, blend);
             if (replica.health.current <= 0.0f && loot && loot->map == map) {
                 const auto corpse = std::find_if(loot->items.begin(), loot->items.end(), [&](const LootVisual& row) {
                     return row.kind == LootKind::corpse && row.enemy == enemy.id && row.mesh == replica.mesh;
@@ -3932,7 +3966,7 @@ private:
                     incoming->clip_start < action_clip_end(*incoming, *length)) {
                     const float phase = action_pose_time(*incoming, *length, 0);
                     const auto blend = prior ? action_blend_ms(prior->blend_out) : DefaultActionBlendMs;
-                    if (play_montage(body, replica.montage, clip, *length, phase, now, blend)) {
+                    if (play_montage(body, replica.montage, clip, *length, phase, now, blend, replica.vine_aim.instance(body))) {
                         replica.playback.length = *length;
                         replica.playback.started_at = now;
                     } else {
@@ -3940,14 +3974,26 @@ private:
                         replica.playback = prepare_action(body, clip, *length, now);
                     }
                     replica.playback.start_position = phase;
-                    if (replica.playback.length > 0.0f) read_enemy_sounds(replica, clip, *incoming);
+                    if (replica.playback.length > 0.0f) {
+                        read_enemy_sounds(replica, clip, *incoming);
+                        if (incoming->asset == "/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Shot.A_1070_Shot") {
+                            read_action_particles(replica.playback, clip, *incoming, true);
+                        }
+                    }
                 }
             }
         }
         if (!replica.animation || replica.playback.length <= 0.0f) return;
         const float phase = phase_at();
         const bool displayed = replica.montage.disabled ? seek_sequence(replica.playback, phase) : seek_montage(replica.montage, phase);
-        if (displayed) present_enemy_sounds(actor, replica, phase, log);
+        if (displayed) {
+            present_enemy_sounds(actor, replica, phase, log);
+            if (!replica.playback.particles.front().effect.asset.empty()) {
+                for (auto& cue : replica.playback.particles) {
+                    play_action_particle(cue, actor, phase, replica.animation->play_rate);
+                }
+            }
+        }
         if (displayed && log) {
             if (!reported_animation_) {
                 reported_animation_ = true;
@@ -4051,7 +4097,8 @@ private:
             Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose, enemy.health};
             replica.actor = actor;
             if (replica.actor.Get() == actor) {
-                if (!enemy.animation) bind_idle(body, mesh, enemy.mesh);
+                const bool plant = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
+                if (!plant && !enemy.animation) bind_idle(body, mesh, enemy.mesh);
                 if (enemy.health.current > 0.0f) {
                     const bool collision = bind_enemy_pawn_collision(actor, body, mesh);
                     if (log && !reported_collision_) {
@@ -4897,14 +4944,7 @@ struct GameBridge::Impl {
                     }
                 }
                 for (auto& cue : proxy.playback.particles) {
-                    if (cue.played || cue.effect.asset.empty() || phase < cue.at) {
-                        continue;
-                    }
-                    cue.played = true;
-                    RemoteEffectSlot particle{}; // Cascade auto-destroys this one-shot after it finishes.
-                    const auto cue_grace = 0.18f * std::max(1.0f, action->play_rate); // Keep the same grace at faster montage rates.
-                    cue.spawned = phase - cue.at <= cue_grace && spawn_remote_effect(particle, actor, cue.effect, cue.detached);
-                    if (cue.spawned && log && logged_action_particles < 4) {
+                    if (play_action_particle(cue, actor, phase, action->play_rate) && log && logged_action_particles < 4) {
                         ++logged_action_particles;
                         log(("Remote stock action particle: " + cue.effect.asset).c_str());
                     }

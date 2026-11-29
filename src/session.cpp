@@ -56,6 +56,8 @@ constexpr float HealthLimit = 1'000'000.0f; // Caps HUD input well above stock h
 
 static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559,
               "The motion protocol requires IEEE binary32 floats.");
+static_assert(StockVineStopperMesh.size() + 2 <= MaxEnemyMeshPath,
+              "A Vine-stopper's mesh and aim must fit within the existing roster row budget.");
 static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float)) <= MaxPacket,
               "A complete enemy roster must fit in one Steam message.");
 static_assert(MaxSharedLoot <= std::numeric_limits<std::uint8_t>::max());
@@ -72,6 +74,11 @@ bool valid_scalar(float value, float limit) {
 bool valid_health(PlayerHealth health) {
     return health.maximum > 0.0f && health.maximum <= HealthLimit &&
            health.current >= 0.0f && health.current <= health.maximum;
+}
+
+/// Matches the stock Vine-stopper's authored aiming limits.
+bool valid_vine_aim(const std::array<std::int8_t, 2>& aim) {
+    return std::abs(aim[0]) <= 90 && std::abs(aim[1]) <= 45;
 }
 
 /// Accept bounded stock object paths, with a type check in the game bridge before use.
@@ -327,10 +334,13 @@ void append_pose(std::vector<std::uint8_t>& bytes, const Pose& pose) {
 /// Validates the stock visual kind and the measured launch point without sanitizing invalid motion.
 bool valid_projectile_spawn(const StockProjectileSpawn& spawn) {
     const auto& pose = spawn.pose;
-    return spawn.id && spawn.kind == StockProjectileKind::vine_seed && spawn.lifetime_ms &&
-           spawn.lifetime_ms <= MaxStockProjectileLifetimeMs && valid_scalar(pose.x, CoordinateLimit) &&
-           valid_scalar(pose.y, CoordinateLimit) && valid_scalar(pose.z, CoordinateLimit) &&
-           valid_scalar(pose.yaw, YawLimit) &&
+    if (!spawn.id || !spawn.lifetime_ms || !valid_scalar(pose.x, CoordinateLimit) || !valid_scalar(pose.y, CoordinateLimit) ||
+        !valid_scalar(pose.z, CoordinateLimit) || !valid_scalar(pose.yaw, YawLimit)) return false;
+    if (spawn.kind == StockProjectileKind::silkfang_strand) {
+        return spawn.lifetime_ms <= MaxStockStrandLifetimeMs && valid_scalar(spawn.strand_pitch, 90.0f) &&
+               pose.velocity.x == 0.0f && pose.velocity.y == 0.0f && pose.velocity.z == 0.0f;
+    }
+    return spawn.kind == StockProjectileKind::vine_seed && spawn.lifetime_ms <= MaxStockProjectileLifetimeMs &&
            std::hypot(pose.velocity.x, pose.velocity.y, pose.velocity.z) <= MaxProjectileSpeed;
 }
 
@@ -495,6 +505,12 @@ private:
     const std::uint8_t* bytes_;
     std::size_t size_;
 };
+
+/// Reads the two signed degrees only when the known roster mesh uses them.
+bool read_vine_aim(Reader& reader, std::string_view mesh, std::array<std::int8_t, 2>& aim) {
+    return !stock_vine_stopper_mesh(mesh) ||
+           (reader.read(aim[0]) && reader.read(aim[1]) && valid_vine_aim(aim));
+}
 
 /// Verifies the two health values within a packet or one roster row.
 bool read_health_values(Reader& reader, PlayerHealth& health) {
@@ -1181,12 +1197,12 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
     }
     enemy_publish_slot_ = slot;
 
-    /// Keep validated assets and clips in place while the native source updates only positions.
+    /// Keep validated assets and clips in place while only movement or aim changes.
     const bool reuse_roster = view.map == enemies_.map &&
         std::equal(view.enemies.begin(), view.enemies.end(), enemies_.enemies.begin(), enemies_.enemies.end(),
             [](const EnemyVisual& sample, const EnemyVisual& cached) {
                 return sample.id == cached.id && sample.mesh == cached.mesh && sample.health == cached.health &&
-                       sample.animation == cached.animation && valid_sample(sample.pose) &&
+                       sample.animation == cached.animation && valid_sample(sample.pose) && valid_vine_aim(sample.vine_aim) &&
                        sample.pose.velocity.x == cached.pose.velocity.x && sample.pose.velocity.y == cached.pose.velocity.y &&
                        sample.pose.velocity.z == cached.pose.velocity.z;
             });
@@ -1202,8 +1218,11 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                 !stock_enemy_mesh(enemy.mesh) || std::any_of(checked.enemies.begin(), checked.enemies.end(),
                     [&](const EnemyVisual& added) { return added.id == enemy.id; })) continue;
             const auto& animation = enemy.animation;
+            const auto aim = stock_vine_stopper_mesh(enemy.mesh) && valid_vine_aim(enemy.vine_aim) ?
+                enemy.vine_aim : std::array<std::int8_t, 2>{};
             checked.enemies.push_back({enemy.id, enemy.mesh, *pose, enemy.health,
-                animation && valid_action(*animation) && stock_enemy_animation(enemy.mesh, animation->asset) ? animation : nullptr});
+                animation && valid_action(*animation) && stock_enemy_animation(enemy.mesh, animation->asset) ? animation : nullptr,
+                aim});
         }
         std::sort(checked.enemies.begin(), checked.enemies.end(),
                   [](const EnemyVisual& first, const EnemyVisual& second) { return first.id < second.id; });
@@ -1237,10 +1256,12 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
             }
             const auto& prior = enemy.pose;
             const auto& pose = next.enemies[index].pose;
+            const auto aim = stock_vine_stopper_mesh(enemy.mesh) ? next.enemies[index].vine_aim : std::array<std::int8_t, 2>{};
             if (std::abs(pose.x - prior.x) >= PositionEpsilon || std::abs(pose.y - prior.y) >= PositionEpsilon ||
                 std::abs(pose.z - prior.z) >= PositionEpsilon ||
-                std::abs(std::remainder(pose.yaw - prior.yaw, 360.0f)) >= HeadingEpsilon) {
+                std::abs(std::remainder(pose.yaw - prior.yaw, 360.0f)) >= HeadingEpsilon || aim != enemy.vine_aim) {
                 enemy.pose = pose;
+                enemy.vine_aim = aim;
                 enemy_settle_[index] = EnemySettleRepeats;
             } else {
                 if (!enemy_settle_[index]) continue;
@@ -1339,6 +1360,9 @@ void Session::send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roste
             append_scalar(bytes, enemy.pose.z);
             append_scalar(bytes, enemy.pose.yaw);
         }
+        if (stock_vine_stopper_mesh(enemy.mesh)) {
+            for (const auto angle : enemy.vine_aim) append(bytes, static_cast<std::uint8_t>(angle));
+        }
     }
     enqueue(viewer, roster, std::move(bytes), 0, roster ? 0 : motion_rows);
     if (replaces_roster) {
@@ -1421,7 +1445,8 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         for (std::uint8_t index = 0; index < count; ++index) {
             EnemyVisual enemy{};
             if (!reader.read(enemy.id) || enemy.id <= previous_id || !reader.text(enemy.mesh, MaxEnemyMeshPath) ||
-                !stock_enemy_mesh(enemy.mesh) || !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health)) {
+                !stock_enemy_mesh(enemy.mesh) || !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health) ||
+                !read_vine_aim(reader, enemy.mesh, enemy.vine_aim)) {
                 return;
             }
             if (map == enemies_.map) {
@@ -1460,29 +1485,36 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         const auto distance = static_cast<std::uint16_t>(latest ? sequence - enemy_sequence_ : enemy_sequence_ - sequence);
         if (!latest && (distance > EnemyReorderWindow || distance > enemy_motion_tick_)) return;
         const auto tick = latest ? enemy_motion_tick_ + distance : enemy_motion_tick_ - distance;
-        std::array<std::optional<Pose>, MaxSharedEnemies> poses{}; // Commit only after the complete batch is verified.
+        /// A row's pose and aim share one sequence number and are committed together.
+        struct MotionRow {
+            Pose pose{};
+            std::array<std::int8_t, 2> vine_aim{};
+        };
+        std::array<std::optional<MotionRow>, MaxSharedEnemies> motion{}; // Wait for the whole batch to validate.
         std::size_t row{};
         for (std::size_t index = 0; index < count; ++index, ++row) {
             std::uint32_t id{};
             if (!reader.read(id)) return;
             while (row < enemies_.enemies.size() && enemies_.enemies[row].id < id) ++row;
             if (row == enemies_.enemies.size() || id != enemies_.enemies[row].id) return;
-            Pose pose{};
-            if (!reader.scalar(pose.x, CoordinateLimit) || !reader.scalar(pose.y, CoordinateLimit) ||
-                !reader.scalar(pose.z, CoordinateLimit) || !reader.scalar(pose.yaw, YawLimit)) {
+            MotionRow sample;
+            const auto& enemy = enemies_.enemies[row];
+            if (!reader.scalar(sample.pose.x, CoordinateLimit) || !reader.scalar(sample.pose.y, CoordinateLimit) ||
+                !reader.scalar(sample.pose.z, CoordinateLimit) || !reader.scalar(sample.pose.yaw, YawLimit) ||
+                !read_vine_aim(reader, enemy.mesh, sample.vine_aim)) {
                 return;
             }
-            const auto& enemy = enemies_.enemies[row];
             /// Reliable phase changes can arrive ahead of older unreliable fall poses.
-            if (enemy.health.current > 0.0f || stock_airborne_enemy_death(enemy)) poses[row] = pose;
+            if (enemy.health.current > 0.0f || stock_airborne_enemy_death(enemy)) motion[row] = sample;
         }
         if (!reader.empty()) {
             return;
         }
         for (std::size_t index = 0; index < enemies_.enemies.size(); ++index) {
-            if (poses[index] && tick > enemy_pose_ticks_[index]) {
+            if (motion[index] && tick > enemy_pose_ticks_[index]) {
                 enemy_pose_ticks_[index] = tick;
-                enemies_.enemies[index].pose = *poses[index];
+                enemies_.enemies[index].pose = motion[index]->pose;
+                enemies_.enemies[index].vine_aim = motion[index]->vine_aim;
             }
         }
         if (!latest) return; // A late row must not refresh a stalled feed.
@@ -1689,7 +1721,11 @@ bool Session::publish_projectile_spawn(MapId map, const StockProjectileSpawn& sp
         append(bytes, spawn.id);
         append(bytes, static_cast<std::uint8_t>(spawn.kind));
         append(bytes, spawn.lifetime_ms);
-        append_pose(bytes, spawn.pose);
+        if (spawn.kind == StockProjectileKind::silkfang_strand) {
+            for (const float value : {spawn.pose.x, spawn.pose.y, spawn.pose.z, spawn.pose.yaw, spawn.strand_pitch}) {
+                append_scalar(bytes, value);
+            }
+        } else append_pose(bytes, spawn.pose);
         enqueue(viewer.first, true, std::move(bytes));
     }
     last_projectile_spawn_ = spawn.id;
@@ -1738,8 +1774,14 @@ void Session::receive_projectile(const std::uint8_t* bytes, std::size_t size) {
 
     if (static_cast<Kind>(bytes[0]) == Kind::projectile_spawn) {
         StockProjectileSpawn spawn{id, static_cast<StockProjectileKind>(visual), {}, 0};
-        if (!newer_epoch(id, last_projectile_spawn_) || !reader.read(spawn.lifetime_ms) || !reader.pose(spawn.pose) ||
-            !reader.empty() || !valid_projectile_spawn(spawn) || projectiles_.size() >= MaxStockProjectiles ||
+        if (!newer_epoch(id, last_projectile_spawn_) || !reader.read(spawn.lifetime_ms)) return;
+        auto& pose = spawn.pose;
+        if (spawn.kind == StockProjectileKind::silkfang_strand) {
+            if (!reader.scalar(pose.x, CoordinateLimit) || !reader.scalar(pose.y, CoordinateLimit) ||
+                !reader.scalar(pose.z, CoordinateLimit) || !reader.scalar(pose.yaw, YawLimit) ||
+                !reader.scalar(spawn.strand_pitch, 90.0f)) return;
+        } else if (!reader.pose(pose)) return;
+        if (!reader.empty() || !valid_projectile_spawn(spawn) || projectiles_.size() >= MaxStockProjectiles ||
             projectile_events_.size() + projectiles_.size() + 2 > MaxPendingProjectileEvents) return;
         last_projectile_spawn_ = id;
         projectiles_.emplace(id, ProjectileLife{now_ms_ + spawn.lifetime_ms + ProjectileStopGraceMs});

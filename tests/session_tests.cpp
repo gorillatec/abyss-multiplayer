@@ -1106,6 +1106,58 @@ void sparse_enemy_motion() {
             "an otherwise stationary roster sends only its small heartbeat header");
 }
 
+// Checks the compact aim fields alongside ordinary enemy rows and lost or reordered updates.
+void vine_stopper_aim() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    const std::string other = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    EnemyView view{First, {{7, std::string(StockVineStopperMesh), sample(First, 30).pose, {70, 100}, {}, {-15, 17}},
+                           {8, other, sample(First, 60).pose, {60, 100}}}};
+    host.update_enemies(view, 0);
+    const auto roster = take(host);
+    constexpr std::size_t HeaderBytes = 20, RosterRowBytes = 41, MotionRowBytes = 20;
+    require(roster.reliable && roster.bytes.size() ==
+        HeaderBytes + 2 * RosterRowBytes + StockVineStopperMesh.size() + other.size() + 2,
+        "only the Vine-stopper roster row contains aim");
+    deliver(guest, Host, roster);
+    const auto aim = [&] { return guest.visible_enemies().enemies[0].vine_aim; };
+    require(aim() == std::array<std::int8_t, 2>{-15, 17} &&
+            guest.visible_enemies().enemies[1].pose.x == 60, "signed roster aim does not change the following row");
+
+    view.enemies[0].vine_aim = {90, -45};
+    host.update_enemies(view, 17);
+    const auto first = take(host); // Drop the first aim-only row.
+    host.update_enemies(view, 34);
+    take(host); // Lose the first settle repeat too.
+    host.update_enemies(view, 50);
+    const auto repair = take(host);
+    require(!first.reliable && first.bytes.size() == HeaderBytes + MotionRowBytes + 2 &&
+            repair.bytes.size() == first.bytes.size(), "an aim-only change and its settle use one compact row");
+    view.enemies[1].pose.x = 70;
+    host.update_enemies(view, 67);
+    const auto later = take(host);
+    require(later.bytes.size() == HeaderBytes + MotionRowBytes, "ordinary movement keeps its original size");
+    deliver(guest, Host, later);
+    deliver(guest, Host, repair);
+    require(aim() == std::array<std::int8_t, 2>{90, -45} &&
+            guest.visible_enemies().enemies[1].pose.x == 70, "a late aim repeat repairs only its own row");
+
+    view.enemies[0].vine_aim = {-90, 45};
+    host.update_enemies(view, 84);
+    const auto updated = take(host);
+    auto malformed = updated;
+    malformed.bytes[HeaderBytes + MotionRowBytes + 1] = 46; // Pitch of the first row.
+    deliver(guest, Host, malformed);
+    require(aim() == std::array<std::int8_t, 2>{90, -45}, "an invalid pitch does not advance the validated aim");
+    deliver(guest, Host, updated);
+    deliver(guest, Host, first);
+    require(aim() == std::array<std::int8_t, 2>{-90, 45}, "a stale aim row cannot rewind a newer aim");
+}
+
 // Provides a decoded stock normal melee state without accessing Unreal.
 LocalPlayer melee_player(std::uint32_t instance, bool pickax = false) {
     auto player = sample(First);
@@ -1923,6 +1975,31 @@ void replicates_stock_projectiles() {
     events = viewer.take_projectile_events();
     require(events.size() == 1 && std::get<StockProjectileSpawn>(events[0].event).id == 1,
             "same-map reentry rejects old projectile packets while accepting new ones");
+
+    StockProjectileSpawn strand{2, StockProjectileKind::silkfang_strand, sample(First).pose, 30000, -12.5f};
+    auto bad_strand = strand;
+    bad_strand.lifetime_ms = 30001;
+    require(!host.publish_projectile_spawn(First, bad_strand) && host.publish_projectile_spawn(First, strand),
+            "only the Silkfang strand may use the bounded stock 30-second lifetime");
+    const auto strand_packet = take(host);
+    require(strand_packet.reliable && strand_packet.bytes.size() == 44, "a fixed strand sends its anchor without velocity");
+    deliver(viewer, Host, strand_packet);
+    net.flush();
+    const auto starts = viewer.take_projectile_events();
+    const auto* native_strand = starts.size() == 1 ? std::get_if<StockProjectileSpawn>(&starts.front().event) : nullptr;
+    require(native_strand && native_strand->kind == StockProjectileKind::silkfang_strand &&
+            native_strand->strand_pitch == -12.5f && native_strand->lifetime_ms == 30000,
+            "the guest receives the exact fixed strand kind, pitch and lifetime");
+
+    host.update(here, 5000);
+    viewer.update(here, 5000);
+    require(host.publish_projectile_stop(First, {strand.id, StockProjectileEnd::remove, {0, 12, -47}}),
+            "a stock strand can be removed before its deadline and after a seed would expire");
+    net.flush();
+    const auto stops = viewer.take_projectile_events();
+    require(stops.size() == 1 && std::get<StockProjectileStop>(stops.front().event).id == strand.id &&
+            std::get<StockProjectileStop>(stops.front().event).kind == StockProjectileEnd::remove,
+            "native strand teardown removes only the previously launched effect");
 }
 
 // A natural guest detection is a bounded same-world request carrying only a placement key.
@@ -2039,6 +2116,7 @@ int main() {
     full_party();
     large_enemy_roster();
     sparse_enemy_motion();
+    vine_stopper_aim();
     shared_enemies();
     validates_enemy_hit_intents();
     replicates_enemy_actions();

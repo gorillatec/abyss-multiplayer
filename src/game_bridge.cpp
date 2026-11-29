@@ -3866,6 +3866,7 @@ private:
 
 #include "shared_loot_native.inc"
 #include "shared_loot_guest.inc"
+#include "shared_loot_animation.inc"
 
 // Protects callback addresses for the pinned UE4SS version's non-removable hooks.
 bool pin_callbacks() {
@@ -3908,6 +3909,12 @@ struct GameBridge::Impl {
     SharedLootPrompt loot_prompt; // Existing stock interaction UI on the guest pawn.
     std::atomic<unsigned> loot_button{}; // Latched pickup shortcut and keyboard interaction edges.
     std::uint32_t stock_loot_request{}; // Exact prompted ID from a stock action on the game thread.
+    struct DismantleRequest {
+        FWeakObjectPtr player; // The local pawn that began this stock animation.
+        std::uint32_t id{}; // Only this corpse can be claimed after the cut.
+        ULONGLONG cut_at{};
+    };
+    std::optional<DismantleRequest> dismantle; // Cosmetic animation precedes the reliable claim.
     std::optional<LootView> host_loot; // Mailbox snapshot from the latest checked world scan.
     std::shared_ptr<const LootView> desired_loot; // Mailbox snapshot from the authenticated host.
     std::uint32_t local_loot_request{}; // Chosen on the game thread from the current host view.
@@ -4347,6 +4354,7 @@ struct GameBridge::Impl {
         loot_native.clear();
         loot_display.clear();
         loot_prompt.clear();
+        dismantle.reset();
         next_loot_inventory = 0;
         reported_loot_ = false;
         stock_loot_request = 0;
@@ -5161,12 +5169,15 @@ struct GameBridge::Impl {
         if (!pending_loot_inventory.empty() && now >= next_loot_inventory) {
             next_loot_inventory = now + 300;
             std::erase_if(pending_loot_inventory, [&](auto& grant) {
-                if (grant.map != map || !apply_stock_loot(player, grant)) return false;
-                if (log) log("Received shared loot in the stock backpack.");
-                return true;
+                if (grant.map != map) return false;
+                const auto result = apply_stock_loot(player, grant, log);
+                if (result == StockLootResult::granted && log) log("Received verified shared loot in the stock backpack.");
+                if (result == StockLootResult::unverified && log) log("Guest could not verify the stock backpack after granting.");
+                return result != StockLootResult::waiting;
             });
         }
         if (hosting) {
+            dismantle.reset();
             loot_display.clear();
             loot_prompt.clear();
             loot_native.suppress(player, world, false, now);
@@ -5198,6 +5209,7 @@ struct GameBridge::Impl {
         const bool authoritative = view && view->map == map;
         loot_native.suppress(player, world, authoritative, now);
         if (!authoritative) {
+            dismantle.reset();
             loot_display.clear();
             loot_prompt.clear();
             if (input && log) log("Host loot is unavailable on the guest's current map.");
@@ -5217,10 +5229,34 @@ struct GameBridge::Impl {
                 auto* interaction = object_field(player, L"GimmickInteraction");
                 auto* current = object_field(interaction, L"CurrentGimmick");
                 const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
+                if (dismantle) {
+                    const bool within_reach = std::any_of(view->items.begin(), view->items.end(), [&](const LootVisual& row) {
+                        return row.id == dismantle->id &&
+                               std::hypot(row.pose.x - pose.x, row.pose.y - pose.y, row.pose.z - pose.z) < 220.0f;
+                    });
+                    if (stock || !within_reach || dismantle->player.Get() != player) {
+                        dismantle.reset();
+                    } else if (now >= dismantle->cut_at) {
+                        const std::lock_guard<std::mutex> lock(mailbox);
+                        local_loot_request = dismantle->id;
+                        dismantle.reset();
+                    }
+                    return;
+                }
                 loot_prompt.update(player, nearby, item == view->items.end() ? LootKind::ground : item->kind, stock);
                 const bool selected_prompt = prompted && prompted == nearby;
                 const auto claim = shortcut || (!stock && (interact_key || selected_prompt)) ? nearby : 0;
                 if (claim) {
+                    if (item != view->items.end() && item->kind == LootKind::corpse) {
+                        const auto identity = enemy_identity(player);
+                        const bool backpack = outfit && !outfit->meshes[static_cast<std::size_t>(MeshSlot::backpack)].empty();
+                        const float delay = identity.Get() == player ? play_stock_dismantle(player, backpack) : 0.0f;
+                        if (delay > 0.0f) {
+                            dismantle = DismantleRequest{identity, claim, now + static_cast<ULONGLONG>(delay * 1000.0f)};
+                            loot_prompt.clear();
+                            return;
+                        }
+                    }
                     const std::lock_guard<std::mutex> lock(mailbox);
                     local_loot_request = claim;
                 } else if (input && log) {
@@ -5228,6 +5264,7 @@ struct GameBridge::Impl {
                                              "No shared loot within reach.");
                 }
             } else {
+                dismantle.reset();
                 loot_prompt.clear();
                 if (input && log) log("Guest pickup input was blocked by a stock menu or event.");
             }

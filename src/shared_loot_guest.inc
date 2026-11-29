@@ -221,13 +221,14 @@ private:
         auto* call = method(help, L"Show", 2, 48);
         auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
         auto* library = find(L"/Script/Engine.Default__KismetTextLibrary");
-        if (!call || !convert || !usable(library) || convert->GetOuterPrivate() != library->GetClassPrivate()) return false;
+        if (!call || !convert || !usable(library) ||
+            convert->GetOuterPrivate() != library->GetClassPrivate()) return false;
         const auto size = call->GetParmsSize();
         auto* activate = scalar(call, L"gimmickInput", L"EnumProperty", 1, size);
         if (!activate) activate = scalar(call, L"gimmickInput", L"ByteProperty", 1, size);
-        auto* label = scalar(call, L"HelpText", L"TextProperty", sizeof(FText), size);
+        auto* label = text_parameter(call, L"HelpText");
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
-        auto* text = scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize());
+        auto* text = text_parameter(convert, L"ReturnValue");
         if (!activate || !label || !input || !text) return false;
         const FString name{carve_loot(kind) ? L"Dismantle" : kind == LootKind::gather ? L"Gather" : L"Pick up"};
         alignas(16) std::array<std::byte, 48> conversion{};

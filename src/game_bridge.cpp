@@ -101,6 +101,13 @@ FProperty* scalar(UObject* object, const wchar_t* name, std::wstring_view kind,
            width <= extent - static_cast<std::size_t>(start) ? field : nullptr;
 }
 
+/// Uses the game's UE4.25 FText field width instead of UE4SS's multi-version storage size.
+FProperty* text_parameter(UFunction* call, const wchar_t* name) {
+    constexpr int StockTextSize = 24;
+    if (!call || FText::StaticSize() != StockTextSize) return nullptr;
+    return scalar(call, name, L"TextProperty", StockTextSize, call->GetParmsSize());
+}
+
 /// Reads an object property on a live UObject by its reflected name.
 UObject* object_field(UObject* object, const wchar_t* name) {
     if (!usable(object)) {
@@ -1891,8 +1898,8 @@ bool set_name_tag_text(UObject* text_component, const std::wstring& name) {
     auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
     auto* library = find(L"/Script/Engine.Default__KismetTextLibrary");
     auto* input = convert ? scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize()) : nullptr;
-    auto* text = convert ? scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize()) : nullptr;
-    auto* value = set_text ? scalar(set_text, L"Value", L"TextProperty", sizeof(FText), set_text->GetParmsSize()) : nullptr;
+    auto* text = text_parameter(convert, L"ReturnValue");
+    auto* value = text_parameter(set_text, L"Value");
     if (!usable(text_component) || !input || !text || !value || !usable(library) ||
         convert->GetOuterPrivate() != library->GetClassPrivate()) {
         return false;
@@ -2817,12 +2824,12 @@ class PeerHealthHud {
             return false;
         }
         const auto size = event->GetParmsSize(); // Includes a nontrivial FText input.
-        auto* name = scalar(event, L"Name", L"TextProperty", sizeof(FText), size);
+        auto* name = text_parameter(event, L"Name");
         auto* max = scalar(event, L"MaxHealth", L"FloatProperty", sizeof(float), size);
         auto* health = scalar(event, L"Health", L"FloatProperty", sizeof(float), size);
         auto* job = scalar(event, L"JobIcon", L"IntProperty", sizeof(std::int32_t), size);
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
-        auto* text = scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize());
+        auto* text = text_parameter(convert, L"ReturnValue");
         if (!name || !max || !health || !job || !input || !text) {
             return false;
         }

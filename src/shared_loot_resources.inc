@@ -100,9 +100,9 @@
         const Gather resource{state, *map, *index, *item, *survey};
         if (require_available) {
             const auto collected = gathering_state(resource);
-            // The stock initialization treats only a positive state as consumed.
+            // Only the native collection state indicates consumption; the host's view can hide this mesh.
             if (!collected || *collected > 0 || object_field(actor, L"InteractingCharacter") ||
-                !interactable(actor) || !visible_part(visual)) return std::nullopt;
+                !interactable(actor)) return std::nullopt;
         }
         return resource;
     }

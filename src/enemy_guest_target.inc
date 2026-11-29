@@ -129,6 +129,8 @@ class EnemyGuestTargets {
     static constexpr ULONGLONG LeaseGrace = 1000; // Preserve the target through a short lunge or a second melee strike.
     static constexpr ULONGLONG RetryDelay = 1000; // Wait after verified cleanup before retrying initialization.
     static constexpr ULONGLONG AwaitingCleanup = std::numeric_limits<ULONGLONG>::max();
+    static constexpr float RetryClearance = 140.0f; // Clears two stock 60 cm capsule half-heights.
+    static constexpr float NewPlacementDistance = 100.0f; // Reopen a blocked admission after the guest moves.
 
     /// Tracks admission and native teardown phases for the temporary Party occupant.
     enum class State { empty, active, retiring, destroying };
@@ -138,7 +140,8 @@ class EnemyGuestTargets {
         PeerId peer;
         MapId map;
         std::uint32_t appearance;
-        ULONGLONG retry_at; // Zero refuses further attempts for this appearance.
+        ULONGLONG retry_at; // Zero refuses further attempts at the current location.
+        std::optional<Pose> blocked_at; // A placement rejection can be retried at a different location.
 
         bool matches(PeerId player, MapId world_map, std::uint32_t visit) const {
             return peer == player && map == world_map && appearance == visit;
@@ -452,12 +455,23 @@ class EnemyGuestTargets {
         std::memcpy(final->ContainerPtrToValuePtr<void>(closing.data()), &transform, sizeof(transform));
         admission_stage_ = "initialized pawn identity";
         library->ProcessEvent(finish, closing.data());
-        if (pawn_.Get() != target || *completed->ContainerPtrToValuePtr<AActor*>(closing.data()) != target ||
-            !usable(target) || target->GetWorld() != world) return nullptr;
+        const auto* finished = *completed->ContainerPtrToValuePtr<AActor*>(closing.data());
+        if (pawn_.Get() != target) {
+            // FinishSpawning can destroy a newly constructed pawn when native placement fails.
+            // Unreal marks it pending kill after stock destruction and component cleanup are complete.
+            if (finished == target && pawn_item_ && pawn_.SerialNumbersMatch(pawn_item_) &&
+                pawn_item_->GetUObject() == target && pawn_item_->IsPendingKill()) {
+                state_ = State::destroying; // This pawn never reached the Party or the host's movement ignore list.
+                admission_stage_ = "stock pawn destroyed during spawn";
+            }
+            return nullptr;
+        }
+        if (!usable(target) || target->GetWorld() != world) return nullptr;
         /// BeginPlay may already own helpers even if a separate admission guard below fails.
-        admission_stage_ = "rope helper ownership";
         rope_ = helper_identity(target, host, L"RopeActor");
         swing_ = helper_identity(target, host, L"RopeSwingHelper");
+        if (finished != target) return nullptr;
+        admission_stage_ = "rope helper ownership";
         if (object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return nullptr;
         admission_stage_ = "initialized pawn storage";
@@ -584,14 +598,15 @@ class EnemyGuestTargets {
     }
 
     /// A failed admission gets one retry; an integrity failure of a live lease does not.
-    void refuse_presence(bool retry = false) {
+    void refuse_presence(bool retry = false, std::optional<Pose> blocked_at = {}) {
         const auto prior = std::find_if(admission_failures_.begin(), admission_failures_.end(), [&](const auto& failure) {
             return failure.matches(guest_, map_, appearance_);
         });
         if (prior == admission_failures_.end()) {
-            admission_failures_.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0});
+            admission_failures_.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0, blocked_at});
         } else {
             prior->retry_at = 0;
+            prior->blocked_at = blocked_at;
         }
     }
 
@@ -679,7 +694,7 @@ class EnemyGuestTargets {
     }
 
     /// Uses a vacant nonzero Party slot and preserves all existing stock members.
-    void admit(AActor* host, UWorld* world, const RemotePlayer& peer) {
+    void admit(AActor* host, UWorld* world, const RemotePlayer& peer, bool retry_placement) {
         auto* mode = authority_mode(host, world);
         if (!mode) return report_admission_block("native game mode");
         auto* slots = party(mode);
@@ -698,7 +713,9 @@ class EnemyGuestTargets {
         appearance_ = peer.appearance;
         slot_ = static_cast<int>(selected - entries);
         state_ = State::retiring; // Retain responsibility for any pawn even if later readiness fails.
-        auto* target = spawn(host, world, peer.pose);
+        auto placement = peer.pose;
+        if (retry_placement) placement.z += RetryClearance;
+        auto* target = spawn(host, world, placement);
         if (target) admission_stage_ = "stock item ownership";
         if (target && independent_items(target, host)) {
             admission_stage_ = "host capsule movement ignore";
@@ -707,7 +724,8 @@ class EnemyGuestTargets {
                 movement_ignored_ = true;
                 if (move_ignore(capsule, target, true)) {
                     admission_stage_ = "native Party slot";
-                    if (exchange_slot(mode, host, slot_, nullptr, target)) {
+                    if ((!retry_placement || set_pose(target, peer.pose)) &&
+                        exchange_slot(mode, host, slot_, nullptr, target)) {
                         state_ = State::active;
                         last_admission_blocker_ = nullptr;
                         if (log_) log_("Host admitted one invisible guest target for native combat.");
@@ -718,7 +736,7 @@ class EnemyGuestTargets {
         }
         report_admission_block(admission_stage_);
         if (began_spawn_) {
-            refuse_presence(true);
+            refuse_presence(true, state_ == State::destroying ? std::optional{peer.pose} : std::nullopt);
         } else {
             const bool waiting_for_animation = admission_stage_ && std::string_view(admission_stage_) == "stock host animation";
             // Wait for the next stock animation update, or give a blocked spawn location longer to clear.
@@ -758,9 +776,13 @@ public:
             return;
         }
         std::erase_if(admission_failures_, [&](const auto& failure) {
-            return std::none_of(peers.begin(), peers.end(), [&](const auto& peer) {
+            const auto peer = std::find_if(peers.begin(), peers.end(), [&](const auto& peer) {
                 return failure.matches(peer.peer, peer.map, peer.appearance);
             });
+            if (peer == peers.end()) return true;
+            if (failure.retry_at || !failure.blocked_at || !finite(peer->pose)) return false;
+            const auto& blocked = *failure.blocked_at;
+            return std::hypot(peer->pose.x - blocked.x, peer->pose.y - blocked.y, peer->pose.z - blocked.z) >= NewPlacementDistance;
         });
         const bool playable = map && guest_combat_world(host, world);
         const auto permitted = [map](const RemotePlayer& peer) {
@@ -809,12 +831,13 @@ public:
         }
         next_census_ = now + CensusInterval;
         for (const auto& peer : peers) {
-            const bool refused = std::any_of(admission_failures_.begin(), admission_failures_.end(), [&](const auto& failure) {
-                return failure.matches(peer.peer, peer.map, peer.appearance) && (!failure.retry_at || now < failure.retry_at);
+            const auto failure = std::find_if(admission_failures_.begin(), admission_failures_.end(), [&](const auto& entry) {
+                return entry.matches(peer.peer, peer.map, peer.appearance);
             });
+            const bool refused = failure != admission_failures_.end() && (!failure->retry_at || now < failure->retry_at);
             if (!refused && permitted(peer) &&
                 (melee_peer ? peer.peer == melee_peer : find_threat(host, world, peer.pose, true))) {
-                admit(host, world, peer);
+                admit(host, world, peer, failure != admission_failures_.end() && failure->blocked_at.has_value());
                 if (state_ == State::active) lease_until_ = now + LeaseGrace;
                 return;
             }

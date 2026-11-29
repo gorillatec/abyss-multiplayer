@@ -3,7 +3,7 @@ class GuestSpawnAuthority {
 public:
     /// Rebuilds the stock territory set and runs at most one queued spawn per scan.
     bool update(AActor* player, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers, ULONGLONG now,
-                const std::vector<GuestSpawnRequest>& requests) {
+                const std::vector<GuestSpawnRequest>& requests, GameBridge::Log log = nullptr) {
         if (!usable(world) || !map || peers.empty()) {
             clear();
             return false;
@@ -28,6 +28,7 @@ public:
                     return row.request.peer == request.peer && row.request.placement == request.placement;
                 })) {
                 pending_.push_back({request, now + 1500});
+                report(log, Report::received, "Host received an authenticated stock spawn request.");
             }
         }
         if (now < next_scan_) return false;
@@ -36,6 +37,7 @@ public:
         FWeakObjectPtr preferred; // A queued placement explicitly encountered by a same-map guest.
         std::uint64_t placement{};
         bool known_silkfang{};
+        bool matched_placement{};
         for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* spawner) {
             const bool ordinary = ordinary_spawner(spawner, world);
             const bool silkfang = !ordinary && !pending_.empty() &&
@@ -43,23 +45,43 @@ public:
             if (!ordinary && !silkfang) return;
             if (!preferred.Get() && !pending_.empty()) {
                 const auto key = guest_spawn_placement_key(spawner);
+                bool matches_request{};
                 const auto requested = key && std::any_of(pending_.begin(), pending_.end(), [&](const Pending& row) {
                     if (row.request.placement != key) return false;
+                    matches_request = true;
                     const auto* guest = current_peer(row.request);
-                    return guest && inside(spawner, row.request.claimant) && inside(spawner, guest->pose);
+                    return guest && stock_spawn_territory_contains(spawner, row.request.claimant) &&
+                        stock_spawn_territory_contains(spawner, guest->pose);
                 });
-                if (requested && has_queued_guest_spawn(spawner, silkfang, /*vacant_only=*/true)) {
-                    preferred = enemy_identity(spawner);
-                    if (preferred.Get() == spawner) {
-                        placement = key;
-                        known_silkfang = silkfang;
-                        return;
+                matched_placement |= matches_request;
+                if (requested) {
+                    switch (requested_guest_spawn_status(spawner, silkfang)) {
+                    case RequestedSpawnStatus::resident:
+                        report(log, Report::resident, "Host stock spawn request already has a resident.");
+                        std::erase_if(pending_, [key](const Pending& row) { return row.request.placement == key; });
+                        break;
+                    case RequestedSpawnStatus::waiting:
+                        report(log, Report::waiting, "Host Silkfang request is waiting for stock encounter readiness.");
+                        break;
+                    case RequestedSpawnStatus::unavailable:
+                        report(log, Report::no_record, "Host matching spawner has no validated pending stock record.");
+                        break;
+                    case RequestedSpawnStatus::queued:
+                        preferred = enemy_identity(spawner);
+                        if (preferred.Get() == spawner) {
+                            placement = key;
+                            known_silkfang = silkfang;
+                            return;
+                        }
+                        break;
                     }
+                } else if (matches_request) {
+                    report(log, Report::territory, "Host stock spawn request is outside the native territory.");
                 }
             }
             if (!ordinary) return; // Scripted Silkfang never uses the passive proximity fallback.
             const bool occupied = std::any_of(peers.begin(), peers.end(), [&](const RemotePlayer& guest) {
-                return guest.peer && guest.map == map && inside(spawner, guest.pose);
+                return guest.peer && guest.map == map && stock_spawn_territory_contains(spawner, guest.pose);
             });
             if (!occupied) return;
             const auto identity = enemy_identity(spawner); // Engine-owned weak reference to the exact placement.
@@ -70,7 +92,11 @@ public:
             if (spawned) std::erase_if(pending_, [placement](const Pending& row) {
                 return row.request.placement == placement;
             });
+            else report(log, Report::declined, "Host native executor declined the requested stock placement.");
             return spawned;
+        }
+        if (!pending_.empty() && !matched_placement) {
+            report(log, Report::no_source, "Host could not resolve the stock spawn request to an authorized placement.");
         }
         if (allowed_.empty()) return false;
         /// Rotate even after a failed native attempt. Stock collision and allocation still decide success.
@@ -92,6 +118,7 @@ public:
         map_ = 0;
         cursor_ = 0;
         next_scan_ = 0;
+        reported_ = 0;
     }
 
 private:
@@ -101,20 +128,14 @@ private:
         ULONGLONG expires{};
     };
 
-    /// Tests the guest's last authenticated transform with the stock territory query.
-    static bool inside(AActor* spawner, Pose pose) {
-        if (!finite(pose)) return false;
-        auto* call = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);
-        if (!call || !spawner->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
-        const auto size = call->GetParmsSize();
-        auto* point = scalar(call, L"TargetLocation", L"StructProperty", 3 * sizeof(float), size);
-        auto* offset = scalar(call, L"Offset", L"FloatProperty", sizeof(float), size);
-        auto* result = static_cast<FBoolProperty*>(scalar(call, L"ReturnValue", L"BoolProperty", 1, size));
-        if (!point || !offset || !result) return false;
-        alignas(16) std::array<std::byte, 32> frame{}; // Use the exact stock radius, with no extra margin.
-        *point->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {pose.x, pose.y, pose.z};
-        spawner->ProcessEvent(call, frame.data());
-        return result->GetPropertyValueInContainer(frame.data());
+    /// Each reason logs at most once in a world, even when several sources are active.
+    enum class Report : unsigned { received, no_source, territory, resident, no_record, waiting, declined };
+
+    void report(GameBridge::Log log, Report stage, const char* line) {
+        const auto flag = 1u << static_cast<unsigned>(stage);
+        if (!log || (reported_ & flag)) return;
+        reported_ |= flag;
+        log(line);
     }
 
     std::vector<FWeakObjectPtr> allowed_; // Loaded ordinary placements occupied by a guest.
@@ -123,4 +144,5 @@ private:
     MapId map_{}; // Matching network map for requests in this native world.
     std::size_t cursor_{}; // Round-robin start for the next stock queue.
     ULONGLONG next_scan_{}; // Limits checks and spawn attempts to five per second.
+    unsigned reported_{}; // One bit per diagnostic outcome for the current world.
 };

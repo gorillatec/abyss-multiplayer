@@ -1,22 +1,38 @@
-/// Recognizes the roaming raids audited in the stock enemy sublevels.
-bool ambient_raid_spawner(UObject* spawner) {
-    constexpr std::wstring_view placements[] = {
-        L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.SpawnRaid_FuchiitachiG",
-        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.SpawnRaid_ChouW",
-        L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.SpawnRaid_FuchiitachiG",
-        L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.SpawnRaid_ChouW",
-        L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.SpawnRaid_HachidoriG",
+/// Requires the normal cooked enemy sublevel. Suffixed story/event sublevels remain native.
+bool ambient_spawner_placement(UObject* spawner) {
+    constexpr auto template_flags = static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject);
+    if (!spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(template_flags)) return false;
+    const auto path = spawner->GetPathName();
+    auto name = std::wstring_view(path);
+    if (!name.starts_with(MapDirectory)) return false;
+    name.remove_prefix(MapDirectory.size());
+    const auto digits = name.substr(0, 2);
+    if (digits.size() != 2 || digits.find_first_not_of(L"0123456789") != std::wstring_view::npos) return false;
+    name.remove_prefix(digits.size());
+    const auto consume = [&name](std::wstring_view prefix) {
+        if (!name.starts_with(prefix)) return false;
+        name.remove_prefix(prefix.size());
+        return true;
     };
+    return consume(L"/Enemies/M") && consume(digits) && consume(L"_Enemies.M") && consume(digits) &&
+           consume(L"_Enemies:PersistentLevel.") && !name.empty() && name.find_first_of(L"./:") == std::wstring_view::npos;
+}
+
+/// A stock raid uses the native raid class, independent of the animal or map that places it.
+bool ambient_raid_spawner(UObject* spawner) {
+    auto* type = spawner->GetClassPrivate();
     auto* raid = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnRaidEnemy"));
-    if (!usable(raid) || !spawner->IsA(raid)) return false;
-    const auto path = spawner->GetPathName(); // Compare the authored placement, not just the enemy species.
-    return std::find(std::begin(placements), std::end(placements), path) != std::end(placements);
+    auto* stock_base = type->GetSuperClass();
+    const auto path = type->GetPathName();
+    return usable(raid) && spawner->IsA(raid) && usable(stock_base) &&
+           stock_base->GetPathName() == L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaidEnemyBase.BP_SpawnRaidEnemyBase_C" &&
+           std::wstring_view(path).starts_with(L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_");
 }
 
 /// Classifies the stock placement from its serialized encounter settings.
 bool ordinary_spawner_definition(UObject* spawner) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
-    if (!usable(type) ||
+    if (!usable(type) || !ambient_spawner_placement(spawner) ||
         enemy_flag(spawner, L"bInvokeEvent").value_or(true) ||
         enemy_flag(spawner, L"bEventBattle").value_or(true)) {
         return false;
@@ -109,9 +125,11 @@ const FScriptArray* stock_spawned_enemies(UObject* spawner) {
     auto* field = scalar(spawner, L"SpawnedList", L"ArrayProperty", sizeof(FScriptArray),
                          spawner->GetClassPrivate()->GetPropertiesSize());
     auto* item = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
-    if (!item || item->GetElementSize() != sizeof(UObject*) || item->GetClass().GetFName().ToString() != L"ObjectProperty") return nullptr;
+    auto* base = find(L"/Script/MadeInAbyss.MIASpawnBase");
+    if (!item || !usable(base) || field->GetOwnerVariant().ToUObject() != base || item->GetArrayDim() != 1 ||
+        item->GetElementSize() != sizeof(UObject*) || item->GetClass().GetFName().ToString() != L"ObjectProperty") return nullptr;
     const auto* spawned = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
-    return spawned->Num() >= 0 && spawned->Num() <= 8 && spawned->Max() >= spawned->Num() &&
+    return spawned->Num() >= 0 && spawned->Num() <= 64 && spawned->Max() >= spawned->Num() &&
         (!spawned->Num() || spawned->GetData()) ? spawned : nullptr;
 }
 
@@ -185,8 +203,6 @@ constexpr std::wstring_view VineBinderClass =
     L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C";
 constexpr std::wstring_view TallVineBinderClass =
     L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1410Tsurufurisou.BP_1410Tsurufurisou_C";
-constexpr std::wstring_view ManToyerWorldClass =
-    L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C";
 
 /// Binds each exact stock plant to its own passive sleep montage.
 const wchar_t* stock_vine_sleep(AActor* actor) {
@@ -198,42 +214,39 @@ const wchar_t* stock_vine_sleep(AActor* actor) {
         L"/Game/MadeInAbyss/Enemies/1410Tsurufurisou/Montages/AM_1410_Sleep.AM_1410_Sleep" : nullptr;
 }
 
-/// Recovers ownership only when the exact cooked placement tracks this native enemy.
+/// Recovers a missing owner from the live stock spawner's resident list, independently of the species.
 AActor* placed_ordinary_spawner(AActor* candidate, UWorld* world) {
-    constexpr std::wstring_view map03 = L"/Game/MadeInAbyss/Maps/03/Map03.Map03";
-    constexpr std::wstring_view map04 = L"/Game/MadeInAbyss/Maps/04/Map04.Map04";
-    constexpr std::wstring_view map07 = L"/Game/MadeInAbyss/Maps/07/Map07.Map07";
-    /// Associates a cooked enemy placement with its world and expected class.
-    struct Placement {
-        std::wstring_view world;
-        std::wstring_view enemy_class;
-        const wchar_t* spawner;
-    };
-    constexpr Placement placements[] = {
-        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_A"},
-        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_B"},
-        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_C"},
-        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_D"},
-        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_E"},
-        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Fuchiitachi_F"},
-        {map03, ManToyerWorldClass, L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.SpawnRaid_FuchiitachiG"},
-        {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri1"},
-        {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri2"},
-        {map04, VineBinderClass, L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Tsurufuri3"},
-        {map07, TallVineBinderClass, L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.Spawn_TsurufuriTate_A"},
-        {map07, VineBinderClass, L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.Spawn_TsurufuriTate_B"},
+    struct ResidentIndex {
+        UWorld* world{}; // Only compared with the current game-thread world.
+        ULONGLONG refresh_at{}; // Rate limits discovery if multiple actors have not received OwnerSpawner.
+        std::unordered_map<UObject*, FWeakObjectPtr> owners; // The pointer is only a key; the witness is checked live.
     };
     const auto type = candidate->GetClassPrivate()->GetPathName();
-    if (type != ManToyerWorldClass && type != VineBinderClass && type != TallVineBinderClass) return nullptr;
-    const auto world_path = world->GetPathName();
-    for (const auto& placement : placements) {
-        if (placement.world != world_path || placement.enemy_class != type) continue;
-        auto* spawner = find(placement.spawner);
-        if (usable(spawner) && ordinary_spawner(spawner, world) && spawner_tracks_enemy(spawner, candidate)) {
-            return static_cast<AActor*>(spawner);
-        }
+    auto* enemy = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+    if (!std::wstring_view(type).starts_with(L"/Game/MadeInAbyss/Enemies/") || !usable(enemy) || !candidate->IsA(enemy)) return nullptr;
+    static thread_local ResidentIndex index;
+    const auto now = game_time_ms();
+    if (index.world != world || now >= index.refresh_at) {
+        index.world = world;
+        index.refresh_at = now + 200;
+        index.owners.clear();
+        if (!for_each_stock_actor(candidate, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* spawner) {
+            if (!ordinary_spawner(spawner, world)) return;
+            const auto* spawned = stock_spawned_enemies(spawner);
+            if (!spawned || !spawned->Num()) return;
+            const auto identity = enemy_identity(spawner);
+            if (identity.Get() != spawner) return;
+            const auto* residents = static_cast<UObject* const*>(spawned->GetData());
+            for (std::int32_t row = 0; row < spawned->Num(); ++row) {
+                if (!residents[row]) continue;
+                auto [found, added] = index.owners.try_emplace(residents[row], identity);
+                if (!added && found->second.Get() != spawner) found->second = FWeakObjectPtr{};
+            }
+        })) index.owners.clear();
     }
-    return nullptr;
+    const auto found = index.owners.find(candidate);
+    auto* spawner = found == index.owners.end() ? nullptr : static_cast<AActor*>(found->second.Get());
+    return usable(spawner) && ordinary_spawner(spawner, world) && spawner_tracks_enemy(spawner, candidate) ? spawner : nullptr;
 }
 
 /// A non-ordinary explicit owner remains authoritative and cannot be replaced by a fallback.
@@ -334,9 +347,9 @@ class GuestEnemyView {
         std::array<bool, 5> ticks{}; // Original component tick states.
         bool actor_tick{}; // Original enemy actor tick state.
         bool controller_tick{}; // Original enemy controller tick state.
-        bool collision{}; // Original actor collision flag. The admitted actor was visible.
+        bool collision{}; // Original actor collision flag.
+        bool hidden{}; // A dormant stock plant can already be hidden before the lease.
         bool brain_locked{}; // Only the engine lock this view acquired may be released.
-        bool vine{}; // This admitted plant can have a dormant or game-owned tree.
     };
 
     /// Retains the exact native spawner and its pre-session ticking state.
@@ -377,12 +390,12 @@ class GuestEnemyView {
     static bool ticks_stopped(const Api& api, const Saved& saved, AActor* actor, AActor* controller) {
         const auto stopped = [&](AActor* entry) {
             return !entry->IsActorTickEnabled() ||
-                   (saved.vine && !can_tick(entry, L"PrimaryActorTick", L"/Script/Engine.ActorTickFunction"));
+                   !can_tick(entry, L"PrimaryActorTick", L"/Script/Engine.ActorTickFunction");
         };
         return stopped(actor) && stopped(controller) && std::all_of(saved.components.begin(), saved.components.end(),
             [&](UObject* component) {
                 return !component || !api.tick(component).value_or(true) ||
-                       (saved.vine && !can_tick(component, L"PrimaryComponentTick", L"/Script/Engine.ActorComponentTickFunction"));
+                       !can_tick(component, L"PrimaryComponentTick", L"/Script/Engine.ActorComponentTickFunction");
             });
     }
 
@@ -398,7 +411,7 @@ class GuestEnemyView {
                 api.set_tick(current[index], true);
             }
         }
-        actor->SetActorHiddenInGame(false);
+        actor->SetActorHiddenInGame(saved.hidden);
         actor->SetActorEnableCollision(saved.collision);
         actor->SetActorTickEnabled(saved.actor_tick);
         if (same) {
@@ -430,15 +443,16 @@ class GuestEnemyView {
     void suppress(const Api& api, AActor* actor) {
         auto* controller = object_field(actor, L"Controller");
         auto* controller_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyAIController"));
+        const auto* sleep = stock_vine_sleep(actor);
+        const auto hidden = enemy_flag(actor, L"bHidden");
         if (!controller || !usable(controller_type) || !controller->IsA(controller_type) ||
-            object_field(controller, L"Pawn") != actor || enemy_flag(actor, L"bHidden").value_or(true)) return;
+            object_field(controller, L"Pawn") != actor || !hidden || (*hidden && !sleep)) return;
 
         Saved saved; // Preserve the original flags before the first engine mutation.
         saved.controller = controller;
         saved.brain = object_field(controller, L"BrainComponent");
         saved.components = components_of(actor, controller);
-        const auto* sleep = stock_vine_sleep(actor);
-        saved.vine = sleep != nullptr;
+        saved.hidden = *hidden;
         auto* anim = animation_object(saved.components[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto collision = api.collision(actor);
@@ -451,11 +465,11 @@ class GuestEnemyView {
         if (saved.brain_locked) {
             if (!api.lock.ready(api.library) || !api.unlock.ready(api.library)) return;
         } else {
-            /// The checked plant may sleep with only its game-owned tree or with an already dormant engine brain.
+            /// Some stock animals use only their game-owned tree or an already inactive engine brain.
             auto* tree = saved.components[4] ? saved.components[4] : saved.brain;
             auto* type = static_cast<UClass*>(find(L"/Script/AIModule.BehaviorTreeComponent"));
-            if (!saved.vine || !usable(type) || !tree || !tree->IsA(type) ||
-                (saved.brain && (!running || !paused || *running))) return;
+            if (!usable(type) || !tree || !tree->IsA(type) ||
+                (saved.brain && (!running || !paused || (*running && !*paused)))) return;
         }
 
         saved.actor = enemy_identity(actor);
@@ -464,7 +478,7 @@ class GuestEnemyView {
         saved.controller_tick = static_cast<AActor*>(controller)->IsActorTickEnabled();
         saved.collision = *collision;
         for (std::size_t index = 0; index < saved.components.size(); ++index) {
-            if (!saved.components[index] && (index == 4 || (index == 3 && saved.vine))) {
+            if (!saved.components[index] && (index == 3 || index == 4)) {
                 continue; // The game tree can alias or replace the engine brain.
             }
             const auto enabled = api.tick(saved.components[index]); // Reject unknown tick state.
@@ -582,9 +596,9 @@ public:
             if (usable(actor) && actor->GetWorld() == world &&
                 (ordinary_enemy(actor, world) || view_only_silkfang(actor, world)) && same_controller(saved, actor, controller) &&
                 (!saved.brain_locked || api.paused(saved.brain).value_or(false)) &&
-                (!saved.vine || (components_of(actor, controller) == saved.components &&
-                    ticks_stopped(api, saved, actor, static_cast<AActor*>(controller)) &&
-                    enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true)))) return false;
+                components_of(actor, controller) == saved.components &&
+                ticks_stopped(api, saved, actor, static_cast<AActor*>(controller)) &&
+                enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true)) return false;
             restore(api, saved);
             return true;
         });

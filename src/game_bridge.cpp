@@ -3194,7 +3194,8 @@ bool stock_silkfang_mesh(std::string_view mesh) {
 void report_encounter(GameBridge::Log log, const char* action, std::string_view mesh, std::uint32_t id) {
     if (!log) return;
     const char* species = stock_silkfang_mesh(mesh) ? "Silkfang" :
-        mesh.starts_with("/Game/MadeInAbyss/Enemies/1180Fuchiitachi/") ? "Man-toyer" : nullptr;
+        mesh.starts_with("/Game/MadeInAbyss/Enemies/1180Fuchiitachi/") ? "Man-toyer" :
+        mesh.starts_with("/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/") ? "Vine-stopper" : nullptr;
     if (!species) return;
     char line[96];
     std::snprintf(line, sizeof(line), "%s %s with shared enemy ID %u.", action, species, id);
@@ -3944,9 +3945,11 @@ private:
         }
     }
 
-    /// Configures the stock Man-toyer physics shapes to block pawn movement queries only.
-    static bool bind_man_toyer_collision(AActor* actor, UObject* body, UObject* mesh) {
-        if (!object_field(mesh, L"PhysicsAsset")) return false;
+    /// Uses the exact stock model's physics shapes to block pawn movement queries only.
+    static bool bind_enemy_pawn_collision(AActor* actor, UObject* body, UObject* mesh) {
+        auto* physics = object_field(mesh, L"PhysicsAsset");
+        auto* physics_type = static_cast<UClass*>(find(L"/Script/Engine.PhysicsAsset"));
+        if (!physics || !usable(physics_type) || !physics->IsA(physics_type)) return false;
         constexpr std::uint8_t Pawn = 2; // UE4.25 ECollisionChannel.
         constexpr std::uint8_t Ignore = 0, Block = 2; // UE4.25 ECollisionResponse.
         constexpr std::uint8_t QueryOnly = 1; // UE4.25 ECollisionEnabled, no simulated body.
@@ -3969,12 +3972,20 @@ private:
         if (!set(L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels", L"NewResponse", Ignore) ||
             !set(L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", Pawn)) return false;
 
+        auto* overlap = function(L"/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents", 1, 8);
+        if (!overlap || !body->IsA(static_cast<UClass*>(overlap->GetOuterPrivate()))) return false;
+        auto* generate = scalar(overlap, L"bInGenerateOverlapEvents", L"BoolProperty", 1, overlap->GetParmsSize());
+        if (!generate) return false;
+        alignas(16) std::array<std::byte, 8> frame{};
+        static_cast<FBoolProperty*>(generate)->SetPropertyValueInContainer(frame.data(), false);
+        body->ProcessEvent(overlap, frame.data());
+
         auto* response = function(L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel", 2, 8);
         auto* channel = response && body->IsA(static_cast<UClass*>(response->GetOuterPrivate())) ?
             field(response, L"Channel") : nullptr; // Affects player movement, leaving other queries ignored.
         auto* change = channel ? field(response, L"NewResponse") : nullptr;
         if (!change) return false;
-        alignas(16) std::array<std::byte, 8> frame{};
+        frame.fill(std::byte{});
         *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Pawn;
         *change->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Block;
         body->ProcessEvent(response, frame.data());
@@ -4009,14 +4020,12 @@ private:
             replica.actor = actor;
             if (replica.actor.Get() == actor) {
                 if (!enemy.animation) bind_idle(body, mesh, enemy.mesh);
-                constexpr std::string_view ManToyer =
-                    "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
-                if (enemy.health.current > 0.0f && enemy.mesh == ManToyer) {
-                    const bool collision = bind_man_toyer_collision(actor, body, mesh);
+                if (enemy.health.current > 0.0f) {
+                    const bool collision = bind_enemy_pawn_collision(actor, body, mesh);
                     if (log && !reported_collision_) {
                         reported_collision_ = true;
-                        log(collision ? "Host Man-toyer visual pawn collision enabled." :
-                                        "Host Man-toyer visual pawn collision unavailable.");
+                        log(collision ? "Guest enemy stock pawn collision enabled." :
+                                        "Guest enemy stock pawn collision unavailable for this mesh.");
                     }
                 }
                 replicas_.emplace(enemy.id, std::move(replica));
@@ -5283,7 +5292,7 @@ struct GameBridge::Impl {
             spawn_requests.swap(pending_spawn_requests);
         }
         if (guest_triggers_host_spawns.load()) {
-            if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests)) {
+            if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests, log)) {
                 next_enemy_capture = 0;
                 if (log) log("Guest activity triggered a real queued host spawn.");
             }
@@ -5377,7 +5386,7 @@ struct GameBridge::Impl {
         const auto previous_spawners = guest_enemy_view.spawner_count();
         guest_enemy_view.update(actor, world, shared_world, guest_reports_stock_spawns.load(), now);
         if (shared_world) {
-            const auto notices = take_guest_spawn_notices();
+            const auto notices = take_guest_spawn_notices(pose);
             if (!notices.empty()) {
                 const std::lock_guard<std::mutex> lock(mailbox);
                 for (const auto& notice : notices) {
@@ -5661,12 +5670,38 @@ struct GameBridge::Impl {
         if (!field || !after) return;
         const auto before = guest_targets.replace_target_health(target->pawn, *after); // Also settles unsupported damage.
         auto* causer = *field->ContainerPtrToValuePtr<UObject*>(frame);
-        if (guest_target_range(causer) <= 0.0f) return;
-        auto* enemy = static_cast<AActor*>(causer);
+        auto* enemy = stock_enemy_causer(causer, target->pawn->GetWorld());
+        if (!enemy) return;
         const auto id = enemy_mirror.live_enemy_id(enemy);
-        if (id && ordinary_enemy(enemy, target->pawn->GetWorld())) {
-            report_guest_proxy_loss(target->pawn, causer, target->peer, target->map, id, before, *after);
+        if (id) {
+            report_guest_proxy_loss(target->pawn, enemy, target->peer, target->map, id, before, *after);
         }
+    }
+
+    /// Resolves the stock enemy behind direct damage or a stock projectile's native damage wrapper.
+    static AActor* stock_enemy_causer(UObject* causer, UWorld* world) {
+        if (!usable(causer)) return nullptr;
+        auto* direct = static_cast<AActor*>(causer);
+        if (stock_ambient_guest_damage_source(direct, world)) return direct;
+
+        UObject* projectile = causer;
+        UObject* wrapper{};
+        auto* wrapper_type = find(L"/Script/MadeInAbyss.MIADamageCauser");
+        if (causer->GetClassPrivate() == wrapper_type) {
+            if (direct->GetWorld() != world) return nullptr;
+            wrapper = causer;
+            projectile = object_field(wrapper, L"Causer");
+        }
+        auto* base = static_cast<UClass*>(find(
+            L"/Game/MadeInAbyss/Core/Projectiles/BP_ProjectileBase.BP_ProjectileBase_C"));
+        if (!projectile || !usable(base) || !projectile->IsA(base) || projectile->GetWorld() != world ||
+            !projectile->GetClassPrivate()->GetPathName().starts_with(L"/Game/MadeInAbyss/")) return nullptr;
+        auto* owner = object_field(projectile, L"Owner");
+        auto* instigator = object_field(projectile, L"Instigator");
+        if (!owner || (instigator && instigator != owner) ||
+            (wrapper && object_field(wrapper, L"Instigator") != owner)) return nullptr;
+        auto* enemy = static_cast<AActor*>(owner);
+        return stock_ambient_guest_damage_source(enemy, world) ? enemy : nullptr;
     }
 
     /// Observes audited stock enemies damaging the currently leased guest pawn.
@@ -5690,15 +5725,16 @@ struct GameBridge::Impl {
             report_guest_proxy_loss(pawn, receiver, receipt->peer, receipt->map, receipt->enemy, receipt->before, *after);
             return;
         }
-        if (native_enemy_receipt || event->GetNumParms() != 5 || guest_target_range(receiver) <= 0.0f) return;
+        if (native_enemy_receipt || event->GetNumParms() != 5) return;
         const auto target = guest_targets.active_target();
         if (!target || target->map != map) return;
         auto* damaged = scalar(event, L"DamagedActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
         if (!damaged || *damaged->ContainerPtrToValuePtr<UObject*>(frame) != target->pawn) return;
         auto* enemy = static_cast<AActor*>(receiver);
+        if (!stock_ambient_guest_damage_source(enemy, target->pawn->GetWorld())) return;
         const auto id = enemy_mirror.live_enemy_id(enemy);
         const auto before = native_float(target->pawn, health);
-        if (id && before && *before > 0.0f && ordinary_enemy(enemy, target->pawn->GetWorld())) {
+        if (id && before && *before > 0.0f) {
             native_enemy_receipt = NativeEnemyReceipt{frame, enemy_identity(target->pawn), target->peer,
                                                        target->map, id, *before};
         }

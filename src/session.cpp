@@ -14,7 +14,7 @@ namespace {
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
-    enemy_hit_confirmed
+    enemy_hit_confirmed, stock_spawn_request
 };
 
 /// Seven guests leaves room for the host in a party of eight.
@@ -24,6 +24,8 @@ constexpr std::size_t MaxPendingEnemyDamage = 16; // Damage events are bounded i
 constexpr std::size_t MaxPendingLootClaims = MaxGuests * MaxPendingLootPerPeer;
 constexpr std::size_t MaxPendingLootGrants = MaxPendingLootPerPeer;
 constexpr std::uint64_t LootClaimPoseAgeMs = 500; // Require the companion's recent authenticated position.
+constexpr std::uint64_t SpawnFreshnessMs = 500; // Age limit for both the validated position and its queued detection.
+constexpr std::uint64_t SpawnWindowMs = 1000; // Groups near-simultaneous detections and filters repeated native notifications.
 constexpr float LootClaimReachCm = 250.0f; // Broad bound; the host rechecks the native source before consuming it.
 constexpr float MaxEnemyDamage = 1'000.0f; // Bounds one native hit notification.
 constexpr std::size_t MaxPacket = MaxSessionPayload;
@@ -675,6 +677,7 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 }
 
 void Session::on_peer_left(PeerId peer) {
+    clear_peer_spawns(peer);
     enemy_hits_.erase(std::remove_if(enemy_hits_.begin(), enemy_hits_.end(),
         [peer](const GuestEnemyHit& pending) { return pending.peer == peer; }), enemy_hits_.end());
     loot_claims_.erase(std::remove_if(loot_claims_.begin(), loot_claims_.end(),
@@ -694,6 +697,7 @@ void Session::on_peer_left(PeerId peer) {
             }
         }
     } else if (peer == host_peer_) {
+        clear_spawn_requests();
         replicas_.clear();
         clear_enemies();
         clear_loot();
@@ -861,6 +865,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
 
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign) {
     const MapId prior_map = local_.map;
+    clear_spawn_requests();
     clear_enemies();
     clear_loot();
     local_.map = map;
@@ -1623,6 +1628,93 @@ std::vector<EnemyDamage> Session::take_enemy_damage() {
     return std::exchange(enemy_damage_, {});
 }
 
+bool Session::SpawnBudget::reserve(std::uint64_t placement, std::uint64_t now) {
+    Entry* available{}; // An unused or expired entry is reusable without growing the window.
+    for (auto& entry : recent) {
+        if (!entry.placement || now - entry.time >= SpawnWindowMs) {
+            if (!available) available = &entry;
+        } else if (entry.placement == placement) {
+            return false;
+        }
+    }
+    if (!available) return false;
+    *available = {placement, now};
+    return true;
+}
+
+bool Session::submit_spawn_request(std::uint64_t placement) {
+    if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !placement ||
+        !local_.map || enemy_authority_map() != local_.map || !latest_local_pose_ || outbox_.size() + 2 > MaxOutbox) return false;
+    const auto host = replicas_.find(host_peer_);
+    if (host == replicas_.end() || host->second.map != local_.map || !host->second.epoch ||
+        !local_spawn_budget_.reserve(placement, now_ms_)) return false;
+
+    // A single reliable movement sample precedes the detection, including for a stationary guest.
+    send_local_pose(*latest_local_pose_, true);
+    last_motion_ms_ = now_ms_;
+    pending_settlement_ = has_velocity(*latest_local_pose_);
+    auto bytes = packet(Kind::stock_spawn_request);
+    append(bytes, local_.epoch);
+    append(bytes, host->second.epoch);
+    append(bytes, local_.map);
+    append(bytes, placement);
+    enqueue(host_peer_, true, std::move(bytes));
+    return !overflowed_;
+}
+
+void Session::receive_spawn_request(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size) {
+    const auto limit = guest.spawn_budget.recent.size(); // The host bounds pending work as well as arrivals.
+    if (!local_.map || enemies_.map != local_.map || guest.presence.map != local_.map ||
+        guest.presence.campaign != local_.campaign || !guest.appearance || !guest.enemy_revision ||
+        now_ms_ - guest.pose_at > SpawnFreshnessMs || spawn_requests_.size() >= MaxGuests * limit) return;
+
+    Reader reader(bytes + 1, size - 1);
+    std::uint32_t epoch{}, host_appearance{};
+    MapId map{};
+    std::uint64_t placement{};
+    if (!reader.read(epoch) || epoch != guest.presence.epoch || !reader.read(host_appearance) ||
+        !host_appearance || host_appearance != local_appearance_ || !reader.read(map) || map != local_.map ||
+        !reader.read(placement) || !placement || !reader.empty()) return;
+    std::size_t pending{}; // One guest cannot consume another guest's queue budget.
+    for (const auto& entry : spawn_requests_) {
+        if (entry.request.peer == peer) {
+            if (entry.request.placement == placement) return;
+            ++pending;
+        }
+    }
+    if (pending >= limit || !guest.spawn_budget.reserve(placement, now_ms_)) return;
+    spawn_requests_.push_back({{peer, map, placement, guest.appearance, guest.presence.pose}, now_ms_});
+}
+
+std::vector<GuestSpawnRequest> Session::take_spawn_requests() {
+    const auto pending = std::exchange(spawn_requests_, {});
+    std::vector<GuestSpawnRequest> ready;
+    if (role_ != SessionRole::host || !local_.map || enemies_.map != local_.map) return ready;
+    ready.reserve(pending.size());
+    for (const auto& entry : pending) {
+        const auto& request = entry.request;
+        const auto peer = guests_.find(request.peer);
+        if (now_ms_ - entry.received_at <= SpawnFreshnessMs && request.map == local_.map && peer != guests_.end() &&
+            peer->second.appearance == request.appearance && peer->second.presence.map == local_.map &&
+            peer->second.presence.campaign == local_.campaign) ready.push_back(request);
+    }
+    return ready;
+}
+
+void Session::clear_peer_spawns(PeerId peer) {
+    spawn_requests_.erase(std::remove_if(spawn_requests_.begin(), spawn_requests_.end(),
+        [peer](const auto& pending) { return pending.request.peer == peer; }), spawn_requests_.end());
+}
+
+void Session::clear_spawn_requests() {
+    local_spawn_budget_ = {};
+    spawn_requests_.clear();
+    for (auto& [peer, guest] : guests_) guest.spawn_budget = {};
+    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+        return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::stock_spawn_request);
+    }), outbox_.end());
+}
+
 void Session::update_loot(const LootView& view) {
     if (role_ != SessionRole::host || overflowed_) return;
     if (!view.map || view.map != local_.map) {
@@ -1972,6 +2064,10 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         }
         return;
     }
+    if (kind == Kind::stock_spawn_request) {
+        if (reliable) receive_spawn_request(peer, guest, bytes, size);
+        return;
+    }
     if (kind == Kind::vitals) {
         PlayerVitals vitals{}; // The authenticated connection identifies the guest.
         if (reliable && read_vitals(reader, vitals)) {
@@ -2010,6 +2106,8 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         next.campaign = static_cast<Campaign>(campaign);
         const MapId prior_map = guest.presence.map;
         const auto prior_appearance = guest.appearance;
+        clear_peer_spawns(peer);
+        guest.spawn_budget = {};
         enemy_hits_.erase(std::remove_if(enemy_hits_.begin(), enemy_hits_.end(),
             [peer](const GuestEnemyHit& pending) { return pending.peer == peer; }), enemy_hits_.end());
         loot_claims_.erase(std::remove_if(loot_claims_.begin(), loot_claims_.end(),
@@ -2077,6 +2175,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
 void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable) {
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
+    if (kind == Kind::stock_spawn_request) return;
     if (kind == Kind::join && reliable && !received_join_) {
         if (reader.empty()) {
             admitted_ = received_join_ = true;

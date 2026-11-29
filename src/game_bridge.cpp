@@ -3117,6 +3117,7 @@ bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
 void notice_existing_guest_spawn(AActor* actor);
 
 #include "guest_enemy_view.inc"
+#include "enemy_player_target.inc"
 #include "enemy_guest_target.inc"
 #include "guest_spawn_executor.inc"
 #include "guest_spawn_authority.inc"
@@ -3410,6 +3411,15 @@ public:
         }
         auto* target = static_cast<AActor*>(found->live.Get()); // Weak handle rejects reused actor slots.
         return ordinary_enemy(target, world) && found->actor.matches(target) ? target : nullptr;
+    }
+
+    /// Visits the bounded host roster without running a second native world census.
+    template<class Visit>
+    void visit_living(UWorld* world, Visit visit) const {
+        for (const auto& row : captured_.enemies) {
+            if (row.health.current <= 0.0f) continue;
+            if (auto* actor = live_enemy(world, row.id)) visit(actor);
+        }
     }
 
     /// Uses the current host roster identity for damage caused by its native enemy.
@@ -4106,6 +4116,7 @@ struct GameBridge::Impl {
     std::vector<PendingGuestStrike> pending_proxy_hits; // Game-thread-only strikes awaiting their matching pawn.
     GuestEnemyView guest_enemy_view; // Suspends local ordinary enemies in the shared encounter.
     EnemyGuestTargets guest_targets; // Host owns the native AI target and the stock party lease.
+    HammerbeakGuestTarget hammerbeak_target; // Owns only eligible bird target substitutions on the host.
     GuestSpawnAuthority guest_spawn_authority; // Current same-map permissions for real stock host spawners.
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
@@ -4570,6 +4581,7 @@ struct GameBridge::Impl {
         menu_session_running = false;
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
+        hammerbeak_target.clear();
         guest_targets.clear();
         guest_spawn_authority.clear();
         pending_proxy_hits.clear();
@@ -5558,6 +5570,7 @@ struct GameBridge::Impl {
                              ULONGLONG now, bool hosting) {
         if (!hosting) {
             pending_proxy_hits.clear();
+            hammerbeak_target.clear();
             guest_targets.update(host, world, map, {}, now, log);
             return;
         }
@@ -5590,8 +5603,15 @@ struct GameBridge::Impl {
             if (requested != pending_proxy_hits.end()) melee_peer = requested->hit.peer;
         }
         guest_targets.update(host, world, map, remotes, now, log, melee_peer);
-        if (pending_proxy_hits.empty() || !enemy_capture.load()) return;
         const auto target = guest_targets.active_target();
+        if (target && target->map == map) {
+            hammerbeak_target.update(host, world, target->pawn, now, log, [&](auto visit) {
+                enemy_mirror.visit_living(world, visit);
+            });
+        } else {
+            hammerbeak_target.clear();
+        }
+        if (pending_proxy_hits.empty() || !enemy_capture.load()) return;
         const bool fallback_allowed = guest_combat_world(host, world);
 
         std::erase_if(pending_proxy_hits, [&](const auto& strike) {

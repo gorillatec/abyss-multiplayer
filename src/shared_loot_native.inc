@@ -16,7 +16,7 @@ class SharedLootNative {
     static constexpr float ClaimRange = 250.0f;
 
     /// Keeps the separate native stock records distinct even when they share one display kind.
-    enum class SourceKind { corpse, drop, gather, placed, fish };
+    enum class SourceKind { corpse, drop, gather, placed, fish, fruit };
 
     /// Tracks one authoritative native source and its claim state.
     struct Source {
@@ -29,6 +29,7 @@ class SharedLootNative {
         std::optional<std::vector<LootStack>> rolled; // A retry must not reroll corpse materials.
         ULONGLONG fade_until{}; // Set only after the native enemy's exact fade timeline starts.
         bool fade_only{}; // The native enemy had no published stock loot actor.
+        std::int32_t fruit_slot{-1}; // An attached apple always belongs to one native tree socket.
     };
 
     /// Saved visibility and collision state for a carcass source mesh.
@@ -63,6 +64,7 @@ class SharedLootNative {
         std::uint32_t enemy{}; // Link to an existing enemy display when known.
         Pose pose{}; // Live interaction anchor for range ranking.
         float distance{};
+        std::int32_t fruit_slot{-1}; // Authored socket in the verified tree indicated by index.
     };
 
     std::unordered_map<AActor*, Source> sources_; // Checked weak identities prevent reuse of a recycled actor slot.
@@ -230,9 +232,10 @@ private:
         return mesh ? item_name(mesh->GetPathName()) : std::string{};
     }
 
-    /// Keeps the native mesh's full transform separate from the stock dismantle anchor.
-    static std::optional<LootBodyTransform> corpse_body(AActor* enemy, UObject* mesh) {
-        auto* type = static_cast<UClass*>(find(MeshComponentClass));
+    /// Keeps the native component's full transform separate from its interaction anchor.
+    static std::optional<LootBodyTransform> corpse_body(AActor* enemy, UObject* mesh,
+                                                       const wchar_t* component_class = MeshComponentClass) {
+        auto* type = static_cast<UClass*>(find(component_class));
         if (!usable(type) || !usable(mesh) || !mesh->IsA(type) || mesh->GetOuterPrivate() != enemy) return std::nullopt;
         LootBodyTransform transform; // UE4's reflected FRotator stores Pitch, Yaw and Roll in order.
         if (!components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", transform.position) ||
@@ -261,7 +264,8 @@ private:
     /// Validates the actor identity and its current native source before reusing a published visual.
     static bool same_source(const Source& source, const Candidate& candidate) {
         return source.actor.Get() == candidate.actor && source.kind == candidate.kind &&
-               source.corpse.Get() == candidate.corpse && source.index == candidate.index && source.item == candidate.item;
+               source.corpse.Get() == candidate.corpse && source.index == candidate.index && source.item == candidate.item &&
+               source.fruit_slot == candidate.fruit_slot;
     }
 
     /// Samples mesh geometry only when the source first enters the authoritative roster.
@@ -280,8 +284,21 @@ private:
             if (!body) return std::nullopt;
             return LootVisual{0, LootKind::fish, 0, std::move(fish->mesh), candidate.pose, body};
         }
+        if (candidate.actor->GetClassPrivate()->GetPathName() == DroppedAppleClass) {
+            auto* mesh = object_field(candidate.actor, L"AppleMesh");
+            const auto path = mesh_path(mesh, L"SkeletalMesh");
+            const auto body = corpse_body(candidate.actor, mesh);
+            if (path != StockAppleMesh || !body || !visible_part(mesh)) return std::nullopt;
+            return LootVisual{0, LootKind::ground_skeletal, 0, path, candidate.pose, body};
+        }
         const bool gathering = candidate.kind == SourceKind::gather;
-        auto mesh = gathering ? mesh_path(gather_mesh(candidate.actor), L"StaticMesh") : ground_mesh(candidate.actor);
+        auto* component = gathering ? gather_mesh(candidate.actor) : nullptr;
+        if (gathering && !component) {
+            const auto body = corpse_body(candidate.actor, gather_marker(candidate.actor), GatherMarkerComponent);
+            if (!body) return std::nullopt;
+            return LootVisual{0, LootKind::gather_marker, 0, std::string(StockBaitMarker), candidate.pose, body};
+        }
+        auto mesh = gathering ? mesh_path(component, L"StaticMesh") : ground_mesh(candidate.actor);
         if (mesh.empty() || mesh.size() > MaxLootMeshPath) return std::nullopt;
         return LootVisual{0, gathering ? LootKind::gather : LootKind::ground, 0, std::move(mesh), candidate.pose, std::nullopt};
     }
@@ -290,6 +307,7 @@ private:
 #include "shared_loot_quest.inc"
 #include "shared_pickup_drops.inc"
 #include "shared_pickup_fish.inc"
+#include "shared_tree_apples.inc"
 
     /// Computes squared world distance for loot range checks.
     static float distance_squared(const Pose& a, const Pose& b) {
@@ -444,7 +462,7 @@ private:
         if (state == hidden_.end()) {
             if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) :
                 !ground(actor, guest_world_) && !gather(actor, guest_world_, false) && !fish_on_ground(actor, false) &&
-                    !quest_pickup(actor, guest_world_, false)) return;
+                    !quest_pickup(actor, guest_world_, false) && !tree_apple(actor, guest_world_)) return;
             auto prior = hide(actor, !dead);
             if (!prior) return;
             if (!dead || hide_body(dead, prior->body)) hidden_.push_back(std::move(*prior));
@@ -523,7 +541,8 @@ public:
         const auto* corpse_type = find(CorpseClass);
         const auto* fish_type = find(FilletClass);
         const auto* apple_type = find(DroppedAppleClass);
-        const auto* gather_type = find(L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C");
+        const auto* gather_type = find(GatheringClass);
+        const auto* bait_type = find(BaitGatheringClass);
         static const FName stone_mine(L"BP_GM_MiningPoint_C", FNAME_Add);
         static const FName crystal_mine(L"BP_GM_MiningPoint_Crystal_C", FNAME_Add);
         std::vector<Candidate> candidates;
@@ -540,7 +559,8 @@ public:
             }
             const bool carcass = type == corpse_type;
             const bool fishing = type == fish_type;
-            const bool gathering = gather_type && type->GetSuperClass() == gather_type;
+            const auto* parent = type->GetSuperClass();
+            const bool gathering = parent && (parent == gather_type || parent == bait_type);
             if (!carcass) {
                 if (!fishing && !gathering && type != apple_type && !physical_pickup_class(type->GetPathName())) return;
                 if (enemy_flag(actor, L"bHidden").value_or(true) ||
@@ -576,6 +596,12 @@ public:
                 if (const auto node = gather(actor, world)) {
                     candidates.push_back({actor, nullptr, SourceKind::gather, node->index, node->item, 0, pose, distance});
                 }
+            } else if (const auto fruit = tree_apple(actor, world)) {
+                const Candidate candidate{actor, nullptr, SourceKind::fruit, fruit->index, AppleItem, 0, pose, distance, fruit->slot};
+                const auto source = sources_.find(actor);
+                if ((source != sources_.end() && same_source(source->second, candidate)) || saved_apple(*fruit) == true) {
+                    candidates.push_back(candidate);
+                }
             } else if (const auto drop = ground(actor, world)) {
                 candidates.push_back({actor, nullptr, SourceKind::drop, drop->index, drop->item, 0, pose, distance});
             } else if (const auto pickup = quest_pickup(actor, world)) {
@@ -607,10 +633,19 @@ public:
                 visual->id = next_id_;
                 source = sources_.insert_or_assign(entry.actor, Source{identity, corpse, entry.kind,
                     entry.index, entry.item, std::move(*visual), false, std::nullopt}).first;
+                source->second.fruit_slot = entry.fruit_slot;
             }
             auto& cached = source->second;
             if (cached.consumed) continue;
             if (!cached.visual.enemy) cached.visual.enemy = entry.enemy; // A later identity can complete the handoff.
+            if (entry.kind == SourceKind::drop) {
+                cached.visual.pose = entry.pose; // Native drops can settle or move before anyone picks them up.
+                if (cached.visual.kind == LootKind::ground_skeletal) {
+                    if (const auto body = corpse_body(entry.actor, object_field(entry.actor, L"AppleMesh"))) {
+                        cached.visual.body = body;
+                    }
+                }
+            }
             view.items.push_back(cached.visual);
         }
         return view;
@@ -664,6 +699,16 @@ public:
             source.consumed = true;
             return grant;
         }
+        if (source.kind == SourceKind::fruit) {
+            const auto fruit = tree_apple(actor, world);
+            if (!fruit || fruit->index != source.index || fruit->slot != source.fruit_slot || !interactable(actor)) {
+                return decline("Host declined shared fruit because the stock tree slot changed or was busy.");
+            }
+            if (!consume_tree_apple(actor, *fruit)) return decline("Host could not finalize the stock tree fruit.");
+            source.consumed = true;
+            next_host_sample_ = 0;
+            return LootGrant{claim.peer, claim.map, claim.id, {{AppleItem, 1, -1}}, true};
+        }
         const auto still_named = [&](const auto& current) {
             return current && current->index == source.index && current->item == source.item;
         };
@@ -671,7 +716,8 @@ public:
             if (object_field(actor, L"InteractingCharacter") || !interactable(actor)) {
                 return decline("Host declined shared loot because the stock drop was busy.");
             }
-            LootGrant grant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(drop->item), 1, -1}}};
+            const bool survey = actor->GetClassPrivate()->GetPathName() == DroppedAppleClass;
+            LootGrant grant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(drop->item), 1, -1}}, survey};
             if (!consume_ground(actor, *drop)) return decline("Host could not remove the stock drop.");
             source.consumed = true;
             return grant;
@@ -679,7 +725,7 @@ public:
         if (const auto node = source.kind == SourceKind::gather ? gather(actor, world) : std::nullopt; still_named(node)) {
             if (!consume_gather(actor, *node)) return decline("Host could not finalize the stock gathering node.");
             source.consumed = true;
-            return LootGrant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(node->item), 1, -1}}};
+            return LootGrant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(node->item), 1, -1}}, node->survey};
         }
         if (const auto pickup = source.kind == SourceKind::placed ? quest_pickup(actor, world) : std::nullopt; still_named(pickup)) {
             if (!consume_quest_pickup(actor, *pickup)) return decline("Host could not finalize the authored floor pickup.");

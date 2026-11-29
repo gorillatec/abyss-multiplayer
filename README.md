@@ -18,7 +18,7 @@ Guest Vine-stoppers use the stock flower aiming layer. Vine-stopper seeds and am
 
 Supported stock pickaxes and hatchets can report normal melee contact to the host. The host validates the target and swing, applies stock item damage through that guest's hidden party pawn, and shares the enemy's resulting health. Same-map players see the stock contact effect for the host's and guests' supported hits.
 
-The host owns supported floor pickups, ordinary gathering nodes, caught fish, and ordinary enemy carcasses. The host publishes up to 128 nearby sources, and only one player can collect each source. Guests see the host's stock assets and use the stock reward path. Dismantling uses the host's interaction anchor and locks the guest's movement input through the stock animation. On removal, the carcass stops accepting claims and plays the stock fade. Tree-attached fruit and scripted event rewards use their original local interactions.
+The host owns supported floor pickups, Hegui Fruit, ordinary gathering nodes, caught fish, and ordinary enemy carcasses. The host publishes up to 128 nearby sources, and only one player can collect each source. Guests see the host's stock assets and use the stock reward path. Hegui Fruit uses the stock tree slot, and gathering can record the stock survey progress. Drops update their location when they move. Dismantling uses the host's interaction anchor and locks the guest's movement input through the stock animation. On removal, the carcass stops accepting claims and plays the stock fade.
 
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` inside the UE4SS directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 

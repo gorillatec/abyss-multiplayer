@@ -79,7 +79,7 @@ bool usable(UObject* object) {
                                                       RF_NeedLoad | RF_NeedPostLoad);
     /// A mesh lookup during travel can still return an object without a live array slot.
     auto* item = object ? object->GetObjectItem() : nullptr;
-    return item && item->GetUObject() == object && UObjectArray::IsValid(item, false) &&
+    return item && item->GetUObject() == object && item->IsValid(false) &&
            !object->HasAnyFlags(flags);
 }
 
@@ -746,7 +746,7 @@ AnimRows animation_rows(AnimRow owner, const wchar_t* name, std::wstring_view ro
     if (!inner || inner->GetClass().GetFName().ToString() != L"StructProperty") {
         return {};
     }
-    auto* type = static_cast<FStructProperty*>(inner)->GetStruct();
+    auto* type = static_cast<FStructProperty*>(inner)->GetStruct().Get();
     auto* array = field->ContainerPtrToValuePtr<FScriptArray>(owner.data);
     if (!usable(type) || type->GetPathName() != row_type || type->GetStructureSize() <= 0 ||
         type->GetStructureSize() != inner->GetElementSize() || type->GetStructureSize() > 512 ||
@@ -798,7 +798,7 @@ std::string capture_held_stance(AActor* player) {
     if (!result || result->GetClass().GetFName().ToString() != L"StructProperty") {
         return {};
     }
-    auto* type = static_cast<FStructProperty*>(result)->GetStruct();
+    auto* type = static_cast<FStructProperty*>(result)->GetStruct().Get();
     if (!usable(type) || type->GetPathName() != L"/Script/MadeInAbyss.MIASeekerLoadedLayeredBlend" ||
         type->GetStructureSize() <= 0 || !scalar(query, L"ReturnValue", L"StructProperty",
                                                 type->GetStructureSize(), query->GetParmsSize())) {
@@ -939,7 +939,7 @@ SeekerMotion seeker_motion(AnimRow state) {
     if (!field || field->GetClass().GetFName().ToString() != L"StructProperty") {
         return SeekerMotion::ground;
     }
-    auto* type = static_cast<FStructProperty*>(field)->GetStruct();
+    auto* type = static_cast<FStructProperty*>(field)->GetStruct().Get();
     if (!usable(type) || type->GetPathName() != L"/Script/GameplayTags.GameplayTagContainer" ||
         type->GetStructureSize() <= 0 || !scalar(state.type, L"GameplayTags", L"StructProperty",
                                                 type->GetStructureSize(), state.type->GetStructureSize())) {
@@ -1062,7 +1062,7 @@ std::optional<ActionSample> sample_montage(UObject* montage, float phase, float 
             !scalar(track.type, L"AnimTrack", L"StructProperty", field->GetElementSize(), track.type->GetStructureSize())) {
             continue;
         }
-        auto* track_type = static_cast<FStructProperty*>(field)->GetStruct();
+        auto* track_type = static_cast<FStructProperty*>(field)->GetStruct().Get();
         if (!usable(track_type) || track_type->GetPathName() != L"/Script/Engine.AnimTrack" ||
             track_type->GetStructureSize() != field->GetElementSize()) {
             continue;
@@ -4015,7 +4015,7 @@ private:
 #include "shared_loot_guest.inc"
 #include "shared_loot_animation.inc"
 
-/// Protects callback addresses for the pinned UE4SS version's non-removable hooks.
+/// Protects the callback code and native spawn detour for the process lifetime.
 bool pin_callbacks() {
     HMODULE module{};
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -4115,6 +4115,7 @@ struct GameBridge::Impl {
     /// Hook and shutdown state visible across threads.
     Log log{};
     bool registered{};
+    std::array<Hook::GlobalCallbackId, 5> callbacks{}; // Own only this bridge's loader registrations.
     std::atomic<bool> active{false};
     std::atomic<DWORD> game_thread{0};
 
@@ -4514,7 +4515,7 @@ struct GameBridge::Impl {
         reported_loot_ = false;
         stock_loot_request = 0;
         native_enemy_receipt.reset();
-        refill_guest_target = {};
+        refill_guest_target = FWeakObjectPtr{};
         enemy_mirror.clear();
         next_enemy_capture = 0;
         last_contact_attack = 0;
@@ -5522,7 +5523,7 @@ struct GameBridge::Impl {
     void restore_guest_target_health() {
         auto* pawn = static_cast<AActor*>(refill_guest_target.Get());
         if (!pawn) return;
-        refill_guest_target = {};
+        refill_guest_target = FWeakObjectPtr{};
         const auto target = guest_targets.active_target();
         if (!target || target->pawn != pawn) return;
         constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
@@ -5700,37 +5701,29 @@ void GameBridge::start() {
         shared->report("UE4SS actor tick discovery is unavailable.");
         return;
     }
-    if (!Hook::StaticStorage::AActorTickDetour) {
-        HookAActorTick();
-    }
-    if (!Hook::StaticStorage::AActorTickDetour) {
+    const auto options = [](const wchar_t* name) {
+        return Hook::FCallbackOptions{false, false, L"AbyssMultiplayer", name};
+    };
+    auto& [tick, init, begin, event_pre, event_post] = shared->callbacks;
+    tick = Hook::RegisterAActorTickPostCallback([shared](auto&, AActor* actor, float) {
+        shared->on_tick(actor);
+    }, options(L"Gameplay pawn tick"));
+    if (tick == Hook::ERROR_ID) {
         shared->report("UE4SS actor tick hook could not be installed.");
         return;
     }
-    Hook::RegisterAActorTickPostCallback([shared](AActor* actor, float) {
-        shared->on_tick(actor);
-    });
-    if (!Hook::StaticStorage::InitGameStateDetour && AGameModeBase::InitGameStateInternal.is_ready()) {
-        HookInitGameState();
-    }
-    if (Hook::StaticStorage::InitGameStateDetour) {
-        Hook::RegisterInitGameStatePreCallback([shared](AGameModeBase* mode) {
+    if (AGameModeBase::InitGameStateInternal.is_ready()) {
+        init = Hook::RegisterInitGameStatePreCallback([shared](auto&, AGameModeBase* mode) {
             shared->on_init_game_state(mode);
-        });
+        }, options(L"Install stock spawn gate"));
     }
-    if (!Hook::StaticStorage::BeginPlayDetour && AActor::BeginPlayInternal.is_ready()) {
-        HookBeginPlay();
-    }
-    if (Hook::StaticStorage::BeginPlayDetour) {
-        Hook::RegisterBeginPlayPostCallback([shared](AActor* actor) {
+    if (AActor::BeginPlayInternal.is_ready()) {
+        begin = Hook::RegisterBeginPlayPostCallback([shared](auto&, AActor* actor) {
             shared->on_begin_play(actor);
-        });
+        }, options(L"Observe stock actor creation"));
     }
-    if (!Hook::StaticStorage::ProcessEventDetour && UObject::ProcessEventInternal.is_ready()) {
-        HookProcessEvent();
-    }
-    if (Hook::StaticStorage::ProcessEventDetour) {
-        Hook::RegisterProcessEventPreCallback([shared](UObject* receiver, UFunction* notify, void* frame) {
+    if (UObject::ProcessEventInternal.is_ready()) {
+        event_pre = Hook::RegisterProcessEventPreCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
             if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
                 shared->loot_prompt.stock_event(receiver, notify);
                 if (const auto source = shared->loot_prompt.activation(receiver, notify)) {
@@ -5740,14 +5733,17 @@ void GameBridge::start() {
             shared->on_footstep(notify, frame, false);
             try { shared->watch_guest_target_damage(receiver, notify, frame, false); }
             catch (...) { shared->native_enemy_receipt.reset(); }
-        });
-        Hook::RegisterProcessEventPostCallback([shared](UObject* receiver, UFunction* notify, void* frame) {
-            shared->on_footstep(notify, frame, true);
-            try { shared->watch_guest_target_damage(receiver, notify, frame, true); }
-            catch (...) { shared->native_enemy_receipt.reset(); }
-            shared->after_stock_menu(receiver, notify);
-        });
-        shared->footstep_hook = true;
+        }, options(L"Observe stock events before dispatch"));
+        if (event_pre != Hook::ERROR_ID) {
+            event_post = Hook::RegisterProcessEventPostCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
+                shared->on_footstep(notify, frame, true);
+                try { shared->watch_guest_target_damage(receiver, notify, frame, true); }
+                catch (...) { shared->native_enemy_receipt.reset(); }
+                shared->after_stock_menu(receiver, notify);
+            }, options(L"Observe stock events after dispatch"));
+            if (event_post == Hook::ERROR_ID) Hook::UnregisterCallback(std::exchange(event_pre, Hook::ERROR_ID));
+        }
+        shared->footstep_hook = event_post != Hook::ERROR_ID;
     }
     shared->registered = true;
     shared->active.store(true);
@@ -5760,6 +5756,9 @@ void GameBridge::stop() {
     impl_->active.store(false);
     impl_->session_running.store(false);
     impl_->enemy_capture.store(false);
+    for (auto& callback : impl_->callbacks) {
+        if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(std::exchange(callback, Hook::ERROR_ID));
+    }
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->spawn_role = Impl::SpawnRole::idle;
     impl_->apply_spawn_role_locked();

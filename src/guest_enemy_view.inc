@@ -94,16 +94,24 @@ bool shared_silkfang_spawner(UObject* spawner, UWorld* world) {
     return entries && selected->Num() == 1 && usable(entries[0]) && entries[0]->GetPathName() == SilkfangClass;
 }
 
-/// Keeps the stock ownership witness even during initial assignment of OwnerSpawner.
-bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
+/// Reads the stock spawner's bounded resident list without changing its spawn state.
+const FScriptArray* stock_spawned_enemies(UObject* spawner) {
     auto* field = scalar(spawner, L"SpawnedList", L"ArrayProperty", sizeof(FScriptArray),
                          spawner->GetClassPrivate()->GetPropertiesSize());
     auto* item = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
-    if (!item || item->GetElementSize() != sizeof(UObject*) || item->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
+    if (!item || item->GetElementSize() != sizeof(UObject*) || item->GetClass().GetFName().ToString() != L"ObjectProperty") return nullptr;
     const auto* spawned = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
+    return spawned->Num() >= 0 && spawned->Num() <= 8 && spawned->Max() >= spawned->Num() &&
+        (!spawned->Num() || spawned->GetData()) ? spawned : nullptr;
+}
+
+/// Keeps the stock ownership witness even during initial assignment of OwnerSpawner.
+bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
+    const auto* spawned = stock_spawned_enemies(spawner);
+    if (!spawned || !spawned->Num()) return false;
     auto* const* entries = static_cast<UObject* const*>(spawned->GetData());
     const auto count = spawned->Num();
-    return entries && count > 0 && count <= 8 && std::find(entries, entries + count, actor) != entries + count;
+    return std::find(entries, entries + count, actor) != entries + count;
 }
 
 /// Publishes only the native world creature, excluding its stock QTE or story sequence actors.
@@ -124,6 +132,22 @@ bool view_only_silkfang(AActor* actor, UWorld* world) {
     auto* sequence = scalar(actor, L"QteSequencePlayer", L"ObjectProperty", sizeof(UObject*),
                             actor->GetClassPrivate()->GetPropertiesSize());
     return sequence && !*sequence->ContainerPtrToValuePtr<UObject*>(actor);
+}
+
+/// Lets the guest pause the exact shared spawn without interrupting an in-progress local stock QTE.
+bool guest_paused_spawner(AActor* spawner, UWorld* world) {
+    if (ordinary_spawner(spawner, world)) return true;
+    if (!shared_silkfang_spawner(spawner, world)) return false;
+    const auto* spawned = stock_spawned_enemies(spawner);
+    if (!spawned) return false;
+    const auto* residents = static_cast<UObject* const*>(spawned->GetData());
+    for (std::int32_t index = 0; index < spawned->Num(); ++index) {
+        auto* resident = residents[index];
+        if (!usable(resident)) continue;
+        if (resident->GetClassPrivate()->GetPathName() != SilkfangClass ||
+            !view_only_silkfang(static_cast<AActor*>(resident), world)) return false;
+    }
+    return true;
 }
 
 constexpr std::wstring_view VineBinderClass =
@@ -283,7 +307,7 @@ class GuestEnemyView {
     static bool can_tick(UObject* object, const wchar_t* field_name, std::wstring_view struct_name) {
         auto* field = object->GetPropertyByNameInChain(field_name);
         if (!field || field->GetClass().GetFName().ToString() != L"StructProperty" || field->GetElementSize() <= 0) return true;
-        auto* type = static_cast<FStructProperty*>(field)->GetStruct();
+        auto* type = static_cast<FStructProperty*>(field)->GetStruct().Get();
         const auto width = static_cast<std::size_t>(field->GetElementSize());
         if (!usable(type) || type->GetPathName() != struct_name || type->GetStructureSize() != field->GetElementSize() ||
             !scalar(object, field_name, L"StructProperty", width, object->GetClassPrivate()->GetPropertiesSize())) return true;
@@ -433,7 +457,7 @@ class GuestEnemyView {
     bool update_spawners(AActor* player, UWorld* world) {
         std::erase_if(spawners_, [world](const SavedSpawner& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
-            if (usable(actor) && ordinary_spawner(actor, world)) {
+            if (usable(actor) && guest_paused_spawner(actor, world)) {
                 if (actor->IsActorTickEnabled()) {
                     actor->SetActorTickEnabled(false);
                 }
@@ -443,7 +467,7 @@ class GuestEnemyView {
             return true;
         });
         return for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* actor) {
-            if (!ordinary_spawner(actor, world) || std::any_of(spawners_.begin(), spawners_.end(),
+            if (!guest_paused_spawner(actor, world) || std::any_of(spawners_.begin(), spawners_.end(),
                 [actor](const SavedSpawner& saved) { return saved.actor.Get() == actor; })) {
                 return;
             }
@@ -466,7 +490,7 @@ public:
             next_scan_ = 0; // Retry on the next pawn tick if its controller is still initializing.
             const Api api;
             suppress(api, actor);
-        } else if (ordinary_spawner(actor, world_)) {
+        } else if (guest_paused_spawner(actor, world_)) {
             next_scan_ = 0;
         }
     }

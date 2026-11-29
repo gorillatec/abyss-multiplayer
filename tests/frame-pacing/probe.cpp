@@ -1,11 +1,10 @@
 #include <Windows.h>
+#include <shellapi.h>
 #include <Mod/CppUserModBase.hpp>
 #include <Unreal/AActor.hpp>
-#include <Unreal/FProperty.hpp>
-#include <Unreal/Hooks.hpp>
-#include <Unreal/Property/FBoolProperty.hpp>
-#include <Unreal/UClass.hpp>
-#include <Unreal/UFunction.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 
 #include <atomic>
@@ -20,6 +19,23 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 namespace {
 using namespace RC::Unreal;
 constexpr float TestCap = 60.0f;
+
+// Only a launch explicitly using a copied user directory may change test settings.
+bool test_launch() {
+    int count{};
+    auto* args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return false;
+    bool probe{}, save{}, user_directory{};
+    constexpr std::wstring_view UserDirectory = L"-UserDir=";
+    for (int index = 1; index < count; ++index) {
+        const std::wstring_view arg(args[index]);
+        probe |= arg == L"-AbyssTestFramePacing";
+        save |= arg == L"-SaveToUserDir";
+        user_directory |= arg.starts_with(UserDirectory) && arg.size() > UserDirectory.size();
+    }
+    LocalFree(args);
+    return probe && save && user_directory;
+}
 
 // Resolves the reflected engine objects already loaded in this game process.
 UObject* find(const wchar_t* path) {
@@ -48,7 +64,7 @@ bool local_player(AActor* actor) {
 }
 
 // Uses the game's settings instance after boot, so defaults cannot overwrite our test file on load.
-float apply_cap() {
+float apply_cap(bool first) {
     auto* defaults = find(L"/Script/Engine.Default__GameUserSettings");
     auto* get_settings = method(L"/Script/Engine.GameUserSettings:GetGameUserSettings", 1, sizeof(UObject*));
     auto* get_limit = method(L"/Script/Engine.GameUserSettings:GetFrameRateLimit", 1, sizeof(float));
@@ -61,11 +77,14 @@ float apply_cap() {
     if (!settings) return 0.0f;
     float actual{};
     settings->ProcessEvent(get_limit, &actual);
-    if (actual != TestCap) {
+    const bool changed = actual != TestCap;
+    if (changed) {
         float limit = TestCap;
         settings->ProcessEvent(set_limit, &limit);
+    }
+    if (first || changed) {
         settings->ProcessEvent(apply, nullptr);
-        settings->ProcessEvent(save, nullptr);
+        if (changed) settings->ProcessEvent(save, nullptr);
         settings->ProcessEvent(get_limit, &actual);
     }
     return actual;
@@ -75,6 +94,8 @@ float apply_cap() {
 struct PacingState {
     std::atomic<bool> active{true};
     std::filesystem::path log;
+    UClass* player{}; // The stock player class may load after the first actor tick.
+    ULONGLONG next_lookup{};
     ULONGLONG next_cap{};
     ULONGLONG started{};
     unsigned ticks{};
@@ -89,13 +110,18 @@ struct PacingState {
     }
 
     void tick(AActor* actor) {
-        if (!active.load()) return;
-        static auto* player = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAPlayerBase"));
-        if (!player || !actor || !actor->IsA(player) || !local_player(actor)) return;
+        if (!active.load() || !actor) return;
+        if (!player) {
+            const auto now = GetTickCount64();
+            if (now < next_lookup) return;
+            next_lookup = now + 1000;
+            player = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAPlayerBase"));
+        }
+        if (!player || !actor->IsA(player) || !local_player(actor)) return;
         const auto now = GetTickCount64();
         if (now >= next_cap) {
             next_cap = now + 2000;
-            const float updated = apply_cap();
+            const float updated = apply_cap(limit == 0.0f);
             if (updated != limit) {
                 limit = updated;
                 char line[96];
@@ -125,13 +151,17 @@ struct PacingState {
 
 class PacingProbe final : public RC::CppUserModBase {
 public:
-    PacingProbe() { ModName = STR("AbyssTestFramePacing"); }
-    ~PacingProbe() override { state_->active.store(false); }
+    PacingProbe() {
+        ModName = STR("AbyssTestFramePacing");
+        ModIntendedSDKVersion = STR("4.0.0");
+    }
+    ~PacingProbe() override {
+        state_->active.store(false);
+        if (tick_ != Hook::ERROR_ID) Hook::UnregisterCallback(tick_);
+    }
 
     void on_unreal_init() override {
-        const std::wstring_view command(GetCommandLineW());
-        if (command.find(L"-AbyssTestFramePacing") == std::wstring_view::npos ||
-            command.find(L"-SaveToUserDir") == std::wstring_view::npos) return;
+        if (!test_launch()) return;
         HMODULE module{};
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                                 reinterpret_cast<LPCWSTR>(&__ImageBase), &module)) return;
@@ -139,15 +169,15 @@ public:
         const auto length = GetModuleFileNameW(module, filename, _countof(filename));
         if (!length || length == _countof(filename)) return;
         state_->log = std::filesystem::path(filename).parent_path().parent_path() / L"frame-pacing.log";
-        if (!AActor::TickInternal.is_ready()) return;
-        if (!Hook::StaticStorage::AActorTickDetour) HookAActorTick();
-        if (!Hook::StaticStorage::AActorTickDetour) return;
-        Hook::RegisterAActorTickPostCallback([state = state_](AActor* actor, float) { state->tick(actor); });
-        state_->write("Test frame pacing hook ready.\n");
+        tick_ = Hook::RegisterAActorTickPostCallback([state = state_](Hook::TCallbackIterationData<void>&, AActor* actor, float) {
+            state->tick(actor);
+        }, {false, true, STR("AbyssTestFramePacing"), STR("LocalPlayerTick")});
+        state_->write(tick_ == Hook::ERROR_ID ? "Test frame pacing hook unavailable.\n" : "Test frame pacing hook ready.\n");
     }
 
 private:
     std::shared_ptr<PacingState> state_ = std::make_shared<PacingState>();
+    Hook::GlobalCallbackId tick_ = Hook::ERROR_ID; // UE4SS v4 owns registration and removal of this callback.
 };
 } // namespace
 

@@ -264,7 +264,7 @@ private:
         constexpr std::size_t stride = 16; // Retail FMIAItem includes four bytes of unreflected storage.
         if (!inner || inner->GetClass().GetFName().ToString() != L"StructProperty" ||
             inner->GetElementSize() != stride) return std::nullopt;
-        auto* type = static_cast<FStructProperty*>(inner)->GetStruct();
+        auto* type = static_cast<FStructProperty*>(inner)->GetStruct().Get();
         if (!usable(type) || type->GetPathName() != L"/Script/MadeInAbyss.MIAItem" ||
             type->GetStructureSize() != stride) return std::nullopt;
         auto* id = scalar(type, L"Id", L"IntProperty", sizeof(std::int32_t), stride);

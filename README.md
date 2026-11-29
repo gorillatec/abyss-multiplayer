@@ -4,7 +4,7 @@ This first milestone shows other players on the same playable Made in Abyss map.
 
 ## Play
 
-1. Extract the release ZIP into the game's inner `MadeInAbyss-BSFD/Binaries/Win64` directory, beside `MadeInAbyss-Win64-Shipping.exe`. Use the UE4SS v3.0.1 beta loader at commit `d935b5b` and the same release on each PC.
+1. Install UE4SS v4.0.0 and use the same Abyss Multiplayer release on each PC. Extract the mod ZIP into the directory that contains `UE4SS.dll`, which is `MadeInAbyss-BSFD/Binaries/Win64/ue4ss` in the standard layout or `Win64` in the older flat layout. [Official UE4SS v4.0.0 release](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)
 2. For this test, run AbyssMultiplayer as the only multiplayer mod. Launch the game through Steam. The host presses **F6** to open the invitation dialog. The guest accepts the Steam invite while their game is open.
 3. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. Guests use the stock interaction button when **Dismantle** or **Pick up** appears. **F8** leaves the session.
 
@@ -18,7 +18,7 @@ Supported stock pickaxes and hatchets can report normal melee contact to the hos
 
 The host owns ordinary enemy carcasses and verified stock drops backed by the game's saved dropped-item records. Only one player can collect each shared source. Guests display host loot, suppress their local copies of those two families while on the shared map, and receive the stock reward in their backpack. Authored gathering and quest pickups follow the game's local rules.
 
-The mod writes `Mods/AbyssMultiplayer/multiplayer.log` in the Win64 directory. Use the [live verification checklist](tests/manual.md) for the first group test.
+The mod writes `Mods/AbyssMultiplayer/multiplayer.log` inside the UE4SS directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 
 The host saves each guest's location, health, hunger, and stamina under `%LOCALAPPDATA%\AbyssMultiplayer\worlds\<host Steam ID>\<hello or deep>\players`. Rejoin the same host from the same campaign to restore the checkpoint. The mod loads the saved map before applying the position and gauges. Use copied game profiles for testing because the game's normal map travel can trigger its autosave.
 
@@ -38,13 +38,14 @@ This build ends the session when the host leaves. Future host migration can add 
 
 ## Build
 
-Use Windows x64 MSVC, CMake 3.20 or later, the supplied Made in Abyss Modding Kit, the pinned UE4SS headers and matching import library, the matching Zydis dependencies, and the Steamworks SDK. Keep the Steamworks import library and redistributable from the same SDK version.
+Use Visual Studio 2022 17.13 or later with x64 MSVC, CMake 3.22 or later, and the supplied Made in Abyss Modding Kit. Use the UE4SS v4.0.0 source with its pinned submodules, the matching `UE4SS.lib`, fmt 11.2.0, Zydis 4.1.1 with Zycore, and the Steamworks SDK. Keep the Steamworks import library and redistributable from the same SDK version.
 
 ```powershell
-cmake -S . -B build -A x64 `
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
   -DMIA_SDK_DIR="<MadeInAbyssModdingKit directory>" `
   -DUE4SS_SDK="<matching RE-UE4SS checkout>" `
   -DUE4SS_LIBRARY="<path to UE4SS.lib>" `
+  -DFMT_SDK="<fmt 11.2.0 source directory>" `
   -DZYDIS_SDK="<Zydis checkout including Zycore>" `
   -DSTEAMWORKS_SDK="<Steamworks SDK directory>" `
   -DSTEAM_API_DLL="<path to steam_api64.dll>"

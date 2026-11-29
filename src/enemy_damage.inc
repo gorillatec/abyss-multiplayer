@@ -36,7 +36,7 @@ bool ordinary_enemy_damage_target(AActor* enemy) {
 /// Validates a reflected HitResult argument before sharing it between stock calls.
 FProperty* enemy_hit_result(UFunction* call, const wchar_t* name, UScriptStruct* type) {
     auto* property = scalar(call, name, L"StructProperty", type->GetStructureSize(), call->GetParmsSize());
-    return property && static_cast<FStructProperty*>(property)->GetStruct() == type ? property : nullptr;
+    return property && static_cast<FStructProperty*>(property)->GetStruct().Get() == type ? property : nullptr;
 }
 
 /// Obtains an engine-owned weak identity without changing a stock actor's lifetime.

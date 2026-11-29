@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)] [string] $GuestBin,
     [Parameter(Mandatory)] [string] $CoordinationLock,
     [Parameter(Mandatory)] [ValidatePattern('^\d+\.\d+\.\d+$')] [string] $Version,
+    [string] $UE4SS4Runtime,
     [switch] $CheckOnly
 )
 
@@ -91,6 +92,36 @@ $guestMods = Join-Path $GuestBin 'Mods'
 $kitMods = Get-TestDirectory (Join-Path $Kit 'Mods')
 if ($GuestBin -eq $hostBin -or (Split-Path -Leaf $GuestBin) -ne 'Win64') { throw 'Expected a separate guest Win64 directory.' }
 if (Test-Path -LiteralPath $guestMods) { $null = Get-TestDirectory $guestMods }
+$loaderUpgrade = @()
+if ($UE4SS4Runtime) {
+    $UE4SS4Runtime = Get-TestDirectory $UE4SS4Runtime
+    $enginePath = Get-TestDirectory (Join-Path $UE4SS4Runtime 'ue4ss')
+    # Preserve the current flat loader layout. The official 4.0.0 proxy supports it.
+    $loaderFiles = @(
+        @{ Name='dwmapi.dll'; Source=(Join-Path $UE4SS4Runtime 'dwmapi.dll');
+           Digest='21FAFB3E49958E2B16721D57D5C1AF3EFCAAAE6D91A430BB6124A67E80F5FB42' },
+        @{ Name='UE4SS.dll'; Source=(Join-Path $enginePath 'UE4SS.dll');
+           Digest='3843D81A8280096B0DE3C750EEBF15507E374C250DC551CBF07E7BE7ACC1E2BA' }
+    )
+    foreach ($file in $loaderFiles) {
+        if ((Get-FileDigest $file.Source) -ne $file.Digest) { throw "Unexpected 4.0.0 loader file: $($file.Name)" }
+        foreach ($folder in @($hostBin, $GuestBin)) {
+            if (Test-Path -LiteralPath (Join-Path $folder 'ue4ss/UE4SS.dll')) {
+                throw "A separate UE4SS layout already exists in $folder"
+            }
+            $destination = Join-Path $folder $file.Name
+            if ($folder -eq $GuestBin -and !(Test-Path -LiteralPath $destination)) { continue }
+            $original = Get-Item -LiteralPath $destination
+            if ($original.PSIsContainer -or ($original.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Unexpected loader destination: $destination"
+            }
+            if ((Get-FileDigest $destination) -ne $file.Digest) {
+                $loaderUpgrade += [pscustomobject]@{ Source=$file.Source; Digest=$file.Digest; Destination=$destination;
+                    BackupName="$(if ($folder -eq $hostBin) { 'desktop' } else { 'guest' })-$($file.Name)" }
+            }
+        }
+    }
+}
 $steam = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Valve\Steam').SteamPath
 foreach ($file in @($shipping, $bootstrap, (Join-Path $steam 'steam.exe'), (Join-Path $hostBin 'UE4SS-settings.ini'),
     (Join-Path $Kit 'Start-Live-Test.ps1'), (Join-Path $Kit 'Start-Sandboxie-Guest.ps1'),
@@ -169,6 +200,8 @@ $backup = Join-Path $GuestBin "AbyssOriginalMods-$nonce"
 $desktopOut = Join-Path $run 'desktop-out.log'
 $desktopError = Join-Path $run 'desktop-error.log'
 $guestInstalled = $false
+$updatedLoader = @()
+$pairReady = $false
 $launcher = $null
 
 # Moves isolated guest directories only within the resolved GuestBin.
@@ -192,6 +225,14 @@ function Test-ReadyLog([string] $Path, [string] $Pattern) {
 
 try {
     New-Item -ItemType Directory -Force -Path $desktopRuns, $guestSaves | Out-Null
+    foreach ($file in $loaderUpgrade) {
+        $original = Join-Path $run $file.BackupName
+        [IO.File]::Copy($file.Destination, $original, $false)
+        if ((Get-FileDigest $original) -ne (Get-FileDigest $file.Destination)) { throw "Loader backup failed: $original" }
+        $updatedLoader += [pscustomobject]@{ Destination=$file.Destination; Backup=$original }
+        [IO.File]::Copy($file.Source, $file.Destination, $true)
+        if ((Get-FileDigest $file.Destination) -ne $file.Digest) { throw "Loader install failed: $($file.Destination)" }
+    }
     foreach ($name in @('Slot00.sav', 'Slot04.sav', 'System.sav')) {
         $source = Join-Path $Kit "SaveGames\$name"
         $destination = Join-Path $guestSaves $name
@@ -249,6 +290,7 @@ try {
         (Test-ReadyLog (Join-Path $hostBin "Mods\$probeLog") '^Test frame pacing hook ready') -and
         (Test-ReadyLog (Join-Path $guestMods $probeLog) '^Test frame pacing hook ready')
     }
+    $pairReady = $true
     Write-Output "BOTH READY: v$Version with copied Lily profiles. Test run: $run"
     while (Get-PairGames) { Start-Sleep -Seconds 1 }
 } finally {
@@ -272,6 +314,9 @@ try {
     if (Test-Path -LiteralPath $stage) {
         if ((Split-Path -Parent (Get-TestDirectory $stage)) -ne $GuestBin) { throw 'Guest stage escaped its test directory.' }
         Remove-Item -LiteralPath $stage -Recurse
+    }
+    if (!$pairReady) {
+        foreach ($file in $updatedLoader) { [IO.File]::Copy($file.Backup, $file.Destination, $true) }
     }
     $lock = Get-Content -LiteralPath $CoordinationLock -Raw | ConvertFrom-Json
     if ($lock.owner -ceq 'AbyssMultiplayer' -and $lock.nonce -ceq $nonce) { Remove-Item -LiteralPath $CoordinationLock }

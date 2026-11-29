@@ -1,5 +1,4 @@
 /// Identifies the exact host-owned pawn for a native enemy hit on this guest.
-/// Identifies the exact host-owned pawn used for one guest combat lease.
 struct EnemyGuestTarget {
     AActor* pawn{}; // Valid only on the game thread during this Party lease.
     PeerId peer{};
@@ -33,7 +32,6 @@ class EnemyGuestTargets {
     enum class State { empty, active, retiring, destroying };
 
     /// Remembers a failed admission for one current appearance of an authenticated guest.
-    /// Prevents repeated unsafe admission attempts for one guest appearance.
     struct AdmissionFailure {
         PeerId peer;
         MapId map;
@@ -121,7 +119,7 @@ class EnemyGuestTargets {
 
     /// Checks the independent stock stores before Finish and again before Destroy.
     static bool independent_storage(AActor* target, AActor* host, bool initialized) {
-        auto* cdo = target->GetClassPrivate()->GetClassDefaultObject();
+        auto* cdo = target->GetClassPrivate()->GetClassDefaultObject().Get();
         if (!usable(cdo) || target == host) return false;
         for (const auto* name : {L"StatusManager", L"BackpackComponent", L"DetrimentalEffectManager", L"ActionHelpComponent"}) {
             auto* field = scalar(target, name, L"ObjectProperty", sizeof(UObject*), target->GetClassPrivate()->GetPropertiesSize());
@@ -288,7 +286,7 @@ class EnemyGuestTargets {
         auto* library = find(L"/Script/Engine.Default__GameplayStatics");
         auto* begin = function(L"/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass", 6, 96, true);
         auto* finish = function(L"/Script/Engine.GameplayStatics:FinishSpawningActor", 3, 80, true);
-        auto* cdo = usable(type) ? type->GetClassDefaultObject() : nullptr;
+        auto* cdo = usable(type) ? type->GetClassDefaultObject().Get() : nullptr;
         if (!usable(cdo) || !usable(base) || !cdo->IsA(base) || !usable(library) || !begin || !finish ||
             begin->GetOuterPrivate() != library->GetClassPrivate() || finish->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
         const auto half_yaw = pose.yaw * DegreesToRadians * 0.5f; // UE4.25 float quaternion.
@@ -650,14 +648,22 @@ public:
                 clear();
                 return;
             }
-            /// Prefer a recent verified threat and limit rediscovery while an attack finishes.
-            auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
-            if (!threat_nearby && now >= next_census_) {
-                next_census_ = now + CensusInterval;
-                threat_nearby = find_threat(host, world, peer->pose);
+            // Keep the verified pawn through quiet periods while it has only one eligible guest to serve.
+            // Recreating it near the next enemy can fail stock spawn collision and strand both damage paths.
+            const bool competing_guest = std::any_of(peers.begin(), peers.end(), [&](const auto& entry) {
+                return entry.peer != guest_ && permitted(entry);
+            });
+            if (competing_guest) {
+                auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
+                if (!threat_nearby && now >= next_census_) {
+                    next_census_ = now + CensusInterval;
+                    threat_nearby = find_threat(host, world, peer->pose);
+                }
+                if (threat_nearby || peer->peer == melee_peer) lease_until_ = now + LeaseGrace;
+                if (now >= lease_until_) { clear(); return; }
+            } else {
+                lease_until_ = now + LeaseGrace;
             }
-            if (threat_nearby || peer->peer == melee_peer) lease_until_ = now + LeaseGrace;
-            if (now >= lease_until_) { clear(); return; }
             if (!hide_visuals(target->pawn) || !set_pose(target->pawn, peer->pose)) { refuse_presence(); clear(); }
             return;
         }

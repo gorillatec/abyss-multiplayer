@@ -277,7 +277,7 @@ bool ordinary_cooked_spawner(AActor* spawner) {
     constexpr auto rejected = static_cast<EObjectFlags>(RF_NeedLoad | RF_BeginDestroyed | RF_FinishDestroyed |
                                                         RF_ClassDefaultObject | RF_ArchetypeObject);
     auto* item = spawner ? spawner->GetObjectItem() : nullptr;
-    if (!item || item->GetUObject() != spawner || !UObjectArray::IsValid(item, false) ||
+    if (!item || item->GetUObject() != spawner || !item->IsValid(false) ||
         !spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(rejected)) return false;
 
     const auto path = spawner->GetPathName();
@@ -329,7 +329,7 @@ FScriptArray* stock_array(AActor* spawner, UObject* base, const wchar_t* name, s
         inner->GetClass().GetFName().ToString() != kind ||
         (stride && inner->GetElementSize() != stride)) return nullptr;
     if (structure) {
-        auto* type = static_cast<FStructProperty*>(inner)->GetStruct();
+        auto* type = static_cast<FStructProperty*>(inner)->GetStruct().Get();
         if (!usable(type) || type->GetPathName() != structure) return nullptr;
     }
     auto* array = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
@@ -363,7 +363,7 @@ State state(AActor* spawner) {
     if (index >= enemies->Num() || index >= sizes->Num()) return {};
     auto* selected = static_cast<UObject**>(enemies->GetData())[index];
     auto* enemy_base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
-    auto* cdo = usable(selected) && selected->IsA<UClass>() ? static_cast<UClass*>(selected)->GetClassDefaultObject() : nullptr;
+    auto* cdo = usable(selected) && selected->IsA<UClass>() ? static_cast<UClass*>(selected)->GetClassDefaultObject().Get() : nullptr;
     return usable(cdo) && usable(enemy_base) && cdo->IsA(enemy_base) ? State{world, queue, spawned} : State{};
 }
 

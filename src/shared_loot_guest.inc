@@ -160,14 +160,14 @@ public:
         static const FName hide_name(L"Hide", FNAME_Add);
         if (event->GetNamePrivate() == show_name || event->GetNamePrivate() == hide_name) {
             item_ = 0;
-            owner_ = {};
+            owner_ = FWeakObjectPtr{};
         }
     }
 
     void clear() {
         auto* help = item_ ? action_help(owner_.Get()) : nullptr;
         item_ = 0;
-        owner_ = {};
+        owner_ = FWeakObjectPtr{};
         auto* call = method(help, L"Hide", 1, 8);
         auto* value = call ? scalar(call, L"bImmediately", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
         if (!value) return;
@@ -309,7 +309,7 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
         auto* inner = array ? static_cast<FArrayProperty*>(array)->GetInner() : nullptr;
         return inner && array->GetOffset_Internal() == 0 && inner->GetElementSize() == stride &&
             inner->GetClass().GetFName().ToString() == L"StructProperty" &&
-            static_cast<FStructProperty*>(inner)->GetStruct() == type ? array : nullptr;
+            static_cast<FStructProperty*>(inner)->GetStruct().Get() == type ? array : nullptr;
     };
     auto* list_param = list_field(check);
     auto* result = check ? scalar(check, L"ReturnValue", L"BoolProperty", 1, check->GetParmsSize()) : nullptr;
@@ -322,7 +322,7 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
     auto* count = scalar(make, L"Num", L"IntProperty", 4, make_size);
     auto* work = scalar(make, L"Work", L"IntProperty", 4, make_size);
     auto* item_result = scalar(make, L"ReturnValue", L"StructProperty", stride, make_size);
-    if (!id || !count || !work || !item_result || static_cast<FStructProperty*>(item_result)->GetStruct() != type) {
+    if (!id || !count || !work || !item_result || static_cast<FStructProperty*>(item_result)->GetStruct().Get() != type) {
         return StockLootResult::waiting;
     }
 

@@ -13,7 +13,8 @@ namespace {
 // Packet opcodes are stable within the lobby protocol version.
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
-    vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster, loot_claim, loot_grant
+    vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster, loot_claim, loot_grant,
+    enemy_hit_confirmed
 };
 
 // Seven guests leaves room for the host in a party of eight.
@@ -49,7 +50,8 @@ static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<floa
               "The motion protocol requires IEEE binary32 floats.");
 static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float)) <= MaxPacket,
               "A complete enemy roster must fit in one Steam message.");
-static_assert(18 + MaxSharedLoot * (11 + MaxLootMeshPath + 10 * sizeof(float)) <= MaxPacket,
+static_assert(19 + MaxDepletedMines * sizeof(std::uint16_t) +
+              MaxSharedLoot * (11 + MaxLootMeshPath + 10 * sizeof(float)) <= MaxPacket,
               "A complete loot roster must fit in one Steam message.");
 
 // Verifies a scalar before it participates in later game or interpolation math.
@@ -85,10 +87,13 @@ bool valid_loot_visual(const LootVisual& item) {
     const std::string_view mesh = item.mesh;
     constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
     constexpr std::string_view Placeables = "/Game/MadeInAbyss/Placeables/";
+    constexpr std::string_view Gimmicks = "/Game/MadeInAbyss/Maps/Gimmicks/";
     const auto slash = mesh.rfind('/');
     const auto dot = mesh.rfind('.');
-    return item.kind == LootKind::ground && !item.enemy && !item.body && valid_stock_path(mesh) &&
-           (mesh.substr(0, Items.size()) == Items || mesh.substr(0, Placeables.size()) == Placeables) &&
+    const bool ground = item.kind == LootKind::ground || item.kind == LootKind::gather;
+    return ground && !item.enemy && !item.body && valid_stock_path(mesh) &&
+           (mesh.substr(0, Items.size()) == Items || mesh.substr(0, Placeables.size()) == Placeables ||
+            (item.kind == LootKind::gather && mesh.substr(0, Gimmicks.size()) == Gimmicks)) &&
            mesh.find("//") == std::string_view::npos && dot > slash + 1 &&
            mesh.substr(slash + 1, dot - slash - 1) == mesh.substr(dot + 1);
 }
@@ -206,18 +211,14 @@ float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance
 
 // Coarse host-side admission before the native visibility and contact check.
 bool enemy_in_melee_reach(const Pose& attacker, const Pose& enemy) {
-    constexpr float MaxReachCm = 300.0f;
-    constexpr float MaxHeightCm = 220.0f;
-    constexpr float FacingLimit = 0.17364818f; // Cosine of the 80-degree half angle.
+    constexpr float MaxCenterDistance = 375.0f; // The game thread checks the native body and obstructions.
     constexpr float DegreesToRadians = 0.01745329252f;
-    const float dx = enemy.x - attacker.x;
-    const float dy = enemy.y - attacker.y;
-    const float distance = std::hypot(dx, dy);
-    if (distance > MaxReachCm || std::abs(enemy.z - attacker.z) > MaxHeightCm) {
-        return false;
-    }
-    const float yaw = std::remainder(attacker.yaw, 360.0f) * DegreesToRadians;
-    return distance < 20.0f || std::cos(yaw) * dx + std::sin(yaw) * dy >= FacingLimit * distance;
+    const auto dx = enemy.x - attacker.x;
+    const auto dy = enemy.y - attacker.y;
+    const auto distance = std::hypot(dx, dy);
+    if (std::hypot(distance, enemy.z - attacker.z) > MaxCenterDistance) return false;
+    const auto yaw = std::remainder(attacker.yaw, 360.0f) * DegreesToRadians;
+    return distance < 20.0f || std::cos(yaw) * dx + std::sin(yaw) * dy >= -0.5f * distance; // Wide stock side swings.
 }
 
 // Empty names attach at the component origin rather than at a named socket.
@@ -1251,6 +1252,8 @@ void Session::clear_enemies() {
     enemies_ = {};
     enemy_hits_.clear();
     enemy_damage_.clear();
+    confirmed_hits_.clear();
+    unconfirmed_hits_.clear();
     enemy_sequence_ = 0;
     next_enemy_update_ = 0;
     enemy_received_at_ = 0;
@@ -1261,7 +1264,8 @@ void Session::clear_enemies() {
     }
     if (had_view) {
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
-            return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_damage);
+            const auto kind = static_cast<Kind>(pending.packet.bytes.front());
+            return kind == Kind::enemy_damage || kind == Kind::enemy_hit_confirmed;
         }), outbox_.end());
         advance(enemy_revision_);
         for (auto& [peer, guest] : guests_) {
@@ -1319,6 +1323,8 @@ void Session::receive_enemies(const std::uint8_t* bytes, std::size_t size, bool 
         }
         if (map != enemies_.map) {
             enemy_damage_.clear();
+            confirmed_hits_.clear();
+            unconfirmed_hits_.clear();
         }
         enemies_ = std::move(next);
         enemy_revision_ = revision;
@@ -1416,6 +1422,8 @@ bool Session::submit_enemy_hit(EnemyHit hit) {
         return false;
     }
     submitted_enemy_attack_ = hit.attack;
+    if (unconfirmed_hits_.size() == MaxPendingEnemyDamage) unconfirmed_hits_.pop_front();
+    unconfirmed_hits_.emplace_back(hit, now_ms_);
     return true;
 }
 
@@ -1444,13 +1452,37 @@ void Session::receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* b
         !enemy_in_melee_reach(guest.presence.pose, enemy->pose)) {
         return;
     }
-    enemy_hits_.push_back({peer, local_.map, hit, guest.presence.pose, damage, guest.appearance});
+    const bool machete = guest.presence.action_animation->asset.find("/Machete/") != std::string::npos;
+    enemy_hits_.push_back({peer, local_.map, hit, guest.presence.pose, damage, guest.appearance, machete});
     guest.last_enemy_attack = hit.attack;
     guest.enemy_hit_at = now_ms_;
 }
 
 std::vector<GuestEnemyHit> Session::take_enemy_hits() {
     return std::exchange(enemy_hits_, {});
+}
+
+// Reports a committed swing only to the guest whose stock contact produced it.
+bool Session::confirm_enemy_hit(const HostEnemyHitSound& sound) {
+    const auto& strike = sound.strike;
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= MaxOutbox - 1 ||
+        strike.map != local_.map || strike.map != enemies_.map ||
+        !strike.hit.enemy || !strike.hit.attack || sound.cue > MaxEnemyContactCue) return false;
+    const auto peer = guests_.find(strike.peer);
+    if (peer == guests_.end() || peer->second.presence.map != strike.map ||
+        peer->second.presence.campaign != local_.campaign || peer->second.appearance != strike.appearance) return false;
+    auto bytes = packet(Kind::enemy_hit_confirmed);
+    append(bytes, peer->second.presence.epoch);
+    append(bytes, strike.map);
+    append(bytes, strike.hit.enemy);
+    append(bytes, strike.hit.attack);
+    append(bytes, sound.cue);
+    enqueue(strike.peer, true, std::move(bytes));
+    return !overflowed_;
+}
+
+std::vector<EnemyHitSound> Session::take_confirmed_enemy_hits() {
+    return std::exchange(confirmed_hits_, {});
 }
 
 bool Session::send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount) {
@@ -1505,7 +1537,13 @@ void Session::update_loot(const LootView& view) {
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
     std::sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) { return first.id < second.id; });
-    const bool unchanged = next.map == loot_.map &&
+    const auto mine_count = std::min(view.depleted_mines.size(), MaxDepletedMines);
+    next.depleted_mines.assign(view.depleted_mines.begin(), view.depleted_mines.begin() + mine_count);
+    next.depleted_mines.erase(std::remove(next.depleted_mines.begin(), next.depleted_mines.end(), 0),
+                              next.depleted_mines.end());
+    std::sort(next.depleted_mines.begin(), next.depleted_mines.end());
+    next.depleted_mines.erase(std::unique(next.depleted_mines.begin(), next.depleted_mines.end()), next.depleted_mines.end());
+    const bool unchanged = next.map == loot_.map && next.depleted_mines == loot_.depleted_mines &&
         std::equal(next.items.begin(), next.items.end(), loot_.items.begin(), loot_.items.end(),
             [](const LootVisual& first, const LootVisual& second) {
                 return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy &&
@@ -1544,6 +1582,8 @@ void Session::send_loot(PeerId peer, Guest& guest) {
             }
         }
     }
+    append(bytes, static_cast<std::uint8_t>(loot_.depleted_mines.size()));
+    for (const auto index : loot_.depleted_mines) append(bytes, index);
     enqueue(peer, true, std::move(bytes));
     guest.loot_revision = loot_.map ? loot_revision_ : 0;
 }
@@ -1599,6 +1639,14 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
         if (!valid_loot_visual(item)) return;
         previous_id = item.id;
         if (!committed_loot_.count(item.id)) next.items.push_back(std::move(item));
+    }
+    std::uint8_t mine_count{};
+    if (!reader.read(mine_count) || mine_count > MaxDepletedMines || (!next.map && mine_count)) return;
+    next.depleted_mines.reserve(mine_count);
+    for (unsigned index = 0; index < mine_count; ++index) {
+        std::uint16_t mine{};
+        if (!reader.read(mine) || !mine || (!next.depleted_mines.empty() && mine <= next.depleted_mines.back())) return;
+        next.depleted_mines.push_back(mine);
     }
     if (!reader.empty()) return;
     if (!next.map) {
@@ -1911,6 +1959,22 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
                 enemy_damage_.push_back(damage);
             }
         }
+        return;
+    }
+    if (kind == Kind::enemy_hit_confirmed) {
+        std::uint32_t epoch{};
+        MapId map{};
+        EnemyHitSound sound{};
+        if (!reliable || !local_.map || enemies_.map != local_.map || !reader.read(epoch) || epoch != local_.epoch ||
+            !reader.read(map) || map != local_.map || !reader.read(sound.hit.enemy) || !reader.read(sound.hit.attack) ||
+            !reader.read(sound.cue) || sound.cue > MaxEnemyContactCue || !reader.empty()) return;
+        const auto sent = std::find_if(unconfirmed_hits_.begin(), unconfirmed_hits_.end(), [&](const auto& entry) {
+            return entry.first.attack == sound.hit.attack && entry.first.enemy == sound.hit.enemy;
+        });
+        if (sent == unconfirmed_hits_.end()) return;
+        const bool fresh = now_ms_ - sent->second <= EnemyHitActionAgeMs;
+        unconfirmed_hits_.erase(sent);
+        if (fresh && confirmed_hits_.size() < MaxPendingEnemyDamage) confirmed_hits_.push_back(sound);
         return;
     }
     if (kind == Kind::enemy_action) {

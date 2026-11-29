@@ -256,6 +256,21 @@ struct GuestEnemyHit {
     Pose attacker; // Authenticated guest presence used for the world-space check.
     float damage{}; // Base offense selected on the host from the supported stock weapon.
     std::uint32_t appearance{}; // Host-issued lifetime of this guest's current appearance.
+    bool machete{}; // Weapon family validated against the active stock swing.
+};
+
+inline constexpr std::uint8_t MaxEnemyContactCue = 8; // Bounded stock impact cue index.
+
+// Describes one stock impact heard by the player who landed the strike.
+struct EnemyHitSound {
+    EnemyHit hit; // Attack ID also deduplicates the reliable receipt.
+    std::uint8_t cue{}; // Index with no network-supplied asset path.
+};
+
+// Retains the session identity while a confirmed native hit leaves the game thread.
+struct HostEnemyHitSound {
+    GuestEnemyHit strike;
+    std::uint8_t cue{};
 };
 
 // One confirmed stock enemy hit, routed only to its target by the host.
@@ -277,7 +292,8 @@ struct HostEnemyDamage {
 inline constexpr std::size_t MaxSharedLoot = 16;
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
-enum class LootKind : std::uint8_t { ground = 1, corpse = 2 };
+inline constexpr std::size_t MaxDepletedMines = 128; // Bounds each map's reliable stock mining snapshot.
+enum class LootKind : std::uint8_t { ground = 1, corpse = 2, gather = 3 }; // Gathering uses its own stock action label.
 
 // Carries the dead skeletal mesh's pose independently of its stock interaction actor.
 struct LootBodyTransform {
@@ -305,6 +321,7 @@ struct LootVisual {
 struct LootView {
     MapId map{};
     std::vector<LootVisual> items;
+    std::vector<std::uint16_t> depleted_mines{}; // Stock mining indices whose host interaction is finished.
 };
 
 // Native inventory data determined on the host.

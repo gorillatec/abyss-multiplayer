@@ -44,6 +44,9 @@ public:
     std::vector<EnemyHit> take_local_enemy_hits();
     // Queues the host's validated hit requests for the game thread.
     void queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits);
+    // Moves confirmed melee feedback between the native damage call and the attacking guest.
+    std::vector<HostEnemyHitSound> take_host_hit_sounds();
+    void queue_enemy_hit_sounds(MapId map, std::vector<EnemyHitSound> sounds);
     // Drains the native enemy hits observed against a host-owned guest target.
     std::vector<HostEnemyDamage> take_host_enemy_damage();
     // Schedules authenticated incoming enemy damage on the local game thread.

@@ -51,6 +51,7 @@ class SharedLootNative {
     };
 
     std::vector<Source> sources_;
+    std::set<std::uint16_t> spent_mines_; // Retains observed stock states when their sublevels stream out.
     std::vector<VisibilityLease> hidden_;
     UWorld* host_world_{};
     UWorld* guest_world_{};
@@ -101,17 +102,26 @@ class SharedLootNative {
             *item->ContainerPtrToValuePtr<std::int32_t>(frame.data()) : 0;
     }
 
-    static bool ordinary_item(std::int32_t id) {
+public:
+    // Uses the stock database to choose the recipient's ordinary or important bag.
+    static std::optional<bool> important_item(std::int32_t id) {
         auto* call = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:IsImportantItem", 2, 8, true);
         auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
-        if (id <= 0 || !call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return false;
+        if (id <= 0 || !call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) {
+            return std::nullopt;
+        }
         auto* item = scalar(call, L"Id", L"IntProperty", sizeof(id), call->GetParmsSize());
         auto* important = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
-        if (!item || !important) return false;
+        if (!item || !important) return std::nullopt;
         alignas(16) std::array<std::byte, 8> frame{};
         *item->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = id;
         library->ProcessEvent(call, frame.data());
-        return !static_cast<FBoolProperty*>(important)->GetPropertyValueInContainer(frame.data());
+        return static_cast<FBoolProperty*>(important)->GetPropertyValueInContainer(frame.data());
+    }
+
+private:
+    static bool ordinary_item(std::int32_t id) {
+        return important_item(id) == false;
     }
 
     static std::optional<Drop> ground(AActor* actor, UWorld* world) {
@@ -193,6 +203,9 @@ class SharedLootNative {
         }
         return {};
     }
+
+#include "shared_loot_resources.inc"
+#include "shared_loot_quest.inc"
 
     static float distance_squared(const Pose& a, const Pose& b) {
         const auto dx = a.x - b.x;
@@ -323,6 +336,7 @@ class SharedLootNative {
     }
 
     void clear_guest() {
+        clear_mining();
         for (const auto& prior : hidden_) restore(prior);
         hidden_.clear();
         guest_world_ = nullptr;
@@ -337,7 +351,9 @@ class SharedLootNative {
             return prior.actor.Get() == actor;
         });
         if (state == hidden_.end()) {
-            if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) : !ground(actor, guest_world_)) return;
+            if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) :
+                !ground(actor, guest_world_) && !gather(actor, guest_world_, false) &&
+                    !quest_pickup(actor, guest_world_, false)) return;
             auto prior = hide(actor, !dead);
             if (!prior) return;
             if (!dead || hide_body(dead, prior->body)) hidden_.push_back(std::move(*prior));
@@ -360,6 +376,7 @@ public:
         if (!usable(world) || !map) return std::nullopt;
         if (host_world_ != world || map_ != map) {
             sources_.clear();
+            spent_mines_.clear();
             host_world_ = world;
             map_ = map;
             next_host_sample_ = 0;
@@ -373,10 +390,15 @@ public:
         const auto local = actor_pose(player);
         std::vector<Candidate> candidates;
         const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
+            if (const auto mine = mining_node(actor, world); mine && mine->index <= UINT16_MAX) {
+                const auto index = static_cast<std::uint16_t>(mine->index);
+                if (!mine->depleted) spent_mines_.erase(index);
+                else if (spent_mines_.size() < MaxDepletedMines) spent_mines_.insert(index);
+                return;
+            }
             const auto type = actor->GetClassPrivate()->GetPathName();
             const bool carcass = type == CorpseClass;
-            if (!carcass && ((type != GroundClass && type != FecalClass) ||
-                            enemy_flag(actor, L"bHidden").value_or(true) ||
+            if (!carcass && (enemy_flag(actor, L"bHidden").value_or(true) ||
                             !enemy_flag(actor, L"bInteractable").value_or(false))) return;
             const auto pose = actor_pose(actor);
             if (!finite(pose)) return;
@@ -399,18 +421,21 @@ public:
                     candidates.push_back({actor, enemy,
                         {0, LootKind::corpse, id, std::move(mesh), pose, corpse_body(enemy, component)}, distance});
                 }
-            } else if (ground(actor, world)) {
-                auto mesh = ground_mesh(actor);
-                if (!mesh.empty() && mesh.size() <= MaxLootMeshPath) {
-                    candidates.push_back({actor, nullptr, {0, LootKind::ground, 0, std::move(mesh), pose, std::nullopt}, distance});
-                }
+                return;
             }
+            const auto node = gather(actor, world); // Only eligible stock nodes can replace guest gathering actors.
+            if (!node && !ground(actor, world) && !quest_pickup(actor, world)) return;
+            auto mesh = node ? mesh_path(gather_mesh(actor), L"StaticMesh") : ground_mesh(actor);
+            if (mesh.empty() || mesh.size() > MaxLootMeshPath) return;
+            const auto kind = node ? LootKind::gather : LootKind::ground;
+            candidates.push_back({actor, nullptr, {0, kind, 0, std::move(mesh), pose, std::nullopt}, distance});
         });
         if (!ok) return std::nullopt;
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
             return left.distance < right.distance;
         });
         LootView view{map, {}};
+        view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
         for (auto& entry : candidates) {
             if (view.items.size() >= MaxSharedLoot) break;
             auto source = std::find_if(sources_.begin(), sources_.end(), [&](const Source& row) {
@@ -471,11 +496,21 @@ public:
             source->consumed = true;
             return grant;
         }
+        if (const auto node = gather(actor, world)) {
+            if (!consume_gather(actor, *node)) return decline("Host could not finalize the stock gathering node.");
+            source->consumed = true;
+            return LootGrant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(node->item), 1, -1}}};
+        }
+        if (const auto pickup = quest_pickup(actor, world)) {
+            if (!consume_quest_pickup(actor, *pickup)) return decline("Host could not finalize the authored floor pickup.");
+            source->consumed = true;
+            return LootGrant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(pickup->item), 1, -1}}};
+        }
         return decline("Host declined shared loot because its stock pickup state changed.");
     }
 
-    void suppress(AActor* player, UWorld* world, bool shared, ULONGLONG now) {
-        if (!shared || !usable(world)) {
+    void suppress(AActor* player, UWorld* world, const LootView* view, ULONGLONG now) {
+        if (!view || !usable(world)) {
             clear_guest();
             return;
         }
@@ -490,7 +525,15 @@ public:
             restore(prior);
             return true;
         });
-        for_each_stock_actor(player, world, GimmickClass, [this](AActor* actor) { suppress_actor(actor); });
+        for_each_stock_actor(player, world, GimmickClass, [this, view](AActor* actor) {
+            if (const auto mine = mining_node(actor, guest_world_); mine && mine->index <= UINT16_MAX) {
+                const auto index = static_cast<std::uint16_t>(mine->index);
+                const auto& spent = view->depleted_mines;
+                mirror_mining(actor, *mine, std::binary_search(spent.begin(), spent.end(), index));
+            } else {
+                suppress_actor(actor);
+            }
+        });
     }
 
     // Identifies a still-selected suppressed local pickup without claiming unrelated stock actions.
@@ -509,6 +552,7 @@ public:
     void clear() {
         clear_guest();
         sources_.clear();
+        spent_mines_.clear();
         host_world_ = nullptr;
         map_ = 0;
         next_host_sample_ = 0;

@@ -207,7 +207,7 @@ private:
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
         auto* text = scalar(convert, L"ReturnValue", L"TextProperty", sizeof(FText), convert->GetParmsSize());
         if (!activate || !label || !input || !text) return false;
-        const FString name{kind == LootKind::corpse ? L"Dismantle" : L"Pick up"};
+        const FString name{kind == LootKind::corpse ? L"Dismantle" : kind == LootKind::gather ? L"Gather" : L"Pick up"};
         alignas(16) std::array<std::byte, 48> conversion{};
         alignas(16) std::array<std::byte, 48> frame{}; // Zero is stock EGimmickInput::Activate.
         input->InitializeValue_InContainer(conversion.data());
@@ -231,8 +231,31 @@ private:
     bool changing_{}; // Our reflected Show call must not release its own prompt.
 };
 
+// Confirms a unique quest item in the actual native Important tab.
+std::optional<bool> important_loot_present(AActor* player, std::uint32_t item) {
+    auto* world = player->GetWorld();
+    auto* instance = object_field(world, L"OwningGameInstance");
+    auto* call = function(L"/Script/MadeInAbyss.MIAGameInstance:HasItem", 5, 16);
+    if (!instance || !call || !instance->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return std::nullopt;
+    const auto size = call->GetParmsSize();
+    auto* id = scalar(call, L"ID", L"IntProperty", 4, size);
+    auto* bag = scalar(call, L"bImportant", L"BoolProperty", 1, size);
+    auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, size);
+    if (!id || !bag || !result || !scalar(call, L"bBackpack", L"BoolProperty", 1, size) ||
+        !scalar(call, L"bItembox", L"BoolProperty", 1, size)) return std::nullopt;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *id->ContainerPtrToValuePtr<std::uint32_t>(frame.data()) = item;
+    static_cast<FBoolProperty*>(bag)->SetPropertyValueInContainer(frame.data(), true);
+    instance->ProcessEvent(call, frame.data());
+    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+}
+
 // Reads the native quantity so failed or partial grants cannot be credited twice.
-std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t item) {
+std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t item, bool important) {
+    if (important) {
+        const auto owned = important_loot_present(player, item);
+        return owned ? std::optional<std::int32_t>(*owned ? 1 : 0) : std::nullopt;
+    }
     auto* call = function(L"/Script/MadeInAbyss.MIAPlayerBase:GetHasItemIdNum", 2, 8);
     auto* id = call ? scalar(call, L"ItemId", L"IntProperty", 4, call->GetParmsSize()) : nullptr;
     auto* result = call ? scalar(call, L"ReturnValue", L"IntProperty", 4, call->GetParmsSize()) : nullptr;
@@ -296,13 +319,28 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
         return StockLootResult::waiting;
     }
 
-    std::unordered_map<std::uint32_t, std::int32_t> before; // Duplicate stock rows share one quantity check.
+    struct ItemReadback {
+        std::int32_t quantity{};
+        bool important{};
+    };
+    std::unordered_map<std::uint32_t, ItemReadback> before; // Duplicate stock rows share one quantity check.
     for (const auto& item : grant.items) {
-        if (before.contains(item.item)) continue;
-        const auto quantity = stock_item_quantity(player, item.item);
+        if (const auto earlier = before.find(item.item); earlier != before.end()) {
+            if (earlier->second.important) return StockLootResult::unverified;
+            continue;
+        }
+        const auto important = SharedLootNative::important_item(static_cast<std::int32_t>(item.item));
+        if (!important) return StockLootResult::waiting;
+        if (*important && item.amount != 1) return StockLootResult::unverified;
+        const auto quantity = stock_item_quantity(player, item.item, *important);
         if (!quantity) return StockLootResult::waiting;
-        before.emplace(item.item, *quantity);
+        before.emplace(item.item, ItemReadback{*quantity, *important});
     }
+    std::erase_if(grant.items, [&](const LootStack& row) {
+        const auto& owned = before.at(row.item);
+        return owned.important && owned.quantity != 0; // A prior local quest receipt satisfies this unique item.
+    });
+    if (grant.items.empty()) return StockLootResult::granted;
     alignas(16) std::array<std::byte, 32> frame{};
     const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
     const std::unique_ptr<FScriptArray, decltype(destroy)> list{::new (frame.data()) FScriptArray{}, destroy};
@@ -321,14 +359,17 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
     if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data())) return StockLootResult::waiting;
     player->ProcessEvent(add, frame.data());
     bool verified = true; // An unreadable write must never be credited or blindly replayed.
-    for (auto& [item, quantity] : before) {
-        const auto current = stock_item_quantity(player, item);
+    for (auto& [item, receipt] : before) {
+        auto& quantity = receipt.quantity;
+        if (receipt.important && quantity != 0) continue; // Already-owned entries were removed from the native batch.
+        const auto current = stock_item_quantity(player, item, receipt.important);
         if (!current) {
             verified = false;
             quantity = 0;
             continue;
         }
         if (*current > quantity) {
+            SharedLootNative::apply_quest_receipt(player, item);
             show_stock_loot_receipt(player, item);
             if (log) {
                 char line[100];
@@ -340,7 +381,7 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
     }
     if (!verified) return StockLootResult::unverified;
     for (auto& item : grant.items) {
-        auto& granted = before.at(item.item);
+        auto& granted = before.at(item.item).quantity;
         const auto amount = std::min(item.amount, static_cast<std::uint32_t>(granted));
         item.amount -= amount;
         granted -= static_cast<std::int32_t>(amount);

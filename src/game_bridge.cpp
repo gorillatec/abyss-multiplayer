@@ -33,6 +33,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -3099,6 +3100,7 @@ bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
 }
 
 #include "enemy_damage.inc"
+#include "shared_hit_audio.inc"
 #include "guest_enemy_view.inc"
 #include "enemy_guest_target.inc"
 #include "guest_spawn_executor.inc"
@@ -3139,7 +3141,9 @@ bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) 
     alignas(16) std::array<std::byte, 512> frame{}; // Stock trace with zeroed draw settings.
     *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = host;
     *start->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = origin;
-    *end->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = box->center;
+    auto contact = box->center; // The top or bottom of a large body need not share its center's sight line.
+    contact[2] = std::clamp(origin[2], contact[2] - box->extent[2], contact[2] + box->extent[2]);
+    *end->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = contact;
     *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 0; // Stock TraceTypeQuery1 is Visibility.
     static_cast<FBoolProperty*>(complex)->SetPropertyValueInContainer(frame.data(), true);
     const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
@@ -3239,7 +3243,7 @@ public:
             return source.death_until <= now && (!usable(actor) || actor->GetWorld() != world);
         });
         const bool enumerated = for_each_enemy(player, world, [&](AActor* actor) {
-            if (!available || !ordinary_enemy(actor, world)) {
+            if (!available || (!ordinary_enemy(actor, world) && !shared_silkfang(actor, world))) {
                 return;
             }
             const auto pose = actor_pose(actor);
@@ -3364,7 +3368,7 @@ public:
     }
 
     // Matches the real equipped weapon's active stock attack sphere against a visible host enemy.
-    std::uint32_t melee_contact(AActor* player) const {
+    std::uint32_t melee_contact(AActor* player, std::uint32_t attack, ULONGLONG now) {
         auto* manager = object_field(player, L"HoldingItemManagerComponent");
         auto* item = object_field(manager, L"CurrentHoldingItem");
         auto* melee = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase"));
@@ -3383,18 +3387,31 @@ public:
             !std::all_of(center.begin(), center.end(), [](float value) { return std::isfinite(value); })) {
             return 0;
         }
-        const auto reach = std::min(*radius, 110.0f); // Keep the broad-phase volume bounded for guest contact generation.
+        auto midpoint = center; // A brief sweep catches contact between rendered weapon samples.
+        if (attack == prior_melee_attack_ && item == prior_melee_item_ && now - prior_melee_at_ <= 50 &&
+            std::hypot(center[0] - prior_melee_center_[0], center[1] - prior_melee_center_[1],
+                       center[2] - prior_melee_center_[2]) <= 120.0f) {
+            for (std::size_t axis = 0; axis < center.size(); ++axis) {
+                midpoint[axis] = (center[axis] + prior_melee_center_[axis]) * 0.5f;
+            }
+        }
+        prior_melee_center_ = center;
+        prior_melee_item_ = item;
+        prior_melee_attack_ = attack;
+        prior_melee_at_ = now;
+        const auto reach = std::min(*radius, 110.0f); // Keep the stock sphere bounded in the guest contact check.
         float nearest = reach * reach;
         std::uint32_t target{};
         for (const auto& [id, replica] : replicas_) {
-            if (replica.health.current <= 0.0f) continue;
+            // The stock Silkfang QTE belongs to the host; its world creature is shown to guests.
+            if (replica.health.current <= 0.0f || replica.mesh.starts_with("/Game/MadeInAbyss/Enemies/1070Gokouge/")) continue;
             auto* body = static_cast<AActor*>(replica.actor.Get());
             if (!usable(body)) {
                 continue;
             }
             const auto box = actor_box(body);
             if (box) {
-                const auto distance = box_distance_squared(*box, center);
+                const auto distance = std::min(box_distance_squared(*box, center), box_distance_squared(*box, midpoint));
                 if (distance < nearest || (distance == nearest && id < target)) {
                     nearest = distance;
                     target = id;
@@ -3938,6 +3955,10 @@ private:
     bool reported_{}; // One spawn confirmation per visited map.
     bool reported_collision_{}; // One physics-query configuration confirmation per map.
     bool reported_sound_{}; // One stock audio confirmation per map.
+    UObject* prior_melee_item_{}; // Identity only. Never dereferenced after this frame.
+    std::uint32_t prior_melee_attack_{}; // A different swing starts a new sample.
+    ULONGLONG prior_melee_at_{};
+    std::array<float, 3> prior_melee_center_{};
 };
 
 #include "shared_loot_native.inc"
@@ -3978,6 +3999,9 @@ struct GameBridge::Impl {
     GuestSpawnAuthority guest_spawn_authority; // Current same-map permissions for real stock host spawners.
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
+    std::vector<HostEnemyHitSound> host_hit_sounds; // Approved local guest impact cues.
+    std::vector<EnemyHitSound> incoming_hit_sounds; // Guest impact cues awaiting the game thread.
+    MapId incoming_hit_sound_map{};
     MapId incoming_damage_map{}; // Each batch belongs to the world observed by the session.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
     SharedLootNative loot_native; // Real host stocks and reversible local pickup suppression.
@@ -4489,6 +4513,9 @@ struct GameBridge::Impl {
         accepted_hits.clear();
         host_enemy_damage.clear();
         incoming_enemy_damage.clear();
+        host_hit_sounds.clear();
+        incoming_hit_sounds.clear();
+        incoming_hit_sound_map = 0;
         incoming_damage_map = 0;
         host_loot.reset();
         accepted_loot_claims.clear();
@@ -5145,6 +5172,7 @@ struct GameBridge::Impl {
         EnemyView enemies;
         std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;
+        std::vector<EnemyHitSound> hit_sounds;
         PeerId host{};
         {
             std::lock_guard<std::mutex> lock(mailbox);
@@ -5163,6 +5191,7 @@ struct GameBridge::Impl {
             if (incoming_damage_map == map && host) {
                 damage_for_guest.swap(incoming_enemy_damage);
             }
+            if (incoming_hit_sound_map == map && host) hit_sounds.swap(incoming_hit_sounds);
             if (desired_enemies.map == map) {
                 enemies = desired_enemies;
             }
@@ -5183,6 +5212,12 @@ struct GameBridge::Impl {
         const bool shared_world = host_player != remotes.end();
         update_shared_loot(actor, world, pose, remotes, now, hosting);
         if (shared_world) {
+            for (const auto& sound : hit_sounds) {
+                auto* enemy = enemy_mirror.visual_enemy(sound.hit.enemy, world);
+                if (play_stock_contact(enemy ? enemy : actor, sound.cue) && log) {
+                    log("Guest played a stock melee impact after confirmed enemy HP loss.");
+                }
+            }
             constexpr auto health_path = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
             for (const auto& damage : damage_for_guest) {
                 const auto before = log ? native_float(actor, health_path) : std::nullopt;
@@ -5214,7 +5249,7 @@ struct GameBridge::Impl {
             log(line);
         }
         if (shared_world && attack && attack != last_contact_attack) {
-            if (const auto target = enemy_mirror.melee_contact(actor)) {
+            if (const auto target = enemy_mirror.melee_contact(actor, attack, now)) {
                 last_contact_attack = attack;
                 const std::lock_guard<std::mutex> lock(mailbox);
                 if (local_hits.size() < MaxPendingEnemyHits) {
@@ -5249,8 +5284,8 @@ struct GameBridge::Impl {
             std::erase_if(pending_loot_inventory, [&](auto& grant) {
                 if (grant.map != map) return false;
                 const auto result = apply_stock_loot(player, grant, log);
-                if (result == StockLootResult::granted && log) log("Received verified shared loot in the stock backpack.");
-                if (result == StockLootResult::unverified && log) log("Guest could not verify the stock backpack after granting.");
+                if (result == StockLootResult::granted && log) log("Received verified shared loot in stock inventory.");
+                if (result == StockLootResult::unverified && log) log("Guest could not verify the stock inventory grant.");
                 return result != StockLootResult::waiting;
             });
         }
@@ -5258,7 +5293,7 @@ struct GameBridge::Impl {
             dismantle.reset();
             loot_display.clear();
             loot_prompt.clear();
-            loot_native.suppress(player, world, false, now);
+            loot_native.suppress(player, world, nullptr, now);
             std::vector<LootGrant> grants;
             for (const auto& claim : claims) {
                 if (claim.map != map || std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
@@ -5285,7 +5320,7 @@ struct GameBridge::Impl {
         }
 
         const bool authoritative = view && view->map == map;
-        loot_native.suppress(player, world, authoritative, now);
+        loot_native.suppress(player, world, authoritative ? view.get() : nullptr, now);
         if (!authoritative) {
             dismantle.reset();
             loot_display.clear();
@@ -5394,14 +5429,21 @@ struct GameBridge::Impl {
             const auto& hit = strike.hit;
             if (hit.peer != target->peer) return false;
             auto* enemy = enemy_mirror.live_enemy(world, hit.hit.enemy);
-            const auto origin = actor_pose(target->pawn); // The actual proxy position supplies the native attack ray.
-            if (!enemy || !finite(origin) || !reachable_enemy(host, target->pawn, enemy, origin)) {
+            const auto proxy = actor_pose(target->pawn); // The matched companion still owns native damage attribution.
+            const auto& origin = hit.attacker; // The authenticated pose at receipt omits later render and proxy drift.
+            if (!enemy || !finite(proxy) || std::hypot(proxy.x - origin.x, proxy.y - origin.y, proxy.z - origin.z) > 220.0f ||
+                !reachable_enemy(host, target->pawn, enemy, origin)) {
                 if (log) log("Host guest strike did not pass live reach and visibility.");
-            } else if (apply_enemy_hit(enemy, target->pawn, hit)) {
-                next_enemy_capture = 0;
-                if (log) log("Host applied a guest melee hit through its combat proxy.");
-            } else if (log) {
-                log("Host guest strike left native enemy HP unchanged.");
+            } else {
+                const auto cue = stock_contact_cue(enemy, hit.machete);
+                if (apply_enemy_hit(enemy, target->pawn, hit)) {
+                    next_enemy_capture = 0;
+                    const std::lock_guard<std::mutex> lock(mailbox);
+                    if (host_hit_sounds.size() < MaxPendingEnemyHits) host_hit_sounds.push_back({hit, cue});
+                    if (log) log("Host applied a guest melee hit through its combat proxy.");
+                } else if (log) {
+                    log("Host guest strike left native enemy HP unchanged.");
+                }
             }
             return true;
         });
@@ -5660,6 +5702,9 @@ void GameBridge::stop() {
     impl_->accepted_hits.clear();
     impl_->host_enemy_damage.clear();
     impl_->incoming_enemy_damage.clear();
+    impl_->host_hit_sounds.clear();
+    impl_->incoming_hit_sounds.clear();
+    impl_->incoming_hit_sound_map = 0;
     impl_->incoming_damage_map = 0;
     impl_->host_loot.reset();
     impl_->desired_loot.reset();
@@ -5764,6 +5809,9 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->local_hits.clear();
         impl_->host_enemy_damage.clear();
         impl_->incoming_enemy_damage.clear();
+        impl_->host_hit_sounds.clear();
+        impl_->incoming_hit_sounds.clear();
+        impl_->incoming_hit_sound_map = 0;
         impl_->incoming_damage_map = 0;
     }
 }
@@ -5792,6 +5840,22 @@ std::vector<HostEnemyDamage> GameBridge::take_host_enemy_damage() {
     return std::exchange(impl_->host_enemy_damage, {});
 }
 
+std::vector<HostEnemyHitSound> GameBridge::take_host_hit_sounds() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->host_hit_sounds, {});
+}
+
+void GameBridge::queue_enemy_hit_sounds(MapId map, std::vector<EnemyHitSound> sounds) {
+    if (!map || sounds.empty()) return;
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (impl_->incoming_hit_sound_map != map) impl_->incoming_hit_sounds.clear();
+    impl_->incoming_hit_sound_map = map;
+    for (const auto& sound : sounds) {
+        if (impl_->incoming_hit_sounds.size() >= MaxPendingEnemyHits) break;
+        impl_->incoming_hit_sounds.push_back(sound);
+    }
+}
+
 void GameBridge::queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage) {
     if (!map || damage.empty()) return;
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
@@ -5813,7 +5877,8 @@ std::optional<LootView> GameBridge::local_loot() const {
 void GameBridge::publish_loot(const LootView& view) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (!view.map) impl_->desired_loot.reset();
-    else if (!impl_->desired_loot || impl_->desired_loot->map != view.map || impl_->desired_loot->items != view.items) {
+    else if (!impl_->desired_loot || impl_->desired_loot->map != view.map || impl_->desired_loot->items != view.items ||
+             impl_->desired_loot->depleted_mines != view.depleted_mines) {
         impl_->desired_loot = std::make_shared<LootView>(view);
     }
 }
@@ -5830,9 +5895,9 @@ std::uint32_t GameBridge::take_local_loot_request() {
 void GameBridge::queue_loot_claims(std::vector<GuestLootClaim> claims) {
     if (claims.empty()) return;
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    for (auto& claim : claims) {
-        if (impl_->accepted_loot_claims.size() >= MaxSharedLoot) break;
-        impl_->accepted_loot_claims.push_back(claim);
+    for (const auto& claim : claims) {
+        if (impl_->accepted_loot_claims.size() < MaxSharedLoot * MaxGuests) impl_->accepted_loot_claims.push_back(claim);
+        else impl_->host_loot_grants.push_back({claim.peer, claim.map, claim.id, {}}); // Release a rejected pending request.
     }
 }
 

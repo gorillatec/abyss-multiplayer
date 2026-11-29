@@ -15,24 +15,24 @@
 #include "session.hpp"
 #include "steam_transport.hpp"
 
-// The MSVC linker supplies the module base for locating the log beside the DLL.
+/// The MSVC linker supplies the module base for locating the log beside the DLL.
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace abyss {
 namespace {
 
-// Bounds the number of queued messages pumped during one loader update.
+/// Bounds the number of queued messages pumped during one loader update.
 constexpr int BatchLimit = 128;
-// Poll transport faster than the 60 Hz movement send target.
+/// Poll transport faster than the 60 Hz movement send target.
 constexpr std::uint64_t PumpIntervalMs = 8;
 constexpr std::uint64_t CheckpointIntervalMs = 5000; // Avoid writing during each movement update.
 
-// Synchronizes writes from the loader and game threads.
+/// Synchronizes writes from the loader and game threads.
 std::mutex log_mutex;
-// Opened in the mod directory for each run.
+/// Opened in the mod directory for each run.
 std::FILE* log_file{};
 
-// Writes a complete line that can also be read while the game is running.
+/// Writes a complete line that can also be read while the game is running.
 void write_log(const char* line) {
     const std::lock_guard lock(log_mutex);
     if (log_file) {
@@ -41,7 +41,7 @@ void write_log(const char* line) {
     }
 }
 
-// Maps the active Steam connection role into the transport-independent session.
+/// Maps the active Steam connection role into the transport-independent session.
 SessionRole session_role(TransportRole role) {
     switch (role) {
     case TransportRole::host: return SessionRole::host;
@@ -50,7 +50,7 @@ SessionRole session_role(TransportRole role) {
     }
 }
 
-// Detects one keystroke only while the game process has keyboard focus.
+/// Detects one keystroke only while the game process has keyboard focus.
 bool pressed(int key, bool& previous) {
     const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
     const bool edge = down && !previous;
@@ -63,15 +63,15 @@ bool pressed(int key, bool& previous) {
     return owner == GetCurrentProcessId();
 }
 
-// Owns the session and routes state between Steam and the game-thread bridge.
+/// Owns the session and routes state between Steam and the game-thread bridge.
 class MultiplayerMod final : public RC::CppUserModBase {
 public:
-    // Registers the standalone UE4SS mod and opens its diagnostic log.
+    /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.45");
+        ModVersion = STR("0.1.46");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
-        // Windows accepts paths longer than MAX_PATH for the loaded module.
+        /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
         const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase),
                                                filename, _countof(filename));
@@ -82,7 +82,7 @@ public:
         write_log("Abyss Multiplayer loaded. F6 hosts or invites. F8 leaves.");
     }
 
-    // Stops transport and game callbacks before destroying their owners.
+    /// Stops transport and game callbacks before destroying their owners.
     ~MultiplayerMod() override {
         save_locations();
         transport_.leave();
@@ -94,14 +94,14 @@ public:
         }
     }
 
-    // Installs runtime observations after Unreal is initialized.
+    /// Installs runtime observations after Unreal is initialized.
     void on_unreal_init() override {
         game_.start();
     }
 
-    // Processes transport events and publishes the current presentation state.
+    /// Processes transport events and publishes the current presentation state.
     void on_update() override {
-        // Use a monotonic clock fine enough to distinguish consecutive send slots.
+        /// Use a monotonic clock fine enough to distinguish consecutive send slots.
         const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
         if (now < next_update_) {
@@ -165,15 +165,15 @@ public:
             write_log("Host accepted a guest melee contact.");
             game_.queue_guest_enemy_hits(std::move(enemy_hits));
         }
-        for (const auto& sound : game_.take_host_hit_sounds()) session_.confirm_enemy_hit(sound);
-        game_.queue_enemy_hit_sounds(session_.enemy_authority_map(), session_.take_confirmed_enemy_hits());
+        for (const auto& impact : game_.take_host_hit_confirmations()) session_.confirm_enemy_hit(impact);
+        game_.queue_enemy_hit_confirmations(session_.enemy_authority_map(), session_.take_confirmed_enemy_hits());
         for (const auto& hit : game_.take_host_enemy_damage()) {
             if (session_.send_enemy_damage(hit.peer, hit.map, hit.enemy, hit.amount)) {
                 write_log("Host sent confirmed native enemy damage to the guest.");
             }
         }
         game_.queue_enemy_damage(session_.enemy_authority_map(), session_.take_enemy_damage());
-        if (const auto stock = game_.local_loot()) session_.update_loot(*stock);
+        if (const auto stock = game_.take_local_loot()) session_.update_loot(*stock);
         if (const auto claim = game_.take_local_loot_request()) {
             write_log(session_.submit_loot_claim(claim) ? "Guest asked the host to pick up shared loot." :
                                                          "Guest shared pickup is already pending or no longer available.");
@@ -212,7 +212,7 @@ public:
     }
 
 private:
-    // Opens the host account's checkpoint store for the active campaign.
+    /// Opens the host account's checkpoint store for the active campaign.
     void open_host_world(Campaign campaign) {
         host_world_ready_ = true;
         campaign_ = campaign;
@@ -229,7 +229,7 @@ private:
         pending_joins_.clear();
     }
 
-    // Sends one reliable checkpoint or a first-join message to an authenticated peer.
+    /// Sends one reliable checkpoint or a first-join message to an authenticated peer.
     void admit_peer(PeerId peer) {
         auto checkpoint = positions_ ? positions_->load(peer) : std::nullopt;
         if (checkpoint && checkpoint->campaign != campaign_) {
@@ -239,14 +239,14 @@ private:
         write_log(checkpoint ? "Peer joined with a saved location." : "Peer joined without a saved location.");
     }
 
-    // Pauses published poses until the game thread finishes applying the checkpoint.
+    /// Pauses published poses until the game thread finishes applying the checkpoint.
     void begin_restore(const PlayerCheckpoint& checkpoint) {
         restoring_ = true;
         game_.request_restore(checkpoint);
         write_log("Restoring saved player location.");
     }
 
-    // Flushes changed, verified locations on the pump and before discarding a peer.
+    /// Flushes changed, verified locations on the pump and before discarding a peer.
     void save_locations() noexcept {
         if (!positions_) {
             return;
@@ -266,8 +266,8 @@ private:
                     }
                 }
                 if (positions_->save(peer, point)) {
+                    if (saved == committed_.end()) write_log("Saved player location checkpoint.");
                     committed_.insert_or_assign(peer, point);
-                    write_log("Saved player location checkpoint.");
                 } else if (!checkpoint_error_) {
                     checkpoint_error_ = true;
                     write_log("Could not save a player location checkpoint.");
@@ -278,11 +278,11 @@ private:
         }
     }
 
-    // Starts a fresh gameplay roster when a new Steam role takes effect.
+    /// Starts a fresh gameplay roster when a new Steam role takes effect.
     void sync_role() {
         const auto role = session_role(transport_.role());
         if (role != role_) {
-            // A host can hold spawns in an empty lobby. Guests wait for the authenticated socket.
+            /// A host can hold spawns in an empty lobby. Guests wait for the authenticated socket.
             game_.set_spawn_role(role == SessionRole::host, false);
             save_locations();
             game_.cancel_restore();
@@ -299,7 +299,7 @@ private:
         }
     }
 
-    // Delivers authenticated events in the order supplied by the transport.
+    /// Delivers authenticated events in the order supplied by the transport.
     void receive_events() {
         TransportEvent event;
         for (int index = 0; index < BatchLimit && transport_.next_event(event); ++index) {
@@ -346,7 +346,7 @@ private:
         }
     }
 
-    // Discards skipped motion and gives failed reliable sends a bounded retry.
+    /// Discards skipped motion and gives failed reliable sends a bounded retry.
     void send_packets(std::uint64_t now) {
         for (int index = 0; index < BatchLimit; ++index) {
             const auto* packet = session_.next_packet();
@@ -374,7 +374,7 @@ private:
         }
     }
 
-    // Logs the local map only when gameplay entry or travel changes it.
+    /// Logs the local map only when gameplay entry or travel changes it.
     void observe_map(MapId map) {
         if (map == last_map_) {
             return;
@@ -418,12 +418,12 @@ private:
 } // namespace
 } // namespace abyss
 
-// Creates a mod instance for the UE4SS loader.
+/// Creates a mod instance for the UE4SS loader.
 extern "C" __declspec(dllexport) RC::CppUserModBase* start_mod() {
     return new abyss::MultiplayerMod();
 }
 
-// Releases the instance during UE4SS shutdown or unload.
+/// Releases the instance during UE4SS shutdown or unload.
 extern "C" __declspec(dllexport) void uninstall_mod(RC::CppUserModBase* mod) {
     delete mod;
 }

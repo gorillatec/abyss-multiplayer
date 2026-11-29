@@ -1,4 +1,4 @@
-// Recognizes the roaming raids audited in the stock Map04 and Map07 enemy sublevels.
+/// Recognizes the roaming raids audited in the stock Map04 and Map07 enemy sublevels.
 bool ambient_raid_spawner(UObject* spawner) {
     constexpr std::wstring_view placements[] = {
         L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.SpawnRaid_ChouW",
@@ -12,7 +12,7 @@ bool ambient_raid_spawner(UObject* spawner) {
     return std::find(std::begin(placements), std::end(placements), path) != std::end(placements);
 }
 
-// Classifies the stock placement from its serialized encounter settings.
+/// Classifies the stock placement from its serialized encounter settings.
 bool ordinary_spawner_definition(UObject* spawner) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
     if (!usable(type) ||
@@ -24,7 +24,7 @@ bool ordinary_spawner_definition(UObject* spawner) {
     const auto size = type->GetPropertiesSize();
     if (path == L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnReinforce.BP_SpawnReinforce_C" &&
         type->GetSuperClass() == find(L"/Script/MadeInAbyss.MIASpawnReinforce")) {
-        // Ordinary reinforcement placements have no scripted refill condition or quota.
+        /// Ordinary reinforcement placements have no scripted refill condition or quota.
         auto* condition = scalar(spawner, L"RefillConditions", L"IntProperty", sizeof(std::int32_t), size);
         auto* count = scalar(spawner, L"RefillNum", L"IntProperty", sizeof(std::int32_t), size);
         return condition && count && *condition->ContainerPtrToValuePtr<std::int32_t>(spawner) == 0 &&
@@ -34,7 +34,7 @@ bool ordinary_spawner_definition(UObject* spawner) {
         type->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple")) {
         return ambient_raid_spawner(spawner);
     }
-    // All three QTE actor pointers on the simple spawner must be present and unset.
+    /// All three QTE actor pointers on the simple spawner must be present and unset.
     for (const auto* name : {L"QTE_PlayLocation", L"QTE_PlayerLocation", L"QTE_EnemyLocation"}) {
         auto* field = scalar(spawner, name, L"ObjectProperty", sizeof(UObject*), size);
         if (!field || *field->ContainerPtrToValuePtr<UObject*>(spawner)) return false;
@@ -44,7 +44,7 @@ bool ordinary_spawner_definition(UObject* spawner) {
     if (!inner || supporters->GetOwnerVariant().ToUObject() != type->GetSuperClass() ||
         inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UObject*) ||
         inner->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
-    // MIASpawnSimple reserves three null supporter slots even for ordinary encounters.
+    /// MIASpawnSimple reserves three null supporter slots even for ordinary encounters.
     const auto* locations = supporters->ContainerPtrToValuePtr<FScriptArray>(spawner);
     const auto count = locations->Num();
     const auto capacity = locations->Max();
@@ -53,7 +53,7 @@ bool ordinary_spawner_definition(UObject* spawner) {
     return count == 0 || std::all_of(entries, entries + count, [](const auto* entry) { return entry == nullptr; });
 }
 
-// Only a placement belonging to this gameplay world may join the live ambient roster.
+/// Only a placement belonging to this gameplay world may join the live ambient roster.
 bool ordinary_spawner(UObject* spawner, UWorld* world) {
     return ordinary_spawner_definition(spawner) && spawner->GetWorld() == world;
 }
@@ -61,7 +61,7 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
 constexpr std::wstring_view SilkfangClass =
     L"/Game/MadeInAbyss/Enemies/1070Gokouge/AI/BP_1070Gokouge.BP_1070Gokouge_C";
 
-// The Deep-mode random encounters are separate from the quest and cinematic Silkfang placements.
+/// The Deep-mode random encounters are separate from the quest and cinematic Silkfang placements.
 const wchar_t* silkfang_encounter_placement(UWorld* world) {
     if (!usable(world)) return nullptr;
     const auto path = world->GetPathName();
@@ -72,7 +72,7 @@ const wchar_t* silkfang_encounter_placement(UWorld* world) {
         L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.BP_SpawnGokouge" : nullptr;
 }
 
-// Matches the two single-resident authored encounters without bypassing their stock spawn conditions.
+/// Matches the two single-resident authored encounters without bypassing their stock spawn conditions.
 bool shared_silkfang_spawner(UObject* spawner, UWorld* world) {
     const auto* placement = silkfang_encounter_placement(world);
     if (!placement || !usable(spawner) || spawner->GetWorld() != world || spawner->GetPathName() != placement ||
@@ -94,7 +94,7 @@ bool shared_silkfang_spawner(UObject* spawner, UWorld* world) {
     return entries && selected->Num() == 1 && usable(entries[0]) && entries[0]->GetPathName() == SilkfangClass;
 }
 
-// Keeps the stock ownership witness even during initial assignment of OwnerSpawner.
+/// Keeps the stock ownership witness even during initial assignment of OwnerSpawner.
 bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
     auto* field = scalar(spawner, L"SpawnedList", L"ArrayProperty", sizeof(FScriptArray),
                          spawner->GetClassPrivate()->GetPropertiesSize());
@@ -106,7 +106,7 @@ bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
     return entries && count > 0 && count <= 8 && std::find(entries, entries + count, actor) != entries + count;
 }
 
-// Publishes only the native world creature, excluding its stock QTE or story sequence actors.
+/// Publishes only the native world creature, excluding its stock QTE or story sequence actors.
 bool shared_silkfang(AActor* actor, UWorld* world) {
     if (!usable(actor) || actor->GetClassPrivate()->GetPathName() != SilkfangClass ||
         actor->GetWorld() != world || enemy_flag(actor, L"bSpawnSequence").value_or(true)) return false;
@@ -117,10 +117,10 @@ bool shared_silkfang(AActor* actor, UWorld* world) {
     return shared_silkfang_spawner(spawner, world) && spawner_tracks_enemy(spawner, actor);
 }
 
-// Allows a local Silkfang to be suspended only outside its live stock QTE.
+/// Allows a local Silkfang to be suspended only outside its live stock QTE.
 bool view_only_silkfang(AActor* actor, UWorld* world) {
     if (!shared_silkfang(actor, world)) return false;
-    // The stock sequence lifecycle clears this field on finishing. IsPlayQTE is its initializer.
+    /// The stock sequence lifecycle clears this field on finishing. IsPlayQTE is its initializer.
     auto* sequence = scalar(actor, L"QteSequencePlayer", L"ObjectProperty", sizeof(UObject*),
                             actor->GetClassPrivate()->GetPropertiesSize());
     return sequence && !*sequence->ContainerPtrToValuePtr<UObject*>(actor);
@@ -131,7 +131,7 @@ constexpr std::wstring_view VineBinderClass =
 constexpr std::wstring_view TallVineBinderClass =
     L"/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1410Tsurufurisou.BP_1410Tsurufurisou_C";
 
-// Binds each exact stock plant to its own passive sleep montage.
+/// Binds each exact stock plant to its own passive sleep montage.
 const wchar_t* stock_vine_sleep(AActor* actor) {
     const auto type = actor->GetClassPrivate()->GetPathName();
     if (type == VineBinderClass) {
@@ -141,10 +141,11 @@ const wchar_t* stock_vine_sleep(AActor* actor) {
         L"/Game/MadeInAbyss/Enemies/1410Tsurufurisou/Montages/AM_1410_Sleep.AM_1410_Sleep" : nullptr;
 }
 
-// Recovers provenance only when the exact cooked placement actually tracks this live plant.
+/// Recovers provenance only when the exact cooked placement actually tracks this live plant.
 bool placed_vine_spawn(AActor* candidate, UWorld* world) {
     constexpr std::wstring_view map04 = L"/Game/MadeInAbyss/Maps/04/Map04.Map04";
     constexpr std::wstring_view map07 = L"/Game/MadeInAbyss/Maps/07/Map07.Map07";
+    /// Associates a cooked enemy placement with its world and expected class.
     struct Placement {
         std::wstring_view world;
         std::wstring_view enemy_class;
@@ -169,7 +170,7 @@ bool placed_vine_spawn(AActor* candidate, UWorld* world) {
     return false;
 }
 
-// A non-ordinary explicit owner remains authoritative and cannot be replaced by a fallback.
+/// A non-ordinary explicit owner remains authoritative and cannot be replaced by a fallback.
 bool ordinary_enemy(AActor* candidate, UWorld* world) {
     if (!usable(candidate) || candidate->GetWorld() != world || enemy_flag(candidate, L"bSpawnSequence").value_or(true)) {
         return false;
@@ -178,9 +179,9 @@ bool ordinary_enemy(AActor* candidate, UWorld* world) {
     return owner ? ordinary_spawner(owner, world) : placed_vine_spawn(candidate, world);
 }
 
-// Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
+/// Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
 class GuestEnemyView {
-    // A bound bool function uses Unreal's reflected parameter layout for both reads and writes.
+    /// A bound bool function uses Unreal's reflected parameter layout for both reads and writes.
     struct BoolCall {
         UFunction* call{}; // Checked native function.
         FBoolProperty* field{}; // Validated input or return field.
@@ -189,7 +190,7 @@ class GuestEnemyView {
             : call(function(path, 1, 8)), field(call ? static_cast<FBoolProperty*>(
                 scalar(call, parameter, L"BoolProperty", 1, call->GetParmsSize())) : nullptr) {}
 
-        // A missing or mismatched function leaves the caller's state untouched.
+        /// A missing or mismatched function leaves the caller's state untouched.
         std::optional<bool> operator()(UObject* object, bool input = false) const {
             if (!usable(object) || !field || !object->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) {
                 return std::nullopt;
@@ -201,7 +202,7 @@ class GuestEnemyView {
         }
     };
 
-    // UE4.25 exposes native behavior-tree pause/resume through its animation AI resource API.
+    /// UE4.25 exposes native behavior-tree pause/resume through its animation AI resource API.
     struct AiLock {
         UFunction* call{}; // Lock or unlock entry point.
         FProperty* anim{}; // AnimInstance that resolves back to the same possessed enemy.
@@ -216,12 +217,12 @@ class GuestEnemyView {
               logic(call ? static_cast<FBoolProperty*>(scalar(call, logic_name, L"BoolProperty", 1,
                                                                call->GetParmsSize())) : nullptr) {}
 
-        // Uses the exact engine helper class default object.
+        /// Uses the exact engine helper class default object.
         bool ready(UObject* library) const {
             return usable(library) && anim && movement && logic && call->GetOuterPrivate() == library->GetClassPrivate();
         }
 
-        // Pauses or resumes logic while preserving the existing branch and blackboard.
+        /// Pauses or resumes logic while preserving the existing branch and blackboard.
         void operator()(UObject* library, UObject* instance) const {
             alignas(16) std::array<std::byte, 24> frame{}; // Zero is the false movement parameter.
             *anim->ContainerPtrToValuePtr<UObject*>(frame.data()) = instance;
@@ -231,7 +232,7 @@ class GuestEnemyView {
         }
     };
 
-    // Holds the checked engine entry points for one maintenance pass.
+    /// Holds the checked engine entry points for one maintenance pass.
     struct Api {
         UObject* library = find(L"/Script/AIModule.Default__AIBlueprintHelperLibrary");
         AiLock lock{L"/Script/AIModule.AIBlueprintHelperLibrary:LockAIResourcesWithAnimation", L"bLockMovement", L"LockAILogic"};
@@ -244,7 +245,7 @@ class GuestEnemyView {
         BoolCall set_tick{L"/Script/Engine.ActorComponent:SetComponentTickEnabled", L"bEnabled"};
     };
 
-    // Saves flags for the same native actor and only accesses component addresses through live owner fields.
+    /// Saves flags for the same native actor and only accesses component addresses through live owner fields.
     struct Saved {
         FWeakObjectPtr actor; // Rejects recycled actor slots on restore.
         UObject* controller{}; // Saved identity compared with the actor's current controller.
@@ -258,13 +259,13 @@ class GuestEnemyView {
         bool vine{}; // This admitted plant can have a dormant or game-owned tree.
     };
 
-    // Retains the exact native spawner and its pre-session ticking state.
+    /// Retains the exact native spawner and its pre-session ticking state.
     struct SavedSpawner {
         FWeakObjectPtr actor;
         bool tick{};
     };
 
-    // Reads component links again so no retained raw UObject pointer is dereferenced.
+    /// Reads component links again so no retained raw UObject pointer is dereferenced.
     static std::array<UObject*, 5> components_of(AActor* actor, UObject* controller) {
         auto* brain = object_field(controller, L"BrainComponent");
         auto* behavior = object_field(controller, L"BehaviorTreeComponent");
@@ -272,13 +273,13 @@ class GuestEnemyView {
                 object_field(controller, L"PathFollowingComponent"), brain, behavior != brain ? behavior : nullptr};
     }
 
-    // Checks the retained stock possession before unlocking logic or restoring a controller flag.
+    /// Checks the retained stock possession before unlocking logic or restoring a controller flag.
     static bool same_controller(const Saved& saved, AActor* actor, UObject* controller) {
         return controller && controller == saved.controller && object_field(controller, L"Pawn") == actor &&
                object_field(controller, L"BrainComponent") == saved.brain;
     }
 
-    // A native tick can report enabled even when its class never registers it for execution.
+    /// A native tick can report enabled even when its class never registers it for execution.
     static bool can_tick(UObject* object, const wchar_t* field_name, std::wstring_view struct_name) {
         auto* field = object->GetPropertyByNameInChain(field_name);
         if (!field || field->GetClass().GetFName().ToString() != L"StructProperty" || field->GetElementSize() <= 0) return true;
@@ -292,7 +293,7 @@ class GuestEnemyView {
                                 field->ContainerPtrToValuePtr<void>(object));
     }
 
-    // Confirms that neither AI nor a movement or skeletal tick can run while the replica owns this view.
+    /// Confirms that neither AI nor a movement or skeletal tick can run while the replica owns this view.
     static bool ticks_stopped(const Api& api, const Saved& saved, AActor* actor, AActor* controller) {
         const auto stopped = [&](AActor* entry) {
             return !entry->IsActorTickEnabled() ||
@@ -305,7 +306,7 @@ class GuestEnemyView {
             });
     }
 
-    // Restores visibility and gameplay flags before allowing the original AI to resume.
+    /// Restores visibility and gameplay flags before allowing the original AI to resume.
     static void restore(const Api& api, const Saved& saved) {
         auto* actor = static_cast<AActor*>(saved.actor.Get());
         if (!usable(actor)) return;
@@ -331,7 +332,7 @@ class GuestEnemyView {
         }
     }
 
-    // A verified stock plant may be asleep, provided no active notify is still running.
+    /// A verified stock plant may be asleep, provided no active notify is still running.
     static bool safe_pose(const Api& api, const wchar_t* sleep, UObject* anim) {
         if (!api.montage(anim).value_or(true)) {
             return true;
@@ -339,13 +340,13 @@ class GuestEnemyView {
         if (!sleep || !usable(anim)) return false;
         auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
         if (!active || active->GetPathName() != sleep) return false;
-        // A combat notify from a preceding blended-out montage must already have ended.
+        /// A combat notify from a preceding blended-out montage must already have ended.
         auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
                                anim->GetClassPrivate()->GetPropertiesSize());
         return notifies && notifies->ContainerPtrToValuePtr<FScriptArray>(anim)->Num() == 0;
     }
 
-    // Waits for an idle or passive stock sleep pose and verifies that native AI paused.
+    /// Waits for an idle or passive stock sleep pose and verifies that native AI paused.
     void suppress(const Api& api, AActor* actor) {
         auto* controller = object_field(actor, L"Controller");
         auto* controller_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyAIController"));
@@ -370,7 +371,7 @@ class GuestEnemyView {
         if (saved.brain_locked) {
             if (!api.lock.ready(api.library) || !api.unlock.ready(api.library)) return;
         } else {
-            // The checked plant may sleep with only its game-owned tree or with an already dormant engine brain.
+            /// The checked plant may sleep with only its game-owned tree or with an already dormant engine brain.
             auto* tree = saved.components[4] ? saved.components[4] : saved.brain;
             auto* type = static_cast<UClass*>(find(L"/Script/AIModule.BehaviorTreeComponent"));
             if (!saved.vine || !usable(type) || !tree || !tree->IsA(type) ||
@@ -421,14 +422,14 @@ class GuestEnemyView {
         actor->SetActorHiddenInGame(true);
     }
 
-    // Releases the tick lease for a live spawner without changing its spawn stack or timers.
+    /// Releases the tick lease for a live spawner without changing its spawn stack or timers.
     static void restore_spawner(const SavedSpawner& saved) {
         if (auto* actor = static_cast<AActor*>(saved.actor.Get()); usable(actor)) {
             actor->SetActorTickEnabled(saved.tick);
         }
     }
 
-    // Stops ordinary spawners before inspecting any local enemies they already created.
+    /// Stops ordinary spawners before inspecting any local enemies they already created.
     bool update_spawners(AActor* player, UWorld* world) {
         std::erase_if(spawners_, [world](const SavedSpawner& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
@@ -455,7 +456,7 @@ class GuestEnemyView {
     }
 
 public:
-    // A native BeginPlay can come from a queued spawn timer even with the spawner's tick held.
+    /// A native BeginPlay can come from a queued spawn timer even with the spawner's tick held.
     void actor_started(AActor* actor) {
         if (!world_ || !usable(actor) || actor->GetWorld() != world_) {
             return;
@@ -470,7 +471,7 @@ public:
         }
     }
 
-    // Holds ordinary local AI and spawners during the authenticated same-map host lease.
+    /// Holds ordinary local AI and spawners during the authenticated same-map host lease.
     void update(AActor* player, UWorld* world, bool shared_world, ULONGLONG now) {
         if (!shared_world || !usable(player) || !usable(world)) {
             clear();
@@ -506,7 +507,7 @@ public:
         })) clear();
     }
 
-    // Releases every suspension immediately on lease loss, map travel or leaving multiplayer.
+    /// Releases every suspension immediately on lease loss, map travel or leaving multiplayer.
     void clear() {
         if (!saved_.empty()) {
             const Api api; // The checked engine methods are shared across the restored actors.
@@ -521,7 +522,7 @@ public:
         next_scan_ = 0;
     }
 
-    // Counts actual native suspension leases and checked stock spawners.
+    /// Counts actual native suspension leases and checked stock spawners.
     std::size_t count() const { return saved_.size(); }
     std::size_t spawner_count() const { return spawners_.size(); }
 

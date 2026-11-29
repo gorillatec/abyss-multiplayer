@@ -1,11 +1,12 @@
-// Identifies the exact host-owned pawn for a native enemy hit on this guest.
+/// Identifies the exact host-owned pawn for a native enemy hit on this guest.
+/// Identifies the exact host-owned pawn used for one guest combat lease.
 struct EnemyGuestTarget {
     AActor* pawn{}; // Valid only on the game thread during this Party lease.
     PeerId peer{};
     MapId map{};
 };
 
-// Limits guest combat to stock enemies that select an actor from the native Party.
+/// Limits guest combat to stock enemies that select an actor from the native Party.
 float guest_target_range(UObject* enemy) {
     if (!usable(enemy)) return 0.0f;
     const auto type = enemy->GetClassPrivate()->GetPathName(); // Compare the live class, including its cooked package.
@@ -14,11 +15,11 @@ float guest_target_range(UObject* enemy) {
     }
     constexpr std::wstring_view Stinger =
         L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
-    // These stock trees select Party targets and retain their own attack distances and rules.
+    /// These stock trees select Party targets and retain their own attack distances and rules.
     return type == VineBinderClass || type == TallVineBinderClass || type == Stinger ? 2000.0f : 0.0f;
 }
 
-// Gives one admitted guest an invisible native target while preserving the real local pawn.
+/// Gives one admitted guest an invisible native target while preserving the real local pawn.
 class EnemyGuestTargets {
     static constexpr auto SequenceClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
     static constexpr auto GameModeClass = L"/Script/MadeInAbyss.MIAGameModeBase";
@@ -28,9 +29,11 @@ class EnemyGuestTargets {
     static constexpr ULONGLONG RetryDelay = 1000; // Wait after verified cleanup before retrying initialization.
     static constexpr ULONGLONG AwaitingCleanup = std::numeric_limits<ULONGLONG>::max();
 
+    /// Tracks admission and native teardown phases for the temporary Party occupant.
     enum class State { empty, active, retiring, destroying };
 
-    // Remembers a failed admission for one current appearance of an authenticated guest.
+    /// Remembers a failed admission for one current appearance of an authenticated guest.
+    /// Prevents repeated unsafe admission attempts for one guest appearance.
     struct AdmissionFailure {
         PeerId peer;
         MapId map;
@@ -66,7 +69,7 @@ class EnemyGuestTargets {
     ULONGLONG lease_until_{}; // Last valid nearby threat or authenticated melee request, plus grace.
     GameBridge::Log log_{};
 
-    // Returns the exact host map mode through its native world-context getter.
+    /// Returns the exact host map mode through its native world-context getter.
     static AActor* authority_mode(AActor* player, UWorld* world) {
         auto* call = function(L"/Script/Engine.GameplayStatics:GetGameMode", 2, 16, true);
         auto* library = find(L"/Script/Engine.Default__GameplayStatics");
@@ -82,7 +85,7 @@ class EnemyGuestTargets {
         return usable(mode) && mode->IsA(type) && mode->GetWorld() == world ? mode : nullptr;
     }
 
-    // Reads Party's actual slot indices. The stock GetParty return array is compacted.
+    /// Reads Party's actual slot indices. The stock GetParty return array is compacted.
     static FScriptArray* party(AActor* mode) {
         if (!usable(mode)) return nullptr;
         auto* prop = scalar(mode, L"Party", L"ArrayProperty", sizeof(FScriptArray), mode->GetClassPrivate()->GetPropertiesSize());
@@ -93,7 +96,7 @@ class EnemyGuestTargets {
         return slots->GetData() && slots->Num() >= 2 && slots->Num() <= 16 ? slots : nullptr;
     }
 
-    // Changes one existing slot only when the current occupant matches the expected pointer.
+    /// Changes one existing slot only when the current occupant matches the expected pointer.
     static bool exchange_slot(AActor* mode, AActor* host, int slot, UObject* expected, UObject* replacement) {
         auto* slots = party(mode);
         auto* call = function(L"/Script/MadeInAbyss.MIAGameModeBase:AddParty", 2, 16);
@@ -116,7 +119,7 @@ class EnemyGuestTargets {
                std::equal(before.begin(), before.begin() + count, entries);
     }
 
-    // Checks the independent stock stores before Finish and again before Destroy.
+    /// Checks the independent stock stores before Finish and again before Destroy.
     static bool independent_storage(AActor* target, AActor* host, bool initialized) {
         auto* cdo = target->GetClassPrivate()->GetClassDefaultObject();
         if (!usable(cdo) || target == host) return false;
@@ -132,7 +135,7 @@ class EnemyGuestTargets {
         return true;
     }
 
-    // Leaves input disabled before the native BeginPlay can register a second local pawn.
+    /// Leaves input disabled before the native BeginPlay can register a second local pawn.
     static bool disable_possession(AActor* actor) {
         const auto size = actor->GetClassPrivate()->GetPropertiesSize();
         if (enemy_flag(actor, L"bPlayableCharacter").value_or(true)) return false;
@@ -151,7 +154,7 @@ class EnemyGuestTargets {
         return true;
     }
 
-    // Resolves the exact shipped sequence pawn without loading any peer-supplied asset.
+    /// Resolves the exact shipped sequence pawn without loading any peer-supplied asset.
     static UClass* sequence_type() {
         auto* type = find(SequenceClass);
         if (!usable(type)) {
@@ -180,14 +183,14 @@ class EnemyGuestTargets {
             static_cast<UClass*>(type) : nullptr;
     }
 
-    // Returns only the stock character mesh belonging to this pawn.
+    /// Returns only the stock character mesh belonging to this pawn.
     static UObject* stock_player_mesh(AActor* target) {
         auto* mesh = object_field(target, L"Mesh");
         auto* type = find(MeshComponentClass);
         return usable(type) && mesh && mesh->GetClassPrivate() == type && mesh->GetOuterPrivate() == target ? mesh : nullptr;
     }
 
-    // Uses the active host's normal Seeker animation class, excluding cinematic or modded alternatives.
+    /// Uses the active host's normal Seeker animation class, excluding cinematic or modded alternatives.
     static UObject* stock_player_animation(AActor* host) {
         auto* mesh = stock_player_mesh(host);
         auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
@@ -202,9 +205,9 @@ class EnemyGuestTargets {
         return anim;
     }
 
-    // Lets stock damage reaction montages finish on the hidden stock mesh.
+    /// Lets stock damage reaction montages finish on the hidden stock mesh.
     static bool tick_hidden_mesh(UObject* mesh) {
-        // The sequence pawn inherits OnlyTickPoseWhenRendered from the stock player mesh.
+        /// The sequence pawn inherits OnlyTickPoseWhenRendered from the stock player mesh.
         auto* option = scalar(mesh, L"VisibilityBasedAnimTickOption", L"EnumProperty", sizeof(std::uint8_t),
                               mesh->GetClassPrivate()->GetPropertiesSize());
         if (!option || !FProperty::VTableLayoutMap.contains(L"ImportText_Internal")) return false;
@@ -216,7 +219,7 @@ class EnemyGuestTargets {
         return *option->ContainerPtrToValuePtr<std::uint8_t>(mesh) == mode;
     }
 
-    // Native mantle ticks require MIAAnimSeekerBase rather than the sequence pawn's cinema instance.
+    /// Native mantle ticks require MIAAnimSeekerBase rather than the sequence pawn's cinema instance.
     static bool bind_stock_animation(AActor* target, UObject* source) {
         auto* mesh = stock_player_mesh(target);
         auto* skeleton = object_field(source, L"CurrentSkeleton");
@@ -237,7 +240,7 @@ class EnemyGuestTargets {
                animation_object(bound, L"/Script/Engine.AnimInstance:TryGetPawnOwner") == target && tick_hidden_mesh(mesh);
     }
 
-    // Hides the companion's owned visuals independently of the sequence Blueprint's SetVisibility calls.
+    /// Hides the companion's owned visuals independently of the sequence Blueprint's SetVisibility calls.
     static bool hide_visuals(AActor* target) {
         auto* mesh = object_field(target, L"Mesh");
         auto* primitive = static_cast<UClass*>(find(L"/Script/Engine.PrimitiveComponent"));
@@ -268,7 +271,7 @@ class EnemyGuestTargets {
                !enemy_flag(target, L"bIsHided").value_or(true) && target->GetActorEnableCollision();
     }
 
-    // Confirms that only the stock pawn capsule provides the live contact shape.
+    /// Confirms that only the stock pawn capsule provides the live contact shape.
     static UObject* stock_capsule(AActor* actor) {
         auto* capsule = object_field(actor, L"CapsuleComponent");
         auto* type = static_cast<UClass*>(find(L"/Script/Engine.CapsuleComponent"));
@@ -276,7 +279,7 @@ class EnemyGuestTargets {
                object_field(actor, L"RootComponent") == capsule ? capsule : nullptr;
     }
 
-    // Uses one exact deferred stock construction and rejects occupied placement.
+    /// Uses one exact deferred stock construction and rejects occupied placement.
     AActor* spawn(AActor* host, UWorld* world, Pose pose) {
         auto* source_animation = stock_player_animation(host); // Wait for live gameplay animation before constructing a proxy.
         if (!source_animation) return nullptr;
@@ -322,7 +325,7 @@ class EnemyGuestTargets {
         library->ProcessEvent(finish, closing.data());
         if (pawn_.Get() != target || *completed->ContainerPtrToValuePtr<AActor*>(closing.data()) != target ||
             !usable(target) || target->GetWorld() != world) return nullptr;
-        // BeginPlay may already own helpers even if a separate admission guard below fails.
+        /// BeginPlay may already own helpers even if a separate admission guard below fails.
         admission_stage_ = "rope helper ownership";
         rope_ = helper_identity(target, host, L"RopeActor");
         swing_ = helper_identity(target, host, L"RopeSwingHelper");
@@ -347,7 +350,7 @@ class EnemyGuestTargets {
         return target;
     }
 
-    // Captures freshly initialized helper identities for the cleanup witness.
+    /// Captures freshly initialized helper identities for the cleanup witness.
     static FWeakObjectPtr helper_identity(AActor* target, AActor* host, const wchar_t* field) {
         auto* helper = static_cast<AActor*>(object_field(target, field));
         const bool rope = std::wstring_view(field) == L"RopeActor";
@@ -360,7 +363,7 @@ class EnemyGuestTargets {
         return enemy_identity(helper);
     }
 
-    // Verifies that the stock holding manager and any equipped actors belong to this pawn.
+    /// Verifies that the stock holding manager and any equipped actors belong to this pawn.
     static bool independent_items(AActor* target, AActor* host) {
         auto* manager = object_field(target, L"HoldingItemManagerComponent");
         auto* host_manager = object_field(host, L"HoldingItemManagerComponent");
@@ -373,7 +376,7 @@ class EnemyGuestTargets {
         return true;
     }
 
-    // Waits for stock AI to relinquish the target before destroying it.
+    /// Waits for stock AI to relinquish the target before destroying it.
     static bool target_referenced(AActor* context, UWorld* world, AActor* target) {
         auto* call = function(L"/Script/MadeInAbyss.MIAAIBlackboard:GetBlackboardValueAsActor", 2, 24);
         if (!call) return true;
@@ -397,7 +400,7 @@ class EnemyGuestTargets {
         return referenced || !enumerated;
     }
 
-    // Tests the current stock encounter without touching the enemy's targeting logic.
+    /// Tests the current stock encounter without touching the enemy's targeting logic.
     static bool nearby_threat(AActor* enemy, UWorld* world, Pose guest_pose) {
         const auto range = guest_target_range(enemy);
         if (range <= 0.0f || enemy->GetWorld() != world ||
@@ -411,7 +414,7 @@ class EnemyGuestTargets {
         return hp && *hp > 0.0f;
     }
 
-    // Finds a supported live threat with one native class census and no spawner writes.
+    /// Finds a supported live threat with one native class census and no spawner writes.
     bool find_threat(AActor* host, UWorld* world, Pose pose) {
         threat_ = FWeakObjectPtr{};
         for_each_enemy(host, world, [&](AActor* enemy) {
@@ -420,7 +423,7 @@ class EnemyGuestTargets {
         return threat_.Get() != nullptr;
     }
 
-    // Reads only the native movement-ignore entry for this one host capsule and pawn.
+    /// Reads only the native movement-ignore entry for this one host capsule and pawn.
     static std::optional<bool> ignores_target(UObject* capsule, AActor* target) {
         if (!usable(capsule)) return std::nullopt;
         auto* field = scalar(capsule, L"MoveIgnoreActors", L"ArrayProperty", sizeof(FScriptArray),
@@ -435,7 +438,7 @@ class EnemyGuestTargets {
         return std::find(data, data + list->Num(), target) != data + list->Num();
     }
 
-    // Ignores only this pair for host movement. Enemy collision remains active.
+    /// Ignores only this pair for host movement. Enemy collision remains active.
     static bool move_ignore(UObject* capsule, AActor* target, bool ignore) {
         auto* call = function(L"/Script/Engine.PrimitiveComponent:IgnoreActorWhenMoving", 2, 16);
         if (!usable(capsule) || !target || !call ||
@@ -450,7 +453,7 @@ class EnemyGuestTargets {
         return ignores_target(capsule, target) == ignore;
     }
 
-    // A failed admission gets one retry; an integrity failure of a live lease does not.
+    /// A failed admission gets one retry; an integrity failure of a live lease does not.
     void refuse_presence(bool retry = false) {
         const auto prior = std::find_if(admission_failures_.begin(), admission_failures_.end(), [&](const auto& failure) {
             return failure.matches(guest_, map_, appearance_);
@@ -462,11 +465,11 @@ class EnemyGuestTargets {
         }
     }
 
-    // Clears local identities once the owned pawn and native helpers have retired.
+    /// Clears local identities once the owned pawn and native helpers have retired.
     void reset_lease(ULONGLONG now) {
         for (auto& failure : admission_failures_) {
             if (failure.retry_at == AwaitingCleanup && failure.matches(guest_, map_, appearance_)) {
-                // Losing a weak handle alone does not prove that the failed pawn was destroyed.
+                /// Losing a weak handle alone does not prove that the failed pawn was destroyed.
                 failure.retry_at = state_ == State::destroying ? now + RetryDelay : 0;
                 if (failure.retry_at && log_) log_("Host cleaned up the failed guest target and scheduled one retry.");
                 break;
@@ -490,7 +493,7 @@ class EnemyGuestTargets {
         state_ = State::empty;
     }
 
-    // Releases the Party and movement pair before waiting for stock target references.
+    /// Releases the Party and movement pair before waiting for stock target references.
     void retire(ULONGLONG now) {
         if (state_ == State::empty) return;
         target_health_ = 0.0f;
@@ -527,16 +530,16 @@ class EnemyGuestTargets {
             !independent_storage(target, host, true) || !independent_items(target, host) ||
             object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return;
-        // A stock modular load can still finish while the old target is in a Blackboard.
+        /// A stock modular load can still finish while the old target is in a Blackboard.
         hide_visuals(target);
-        // After unlease, keep any AI finishing its current action from landing another contact.
+        /// After unlease, keep any AI finishing its current action from landing another contact.
         target->SetActorEnableCollision(false);
         if (target_referenced(target, target->GetWorld(), target)) return;
         state_ = State::destroying;
         target->K2_DestroyActor();
     }
 
-    // Uses a vacant nonzero Party slot and preserves all existing stock members.
+    /// Uses a vacant nonzero Party slot and preserves all existing stock members.
     void admit(AActor* host, UWorld* world, const RemotePlayer& peer) {
         auto* mode = authority_mode(host, world);
         auto* slots = party(mode);
@@ -586,7 +589,7 @@ class EnemyGuestTargets {
     }
 
 public:
-    // Returns the exact live Party recipient for a host damage callback on the game thread.
+    /// Returns the exact live Party recipient for a host damage callback on the game thread.
     std::optional<EnemyGuestTarget> active_target() const {
         if (state_ != State::active) return std::nullopt;
         auto* pawn = static_cast<AActor*>(pawn_.Get());
@@ -600,14 +603,14 @@ public:
                                                             std::nullopt;
     }
 
-    // Records a native health event only for the currently leased companion.
+    /// Records a native health event only for the currently leased companion.
     float replace_target_health(AActor* pawn, float current) {
         if (!std::isfinite(current) || current < 0.0f) return 0.0f;
         const auto target = active_target();
         return target && target->pawn == pawn ? std::exchange(target_health_, current) : 0.0f;
     }
 
-    // Drives one native pawn from authorized same-map poses, with an optional validated melee request.
+    /// Drives one native pawn from authorized same-map poses, with an optional validated melee request.
     void update(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
                 ULONGLONG now, GameBridge::Log log, PeerId melee_peer = {}) {
         log_ = log;
@@ -623,7 +626,7 @@ public:
         auto* controller = object_field(host, L"Controller");
         const bool local_gameplay = controller && usable(world) && host->GetWorld() == world && map &&
             !stock_menu_flag(controller, L"bIsEventPlay");
-        // Limit this path to the two fields with audited ordinary combat encounters.
+        /// Limit this path to the two fields with audited ordinary combat encounters.
         const auto world_path = local_gameplay ? world->GetPathName() : std::wstring{};
         const bool playable = world_path.starts_with(L"/Game/MadeInAbyss/Maps/04/") ||
                               world_path.starts_with(L"/Game/MadeInAbyss/Maps/07/");
@@ -647,7 +650,7 @@ public:
                 clear();
                 return;
             }
-            // Prefer a recent verified threat and limit rediscovery while an attack finishes.
+            /// Prefer a recent verified threat and limit rediscovery while an attack finishes.
             auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
             if (!threat_nearby && now >= next_census_) {
                 next_census_ = now + CensusInterval;
@@ -673,7 +676,7 @@ public:
         }
     }
 
-    // Unleases on leaving the map or session; subsequent game-thread ticks finish retirement.
+    /// Unleases on leaving the map or session; subsequent game-thread ticks finish retirement.
     void clear() {
         if (state_ == State::active) {
             state_ = State::retiring;

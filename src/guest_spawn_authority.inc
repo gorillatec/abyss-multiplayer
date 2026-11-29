@@ -1,7 +1,7 @@
-// Uses authenticated same-map guest proximity to authorize ordinary stock host spawners.
+/// Uses authenticated same-map guest proximity to authorize ordinary stock host spawners.
 class GuestSpawnAuthority {
 public:
-    // Rebuilds the stock territory set and runs at most one queued spawn per scan.
+    /// Rebuilds the stock territory set and runs at most one queued spawn per scan.
     bool update(AActor* player, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers, ULONGLONG now) {
         if (!usable(world) || !map || peers.empty()) {
             clear();
@@ -24,7 +24,7 @@ public:
             if (identity.Get() == spawner) allowed_.push_back(identity);
         });
         if (allowed_.empty()) return false;
-        // Rotate even after a failed native attempt. Stock collision and allocation still decide success.
+        /// Rotate even after a failed native attempt. Stock collision and allocation still decide success.
         for (std::size_t index = 0; index < allowed_.size(); ++index) {
             const auto position = cursor_++ % allowed_.size();
             auto* spawner = static_cast<AActor*>(allowed_[position].Get());
@@ -35,7 +35,7 @@ public:
         return false;
     }
 
-    // Releases the current scope without modifying the stock spawners' queued records.
+    /// Releases the current scope without modifying the stock spawners' queued records.
     void clear() {
         allowed_.clear();
         world_ = nullptr;
@@ -44,7 +44,7 @@ public:
     }
 
 private:
-    // Tests the guest's last authenticated transform with the stock territory query.
+    /// Tests the guest's last authenticated transform with the stock territory query.
     static bool inside(AActor* spawner, Pose pose) {
         if (!finite(pose)) return false;
         auto* call = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);

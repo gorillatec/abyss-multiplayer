@@ -22,14 +22,14 @@
 namespace abyss {
 namespace {
 
-// Isolate this mod's lobbies from the base game and other mods.
+/// Isolate this mod's lobbies from the base game and other mods.
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "23"; // Adds shared mining state and confirmed melee impact cues.
+constexpr char LobbyVersion[] = "24"; // Adds loot deltas, subset enemy motion and confirmed impact particles.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
-// Limit session fan-out and work per game update.
+/// Limit session fan-out and work per game update.
 constexpr int MaxPlayers = 8;
 constexpr std::size_t MaxPayload = MaxSessionPayload;
 constexpr std::size_t MaxEvents = 256;
@@ -40,10 +40,10 @@ constexpr auto PersonaPollInterval = std::chrono::seconds(1);
 constexpr auto PersonaRequestInterval = std::chrono::seconds(5);
 using Clock = std::chrono::steady_clock;
 
-// A Steam operation stays pending until its call result arrives.
+/// A Steam operation stays pending until its call result arrives.
 enum class Request { none, create, join };
 
-// Compact data copied from Steam before leaving the callback.
+/// Compact data copied from Steam before leaving the callback.
 enum class SignalKind { created, joined, invite, socket, membership };
 struct Signal {
     SignalKind kind{};
@@ -56,7 +56,7 @@ struct Signal {
     bool success{};
 };
 
-// A socket waiting for lobby admission, connecting, or ready for gameplay.
+/// A socket waiting for lobby admission, connecting, or ready for gameplay.
 enum class ConnectionPhase { awaiting_membership, connecting, ready };
 struct Connection {
     PeerId peer{};
@@ -64,14 +64,14 @@ struct Connection {
     Clock::time_point admission_deadline{};
 };
 
-// Holds the immutable label shared with the HUD until Steam provides a new name.
+/// Holds the immutable label shared with the HUD until Steam provides a new name.
 struct PersonaLabel {
     std::shared_ptr<const std::wstring> name; // Empty while Steam loads account details.
     Clock::time_point next_poll{}; // Cached Steam answers can refresh on rename.
     Clock::time_point next_request{}; // Throttles unresolved requests to Steam.
 };
 
-// Copies Steam's UTF-8 display text into a bounded single-line Windows string.
+/// Copies Steam's UTF-8 display text into a bounded single-line Windows string.
 std::wstring decode_persona_name(const char* utf8) {
     constexpr auto limit = static_cast<std::size_t>(k_cchPersonaNameMax);
     const auto length = strnlen_s(utf8, limit + 1);
@@ -92,12 +92,12 @@ std::wstring decode_persona_name(const char* utf8) {
 
 } // namespace
 
-// Owns the Steam API attachment, connection table and queued events.
+/// Owns the Steam API attachment, connection table and queued events.
 struct SteamTransport::Impl {
-    // Attaches an optional logger without requiring Steam during construction.
+    /// Attaches an optional logger without requiring Steam during construction.
     explicit Impl(void (*logger)(const char*)) : log_(logger) {}
 
-    // Detaches callbacks, leaving a Steam API pipe opened by the game intact.
+    /// Detaches callbacks, leaving a Steam API pipe opened by the game intact.
     ~Impl() {
         if (!sockets_) {
             return;
@@ -113,14 +113,14 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Writes a local diagnostic when the caller supplied a logger.
+    /// Writes a local diagnostic when the caller supplied a logger.
     void log(const char* text) const {
         if (log_) {
             log_(text);
         }
     }
 
-    // Initializes the SDK or borrows the existing app pipe.
+    /// Initializes the SDK or borrows the existing app pipe.
     bool initialize() {
         if (sockets_) {
             return true;
@@ -130,7 +130,7 @@ struct SteamTransport::Impl {
             log("Steam initialization failed. Launch Made in Abyss through Steam.");
             return false;
         }
-        // Resolve all interfaces before registering callbacks.
+        /// Resolve all interfaces before registering callbacks.
         auto* utils = SteamUtils();
         auto* user = SteamUser();
         auto* sockets = SteamNetworkingSockets();
@@ -158,10 +158,10 @@ struct SteamTransport::Impl {
         return true;
     }
 
-    // Copies callback data while holding a lock independent of Steam API calls.
+    /// Copies callback data while holding a lock independent of Steam API calls.
     void post(Signal signal) {
         std::lock_guard<std::mutex> lock(inbox_mutex_);
-        // Reserve one slot for the one lobby request allowed in flight.
+        /// Reserve one slot for the one lobby request allowed in flight.
         const bool result = signal.kind == SignalKind::created || signal.kind == SignalKind::joined;
         if (inbox_count_ < inbox_.size() - (result ? 0 : 1)) {
             inbox_[inbox_count_++] = signal;
@@ -170,24 +170,24 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Queues completed Steam lobby creation.
+    /// Queues completed Steam lobby creation.
     void on_created(LobbyCreated_t* info, bool io_failure) {
         post({SignalKind::created, info ? info->m_ulSteamIDLobby : 0, 0, 0, 0, {},
               0, info && !io_failure && info->m_eResult == k_EResultOK});
     }
 
-    // Queues completed Steam lobby entry.
+    /// Queues completed Steam lobby entry.
     void on_joined(LobbyEnter_t* info, bool io_failure) {
         post({SignalKind::joined, info ? info->m_ulSteamIDLobby : 0, 0, 0, 0, {},
               0, info && !io_failure && info->m_EChatRoomEnterResponse == k_EChatRoomEnterResponseSuccess});
     }
 
-    // Queues a lobby invite accepted through the overlay or Steam chat.
+    /// Queues a lobby invite accepted through the overlay or Steam chat.
     void on_invite(GameLobbyJoinRequested_t* info) {
         post({SignalKind::invite, info->m_steamIDLobby.ConvertToUint64()});
     }
 
-    // Copies lobby departure data without changing shared transport state.
+    /// Copies lobby departure data without changing shared transport state.
     void on_membership_changed(LobbyChatUpdate_t* info) {
         constexpr auto Departure = k_EChatMemberStateChangeLeft | k_EChatMemberStateChangeDisconnected |
                                    k_EChatMemberStateChangeKicked | k_EChatMemberStateChangeBanned;
@@ -196,14 +196,14 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Copies a socket state transition and its authenticated identity.
+    /// Copies a socket state transition and its authenticated identity.
     void on_connection_changed(SteamNetConnectionStatusChangedCallback_t* info) {
         const auto& connection = info->m_info;
         post({SignalKind::socket, connection.m_identityRemote.GetSteamID64(), 0, info->m_hConn,
               connection.m_hListenSocket, connection.m_eState, connection.m_eEndReason});
     }
 
-    // Creates an invite-only Steam lobby and a Steam P2P listen socket.
+    /// Creates an invite-only Steam lobby and a Steam P2P listen socket.
     void host_or_invite() {
         if (!initialize()) {
             return;
@@ -231,7 +231,7 @@ struct SteamTransport::Impl {
         create_result_.Set(call, this, &Impl::on_created);
     }
 
-    // Uses Steam's existing overlay for friend selection.
+    /// Uses Steam's existing overlay for friend selection.
     void show_invite_dialog() {
         if (SteamUtils()->IsOverlayEnabled()) {
             friends_->ActivateGameOverlayInviteDialog(lobby_);
@@ -240,7 +240,7 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Commits a newly created room, then publishes its immutable host identity.
+    /// Commits a newly created room, then publishes its immutable host identity.
     void finish_create(const Signal& signal) {
         request_ = Request::none;
         if (!signal.success || cancelled_) {
@@ -266,7 +266,7 @@ struct SteamTransport::Impl {
         show_invite_dialog();
     }
 
-    // Starts joining only while idle so a late invite cannot disrupt a game.
+    /// Starts joining only while idle so a late invite cannot disrupt a game.
     void join_lobby(PeerId id) {
         if (role_ != TransportRole::idle || request_ != Request::none) {
             log("Invite ignored while a Steam lobby is active or being joined.");
@@ -284,7 +284,7 @@ struct SteamTransport::Impl {
         join_result_.Set(call, this, &Impl::on_joined);
     }
 
-    // Checks both the mod marker and unchanged host before dialing Steam.
+    /// Checks both the mod marker and unchanged host before dialing Steam.
     void finish_join(const Signal& signal) {
         request_ = Request::none;
         if (!signal.success || cancelled_) {
@@ -332,13 +332,13 @@ struct SteamTransport::Impl {
         connections_.emplace(handle, Connection{host, ConnectionPhase::connecting});
     }
 
-    // Finds the socket bound to an authenticated identity.
+    /// Finds the socket bound to an authenticated identity.
     auto find_peer(PeerId peer) {
         return std::find_if(connections_.begin(), connections_.end(),
                             [peer](const auto& entry) { return entry.second.peer == peer; });
     }
 
-    // Resolves members through the lobby, including guests without a direct socket here.
+    /// Resolves members through the lobby, including guests without a direct socket here.
     bool lobby_has_member(CSteamID account, int member_count) const {
         for (int index = 0; index < member_count; ++index) {
             if (matchmaking_->GetLobbyMemberByIndex(lobby_, index) == account) {
@@ -348,7 +348,7 @@ struct SteamTransport::Impl {
         return false;
     }
 
-    // Uses the local Steam cache and asynchronously requests a name only when needed.
+    /// Uses the local Steam cache and asynchronously requests a name only when needed.
     std::shared_ptr<const std::wstring> display_name(PeerId peer) {
         const CSteamID account(peer);
         if (!friends_ || !lobby_.IsValid() || role_ == TransportRole::idle ||
@@ -382,7 +382,7 @@ struct SteamTransport::Impl {
         return label.name;
     }
 
-    // Accepts only sockets on this listener and keeps future admission bounded.
+    /// Accepts only sockets on this listener and keeps future admission bounded.
     void incoming(const Signal& signal) {
         if (signal.id == 0 || signal.id == local_id_ ||
             !CSteamID(signal.id).BIndividualAccount() || !CSteamID(signal.id).IsValid() ||
@@ -394,7 +394,7 @@ struct SteamTransport::Impl {
                                                            Clock::now() + MembershipGrace});
     }
 
-    // Handles only connection callbacks belonging to this mod.
+    /// Handles only connection callbacks belonging to this mod.
     void socket_event(const Signal& signal) {
         auto connection = connections_.find(signal.connection);
         if (connection == connections_.end()) {
@@ -419,7 +419,7 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Logs the relay point of presence when Steam reports an active one.
+    /// Logs the relay point of presence when Steam reports an active one.
     void log_connection(HSteamNetConnection handle) {
         SteamNetConnectionInfo_t info{};
         if (!sockets_->GetConnectionInfo(handle, &info) || !info.m_idPOPRelay) {
@@ -433,7 +433,7 @@ struct SteamTransport::Impl {
         log(message);
     }
 
-    // Ends a socket when its user leaves the private lobby.
+    /// Ends a socket when its user leaves the private lobby.
     void lobby_departure(const Signal& signal) {
         if (lobby_.ConvertToUint64() == signal.id) {
             if (signal.subject == local_id_) {
@@ -445,7 +445,7 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Waits briefly for Steam membership to catch up to an arriving socket.
+    /// Waits briefly for Steam membership to catch up to an arriving socket.
     void admit_members() {
         if (role_ != TransportRole::host) {
             return;
@@ -466,7 +466,7 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Wraps a received message in an event and releases Steam's buffer.
+    /// Wraps a received message in an event and releases Steam's buffer.
     void receive() {
         for (const auto& entry : connections_) {
             if (entry.second.phase != ConnectionPhase::ready || events_.size() >= MaxEvents) {
@@ -489,7 +489,7 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Services Steam and serializes every game-facing transport event.
+    /// Services Steam and serializes every game-facing transport event.
     void tick() {
         if (!sockets_) {
             return;
@@ -534,13 +534,13 @@ struct SteamTransport::Impl {
         receive();
     }
 
-    // Closes one socket and reports departure only if it had established.
+    /// Closes one socket and reports departure only if it had established.
     void close_peer(std::map<HSteamNetConnection, Connection>::iterator entry) {
         sockets_->CloseConnection(entry->first, 0, nullptr, false);
         personas_.erase(entry->second.peer);
         if (entry->second.phase == ConnectionPhase::ready) {
             const auto peer = entry->second.peer;
-            // Remove buffered messages from the departing connection.
+            /// Remove buffered messages from the departing connection.
             events_.erase(std::remove_if(events_.begin(), events_.end(), [peer](const auto& event) {
                 return event.peer == peer && event.kind == TransportEventKind::message;
             }), events_.end());
@@ -549,7 +549,7 @@ struct SteamTransport::Impl {
         connections_.erase(entry);
     }
 
-    // A guest session always ends when its host connection ends.
+    /// A guest session always ends when its host connection ends.
     void disconnect(PeerId peer) {
         const auto connection = find_peer(peer);
         if (connection == connections_.end()) {
@@ -562,7 +562,7 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Drops all session state while retaining Steam API initialization.
+    /// Drops all session state while retaining Steam API initialization.
     void close_session() {
         for (const auto& entry : connections_) {
             sockets_->CloseConnection(entry.first, 0, nullptr, false);
@@ -583,13 +583,13 @@ struct SteamTransport::Impl {
         }
     }
 
-    // Marks asynchronous joins or creates for cleanup on eventual completion.
+    /// Marks asynchronous joins or creates for cleanup on eventual completion.
     void leave() {
         cancelled_ = request_ != Request::none;
         close_session();
     }
 
-    // Uses unreliable no-delay delivery for motion and reliable delivery for RPCs.
+    /// Uses unreliable no-delay delivery for motion and reliable delivery for RPCs.
     bool send(PeerId peer, const std::uint8_t* data, std::size_t size, bool reliable) {
         if (!data || !size || size > MaxPayload) {
             return false;
@@ -604,7 +604,7 @@ struct SteamTransport::Impl {
                                                 flags, nullptr) == k_EResultOK;
     }
 
-    // Writer and Steam interfaces belong to the caller's transport thread.
+    /// Writer and Steam interfaces belong to the caller's transport thread.
     void (*log_)(const char*){};
     ISteamNetworkingSockets* sockets_{};
     ISteamMatchmaking* matchmaking_{};
@@ -612,7 +612,7 @@ struct SteamTransport::Impl {
     PeerId local_id_{};
     bool owns_steam_{};
 
-    // Lobby state and authenticated peers, excluding the local user.
+    /// Lobby state and authenticated peers, excluding the local user.
     CSteamID lobby_;
     HSteamListenSocket listener_{};
     TransportRole role_{TransportRole::idle};
@@ -622,7 +622,7 @@ struct SteamTransport::Impl {
     std::map<PeerId, PersonaLabel> personas_; // Display text for at most seven lobby peers.
     std::deque<TransportEvent> events_;
 
-    // Callback inbox may be written by Steam on another game thread.
+    /// Callback inbox may be written by Steam on another game thread.
     std::mutex inbox_mutex_;
     std::array<Signal, CallbackCapacity> inbox_{};
     std::size_t inbox_count_{};

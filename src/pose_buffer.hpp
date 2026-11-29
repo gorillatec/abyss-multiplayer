@@ -9,10 +9,10 @@
 
 namespace abyss {
 
-// Presents an authoritative peer pose on a slightly delayed render timeline.
+/// Presents an authoritative peer pose on a slightly delayed render timeline.
 class PoseBuffer {
 public:
-    // Starts a new appearance at its first authoritative pose.
+    /// Starts a new appearance at its first authoritative pose.
     void reset(const RemotePlayer& player, std::uint64_t received_at) {
         samples_[0] = {player.pose, received_at};
         count_ = 1;
@@ -24,7 +24,7 @@ public:
         fallback_until_ = 0;
     }
 
-    // Accepts one fresh pose from the active appearance, including sequence wrap.
+    /// Accepts one fresh pose from the active appearance, including sequence wrap.
     bool push(const RemotePlayer& player, std::uint64_t received_at) {
         if (count_ == 0) {
             reset(player, received_at);
@@ -39,13 +39,13 @@ public:
         const float dx = player.pose.x - newest.pose.x;
         const float dy = player.pose.y - newest.pose.y;
         const float dz = player.pose.z - newest.pose.z;
-        // Large authority jumps should not pull the visual across the map.
+        /// Large authority jumps should not pull the visual across the map.
         if (dx * dx + dy * dy + dz * dz > TeleportDistance * TeleportDistance) {
             reset(player, received_at);
             return true;
         }
 
-        // A fresh packet only changes the display instantly if we had been predicting.
+        /// A fresh packet only changes the display instantly if we had been predicting.
         const auto view_time = render_time(received_at);
         const bool predicted = view_time > newest.received_at;
         const Pose before = predicted ? present_at(view_time, received_at) : Pose{};
@@ -65,13 +65,13 @@ public:
         return true;
     }
 
-    // Samples once per render frame without adding a continuous low-pass delay.
+    /// Samples once per render frame without adding a continuous low-pass delay.
     Pose sample(std::uint64_t now) {
         if (count_) {
             const auto& newest = samples_[count_ - 1];
             const auto& velocity = newest.pose.velocity;
-            // Idle peers do not send snapshots regularly. Check moving gaps against 35 ms
-            // even during fallback so repeated gaps do not constantly switch the delay.
+            /// Idle peers do not send snapshots regularly. Check moving gaps against 35 ms
+            /// even during fallback so repeated gaps do not constantly switch the delay.
             if ((velocity.x != 0 || velocity.y != 0 || velocity.z != 0) &&
                 elapsed_since(now, newest.received_at) > NormalDelay) {
                 fallback_until_ = now + FallbackHold;
@@ -82,7 +82,7 @@ public:
     }
 
 private:
-    // Evaluates the display at a specified time without advancing the render cursor.
+    /// Evaluates the display at a specified time without advancing the render cursor.
     Pose present_at(std::uint64_t time, std::uint64_t now) const {
         auto pose = evaluate(time);
         if (now >= corrected_at_ && now - corrected_at_ < CorrectionDuration) {
@@ -97,29 +97,29 @@ private:
         return pose;
     }
 
-    // Use the longer buffer during gaps, then recover 1 ms per 10 ms of calm time.
+    /// Use the longer buffer during gaps, then recover 1 ms per 10 ms of calm time.
     static constexpr std::uint64_t NormalDelay = 35;
     static constexpr std::uint64_t FallbackDelay = 65;
     static constexpr std::uint64_t FallbackHold = 1000;
     static constexpr std::uint64_t RecoveryStep = 10;
-    // Bound prediction to limit overshoot on stops and turns.
+    /// Bound prediction to limit overshoot on stops and turns.
     static constexpr std::uint64_t PredictionLimit = 50;
     static constexpr std::uint64_t CorrectionDuration = 65;
     static constexpr std::uint64_t LongestBlend = 110;
     static constexpr float TeleportDistance = 450.0f;
 
-    // An accepted network snapshot and its time on this machine.
+    /// An accepted network snapshot and its time on this machine.
     struct Snapshot {
         Pose pose{};
         std::uint64_t received_at{};
     };
 
-    // Saturating subtraction also handles a future recovery deadline.
+    /// Saturating subtraction also handles a future recovery deadline.
     static std::uint64_t elapsed_since(std::uint64_t now, std::uint64_t then) {
         return now > then ? now - then : 0;
     }
 
-    // Growing the buffer may briefly hold the cursor, never move it backward.
+    /// Growing the buffer may briefly hold the cursor, never move it backward.
     std::uint64_t render_time(std::uint64_t now) const {
         const auto recovered = std::min(FallbackDelay - NormalDelay,
                                         elapsed_since(now, fallback_until_) / RecoveryStep);
@@ -127,7 +127,7 @@ private:
         return std::max(rendered_at_, elapsed_since(now, delay));
     }
 
-    // Blends the position and velocity while turning along the shorter arc.
+    /// Blends the position and velocity while turning along the shorter arc.
     static Pose interpolate(const Pose& a, const Pose& b, float mix) {
         const auto blend = [mix](float from, float to) { return from + (to - from) * mix; };
         return {blend(a.x, b.x), blend(a.y, b.y), blend(a.z, b.z),
@@ -136,7 +136,7 @@ private:
                  blend(a.velocity.z, b.velocity.z)}};
     }
 
-    // Finds the surrounding snapshots or predicts briefly past the newest one.
+    /// Finds the surrounding snapshots or predicts briefly past the newest one.
     Pose evaluate(std::uint64_t time) const {
         if (count_ == 0) {
             return {};
@@ -154,7 +154,7 @@ private:
             const auto& previous = samples_[i - 1];
             const auto duration = std::min(next.received_at - previous.received_at, LongestBlend);
             const auto start = next.received_at - duration;
-            // An idle pose can be seconds old. Start the blend near the new sample.
+            /// An idle pose can be seconds old. Start the blend near the new sample.
             if (time < start) {
                 auto held = previous.pose;
                 held.velocity = {};
@@ -177,7 +177,7 @@ private:
         return pose;
     }
 
-    // Retain the 65 ms interpolation bracket at 60 Hz, including brief bursts.
+    /// Retain the 65 ms interpolation bracket at 60 Hz, including brief bursts.
     std::array<Snapshot, 8> samples_{};
     std::size_t count_{};
     std::uint32_t appearance_{};
@@ -185,7 +185,7 @@ private:
     std::uint64_t rendered_at_{}; // Most recent time actually presented.
     std::uint64_t fallback_until_{}; // End of the hold after the latest moving gap.
 
-    // Keeps the rendered pose continuous when a new sample corrects prediction.
+    /// Keeps the rendered pose continuous when a new sample corrects prediction.
     Pose correction_{};
     std::uint64_t corrected_at_{};
 };

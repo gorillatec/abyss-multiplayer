@@ -1,4 +1,4 @@
-// Reads an enemy or spawner flag without assuming a native object offset.
+/// Reads an enemy or spawner flag without assuming a native object offset.
 std::optional<bool> enemy_flag(UObject* object, const wchar_t* name) {
     const auto size = object->GetClassPrivate()->GetPropertiesSize();
     auto* flag = scalar(object, name, L"BoolProperty", 1, size);
@@ -9,7 +9,7 @@ std::optional<bool> enemy_flag(UObject* object, const wchar_t* name) {
                   std::nullopt;
 }
 
-// Limits direct stock damage to ordinary Blueprints using the audited native enemy base.
+/// Limits direct stock damage to ordinary Blueprints using the audited native enemy base.
 bool ordinary_enemy_damage_target(AActor* enemy) {
     auto* type = enemy->GetClassPrivate();
     if (!type->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/") ||
@@ -17,7 +17,7 @@ bool ordinary_enemy_damage_target(AActor* enemy) {
         enemy_flag(enemy, L"bSpawnSequence").value_or(true)) {
         return false;
     }
-    // Native subclasses can implement their own phase and damage rules.
+    /// Native subclasses can implement their own phase and damage rules.
     for (unsigned depth = 0; usable(type) && depth < 16; ++depth) {
         const auto path = type->GetPathName();
         if (path.starts_with(L"/Script/")) {
@@ -33,13 +33,13 @@ bool ordinary_enemy_damage_target(AActor* enemy) {
     return false;
 }
 
-// Validates a reflected HitResult argument before sharing it between stock calls.
+/// Validates a reflected HitResult argument before sharing it between stock calls.
 FProperty* enemy_hit_result(UFunction* call, const wchar_t* name, UScriptStruct* type) {
     auto* property = scalar(call, name, L"StructProperty", type->GetStructureSize(), call->GetParmsSize());
     return property && static_cast<FStructProperty*>(property)->GetStruct() == type ? property : nullptr;
 }
 
-// Obtains an engine-owned weak identity without changing a stock actor's lifetime.
+/// Obtains an engine-owned weak identity without changing a stock actor's lifetime.
 FWeakObjectPtr enemy_identity(AActor* actor) {
     FWeakObjectPtr identity;
     identity = actor;
@@ -58,7 +58,7 @@ FWeakObjectPtr enemy_identity(AActor* actor) {
     return identity;
 }
 
-// Applies an admitted normal hit through the game's stock point-damage path.
+/// Applies an admitted normal hit through the game's stock point-damage path.
 bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controller, Pose source, float amount) {
     auto* collider = object_field(victim, L"CapsuleComponent");
     auto* capsule_class = static_cast<UClass*>(find(L"/Script/Engine.CapsuleComponent"));
@@ -80,7 +80,7 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
         return false;
     }
 
-    // Build the native weak hit references through Unreal rather than storing raw addresses.
+    /// Build the native weak hit references through Unreal rather than storing raw addresses.
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
     auto* make = function(L"/Script/Engine.GameplayStatics:MakeHitResult", 17, 512, true);
     auto* apply = function(L"/Script/Engine.GameplayStatics:ApplyPointDamage", 8, 512, true);
@@ -97,7 +97,7 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
         return false;
     }
 
-    // Build the native hit direction from the source and the real target capsule.
+    /// Build the native hit direction from the source and the real target capsule.
     std::array<float, 3> point{};
     if (!components(collider, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point)) {
         return false;
@@ -113,7 +113,7 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
 
     alignas(16) std::array<std::byte, 512> make_frame{};
     alignas(16) std::array<std::byte, 512> apply_frame{};
-    // All inputs must match the reflected engine ABI before the damage call can run.
+    /// All inputs must match the reflected engine ABI before the damage call can run.
     const auto put = [](UFunction* call, void* frame, const wchar_t* name, const wchar_t* kind, const auto& value) {
         auto* field = scalar(call, name, kind, sizeof(value), call->GetParmsSize());
         if (!field) {
@@ -152,7 +152,7 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     std::memcpy(hit_info->ContainerPtrToValuePtr<void>(apply_frame.data()),
                 made->ContainerPtrToValuePtr<void>(make_frame.data()), made->GetElementSize());
 
-    // MakeHitResult has just allocated the engine serial for the target's weak reference.
+    /// MakeHitResult has just allocated the engine serial for the target's weak reference.
     FWeakObjectPtr target;
     target = victim;
     if (target.Get() != victim) {
@@ -164,7 +164,7 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     return after && *after < *before;
 }
 
-// Keeps native damage attribution on the guest's matched host-owned companion.
+/// Keeps native damage attribution on the guest's matched host-owned companion.
 bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit) {
     constexpr auto CompanionClass =
         L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
@@ -176,7 +176,7 @@ bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit)
            apply_stock_point_damage(enemy, companion, nullptr, actor_pose(companion), hit.damage);
 }
 
-// The stock generic damage path handles a valid hit even if its visual source retired before arrival.
+/// The stock generic damage path handles a valid hit even if its visual source retired before arrival.
 bool apply_shared_enemy_damage(AActor* player, AActor* mirror, float amount) {
     auto* controller = object_field(player, L"Controller");
     if (!usable(player) || !controller || object_field(controller, L"Pawn") != player ||

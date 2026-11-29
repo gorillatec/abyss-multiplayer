@@ -26,7 +26,7 @@ constexpr float CoordinateLimit = 10'000'000.0f; // Matches the session's world 
 constexpr float YawLimit = 1'000'000.0f; // Matches the session's rotation bounds.
 std::atomic<std::uint32_t> next_temporary{}; // Makes temporary names distinct within a process.
 
-// Uses only known campaign identifiers for local folder names.
+/// Uses only known campaign identifiers for local folder names.
 const wchar_t* campaign_folder(Campaign campaign) {
     switch (campaign) {
     case Campaign::hello: return L"hello";
@@ -35,7 +35,7 @@ const wchar_t* campaign_folder(Campaign campaign) {
     }
 }
 
-// Rejects travel, unrecognized campaigns and unreasonable transforms.
+/// Rejects travel, unrecognized campaigns and unreasonable transforms.
 bool valid(const PlayerCheckpoint& checkpoint) {
     const auto& pose = checkpoint.pose;
     return checkpoint.map && checkpoint.level && checkpoint.level <= MaxLevel &&
@@ -45,12 +45,12 @@ bool valid(const PlayerCheckpoint& checkpoint) {
            (!checkpoint.vitals || valid_player_vitals(*checkpoint.vitals));
 }
 
-// A numeric Steam ID cannot escape the selected save directory.
+/// A numeric Steam ID cannot escape the selected save directory.
 std::filesystem::path record_path(const std::filesystem::path& directory, PeerId player) {
     return directory / (std::to_wstring(player) + L".dat");
 }
 
-// Uses a same-directory atomic replacement; a failed write leaves the old file intact.
+/// Uses a same-directory atomic replacement; a failed write leaves the old file intact.
 bool commit(const std::filesystem::path& destination, const std::string& record) {
     const auto temporary = std::filesystem::path(
         destination.native() + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +

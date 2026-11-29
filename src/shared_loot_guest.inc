@@ -1,7 +1,7 @@
-// Displays stock host loot without running a second copy of the pickup Blueprint.
+/// Displays stock host loot without running a second copy of the pickup Blueprint.
 class SharedLootDisplay {
 public:
-    // Uses one interaction radius for a guest's key press and host-side validation.
+    /// Uses one interaction radius for a guest's key press and host-side validation.
     static std::uint32_t nearest(const LootView& view, MapId map, Pose player) {
         if (view.map != map) return 0;
         constexpr float Reach = 220.0f;
@@ -20,6 +20,7 @@ public:
         return id;
     }
 
+    /// Reconciles display-only loot actors with the authoritative same-map roster.
     void show(UWorld* world, MapId map, const LootView& view, const EnemyMirror& enemies, ULONGLONG now) {
         if (view.map != map) {
             clear();
@@ -59,13 +60,14 @@ public:
                 }
                 actor->K2_DestroyActor();
             }
-            // A failed old mesh must not prevent nearby pickups from appearing.
+            /// A failed old mesh must not prevent nearby pickups from appearing.
             unavailable_.push_back(item.id);
             break;
         }
     }
 
-    // Retires only display actors created by this module.
+    /// Retires only display actors created by this module.
+    /// Hides only the prompt currently borrowed by this module.
     void clear() {
         for (const auto& [id, entry] : display_) {
             if (auto* actor = static_cast<AActor*>(entry.Get()); usable(actor)) actor->K2_DestroyActor();
@@ -76,7 +78,7 @@ public:
     }
 
 private:
-    // Uses a stock floor pickup mesh or the final stock death pose of a carcass.
+    /// Uses a stock floor pickup mesh or the final stock death pose of a carcass.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
         const bool corpse = item.kind == LootKind::corpse;
         auto* mesh = corpse ? load_typed_asset(item.mesh, L"/Script/Engine.SkeletalMesh", L"SkeletalMesh") :
@@ -108,7 +110,7 @@ private:
         return nullptr;
     }
 
-    // The normal stock death clips have a pose at their last frame.
+    /// The normal stock death clips have a pose at their last frame.
     static bool corpse_pose(UObject* component, UObject* mesh, std::string_view path) {
         auto* sequence = stock_corpse_sequence(mesh, path);
         const auto duration = action_length(sequence);
@@ -123,9 +125,10 @@ private:
     ULONGLONG spawn_at_{};
 };
 
-// Borrows the local player's shipped action prompt only while stock has no action selected.
+/// Borrows the local player's shipped action prompt only while stock has no action selected.
 class SharedLootPrompt {
 public:
+    /// Shows a borrowed stock prompt while a nearby shared item has no native interaction.
     void update(AActor* player, std::uint32_t item, LootKind kind, bool stock_interaction) {
         auto* help = action_help(player);
         if (!item || !help || stock_interaction) {
@@ -141,7 +144,7 @@ public:
         }
     }
 
-    // Uses the actual stock action event, before the controller clears its one-frame input state.
+    /// Uses the actual stock action event, before the controller clears its one-frame input state.
     std::uint32_t activation(UObject* receiver, UFunction* event) const {
         if (!item_ || !receiver || !event || owner_.Get() != receiver) return 0;
         static const FName left_face(L"OnPressedRL", FNAME_Add);
@@ -150,7 +153,7 @@ public:
         return action == left_face || action == top_face ? item_ : 0;
     }
 
-    // A stock system can replace our prompt without our cleanup hiding its message.
+    /// A stock system can replace our prompt without our cleanup hiding its message.
     void stock_event(UObject* receiver, UFunction* event) {
         if (changing_ || !item_ || !receiver || !event || receiver != action_help(owner_.Get())) return;
         static const FName show_name(L"Show", FNAME_Add);
@@ -174,6 +177,7 @@ public:
     }
 
 private:
+    /// Returns the exact stock action prompt component owned by the player.
     static UObject* action_help(UObject* player) {
         auto* help = object_field(player, L"ActionHelpComponent");
         constexpr auto Path = L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickActionHelpWithInterfaceComponent."
@@ -181,11 +185,13 @@ private:
         return help && help->GetOuterPrivate() == player && help->GetClassPrivate()->GetPathName() == Path ? help : nullptr;
     }
 
+    /// Resolves a reflected method only when its parameter count and frame size are bounded.
     static UFunction* method(UObject* object, const wchar_t* name, unsigned parameters, unsigned limit) {
         auto* call = usable(object) ? object->GetFunctionByNameInChain(name) : nullptr;
         return usable(call) && call->GetNumParms() == parameters && call->GetParmsSize() <= limit ? call : nullptr;
     }
 
+    /// Reads the stock prompt state, preserving unknown when its ABI is unavailable.
     static std::optional<bool> opened(UObject* help) {
         auto* call = method(help, L"IsOpenedHelp", 1, 8);
         auto* result = call ? scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
@@ -195,6 +201,7 @@ private:
         return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
     }
 
+    /// Invokes the stock prompt with a localized action label for the loot kind.
     bool show(UObject* help, LootKind kind) {
         auto* call = method(help, L"Show", 2, 48);
         auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
@@ -231,7 +238,7 @@ private:
     bool changing_{}; // Our reflected Show call must not release its own prompt.
 };
 
-// Confirms a unique quest item in the actual native Important tab.
+/// Confirms a unique quest item in the actual native Important tab.
 std::optional<bool> important_loot_present(AActor* player, std::uint32_t item) {
     auto* world = player->GetWorld();
     auto* instance = object_field(world, L"OwningGameInstance");
@@ -250,7 +257,7 @@ std::optional<bool> important_loot_present(AActor* player, std::uint32_t item) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-// Reads the native quantity so failed or partial grants cannot be credited twice.
+/// Reads the native quantity so failed or partial grants cannot be credited twice.
 std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t item, bool important) {
     if (important) {
         const auto owned = important_loot_present(player, item);
@@ -266,10 +273,10 @@ std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t it
     return std::max(0, *result->ContainerPtrToValuePtr<std::int32_t>(frame.data()));
 }
 
-// Distinguishes confirmed inventory writes from a pending or unreadable result.
+/// Distinguishes confirmed inventory writes from a pending or unreadable result.
 enum class StockLootResult { waiting, granted, unverified };
 
-// Uses the same on-screen receipt as a stock pickup, after a native count increase.
+/// Uses the same on-screen receipt as a stock pickup, after a native count increase.
 void show_stock_loot_receipt(AActor* player, std::uint32_t item) {
     auto* controller = object_field(player, L"Controller");
     if (!controller || object_field(controller, L"Pawn") != player || controller->GetClassPrivate()->GetPathName() !=
@@ -284,7 +291,7 @@ void show_stock_loot_receipt(AActor* player, std::uint32_t item) {
     controller->ProcessEvent(call, frame.data());
 }
 
-// Applies the verified stock list to the locally possessed player, retaining items until they fit.
+/// Applies the verified stock list to the locally possessed player, retaining items until they fit.
 StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::Log log) {
     auto* check = function(L"/Script/MadeInAbyss.MIAPlayerBase:CanAddItems", 2, 32);
     auto* add = function(L"/Script/MadeInAbyss.MIAPlayerBase:AddItems", 1, 32);

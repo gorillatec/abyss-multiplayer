@@ -1,5 +1,5 @@
-/// Holds one stock controller movement-input lock for a shared carcass animation.
-class DismantleMovementLock {
+/// Holds one stock controller movement-input lock for a shared loot animation.
+class LootMovementLock {
 public:
     /// Owns only one input lock, without changing the pawn's movement mode or ability state.
     bool acquire(AActor* player) {
@@ -52,53 +52,135 @@ private:
     FWeakObjectPtr controller_; // Unreal stacks SetIgnoreMoveInput; release exactly the entry we added.
 };
 
-/// Plays the stock carve pose on the existing player graph and returns the authored cut time.
-float play_stock_dismantle(AActor* player, bool backpack, float* duration = nullptr) {
-    if (duration) *duration = 0.0f;
+/// Tracks one visual-only dynamic montage on the current stock player AnimInstance.
+struct StockLootAnimation {
+    EffectIdentity anim; // Exact possessed player's graph when the animation began.
+    EffectIdentity montage; // Exact private dynamic montage, never a stock gameplay montage.
+    float marker{}; // Authored stock AN_GimmickHit contact in montage seconds.
+    float duration{}; // Clip length at the verified unit play rate.
+};
+
+/// Reads the stock inventory's equipped backpack without invoking a native interface thunk on the wrong object type.
+std::optional<bool> stock_loot_backpack(AActor* player) {
+    auto* component = object_field(player, L"BackpackComponent");
+    auto* type = find(L"/Script/MadeInAbyss.MIABackPackComponent");
+    if (!component || !usable(type) || component->GetClassPrivate() != type || component->GetOuterPrivate() != player) return std::nullopt;
+    auto* field = component->GetPropertyByNameInChain(L"BackPack");
+    if (!field || field->GetElementSize() <= 0 ||
+        scalar(component, L"BackPack", L"StructProperty", field->GetElementSize(),
+               component->GetClassPrivate()->GetPropertiesSize()) != field) return std::nullopt;
+    auto* stock = static_cast<FStructProperty*>(field)->GetStruct().Get();
+    if (!usable(stock) || stock->GetPathName() != L"/Script/MadeInAbyss.MIABackPack" ||
+        stock->GetStructureSize() != field->GetElementSize()) return std::nullopt;
+    const auto id = animation_field<std::int32_t>({stock, field->ContainerPtrToValuePtr<void>(component)},
+                                                 L"ID", L"IntProperty");
+    return id ? std::optional(*id > 0) : std::nullopt;
+}
+
+/// Maps the host's checked native loot presentation to an exact stock montage family.
+std::string_view stock_loot_montage_name(LootKind kind) {
+    switch (kind) {
+    case LootKind::corpse:
+    case LootKind::fish:
+        return "AM_Seeker_C_Divide";
+    case LootKind::ground:
+    case LootKind::gather_marker:
+    case LootKind::gather_bait:
+        return "AM_Seeker_C_PickUpBait";
+    case LootKind::ground_lure:
+    case LootKind::ground_skeletal:
+        return "AM_Seeker_C_Hold_TakeOut";
+    case LootKind::fruit:
+        return "AM_Seeker_C_Hold_Pick";
+    case LootKind::gather_pluck:
+        return "AM_Seeker_C_PluckUp";
+    case LootKind::ground_take_out:
+    case LootKind::gather_take_out:
+        return "AM_Seeker_C_Hold_M_TakeOut";
+    default:
+        return {};
+    }
+}
+
+/// Allows stock cosmetic audio on the sequence; award and cancel notifies stay on the unseen original montage.
+bool cosmetic_loot_sequence(UObject* clip) {
+    auto* type = clip->GetClassPrivate();
+    const auto* field = scalar(clip, L"Notifies", L"ArrayProperty", sizeof(FScriptArray), type->GetPropertiesSize());
+    if (!field) return false;
+    const auto* list = field->ContainerPtrToValuePtr<FScriptArray>(clip);
+    if (list->Num() == 0) return true; // Stock Hold_TakeOut sequences are silent.
+    const auto rows = animation_rows({type, clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 8);
+    if (!rows.type || rows.count != list->Num()) return false;
+    for (int index = 0; index < rows.count; ++index) {
+        const auto row = rows.row(index);
+        const auto cue = animation_field<UObject*>(row, L"Notify", L"ObjectProperty");
+        const auto state = animation_field<UObject*>(row, L"NotifyStateClass", L"ObjectProperty");
+        if (!cue || !usable(*cue) || !state || *state) return false;
+        const auto path = (*cue)->GetClassPrivate()->GetPathName();
+        if (path != L"/Script/MadeInAbyss.MIAAN_PlayFootStepSe" && path != L"/Script/MadeInAbyss.MIAAN_SeekerActionSe") return false;
+    }
+    return true;
+}
+
+/// Reads the montage's authored BlendIn duration; the original carve timer used a 100 ms fallback.
+float loot_montage_blend_in(UObject* stock, float fallback) {
+    auto* field = stock->GetPropertyByNameInChain(L"BlendIn");
+    if (!field || field->GetElementSize() <= 0 ||
+        scalar(stock, L"BlendIn", L"StructProperty", field->GetElementSize(),
+               stock->GetClassPrivate()->GetPropertiesSize()) != field) return fallback;
+    auto* type = static_cast<FStructProperty*>(field)->GetStruct().Get();
+    if (!usable(type) || type->GetPathName() != L"/Script/Engine.AlphaBlend" ||
+        type->GetStructureSize() != field->GetElementSize()) return fallback;
+    const auto blend = animation_field<float>({type, field->ContainerPtrToValuePtr<void>(stock)}, L"BlendTime", L"FloatProperty");
+    return blend && std::isfinite(*blend) && *blend >= 0.0f && *blend <= 0.5f ? *blend : fallback;
+}
+
+/// Plays only the stock sequence, returning its contact marker and an identity suitable for real phase checks.
+std::optional<StockLootAnimation> play_stock_loot_animation(AActor* player, LootKind kind) {
+    const auto stem = stock_loot_montage_name(kind);
+    if (stem.empty()) return std::nullopt;
     auto* body = object_field(player, L"Mesh");
     auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
     auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
-    if (!anim || !skeleton || animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage")) return 0.0f;
-
-    constexpr std::string_view WithBackpack = "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/"
-        "AM_Seeker_C_Divide_Bkpk.AM_Seeker_C_Divide_Bkpk";
-    constexpr std::string_view WithoutBackpack = "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/"
-        "AM_Seeker_C_Divide.AM_Seeker_C_Divide";
-    auto* stock = load_typed_asset(backpack ? WithBackpack : WithoutBackpack, L"/Script/Engine.AnimMontage", L"AnimMontage");
-    const auto sample = sample_montage(stock, 0.0f, 1.0f);
-    if (!sample || sample->looping || std::abs(sample->rate - 1.0f) > 0.01f || sample->clip_start != 0.0f) return 0.0f;
-    auto* clip = sample->sequence; // Only the sequence plays; stock montage notifies can run gameplay.
-    const auto length = action_length(clip);
-    if (!length || std::abs(sample->clip_end - *length) > 0.01f || object_field(clip, L"Skeleton") != skeleton ||
-        enemy_flag(clip, L"bEnableRootMotion").value_or(true)) return 0.0f;
-
-    /// The retail sequence contains only the two cosmetic audio notifies.
-    const auto clip_notifies = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 4);
-    if (clip_notifies.count != 2) return 0.0f;
-    for (int index = 0; index < clip_notifies.count; ++index) {
-        const auto row = clip_notifies.row(index);
-        auto* cue = animation_field<UObject*>(row, L"Notify", L"ObjectProperty").value_or(nullptr);
-        if (!usable(cue) || animation_field<UObject*>(row, L"NotifyStateClass", L"ObjectProperty").value_or(nullptr)) return 0.0f;
-        const auto type = cue->GetClassPrivate()->GetPathName();
-        if (type != L"/Script/MadeInAbyss.MIAAN_PlayFootStepSe" && type != L"/Script/MadeInAbyss.MIAAN_SeekerActionSe") return 0.0f;
+    const auto backpack = stock_loot_backpack(player);
+    if (!anim || !skeleton || !backpack || animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage")) {
+        return std::nullopt;
     }
+
+    constexpr auto Root = "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/";
+    auto object = std::string(stem);
+    if (*backpack) object += "_Bkpk";
+    auto* stock = load_typed_asset(Root + object + "." + object, L"/Script/Engine.AnimMontage", L"AnimMontage");
+    const auto sample = sample_montage(stock, 0.0f, 1.0f);
+    if (!sample || sample->looping || std::abs(sample->rate - 1.0f) > 0.01f || sample->clip_start != 0.0f) return std::nullopt;
+    auto* clip = sample->sequence;
+    const auto length = action_length(clip);
+    if (!length || *length > 3.0f || std::abs(sample->clip_end - *length) > 0.01f ||
+        object_field(clip, L"Skeleton") != skeleton || enemy_flag(clip, L"bEnableRootMotion").value_or(true) ||
+        !cosmetic_loot_sequence(clip)) return std::nullopt;
 
     const auto tracks = animation_rows({stock->GetClassPrivate(), stock}, L"SlotAnimTracks", L"/Script/Engine.SlotAnimationTrack", 1);
     const auto slot = tracks.count == 1 ? animation_field<FName>(tracks.row(0), L"SlotName", L"NameProperty") : std::nullopt;
-    if (!slot || *slot == FName{}) return 0.0f;
-    float delay = *length; // An unavailable marker defers the claim to the end of the stock clip.
-    const auto hit = FName(L"AN_GimmickHit_C", FNAME_Find);
+    if (!slot || *slot == FName{}) return std::nullopt;
+    std::optional<float> marker; // A missing contact marker would leave the claim without a playback witness.
+    const FName hit(L"AN_GimmickHit_C", FNAME_Find);
     const auto markers = animation_rows({stock->GetClassPrivate(), stock}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 8);
     for (int index = 0; hit != FName{} && index < markers.count; ++index) {
         const auto row = markers.row(index);
         if (animation_field<FName>(row, L"NotifyName", L"NameProperty") == hit) {
-            delay = action_notify_time(row, 0.0f, *length).value_or(delay);
+            marker = action_notify_time(row, 0.0f, *length);
             break;
         }
     }
+    if (!marker || *marker <= 0.0f || *marker >= *length) return std::nullopt;
+    const auto trigger_time = animation_field<float>({stock->GetClassPrivate(), stock}, L"BlendOutTriggerTime", L"FloatProperty");
+    const float blend_trigger = trigger_time && std::isfinite(*trigger_time) && *trigger_time >= -1.0f &&
+        *trigger_time <= 0.5f ? *trigger_time : -1.0f;
+    const float in = loot_montage_blend_in(stock, carve_loot(kind) ? 0.1f : 0.25f);
+    const float out = montage_blend_out(stock);
 
     auto* play = function(L"/Script/Engine.AnimInstance:PlaySlotAnimationAsDynamicMontage", 9, 48);
-    if (!play || !anim->IsA(static_cast<UClass*>(play->GetOuterPrivate()))) return 0.0f;
+    if (!play || !anim->IsA(static_cast<UClass*>(play->GetOuterPrivate()))) return std::nullopt;
     const auto size = play->GetParmsSize();
     auto* asset = scalar(play, L"Asset", L"ObjectProperty", sizeof(UObject*), size);
     auto* name = scalar(play, L"SlotNodeName", L"NameProperty", sizeof(FName), size);
@@ -108,19 +190,30 @@ float play_stock_dismantle(AActor* player, bool backpack, float* duration = null
     auto* loops = scalar(play, L"LoopCount", L"IntProperty", sizeof(std::int32_t), size);
     auto* trigger = scalar(play, L"BlendOutTriggerTime", L"FloatProperty", sizeof(float), size);
     auto* result = scalar(play, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
-    if (!asset || !name || !blend_in || !blend_out || !rate || !loops || !trigger || !result) return 0.0f;
+    if (!asset || !name || !blend_in || !blend_out || !rate || !loops || !trigger || !result) return std::nullopt;
 
     alignas(16) std::array<std::byte, 48> frame{};
     *asset->ContainerPtrToValuePtr<UObject*>(frame.data()) = clip;
     *name->ContainerPtrToValuePtr<FName>(frame.data()) = *slot;
-    *blend_in->ContainerPtrToValuePtr<float>(frame.data()) = 0.1f;
-    *blend_out->ContainerPtrToValuePtr<float>(frame.data()) = static_cast<float>(action_blend_ms(montage_blend_out(stock))) * 0.001f;
+    *blend_in->ContainerPtrToValuePtr<float>(frame.data()) = in;
+    *blend_out->ContainerPtrToValuePtr<float>(frame.data()) = out;
     *rate->ContainerPtrToValuePtr<float>(frame.data()) = 1.0f;
     *loops->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = 1;
-    *trigger->ContainerPtrToValuePtr<float>(frame.data()) = -1.0f;
+    *trigger->ContainerPtrToValuePtr<float>(frame.data()) = blend_trigger;
     anim->ProcessEvent(play, frame.data());
-    if (!usable(*result->ContainerPtrToValuePtr<UObject*>(frame.data()))) return 0.0f;
-    const auto cut = std::clamp(delay, 0.2f, 1.5f);
-    if (duration) *duration = std::max(cut, std::min(*length / sample->rate, 1.5f));
-    return cut;
+    auto* dynamic = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+    if (!usable(dynamic) || dynamic->GetClassPrivate() != stock->GetClassPrivate() ||
+        animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage") != dynamic) return std::nullopt;
+    return StockLootAnimation{EffectIdentity(anim), EffectIdentity(dynamic), *marker, *length};
+}
+
+/// Reads real animation time until this exact montage is interrupted or leaves the active slot.
+std::optional<float> stock_loot_animation_phase(AActor* player, const StockLootAnimation& animation) {
+    auto* body = object_field(player, L"Mesh");
+    auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+    if (!anim || !animation.anim.matches(anim)) return std::nullopt;
+    auto* current = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+    if (!current || !animation.montage.matches(current)) return std::nullopt;
+    const auto phase = montage_value(anim, current, L"/Script/Engine.AnimInstance:Montage_GetPosition");
+    return phase && *phase >= 0.0f && *phase <= animation.duration + 0.01f ? phase : std::nullopt;
 }

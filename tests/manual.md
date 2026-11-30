@@ -16,6 +16,8 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | Held item | Equip, swap, and put away stock tools in each window. The other player sees the replacement mesh on the correct hand socket. |
 | Stock action | Swing a held tool or use an item, and repeat the same action. The remote pose restarts for each action and resumes locomotion afterward. |
 | Cosmetic effects | Eat an item, swing a machete, and run on ground that produces stock footstep dust while the other player watches. Verify that the matching particles and trail appear and clear cleanly. |
+| Shared pickup | Pick up a loose item, gather an Ouba Leaf, and pick a Hegui Fruit as the guest. Compare with the host doing the same actions on fresh sources. The guest plays the matching stock motion with the current backpack, the source stays visible until the hand reaches it, and only the claimant receives it. Check the other client sees the motion and removal. |
+| Interrupted pickup | Have the guest start a pickup and get hit before their hand reaches the item. If the hit interrupts the animation, the item stays claimable. If two players try the same pickup, only the one whose pickup reaches the host first receives it. |
 
 After the two-player test, repeat the movement, travel, and leave cases with multiple guests. Keep the host session active as one guest travels or disconnects. For later performance checks record player count, host frame time, and send queue growth.
 

@@ -268,6 +268,37 @@ private:
                source.fruit_slot == candidate.fruit_slot;
     }
 
+    /// Identifies an exact stock gathering montage pair, including class defaults inherited by an actor.
+    static LootKind gather_presentation(AActor* actor) {
+        auto* normal = object_field(actor, L"CollectingAnimMontage");
+        auto* equipped = object_field(actor, L"CollectingAnimMontageWithBackpack");
+        if (!normal || !equipped) return LootKind::gather;
+        const auto normal_path = normal->GetPathName();
+        const auto equipped_path = equipped->GetPathName();
+        constexpr std::wstring_view root = L"/Game/MadeInAbyss/Characters/Seeker/Montages/Default/";
+        if (!normal_path.starts_with(root) || !equipped_path.starts_with(root)) return LootKind::gather;
+        /// Names the two approved stock assets for one gathering presentation.
+        struct MontagePair {
+            LootKind kind;
+            std::wstring_view normal;
+            std::wstring_view equipped;
+        };
+        constexpr MontagePair pairs[] = {
+            {LootKind::gather_pluck, L"AM_Seeker_C_PluckUp.AM_Seeker_C_PluckUp",
+                L"AM_Seeker_C_PluckUp_Bkpk.AM_Seeker_C_PluckUp_Bkpk"},
+            {LootKind::gather_take_out, L"AM_Seeker_C_Hold_M_TakeOut.AM_Seeker_C_Hold_M_TakeOut",
+                L"AM_Seeker_C_Hold_M_TakeOut_Bkpk.AM_Seeker_C_Hold_M_TakeOut_Bkpk"},
+            {LootKind::gather_bait, L"AM_Seeker_C_PickUpBait.AM_Seeker_C_PickUpBait",
+                L"AM_Seeker_C_PickUpBait_Bkpk.AM_Seeker_C_PickUpBait_Bkpk"},
+        };
+        const auto normal_name = std::wstring_view(normal_path).substr(root.size());
+        const auto equipped_name = std::wstring_view(equipped_path).substr(root.size());
+        for (const auto& pair : pairs) {
+            if (normal_name == pair.normal && equipped_name == pair.equipped) return pair.kind;
+        }
+        return LootKind::gather;
+    }
+
     /// Samples mesh geometry only when the source first enters the authoritative roster.
     static std::optional<LootVisual> capture_loot_visual(const Candidate& candidate) {
         if (candidate.kind == SourceKind::corpse) {
@@ -284,12 +315,14 @@ private:
             if (!body) return std::nullopt;
             return LootVisual{0, LootKind::fish, 0, std::move(fish->mesh), candidate.pose, body};
         }
-        if (candidate.actor->GetClassPrivate()->GetPathName() == DroppedAppleClass) {
+        const auto actor_class = candidate.actor->GetClassPrivate()->GetPathName();
+        if (actor_class == DroppedAppleClass) {
             auto* mesh = object_field(candidate.actor, L"AppleMesh");
             const auto path = mesh_path(mesh, L"SkeletalMesh");
             const auto body = corpse_body(candidate.actor, mesh);
             if (path != StockAppleMesh || !body) return std::nullopt;
-            return LootVisual{0, LootKind::ground_skeletal, 0, path, candidate.pose, body};
+            const auto kind = candidate.kind == SourceKind::fruit ? LootKind::fruit : LootKind::ground_skeletal;
+            return LootVisual{0, kind, 0, path, candidate.pose, body};
         }
         const bool gathering = candidate.kind == SourceKind::gather;
         auto* component = gathering ? gather_mesh(candidate.actor) : nullptr;
@@ -300,7 +333,14 @@ private:
         }
         auto mesh = gathering ? mesh_path(component, L"StaticMesh") : ground_mesh(candidate.actor);
         if (mesh.empty() || mesh.size() > MaxLootMeshPath) return std::nullopt;
-        return LootVisual{0, gathering ? LootKind::gather : LootKind::ground, 0, std::move(mesh), candidate.pose, std::nullopt};
+        // Stock lure and marking pickups use the Hold TakeOut montage family.
+        auto kind = gathering ? gather_presentation(candidate.actor) : LootKind::ground;
+        if (!gathering) {
+            if (actor_class == FecalClass && mesh == StockFecalMesh) kind = LootKind::ground_take_out;
+            else if (actor_class == MarkingPickupClass ||
+                (candidate.kind == SourceKind::drop && generated_pickup_class(candidate.actor))) kind = LootKind::ground_lure;
+        }
+        return LootVisual{0, kind, 0, std::move(mesh), candidate.pose, std::nullopt};
     }
 
 #include "shared_loot_resources.inc"

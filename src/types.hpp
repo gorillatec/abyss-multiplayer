@@ -378,7 +378,8 @@ inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFa
 inline constexpr std::size_t MaxDepletedMines = 128; ///< Bounds each map's reliable stock mining snapshot.
 /// Stock presentation and interaction family.
 enum class LootKind : std::uint8_t {
-    ground = 1, corpse = 2, gather = 3, fish = 4, ground_skeletal = 5, gather_marker = 6
+    ground = 1, corpse = 2, gather = 3, fish = 4, ground_skeletal = 5, gather_marker = 6,
+    ground_lure = 7, fruit = 8, gather_pluck = 9, gather_take_out = 10, gather_bait = 11, ground_take_out = 12
 };
 
 /// Identifies stock skeletal pickup sources cut before their items are awarded.
@@ -386,15 +387,25 @@ inline bool carve_loot(LootKind kind) {
     return kind == LootKind::corpse || kind == LootKind::fish;
 }
 
-/// Stock fruit uses a skeletal mesh and follows the ordinary Pick up interaction.
+/// All stock gathering presentations retain the Gather interaction.
+inline bool gather_loot(LootKind kind) {
+    return kind == LootKind::gather || kind == LootKind::gather_marker || kind == LootKind::gather_pluck ||
+           kind == LootKind::gather_take_out || kind == LootKind::gather_bait;
+}
+
+/// Both attached and detached stock apples use a skeletal mesh.
 inline bool skeletal_loot(LootKind kind) {
-    return carve_loot(kind) || kind == LootKind::ground_skeletal;
+    return carve_loot(kind) || kind == LootKind::ground_skeletal || kind == LootKind::fruit;
 }
 
 /// These sources place their model or marker independently from the action prompt.
 inline bool separate_loot_pose(LootKind kind) {
     return skeletal_loot(kind) || kind == LootKind::gather_marker;
 }
+
+/// Cooked mesh for the stock Ottobus pickup that uses Hold M TakeOut.
+inline constexpr std::string_view StockFecalMesh =
+    "/Game/MadeInAbyss/Items/4316OttobusFecal/S_4316_OttobusFecal.S_4316_OttobusFecal";
 
 /// Cooked floor and tree apple model.
 inline constexpr std::string_view StockAppleMesh = "/Game/MadeInAbyss/Items/3901Apple/SK_3901Apple.SK_3901Apple";

@@ -251,7 +251,7 @@ private:
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
         auto* text = text_parameter(convert, L"ReturnValue");
         if (!activate || !label || !input || !text) return false;
-        const bool gathering = kind == LootKind::gather || kind == LootKind::gather_marker;
+        const bool gathering = gather_loot(kind);
         const FString name{carve_loot(kind) ? L"Dismantle" : gathering ? L"Gather" : L"Pick up"};
         alignas(16) std::array<std::byte, 48> conversion{};
         alignas(16) std::array<std::byte, 48> frame{}; // Zero is stock EGimmickInput::Activate.

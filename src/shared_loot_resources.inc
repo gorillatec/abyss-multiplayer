@@ -289,6 +289,11 @@ private:
         bool enabled{}; // Original bInteractable.
         bool redrawn{}; // A host depletion changed this locally unspent rock.
         std::optional<bool> marker_visible{}; // Original visibility of the exact stock particle component.
+        std::optional<bool> rock_visible{}; // Original visibility if the drained host rock is hidden.
+        EffectIdentity fade_material{}; // Matched against the actor's live stock material field.
+        std::optional<float> fade_alpha{}; // Prior Alpha for deterministic restoration on leave.
+        bool created_fade_material{}; // The old slot and Blueprint material field were both null.
+        bool presented{}; // The host's terminal state has been fully applied.
     };
 
     /// Reads or applies only the audited primitive's native collision enum.
@@ -307,15 +312,105 @@ private:
         return *value <= 3 ? std::optional(*value) : std::nullopt;
     }
 
-    /// Hides or restores only the verified stock mining indicator.
-    static void mining_marker_visibility(UObject* marker, bool visible) {
+    /// Hides or restores a known mining component without changing its ownership.
+    static bool set_mining_visibility(UObject* component, bool visible) {
         auto* change = function(L"/Script/Engine.SceneComponent:SetVisibility", 2, 8);
-        if (!usable(marker) || !change || !marker->IsA(static_cast<UClass*>(change->GetOuterPrivate()))) return;
+        if (!usable(component) || !change || !component->IsA(static_cast<UClass*>(change->GetOuterPrivate()))) return false;
         auto* field = scalar(change, L"bNewVisibility", L"BoolProperty", 1, change->GetParmsSize());
-        if (!field) return;
+        if (!field) return false;
         alignas(8) std::array<std::byte, 8> frame{};
         static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(frame.data(), visible);
-        marker->ProcessEvent(change, frame.data());
+        component->ProcessEvent(change, frame.data());
+        return enemy_flag(component, L"bVisible") == visible;
+    }
+
+    /// Calls only the audited stock timeline whose finished event has no side effects.
+    static bool mining_fade_timeline(AActor* actor, bool start) {
+        auto* timeline = object_field(actor, L"\u30bf\u30a4\u30e0\u30e9\u30a4\u30f3_0");
+        auto* type = find(L"/Script/Engine.TimelineComponent");
+        auto* call = function(start ? L"/Script/Engine.TimelineComponent:PlayFromStart" :
+                                     L"/Script/Engine.TimelineComponent:Stop", 0, 0);
+        if (!timeline || !usable(type) || !call || timeline->GetClassPrivate() != type || call->GetOuterPrivate() != type ||
+            timeline->GetOuterPrivate() != actor || native_float(timeline, L"/Script/Engine.TimelineComponent:GetTimelineLength") != 1.0f) {
+            return false;
+        }
+        timeline->ProcessEvent(call, nullptr);
+        return true;
+    }
+
+    /// Reads or restores the exact Alpha value used by the stock timeline.
+    static std::optional<float> mining_alpha(UObject* material, std::optional<float> restore = {}) {
+        auto* call = function(restore ? L"/Script/Engine.MaterialInstanceDynamic:SetScalarParameterValue" :
+                                       L"/Script/Engine.MaterialInstanceDynamic:K2_GetScalarParameterValue", 2, 16);
+        if (!usable(material) || !call || material->GetClassPrivate() != call->GetOuterPrivate()) return std::nullopt;
+        auto* key = scalar(call, L"ParameterName", L"NameProperty", sizeof(FName), call->GetParmsSize());
+        auto* value = scalar(call, restore ? L"Value" : L"ReturnValue", L"FloatProperty", sizeof(float), call->GetParmsSize());
+        if (!key || !value) return std::nullopt;
+        alignas(8) std::array<std::byte, 16> frame{};
+        static const FName alpha(L"Alpha", FNAME_Add);
+        *key->ContainerPtrToValuePtr<FName>(frame.data()) = alpha;
+        auto* result = value->ContainerPtrToValuePtr<float>(frame.data());
+        if (restore) *result = *restore;
+        material->ProcessEvent(call, frame.data());
+        return std::isfinite(*result) && *result >= 0.0f && *result <= 1.0f ? std::optional(*result) : std::nullopt;
+    }
+
+    /// Reads only the mesh's first material override, where the stock fade writes its MID.
+    static std::optional<UObject*> mining_override(UObject* rock) {
+        auto* owner = find(L"/Script/Engine.MeshComponent");
+        auto* field = scalar(rock, L"OverrideMaterials", L"ArrayProperty", sizeof(FScriptArray),
+                             rock->GetClassPrivate()->GetPropertiesSize());
+        auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+        if (!usable(owner) || !inner || field->GetOwnerVariant().ToUObject() != owner ||
+            inner->GetClass().GetFName().ToString() != L"ObjectProperty" || inner->GetElementSize() != sizeof(UObject*)) {
+            return std::nullopt;
+        }
+        auto* materials = field->ContainerPtrToValuePtr<FScriptArray>(rock);
+        auto* entries = static_cast<UObject* const*>(materials->GetData());
+        if (materials->Num() < 0 || materials->Max() < materials->Num() || (materials->Num() && !entries)) return std::nullopt;
+        return materials->Num() ? entries[0] : nullptr;
+    }
+
+    /// Validates the native setter used to restore the stock asset's own default slot.
+    static UFunction* mining_material_setter(UObject* rock) {
+        auto* call = function(L"/Script/Engine.PrimitiveComponent:SetMaterial", 2, 16);
+        return call && rock->IsA(static_cast<UClass*>(call->GetOuterPrivate())) &&
+            scalar(call, L"ElementIndex", L"IntProperty", sizeof(std::int32_t), call->GetParmsSize()) &&
+            scalar(call, L"Material", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize()) ? call : nullptr;
+    }
+
+    /// Plays the verified visual-only stock graph after the broken rock mesh has been installed.
+    static bool start_legacy_mining_fade(AActor* actor) {
+        auto* owner = actor->GetClassPrivate()->GetSuperClass();
+        auto* fade = gather_visual_event(actor, owner,
+            L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_GM_MiningPoint_Logic.BP_GM_MiningPoint_Logic_C:FadeOutEffect");
+        if (!fade) return false;
+        actor->ProcessEvent(fade, nullptr);
+        return true;
+    }
+
+    /// Starts the observer fade only when its original stock material can be restored.
+    static bool animate_mining_lease(AActor* actor, const MiningNode& node, MiningLease& lease) {
+        auto* field = scalar(actor, L"RockMeshMaterial", L"ObjectProperty", sizeof(UObject*),
+                             actor->GetClassPrivate()->GetPropertiesSize());
+        const auto original = mining_override(node.rock);
+        if (!field || !original) return false;
+        auto* material = *field->ContainerPtrToValuePtr<UObject*>(actor);
+        if (!material && !*original && mining_material_setter(node.rock) && start_legacy_mining_fade(actor)) {
+            auto* created = object_field(actor, L"RockMeshMaterial");
+            if (created && created->GetOuterPrivate() == node.rock && mining_override(node.rock) == created) {
+                lease.fade_material = EffectIdentity(created);
+                lease.created_fade_material = true;
+                return true;
+            }
+            return false;
+        }
+        if (!usable(material) || *original != material || material->GetOuterPrivate() != node.rock) return false;
+        const auto alpha = mining_alpha(material);
+        if (!alpha || !mining_fade_timeline(actor, true)) return false;
+        lease.fade_material = EffectIdentity(material);
+        lease.fade_alpha = alpha;
+        return true;
     }
 
     /// Projects the stock terminal mesh and collision controls without awarding an item.
@@ -325,7 +420,7 @@ private:
         if (mining_collision(node.interaction) != disabled) mining_collision(node.interaction, disabled);
         if (!node.minigame && mining_collision(node.rock) != disabled) mining_collision(node.rock, disabled);
         enabled->SetPropertyValueInContainer(actor, false);
-        if (node.marker) mining_marker_visibility(node.marker, false);
+        if (node.marker) set_mining_visibility(node.marker, false);
         auto* owner = find(L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C");
         if (auto* hide = gather_visual_event(actor, owner,
                 L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C:HideActionHelp")) {
@@ -349,7 +444,9 @@ private:
         if (!mesh || !enabled || !count || !mining_record(*current, completed)) return false;
         if (mining_record(*current) != std::pair{completed, current->item}) return false;
         *count->ContainerPtrToValuePtr<std::int32_t>(actor) = completed;
-        finish_mining_visual(actor, *current, *mesh, static_cast<FBoolProperty*>(enabled));
+        if (finish_mining_visual(actor, *current, *mesh, static_cast<FBoolProperty*>(enabled)) && *mesh && !current->minigame) {
+            if (!start_legacy_mining_fade(actor)) set_mining_visibility(current->rock, false);
+        }
         return true; // The persistent native state controls the award even if a visual component disappears.
     }
 
@@ -365,17 +462,33 @@ private:
     /// Restores native interaction and graphics for a lease, without rewriting the stock save.
     static void restore_mining(AActor* actor, const MiningNode& node, MiningLease& lease, FBoolProperty* enabled) {
         if (node.depleted) return;
+        auto* material = object_field(actor, L"RockMeshMaterial");
+        if (material && material->GetOuterPrivate() == node.rock && lease.fade_material.matches(material)) {
+            mining_fade_timeline(actor, false);
+            if (lease.fade_alpha) mining_alpha(material, *lease.fade_alpha);
+            if (lease.created_fade_material && mining_override(node.rock) == material) {
+                auto* clear = mining_material_setter(node.rock);
+                auto* field = scalar(actor, L"RockMeshMaterial", L"ObjectProperty", sizeof(UObject*),
+                                     actor->GetClassPrivate()->GetPropertiesSize());
+                if (clear && field) {
+                    alignas(8) std::array<std::byte, 16> frame{}; // Slot zero, null override restores the mesh default.
+                    node.rock->ProcessEvent(clear, frame.data());
+                    if (mining_override(node.rock) == nullptr) *field->ContainerPtrToValuePtr<UObject*>(actor) = nullptr;
+                }
+            }
+        }
         restore_mining_rock(node, lease);
         enabled->SetPropertyValueInContainer(actor, lease.enabled);
         mining_collision(node.interaction, lease.interaction_collision);
-        if (lease.marker_visible && node.marker) mining_marker_visibility(node.marker, *lease.marker_visible);
+        if (lease.marker_visible && node.marker) set_mining_visibility(node.marker, *lease.marker_visible);
+        if (lease.rock_visible) set_mining_visibility(node.rock, *lease.rock_visible);
     }
 
     /// Keeps unspent rocks playable and applies a reversible terminal presentation for a spent host rock.
-    void mirror_mining(AActor* actor, const MiningNode& node, bool depleted) {
-        if (!usable(actor)) return;
+    bool mirror_mining(AActor* actor, const MiningNode& node, bool depleted, bool animate = false) {
+        if (!usable(actor)) return false;
         auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
-        if (!field) return;
+        if (!field) return false;
         auto* enabled = static_cast<FBoolProperty*>(field);
         auto lease = mining_leases_.find(node.index);
         if (lease != mining_leases_.end() && !usable(lease->second.actor.Get())) {
@@ -383,32 +496,42 @@ private:
             lease = mining_leases_.end();
         }
         /// Two live placements must not borrow one another's state.
-        if (lease != mining_leases_.end() && lease->second.actor.Get() != actor) return;
+        if (lease != mining_leases_.end() && lease->second.actor.Get() != actor) return false;
         if (!depleted) {
             if (lease != mining_leases_.end()) {
                 restore_mining(actor, node, lease->second, enabled);
                 mining_leases_.erase(lease);
             }
-            return;
+            return true;
         }
-        if (node.depleted || !stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return;
+        if (node.depleted) return true;
+        if (!stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return false;
         if (lease == mining_leases_.end()) {
             const auto identity = enemy_identity(actor);
             const auto rock = mining_collision(node.rock);
             const auto interaction = mining_collision(node.interaction);
             const auto mesh = mesh_path(node.rock, L"StaticMesh");
             if (identity.Get() != actor || !rock || !interaction ||
-                !std::string_view(mesh).starts_with("/Game/MadeInAbyss/Maps/Gimmicks/005/")) return;
+                !std::string_view(mesh).starts_with("/Game/MadeInAbyss/Maps/Gimmicks/005/")) return false;
             lease = mining_leases_.emplace(node.index,
                 MiningLease{identity, mesh, *rock, *interaction, enabled->GetPropertyValueInContainer(actor), false,
                             node.marker ? enemy_flag(node.marker, L"bVisible") : std::nullopt}).first;
         }
 
-        if (lease->second.redrawn) return;
-        if (const auto mesh = mining_stage(node, node.terminal_count);
-            mesh && finish_mining_visual(actor, node, *mesh, enabled)) {
-            lease->second.redrawn = true;
+        auto& prior = lease->second;
+        if (prior.presented) return true;
+        const auto mesh = mining_stage(node, node.terminal_count);
+        if (!mesh) return false;
+        if (!prior.redrawn) {
+            if (!finish_mining_visual(actor, node, *mesh, enabled)) return false;
+            prior.redrawn = true;
         }
+        if (*mesh && !node.minigame && (!animate || !animate_mining_lease(actor, node, prior))) {
+            if (!prior.rock_visible) prior.rock_visible = enemy_flag(node.rock, L"bVisible");
+            if (!prior.rock_visible || !set_mining_visibility(node.rock, false)) return false;
+        }
+        prior.presented = true;
+        return true;
     }
 
     /// Restores only the original controls and appearance of the verified leased actor.

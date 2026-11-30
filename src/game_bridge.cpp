@@ -1356,7 +1356,7 @@ Pose aligned(Pose pose, Pose offset) {
 }
 
 /// Uses UE4.25's reflected transform envelope for deferred stock-actor spawning.
-AActor* spawn_actor(UWorld* world, UClass* type, Pose pose) {
+AActor* spawn_actor(UWorld* world, UClass* type, Pose pose, bool start_noncolliding = false) {
     using Transform = FTransform::FTransform_AsPre500;
     const float half_yaw = pose.yaw * DegreesToRadians * 0.5f;
     const Transform transform{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
@@ -1393,6 +1393,7 @@ AActor* spawn_actor(UWorld* world, UClass* type, Pose pose) {
         return nullptr;
     }
     actor->SetFlags(RF_Transient);
+    if (start_noncolliding) actor->SetActorEnableCollision(false); // Configure new movement shapes before overlap registration.
     alignas(16) std::array<std::byte, 80> closing{};
     *input->ContainerPtrToValuePtr<AActor*>(closing.data()) = actor;
     std::memcpy(final->ContainerPtrToValuePtr<void>(closing.data()), &transform, sizeof(transform));
@@ -1861,9 +1862,12 @@ struct PlayerNameTag {
     float height{150.0f}; // Offset from the replica origin until bounds are available.
 };
 
-/// Holds only serial-backed identities of test-independent visual actors.
+#include "player_collision.inc"
+
+/// Owns the remote player presentation and its local movement capsule.
 struct Proxy {
     FWeakObjectPtr actor;
+    RemotePlayerCollision collision; // Uses the same buffered pawn position as the visible body.
     PlayerNameTag name_tag; // The label has the same map lifetime as this replica.
     FWeakObjectPtr held_actor; // Inert visual for the current hand item.
     std::shared_ptr<const HeldItemAppearance> held_item; // Applied descriptor and asset cache key.
@@ -4750,6 +4754,7 @@ struct GameBridge::Impl {
 
     /// Retires a proxy only while its weak reference still identifies a live actor.
     static void retire(Proxy& proxy) {
+        proxy.collision.clear();
         sync_remote_effects(proxy, {}, 0);
         retire_name_tag(proxy.name_tag);
         retire_held_visual(proxy);
@@ -5154,7 +5159,7 @@ struct GameBridge::Impl {
     }
 
     /// Creates a transient, noninteractive replica for a same-map peer.
-    void spawn(UWorld* world, const RemotePlayer& peer, Appearance look, ULONGLONG now) {
+    void spawn(AActor* player, UWorld* world, const RemotePlayer& peer, Appearance look, ULONGLONG now) {
         auto* type = static_cast<UClass*>(find(MeshActorClass));
         if (!usable(type) || !look.asset) {
             report("Remote body is unavailable in this world.");
@@ -5187,6 +5192,7 @@ struct GameBridge::Impl {
         proxy.appearance = peer.appearance;
         proxy.assets = peer.appearance_assets;
         proxy.renewed = now;
+        if (!proxy.collision.start(world, player, peer.pose)) report("Remote player movement collision is unavailable.");
         const auto& face = look.parts[static_cast<std::size_t>(MeshSlot::face)];
         proxy.masculine = face.asset ? face.asset->GetName().ends_with(L"_M") :
                                       look.asset->GetName().ends_with(L"_M");
@@ -5251,7 +5257,7 @@ struct GameBridge::Impl {
                     if (!look) {
                         look = appearance(player, pose);
                     }
-                    spawn(world, peer, peer.appearance_assets ? peer_appearance(*look, *peer.appearance_assets) : *look, now);
+                    spawn(player, world, peer, peer.appearance_assets ? peer_appearance(*look, *peer.appearance_assets) : *look, now);
                 }
                 continue;
             }
@@ -5263,6 +5269,7 @@ struct GameBridge::Impl {
             sync_held_visual(proxy, world, actor, peer.held_item, now);
             if (now - proxy.renewed >= 3000) {
                 renew(actor);
+                proxy.collision.refresh();
                 if (auto* tag = static_cast<AActor*>(proxy.name_tag.actor.Get()); usable(tag)) {
                     renew(tag);
                 }
@@ -5291,6 +5298,7 @@ struct GameBridge::Impl {
                     report("Unreal rejected a remote body transform.");
                 }
             }
+            proxy.collision.update(proxy.pose, pose, peer.combat_alive);
             const auto name = std::ranges::find(name_roster, peer.peer, &PeerHealth::peer);
             sync_name_tag(proxy, actor, world, pose, camera,
                           name == name_roster.end() ? nullptr : name->display_name, now);

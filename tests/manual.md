@@ -7,6 +7,7 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | Invite | The guest accepts the host's Steam invite while the game is open. Both clients connect under App ID `1324340`. |
 | Same map | Both logs show the same local map key. Both players see a replica of the other player. |
 | Movement | Move and turn from both sides. The other game updates the replica's position and facing. |
+| Player collision | Join with the same copied save and separate if both spawn in the same spot. Try to walk through the other player from each window. Both should block movement once separated. Leave or change maps and check the capsule disappears with the remote character. |
 | Stationary | Both players stop. The replicas settle at the latest positions. |
 | Different maps | Travel on one client only. Both clients remove the other player's replica. |
 | Rejoin map | Enter the same map again. Both clients show the peer at their current position. |
@@ -19,7 +20,7 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | Shared pickup | Pick up a loose item, gather an Ouba Leaf, and pick a Hegui Fruit as the guest. Compare with the host doing the same actions on fresh sources. The guest plays the matching stock motion with the current backpack, the source stays visible until the hand reaches it, and only the claimant receives it. Check the other client sees the motion and removal. |
 | Interrupted pickup | Have the guest start a pickup and get hit before their hand reaches the item. If the hit interrupts the animation, the item stays claimable. If two players try the same pickup, only the one whose pickup reaches the host first receives it. |
 | Stock pickup removal | Claim a loose item, an attached and dropped Hegui Fruit, an Ouba Leaf, a fish, and an enemy carcass from the guest. The host's inventory gets no extra item. Loose items hide, gathering runs its stock host mesh transition, and the fish fades without the carcass's darkening. The carcass uses the stock death fade. Repeat the fish and carcass cases with the host collecting. |
-| Shared excavation | Excavate an intact stone or crystal as the guest using the stock interaction. Confirm the host and observers see the depleted rock. On a fresh point, have the host excavate while the guest watches. Check that the guest sees the stock depleted appearance and loses its interaction prompt. |
+| Shared excavation | Excavate an intact legacy stone as the guest. Compare the broken mesh and stock disappearance on both screens. On a fresh point, have the host excavate while the guest watches. Both should see the stone fade and lose its interaction prompt. Rejoin during the same host visit and check that the spent rock stays gone. |
 | Glass barriers | Break one of Map 26's three ordinary barriers on the host. On the guest, check both its mesh and collision disappear. Rejoin and verify the barrier stays gone. |
 
 After the two-player test, repeat the movement, travel, and leave cases with multiple guests. Keep the host session active as one guest travels or disconnects. For later performance checks record player count, host frame time, and send queue growth.

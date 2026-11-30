@@ -2217,7 +2217,7 @@ void shares_stock_pickup_assets() {
     net.flush();
 
     const LootBodyTransform fruit_pose{{10, 12, 125}, {15, 25, 35}};
-    const LootVisual fruit{1, LootKind::ground_skeletal, 0, std::string(StockAppleMesh), here.pose, fruit_pose};
+    const LootVisual fruit{1, LootKind::fruit, 0, std::string(StockAppleMesh), here.pose, fruit_pose};
     const LootView view{First, {fruit}};
     host.update_loot(view);
     net.flush();
@@ -2249,10 +2249,32 @@ void shares_stock_pickup_assets() {
     require(first.visible_loot().items.empty(), "skeletal pickup must use the verified stock apple asset");
 
     const LootVisual bait{3, LootKind::gather_marker, 0, std::string(StockBaitMarker), here.pose, fruit_pose};
-    host.update_loot({First, {bait}});
+    const LootVisual detached{4, LootKind::ground_skeletal, 0, std::string(StockAppleMesh), here.pose, fruit_pose};
+    const LootVisual lure{5, LootKind::ground_lure, 0,
+        "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat", here.pose};
+    const LootVisual pluck{6, LootKind::gather_pluck, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056.S_Gm056", here.pose};
+    const LootVisual take_out{7, LootKind::gather_take_out, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/043/S_Gm043.S_Gm043", here.pose};
+    const LootVisual bait_mesh{8, LootKind::gather_bait, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/047/S_Gm047.S_Gm047", here.pose};
+    const LootVisual fecal{9, LootKind::ground_take_out, 0, std::string(StockFecalMesh), here.pose};
+    auto invalid_lure = lure;
+    invalid_lure.id = 10;
+    invalid_lure.body = fruit_pose;
+    auto invalid_fecal = fecal;
+    invalid_fecal.id = 11;
+    invalid_fecal.mesh = lure.mesh;
+    const std::vector<LootVisual> presentations{bait, detached, lure, pluck, take_out, bait_mesh, fecal};
+    auto available = presentations;
+    available.push_back(invalid_lure);
+    available.push_back(invalid_fecal);
+    host.update_loot({First, available});
     net.flush();
-    require(first.visible_loot().items == std::vector<LootVisual>{bait} && first.submit_loot_claim(3),
-            "stock bait marker has its own world pose and a claimable gathering anchor");
+    require(first.visible_loot().items == presentations && second.visible_loot().items == presentations,
+            "stock pickup and gather presentations round-trip without adding a separate animation payload");
+    require(first.submit_loot_claim(3) && gather_loot(pluck.kind) && gather_loot(take_out.kind) && gather_loot(bait_mesh.kind),
+            "stock bait marker retains its gathering anchor and static variants keep the Gather interaction");
 }
 
 // A native corpse remains visible during its one-shot host fade but cannot be claimed.

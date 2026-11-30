@@ -111,20 +111,24 @@ bool valid_loot_visual(const LootVisual& item) {
             for (const auto angle : item.body->rotation) if (!valid_scalar(angle, 360.0f)) return false;
         }
         if (item.kind == LootKind::corpse) return item.mesh.empty() ? item.enemy != 0 : stock_enemy_mesh(item.mesh);
-        if (item.kind == LootKind::ground_skeletal) return !item.enemy && item.body && item.mesh == StockAppleMesh;
+        if (item.kind == LootKind::ground_skeletal || item.kind == LootKind::fruit) {
+            return !item.enemy && item.body && item.mesh == StockAppleMesh;
+        }
         if (item.kind == LootKind::gather_marker) return !item.enemy && item.body && item.mesh == StockBaitMarker;
         return !item.enemy && item.body && stock_fish_mesh(item.mesh);
     }
     const std::string_view mesh = item.mesh;
+    if (item.kind == LootKind::ground_take_out) return !item.enemy && !item.body && mesh == StockFecalMesh;
     constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
     constexpr std::string_view Placeables = "/Game/MadeInAbyss/Placeables/";
     constexpr std::string_view Gimmicks = "/Game/MadeInAbyss/Maps/Gimmicks/";
     const auto slash = mesh.rfind('/');
     const auto dot = mesh.rfind('.');
-    const bool ground = item.kind == LootKind::ground || item.kind == LootKind::gather;
+    const bool gathering = gather_loot(item.kind);
+    const bool ground = item.kind == LootKind::ground || item.kind == LootKind::ground_lure || gathering;
     return ground && !item.enemy && !item.body && valid_stock_path(mesh) &&
            (mesh.substr(0, Items.size()) == Items || mesh.substr(0, Placeables.size()) == Placeables ||
-            (item.kind == LootKind::gather && mesh.substr(0, Gimmicks.size()) == Gimmicks)) &&
+            (gathering && mesh.substr(0, Gimmicks.size()) == Gimmicks)) &&
            mesh.find("//") == std::string_view::npos && dot > slash + 1 &&
            mesh.substr(slash + 1, dot - slash - 1) == mesh.substr(dot + 1);
 }

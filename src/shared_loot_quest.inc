@@ -58,6 +58,7 @@
             restore(*prior);
             return false;
         }
+        apply_stock_pickup_visual(actor);
         actor->K2_DestroyActor(); // Stock fixed placements retain the picked marker after destruction.
         return true;
     }
@@ -136,6 +137,7 @@ private:
             restore(*prior);
             return false;
         }
+        apply_stock_pickup_visual(actor);
         actor->K2_DestroyActor();
         return true;
     }

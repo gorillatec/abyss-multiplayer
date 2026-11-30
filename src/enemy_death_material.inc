@@ -51,7 +51,8 @@ class EnemyDeathMaterial {
         auto* mesh = object_field(body, L"SkeletalMesh");
         auto* count = function(L"/Script/Engine.PrimitiveComponent:GetNumMaterials", 1, 8);
         auto* create = function(L"/Script/Engine.PrimitiveComponent:CreateDynamicMaterialInstance", 4, 32);
-        if (!usable(skeletal) || !body->IsA(skeletal) || !mesh || !stock_enemy_mesh(item_name(mesh->GetPathName())) ||
+        const auto path = mesh ? item_name(mesh->GetPathName()) : std::string{};
+        if (!usable(skeletal) || !body->IsA(skeletal) || (!stock_enemy_mesh(path) && !stock_fish_mesh(path)) ||
             !count || !create || count->GetOuterPrivate() != create->GetOuterPrivate() ||
             !body->IsA(static_cast<UClass*>(create->GetOuterPrivate()))) return false;
         auto* total = scalar(count, L"ReturnValue", L"IntProperty", sizeof(std::int32_t), count->GetParmsSize());

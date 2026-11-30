@@ -2304,13 +2304,13 @@ void replicates_corpse_fade() {
     net.flush();
     require(observer.visible_loot().items.size() == 1,
             "an observer keeps the body until its authoritative fade starts");
-    corpse.items[0].corpse_fade_ms = 875;
+    corpse.items[0].fade_ms = 875;
     host.update_loot(corpse);
     net.flush();
-    require(claimant.visible_loot().items[0].corpse_fade_ms == 875 &&
-            observer.visible_loot().items[0].corpse_fade_ms == 875 && !observer.submit_loot_claim(1),
+    require(claimant.visible_loot().items[0].fade_ms == 875 &&
+            observer.visible_loot().items[0].fade_ms == 875 && !observer.submit_loot_claim(1),
             "claimant and observer retain the same authoritative noninteractive fading body");
-    corpse.items[0].corpse_fade_ms = 625;
+    corpse.items[0].fade_ms = 625;
     host.update_loot(corpse);
     require(!host.next_packet(), "the host does not stream a fading corpse's timer");
     host.update_loot({First, {}});
@@ -2319,21 +2319,92 @@ void replicates_corpse_fade() {
             "authoritative fade completion removes the carcass from every viewer");
 
     corpse.items[0].id = 2;
-    corpse.items[0].corpse_fade_ms = 0;
+    corpse.items[0].fade_ms = 0;
     host.update_loot(corpse);
     net.flush();
-    corpse.items[0].corpse_fade_ms = 750;
+    corpse.items[0].fade_ms = 750;
     host.update_loot(corpse); // The same native transition is used when the host carves it locally.
     net.flush();
-    require(observer.visible_loot().items.size() == 1 && observer.visible_loot().items[0].corpse_fade_ms == 750 &&
+    require(observer.visible_loot().items.size() == 1 && observer.visible_loot().items[0].fade_ms == 750 &&
             !observer.submit_loot_claim(2), "host-local pickup starts the same reliable fade without an inventory event");
 
     corpse.items[0].id = 3; // An enemy can fade without ever publishing a dismantleable source.
     host.update_loot(corpse);
     net.flush();
     require(observer.visible_loot().items.size() == 1 && observer.visible_loot().items[0].id == 3 &&
-            observer.visible_loot().items[0].corpse_fade_ms == 750 && !observer.submit_loot_claim(3),
+            observer.visible_loot().items[0].fade_ms == 750 && !observer.submit_loot_claim(3),
             "an observed stock fade can arrive without an earlier claimable corpse");
+
+    LootView fish{First, {{4, LootKind::fish, 0,
+        "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu",
+        here.pose, LootBodyTransform{}}}};
+    host.update_loot(fish);
+    net.flush();
+    require(claimant.submit_loot_claim(4), "a stock fish can be filleted");
+    net.flush();
+    require(host.take_loot_claims().size() == 1 && host.send_loot_grant({A, First, 4, {{3915, 1, -1}}}),
+            "one stock fish grant commits");
+    net.flush();
+    require(claimant.take_loot_grants().size() == 1 && claimant.visible_loot().items.size() == 1,
+            "the fillet grant keeps the claimant's fish until its fade");
+    fish.items[0].fade_ms = MaxFishFadeMs;
+    host.update_loot(fish);
+    net.flush();
+    require(observer.visible_loot().items[0].fade_ms == MaxFishFadeMs && !observer.submit_loot_claim(4),
+            "the observer sees the stock fish fade and cannot claim it");
+    host.update_loot({First, {}});
+    net.flush();
+    require(claimant.visible_loot().items.empty() && observer.visible_loot().items.empty(),
+            "both clients remove the fish after its native retirement");
+}
+
+// Stock excavations send a bounded completion to the host without carrying rewards.
+void reports_stock_excavation() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& observer = net.sessions[B];
+    const auto here = sample(First, 30);
+    host.update(here, 0);
+    guest.update(here, 0);
+    observer.update(here, 0);
+    net.flush();
+    host.update_loot({First, {}});
+    net.flush();
+    require(!guest.submit_mining_completion({Second, 12, 3}) &&
+            !guest.submit_mining_completion({First, GlassRockIndexBit | 92, 3}) &&
+            !guest.submit_mining_completion({First, 12, 9}),
+            "stock mining reports reject other maps, glass IDs, and unsupported strike counts");
+    require(guest.submit_mining_completion({First, 12, 3}), "guest reports a finished excavation");
+    deliver(host, A, take(guest)); // Fresh current pose precedes the reliable completion.
+    const auto completion = take(guest);
+    auto unreliable = completion;
+    unreliable.reliable = false;
+    deliver(host, A, unreliable);
+    require(host.take_mining_completions().empty(), "an unreliable excavation report is ignored");
+    deliver(host, A, completion);
+    deliver(host, A, completion);
+    const auto pending = host.take_mining_completions();
+    require(pending.size() == 1 && pending.front().peer == A && pending.front().appearance != 0 &&
+            pending.front().node.index == 12 && pending.front().node.hits == 3 &&
+            pending.front().claimant.x == here.pose.x,
+            "host validates one report with the authenticated same-map pose and native rock stage");
+    host.update_loot({First, {}, {12, GlassRockIndexBit | 92}});
+    net.flush();
+    require(observer.visible_loot().depleted_mines == std::vector<std::uint16_t>{12, GlassRockIndexBit | 92} &&
+            !guest.submit_mining_completion({First, 12, 3}) && observer.take_loot_grants().empty(),
+            "host rock removals reach all viewers without a network inventory grant");
+    guest.update(sample(Second), 100);
+    net.flush();
+    deliver(host, A, completion);
+    require(host.take_mining_completions().empty(), "leaving the map invalidates the previous excavation");
+
+    LootView crystal_map{First, {}};
+    for (std::uint16_t index = 1; index <= 130; ++index) crystal_map.depleted_mines.push_back(index);
+    host.update_loot(crystal_map);
+    net.flush();
+    require(observer.visible_loot().depleted_mines == crystal_map.depleted_mines,
+            "the reliable snapshot covers every mineral index in the audited 130-point map");
 }
 
 // Projectile visuals use small reliable events and stay within one authenticated world appearance.
@@ -2614,6 +2685,7 @@ int main() {
     shares_stock_pickup_assets();
     pickup_reach_matches_host();
     replicates_corpse_fade();
+    reports_stock_excavation();
     replicates_stock_projectiles();
     requests_stock_spawns();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");

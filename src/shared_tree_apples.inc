@@ -122,6 +122,7 @@
             restore(*prior);
             return false;
         }
+        apply_stock_pickup_visual(apple);
         apple->K2_DestroyActor(); // Index zero is the attached-apple path and owns no dropped-item record.
         return true;
     }

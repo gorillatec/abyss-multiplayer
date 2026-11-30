@@ -375,7 +375,10 @@ inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session co
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
-inline constexpr std::size_t MaxDepletedMines = 128; ///< Bounds each map's reliable stock mining snapshot.
+inline constexpr std::uint16_t MaxFishFadeMs = 467; ///< Remaining stock fillet clip after contact.
+inline constexpr std::size_t MaxDepletedMines = 240; ///< Fits large stock maps and the one-byte reliable roster count.
+inline constexpr std::uint16_t GlassRockIndexBit = 0x8000; ///< Keeps glass obstructions separate from mining indices.
+inline constexpr std::size_t MaxPendingMining = MaxGuests * 2; ///< Bounds one-shot native mining reports.
 /// Stock presentation and interaction family.
 enum class LootKind : std::uint8_t {
     ground = 1, corpse = 2, gather = 3, fish = 4, ground_skeletal = 5, gather_marker = 6,
@@ -446,10 +449,10 @@ struct LootVisual {
     std::string mesh; ///< Canonical stock static or skeletal mesh.
     Pose pose{}; ///< Authoritative stock interaction anchor.
     std::optional<LootBodyTransform> body{}; ///< Separate pose for a skeletal pickup or bait marker.
-    std::uint16_t corpse_fade_ms{}; ///< Remaining native fade, or zero while the source can be claimed.
+    std::uint16_t fade_ms{}; ///< Remaining native fade, or zero while the source can be claimed.
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
-               corpse_fade_ms == other.corpse_fade_ms && pose.x == other.pose.x && pose.y == other.pose.y &&
+               fade_ms == other.fade_ms && pose.x == other.pose.x && pose.y == other.pose.y &&
                pose.z == other.pose.z && pose.yaw == other.pose.yaw;
     }
 };
@@ -459,7 +462,7 @@ struct LootView {
     MapId map{};
     std::vector<LootVisual> items; ///< Current display-only loot roster.
 
-    std::vector<std::uint16_t> depleted_mines{}; ///< Stock mining indices whose host interaction is finished.
+    std::vector<std::uint16_t> depleted_mines{}; ///< Stock rock indices whose host interaction is finished.
 };
 
 /// Applies the same boundary to the guest's selection and the host's claim.
@@ -482,7 +485,7 @@ inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& p
     float closest = LootClaimReachCm * LootClaimReachCm;
     std::uint32_t id{};
     for (const auto& item : view.items) {
-        if (item.corpse_fade_ms) continue;
+        if (item.fade_ms) continue;
         const auto distance = loot_distance_squared(player, item.pose);
         if (distance <= closest) {
             closest = distance;
@@ -504,6 +507,21 @@ struct GuestLootClaim {
     PeerId peer{};
     MapId map{};
     std::uint32_t id{};
+    std::uint32_t appearance{};
+    Pose claimant{};
+};
+
+/// Reports a locally observed stock excavation completion without any inventory data.
+struct MiningCompletion {
+    MapId map{}; ///< World where the native rock reached its terminal state.
+    std::uint16_t index{}; ///< Stock mining point index within that map.
+    std::uint8_t hits{}; ///< Stock terminal rock stage.
+};
+
+/// The session adds the reporter's authenticated appearance and most recent pose.
+struct GuestMiningCompletion {
+    MiningCompletion node;
+    PeerId peer{};
     std::uint32_t appearance{};
     Pose claimant{};
 };

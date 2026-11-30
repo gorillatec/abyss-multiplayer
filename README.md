@@ -22,6 +22,8 @@ Supported stock pickaxes and hatchets can report normal melee contact to the hos
 
 The host owns supported floor pickups, Hegui Fruit, ordinary gathering nodes, caught fish, and ordinary enemy carcasses. The host publishes up to 128 nearby sources, and only one player can collect each source. Guests use the matching stock pickup, gathering, or dismantle animation where available. The guest sends the claim at the animation's contact marker and the host sends the removal and reward. Hegui Fruit uses the stock tree slot, and gathering can record the stock survey progress. Drops update their location when they move. On removal, the carcass stops accepting claims and plays the stock fade.
 
+Loose items use their stock pickup disappearance. Gathering uses the host's stock mesh transition, fish use the stock fillet fade, and carcasses use the enemy death fade. Guests can use the stock excavation of an intact supported rock. Completed rocks and Map 26's three ordinary glass barriers follow the host's state. Excavation rewards come from the local stock minigame, so simultaneous attempts on the same rock can still race.
+
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` inside the UE4SS directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 
 The host saves each guest's location, health, hunger, and stamina under `%LOCALAPPDATA%\AbyssMultiplayer\worlds\<host Steam ID>\<hello or deep>\players`. Rejoin the same host from the same campaign to restore the checkpoint. The mod loads the saved map before applying the position and gauges. Use copied game profiles for testing because the game's normal map travel can trigger its autosave.

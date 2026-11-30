@@ -96,6 +96,10 @@ public:
     bool send_loot_grant(const LootGrant& grant);
     /// Consumes committed loot results addressed to this guest.
     std::vector<LootGrant> take_loot_grants();
+    /// Reports one completed native excavation to the current host.
+    bool submit_mining_completion(const MiningCompletion& node);
+    /// Hands same-map completions to the host's stock mining bridge.
+    std::vector<GuestMiningCompletion> take_mining_completions();
 
     /// Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
@@ -267,6 +271,7 @@ private:
     void receive_loot_roster(const std::uint8_t* bytes, std::size_t size);
     /// Validates a guest claim against the current host view and peer state.
     void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    void receive_mining_completion(PeerId peer, const Guest& guest, const std::uint8_t* bytes, std::size_t size);
     /// Applies a host grant or decline for a pending guest loot claim.
     void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
 
@@ -353,6 +358,7 @@ private:
     std::set<std::uint32_t> loot_requests_; // Guest intents retained across ordinary roster removals.
     std::set<std::uint32_t> committed_loot_; // Distinct source IDs awarded in this map lifetime.
     std::vector<GuestLootClaim> loot_claims_; // Native host validations still pending.
+    std::vector<GuestMiningCompletion> mining_completions_; // Native host validations still pending.
     std::vector<LootGrant> loot_grants_; // Verified results awaiting the guest game thread.
 
     /// Bounded FIFO with a terminal flag for reliable backpressure.

@@ -8,6 +8,7 @@ class SharedLootDisplay {
         FWeakObjectPtr actor;
         EnemyDeathAppearance death;
         LootBodyTransform placement; // Last successfully applied stock visual transform.
+        LootKind kind; // Keeps a stock fading mesh alive only through its authored tail.
     };
 
     /// Measures range from the stock pickup anchor.
@@ -48,15 +49,17 @@ public:
             auto* actor = static_cast<AActor*>(entry->second.actor.Get());
             const auto* item = find_item(entry->first);
             auto& death = entry->second.death;
-            const bool retained = item ? distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) :
-                death.fading(now);
+            const bool visible = item && distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item);
+            const bool retained = death.fade_started() ? death.fading(now) || (visible && item->kind == LootKind::corpse) : visible;
             if (retained && usable(actor) && actor->GetWorld() == world) {
                 if (item) {
                     const auto placement = visual_pose(*item);
                     if (placement != entry->second.placement && place(actor, placement)) entry->second.placement = placement;
                 }
-                if (!item || item->kind == LootKind::corpse) {
-                    death.update(actor, now, item ? item->corpse_fade_ms : 0, item && !item->corpse_fade_ms, log);
+                if (carve_loot(entry->second.kind)) {
+                    const bool corpse = entry->second.kind == LootKind::corpse;
+                    death.update(actor, now, item ? item->fade_ms : 0, corpse && item && !item->fade_ms, log,
+                                 corpse ? MaxCorpseFadeMs : MaxFishFadeMs);
                 }
                 ++entry;
             } else {
@@ -76,7 +79,7 @@ public:
         const LootVisual* nearest_source{};
         float nearest_distance = SpawnRange * SpawnRange;
         for (const auto& item : view.items) {
-            if (item.corpse_fade_ms) continue; // An unseen corpse must not pop into existence just to fade.
+            if (item.fade_ms) continue; // An unseen corpse must not pop into existence just to fade.
             const auto distance = distance_from(item, player);
             if (distance >= nearest_distance) continue;
             if (display_.contains(item.id) || std::find(unavailable_.begin(), unavailable_.end(), item.id) != unavailable_.end() ||
@@ -88,7 +91,7 @@ public:
         if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
-                Display visual{identity, {}, visual_pose(*nearest_source)};
+                Display visual{identity, {}, visual_pose(*nearest_source), nearest_source->kind};
                 if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
                 display_.emplace(nearest_source->id, std::move(visual));
                 return;

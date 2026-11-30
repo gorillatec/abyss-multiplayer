@@ -69,7 +69,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.66");
+        ModVersion = STR("0.1.67");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -194,6 +194,8 @@ public:
                                                          "Guest shared pickup is already pending or no longer available.");
         }
         game_.queue_loot_claims(session_.take_loot_claims());
+        for (const auto& mine : game_.take_mining_completions()) session_.submit_mining_completion(mine);
+        game_.queue_mining_completions(session_.take_mining_completions());
         for (const auto& grant : game_.take_host_loot_grants()) {
             if (session_.send_loot_grant(grant) && !grant.items.empty()) write_log("Host sent shared loot to its claimant.");
         }

@@ -3271,6 +3271,7 @@ class EnemyDeathAppearance {
     EnemyDeathMaterial material_; // Only this replica's material state.
     ULONGLONG dark_until_{}; // Starts when the host's dismantleable carcass appears.
     ULONGLONG fade_until_{}; // Set only by a verified native fade in the shared loot view.
+    std::uint16_t fade_tail_{MaxCorpseFadeMs}; // A fillet retires partway through its stock one-second curve.
 
 public:
     /// Keeps the current body until an already received fade finishes.
@@ -3279,15 +3280,19 @@ public:
     bool fade_started() const { return fade_until_ != 0; }
 
     /// Applies the exact linear authored curves without replaying their gameplay events.
-    void update(AActor* actor, ULONGLONG now, std::uint16_t remaining, bool darken, GameBridge::Log log) {
+    void update(AActor* actor, ULONGLONG now, std::uint16_t remaining, bool darken, GameBridge::Log log,
+                std::uint16_t tail = MaxCorpseFadeMs) {
         if (darken && !dark_until_) dark_until_ = now + Duration;
-        if (remaining && !fade_until_) fade_until_ = now + std::min<ULONGLONG>(remaining, Duration);
+        if (remaining && !fade_until_) {
+            fade_tail_ = tail;
+            fade_until_ = now + std::min(remaining, tail);
+        }
         const auto fraction = [now](ULONGLONG end) {
             return now < end ? static_cast<float>(end - now) / Duration : 0.0f;
         };
         const auto tint = dark_until_ ? std::lerp(0.3f, 1.0f, fraction(dark_until_)) : 1.0f;
-        material_.apply(object_field(actor, L"SkeletalMeshComponent"), tint,
-                        fade_until_ ? fraction(fade_until_) : 1.0f, log);
+        const auto alpha = fade_until_ ? 1.0f - static_cast<float>(fade_tail_) / Duration + fraction(fade_until_) : 1.0f;
+        material_.apply(object_field(actor, L"SkeletalMeshComponent"), tint, alpha, log);
     }
 };
 
@@ -3640,7 +3645,7 @@ public:
                 (found == desired.end() || found->health.current <= 0.0f)) {
                 const auto item = std::find_if(loot->items.begin(), loot->items.end(), [&](const auto& row) {
                     return row.kind == LootKind::corpse && row.enemy == it->first && row.mesh == replica.mesh &&
-                           (row.corpse_fade_ms || (found == desired.end() && replica.health.current <= 0.0f));
+                           (row.fade_ms || (found == desired.end() && replica.health.current <= 0.0f));
                 });
                 if (item != loot->items.end()) corpse = &*item;
             }
@@ -3766,7 +3771,7 @@ private:
     /// Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
     void present_corpse(AActor* actor, Replica& replica, const LootVisual& corpse,
                         float blend, ULONGLONG now, GameBridge::Log log) {
-        replica.death_appearance.update(actor, now, corpse.corpse_fade_ms, !corpse.corpse_fade_ms, log);
+        replica.death_appearance.update(actor, now, corpse.fade_ms, !corpse.fade_ms, log);
         if (!replica.corpse_checked) {
             replica.corpse_checked = true;
             auto* mesh = object_field(object_field(actor, L"SkeletalMeshComponent"), L"SkeletalMesh");
@@ -4249,6 +4254,7 @@ private:
     std::array<float, 3> prior_melee_center_{};
 };
 
+#include "shared_glass_rocks.inc"
 #include "shared_loot_native.inc"
 #include "shared_loot_guest.inc"
 #include "shared_loot_animation.inc"
@@ -4325,6 +4331,8 @@ struct GameBridge::Impl {
     std::shared_ptr<const LootView> desired_loot; // Mailbox snapshot from the authenticated host.
     std::uint32_t local_loot_request{}; // Chosen on the game thread from the current host view.
     std::vector<GuestLootClaim> accepted_loot_claims; // Bounded mailbox into the host game thread.
+    std::vector<GuestMiningCompletion> accepted_mining; // Stock excavation reports awaiting host world validation.
+    std::vector<MiningCompletion> local_mining; // Local stock completions awaiting the network pump.
     std::vector<LootGrant> host_loot_grants; // Committed stock grants for the session pump.
     std::vector<LootGrant> incoming_loot_grants; // Bounded mailbox into the guest game thread.
     std::vector<LootGrant> pending_loot_inventory; // Confirmed stock grants waiting for backpack capacity.
@@ -4855,6 +4863,8 @@ struct GameBridge::Impl {
         incoming_damage_map = 0;
         host_loot.reset();
         accepted_loot_claims.clear();
+        accepted_mining.clear();
+        local_mining.clear();
         local_loot_request = 0;
         loot_button.store(false);
     }
@@ -5676,11 +5686,13 @@ struct GameBridge::Impl {
                             ULONGLONG now, bool hosting) {
         std::shared_ptr<const LootView> view;
         std::vector<GuestLootClaim> claims;
+        std::vector<GuestMiningCompletion> excavations;
         std::vector<LootGrant> incoming;
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             view = desired_loot;
             claims.swap(accepted_loot_claims);
+            excavations.swap(accepted_mining);
             incoming.swap(incoming_loot_grants);
         }
         const unsigned input = loot_button.exchange(0);
@@ -5708,6 +5720,12 @@ struct GameBridge::Impl {
             loot_display.clear();
             loot_prompt.clear();
             loot_native.suppress(player, world, nullptr, now);
+            for (const auto& completed : excavations) {
+                if (std::none_of(remotes.begin(), remotes.end(), [&](const RemotePlayer& peer) {
+                    return peer.peer == completed.peer && peer.map == map && peer.appearance == completed.appearance;
+                })) continue;
+                if (loot_native.finish_mining(completed, world) && log) log("Host committed a guest's stock excavation.");
+            }
             std::vector<LootGrant> grants;
             for (const auto& claim : claims) {
                 if (claim.map != map || std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
@@ -5735,6 +5753,13 @@ struct GameBridge::Impl {
 
         const bool authoritative = view && view->map == map;
         loot_native.suppress(player, world, authoritative ? view.get() : nullptr, now);
+        if (const auto completed = loot_native.take_completed_mines(); !completed.empty()) {
+            const std::lock_guard<std::mutex> lock(mailbox);
+            for (const auto& mine : completed) {
+                if (local_mining.size() >= MaxPendingMining) break;
+                local_mining.push_back(mine);
+            }
+        }
         if (!authoritative) {
             cancel_loot_action();
             loot_display.clear();
@@ -5758,7 +5783,7 @@ struct GameBridge::Impl {
                 const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
                 if (loot_action) {
                     const bool owns_source = !loot_action->id || (!stock && std::any_of(view->items.begin(), view->items.end(), [&](const LootVisual& row) {
-                        return row.id == loot_action->id && !row.corpse_fade_ms && close_to_loot(pose, row.pose);
+                        return row.id == loot_action->id && !row.fade_ms && close_to_loot(pose, row.pose);
                     }));
                     const auto phase = stock_loot_animation_phase(player, loot_action->animation);
                     if (!loot_movement.owns(player) || !owns_source || !phase || now >= loot_action->expires_at) {
@@ -5799,7 +5824,7 @@ struct GameBridge::Impl {
                     } else {
                         float closest = std::numeric_limits<float>::infinity();
                         for (const auto& row : view->items) {
-                            if (!row.corpse_fade_ms) closest = std::min(closest, loot_distance_squared(pose, row.pose));
+                            if (!row.fade_ms) closest = std::min(closest, loot_distance_squared(pose, row.pose));
                         }
                         char text[100];
                         if (std::isfinite(closest)) {
@@ -6632,6 +6657,20 @@ void GameBridge::queue_loot_claims(std::vector<GuestLootClaim> claims) {
         if (impl_->accepted_loot_claims.size() < MaxPendingLootPerPeer * MaxGuests) impl_->accepted_loot_claims.push_back(claim);
         else impl_->host_loot_grants.push_back({claim.peer, claim.map, claim.id, {}}); // Release a rejected pending request.
     }
+}
+
+void GameBridge::queue_mining_completions(std::vector<GuestMiningCompletion> completions) {
+    if (completions.empty()) return;
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    for (const auto& node : completions) {
+        if (impl_->accepted_mining.size() >= MaxPendingMining) break;
+        impl_->accepted_mining.push_back(node);
+    }
+}
+
+std::vector<MiningCompletion> GameBridge::take_mining_completions() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->local_mining, {});
 }
 
 std::vector<LootGrant> GameBridge::take_host_loot_grants() {

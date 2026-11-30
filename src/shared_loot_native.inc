@@ -68,6 +68,10 @@ class SharedLootNative {
 
     std::unordered_map<AActor*, Source> sources_; // Checked weak identities prevent reuse of a recycled actor slot.
     std::set<std::uint16_t> spent_mines_; // Retains observed stock states when their sublevels stream out.
+    std::unordered_map<std::uint16_t, FWeakObjectPtr> host_mines_; // Verified live host mining placements.
+    std::unordered_map<std::uint16_t, FWeakObjectPtr> guest_unspent_mines_; // A local transition requires this exact prior witness.
+    std::vector<MiningCompletion> completed_mines_; // Newly finished stock excavations for the network pump.
+    SharedGlassRocks glass_rocks_; // Tracks only audited stock breakable barriers.
     std::vector<VisibilityLease> hidden_;
     UWorld* host_world_{};
     UWorld* guest_world_{};
@@ -343,6 +347,7 @@ private:
         return LootVisual{0, kind, 0, std::move(mesh), candidate.pose, std::nullopt};
     }
 
+#include "shared_loot_operations.inc"
 #include "shared_loot_resources.inc"
 #include "shared_loot_quest.inc"
 #include "shared_pickup_drops.inc"
@@ -452,9 +457,12 @@ private:
         if (const auto marker = consume_marking_drop(actor, drop)) return *marker;
         const auto prior = hide(actor);
         if (!prior) return false;
+        const auto visible = pickup_visible_parts(actor);
+        if (visible) apply_stock_pickup_visual(actor);
         /// Its own ReceiveDestroyed removes the verified dropped-item record.
         actor->K2_DestroyActor();
         if (dropped_id(drop.state, drop.index) != 0) {
+            if (visible && prior->actor.Get() == actor) restore_pickup_parts(actor, *visible);
             restore(*prior);
             return false;
         }
@@ -478,6 +486,9 @@ private:
     /// Restores guest-side native loot actors when leaving the shared map.
     void clear_guest() {
         clear_mining();
+        glass_rocks_.clear();
+        guest_unspent_mines_.clear();
+        completed_mines_.clear();
         for (const auto& prior : hidden_) restore(prior);
         hidden_.clear();
         guest_world_ = nullptr;
@@ -551,12 +562,14 @@ public:
         if (host_world_ != world || map_ != map) {
             sources_.clear();
             spent_mines_.clear();
+            host_mines_.clear();
             host_world_ = world;
             map_ = map;
             next_host_sample_ = 0;
         }
         if (now < next_host_sample_) return std::nullopt;
         next_host_sample_ = now + SampleInterval;
+        glass_rocks_.capture(world, spent_mines_);
         for (auto& entry : sources_) {
             auto& source = entry.second;
             auto* enemy = static_cast<AActor*>(source.corpse.Get());
@@ -577,15 +590,22 @@ public:
         const auto* bait_type = find(BaitGatheringClass);
         static const FName stone_mine(L"BP_GM_MiningPoint_C", FNAME_Add);
         static const FName crystal_mine(L"BP_GM_MiningPoint_Crystal_C", FNAME_Add);
+        static const FName new_mine(L"BP_GM_NewMiningPoint_C", FNAME_Add);
         std::vector<Candidate> candidates;
         const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
             auto* type = actor->GetClassPrivate();
             const auto name = type->GetNamePrivate();
-            if (name == stone_mine || name == crystal_mine) {
-                if (const auto mine = mining_node(actor, world); mine && mine->index <= UINT16_MAX) {
+            if (name == stone_mine || name == crystal_mine || name == new_mine) {
+                if (const auto mine = mining_node(actor, world); mine && mine->index < GlassRockIndexBit) {
                     const auto index = static_cast<std::uint16_t>(mine->index);
+                    const auto found = host_mines_.find(index);
+                    if (found != host_mines_.end() && usable(found->second.Get()) && found->second.Get() != actor) return;
+                    host_mines_.insert_or_assign(index, enemy_identity(actor));
                     if (!mine->depleted) spent_mines_.erase(index);
-                    else if (spent_mines_.size() < MaxDepletedMines) spent_mines_.insert(index);
+                    else if (spent_mines_.size() < MaxDepletedMines &&
+                        (!mine->minigame || (!object_field(actor, L"InteractingCharacter") && stock_idle(actor)))) {
+                        spent_mines_.insert(index);
+                    }
                 }
                 return;
             }
@@ -593,11 +613,28 @@ public:
             const bool fishing = type == fish_type;
             const auto* parent = type->GetSuperClass();
             const bool gathering = parent && (parent == gather_type || parent == bait_type);
+            const auto published = sources_.find(actor);
+            const auto known = published != sources_.end() && published->second.actor.Get() == actor;
+            if (fishing && known && published->second.kind == SourceKind::fish) {
+                if (stock_number(actor, L"InteractionPhase") == 2) {
+                    auto& source = published->second;
+                    if (!source.consumed) {
+                        source.consumed = true;
+                        source.fade_until = now + MaxFishFadeMs;
+                    }
+                    return;
+                }
+            }
             if (!carcass) {
                 if (!fishing && !gathering && type != apple_type && !physical_pickup_class(type->GetPathName())) return;
-                if (!enemy_flag(actor, L"bInteractable").value_or(false)) return;
+                if (!enemy_flag(actor, L"bInteractable").value_or(false) &&
+                    !(known && (fishing || gathering) && object_field(actor, L"InteractingCharacter"))) return;
                 // Gathering and tree fruit availability comes from the host's stock records.
                 if (!gathering && type != apple_type && enemy_flag(actor, L"bHidden").value_or(true)) return;
+                if (!gathering && !fishing && stock_number(actor, L"InteractionPhase") == 2) {
+                    auto* scene = pickup_scene(actor, type == apple_type ? L"PhysicsCollisionLogic" : L"DefaultSceneRoot");
+                    if (scene && enemy_flag(scene, L"bVisible") == false) return;
+                }
             }
             const auto pose = actor_pose(actor);
             if (!finite(pose)) return;
@@ -614,19 +651,24 @@ public:
                 const auto id = enemies.live_enemy_id(enemy);
                 const Candidate candidate{actor, enemy, SourceKind::corpse, 0, 0, id, pose, distance};
                 const auto source = sources_.find(actor);
-                const bool known = source != sources_.end() && same_source(source->second, candidate);
-                if (known ? source->second.consumed : !id && !ordinary_enemy(enemy, world)) return;
+                const bool known_body = source != sources_.end() && same_source(source->second, candidate);
+                if (known_body ? source->second.consumed : !id && !ordinary_enemy(enemy, world)) return;
                 // Keep an already displayed body through the host's stock dismantle animation.
-                if (!corpse_ready(actor) && (!known || stock_number(actor, L"InteractionPhase") != CorpseCutting)) return;
+                if (!corpse_ready(actor) && (!known_body || stock_number(actor, L"InteractionPhase") != CorpseCutting)) return;
                 candidates.push_back(candidate);
                 return;
             }
             if (fishing) {
                 if (const auto fish = fish_on_ground(actor)) {
                     candidates.push_back({actor, nullptr, SourceKind::fish, fish->fish, 0, 0, pose, distance});
+                } else if (known && !published->second.consumed && stock_number(actor, L"InteractionPhase") == 1 &&
+                           object_field(actor, L"InteractingCharacter")) {
+                    candidates.push_back({actor, nullptr, SourceKind::fish, published->second.index, 0, 0, pose, distance});
                 }
             } else if (gathering) {
-                if (const auto node = gather(actor, world)) {
+                const auto node = gather(actor, world, false);
+                if (node && gathering_state(*node) == 0 &&
+                    (interactable(actor) || (known && object_field(actor, L"InteractingCharacter")))) {
                     candidates.push_back({actor, nullptr, SourceKind::gather, node->index, node->item, 0, pose, distance});
                 }
             } else if (const auto fruit = tree_apple(actor, world)) {
@@ -651,7 +693,7 @@ public:
             const auto& source = entry.second;
             if (source.fade_until <= now || view.items.size() >= MaxSharedLoot) continue;
             view.items.push_back(source.visual);
-            view.items.back().corpse_fade_ms = static_cast<std::uint16_t>(source.fade_until - now);
+            view.items.back().fade_ms = static_cast<std::uint16_t>(source.fade_until - now);
         }
         for (const auto& entry : candidates) {
             if (view.items.size() >= MaxSharedLoot) break;
@@ -683,6 +725,22 @@ public:
         }
         return view;
     }
+
+    /// Commits the reported rock on the host only after checking the actual stock placement and reach.
+    bool finish_mining(const GuestMiningCompletion& completed, UWorld* world) {
+        if (world != host_world_ || completed.node.map != map_) return false;
+        const auto entry = host_mines_.find(completed.node.index);
+        if (entry == host_mines_.end()) return false;
+        auto* actor = static_cast<AActor*>(entry->second.Get());
+        const auto node = mining_node(actor, world);
+        if (!node || node->index != completed.node.index || node->depleted ||
+            !close_to_loot(completed.claimant, actor_pose(actor)) || !commit_mining(actor, *node, completed.node.hits)) return false;
+        next_host_sample_ = 0;
+        return true;
+    }
+
+    /// Gives the network pump only local stock completions first seen during this shared visit.
+    std::vector<MiningCompletion> take_completed_mines() { return std::exchange(completed_mines_, {}); }
 
     std::optional<LootGrant> claim(AActor* player, UWorld* world, const GuestLootClaim& claim,
                                    void (*report)(const char*) = nullptr) {
@@ -730,6 +788,8 @@ public:
             LootGrant grant{claim.peer, claim.map, claim.id, *source.rolled};
             if (!consume_fish(actor)) return decline("Host could not finalize the stock fish.");
             source.consumed = true;
+            source.fade_until = game_time_ms() + MaxFishFadeMs; // Publish the stock fillet tail, without darkening.
+            next_host_sample_ = 0;
             return grant;
         }
         if (source.kind == SourceKind::fruit) {
@@ -785,11 +845,27 @@ public:
             restore(prior);
             return true;
         });
-        for_each_stock_actor(player, world, GimmickClass, [this, view](AActor* actor) {
-            if (const auto mine = mining_node(actor, guest_world_); mine && mine->index <= UINT16_MAX) {
+        for_each_stock_actor(player, world, GimmickClass, [this, view, player](AActor* actor) {
+            if (glass_rocks_.mirror(player, actor, guest_world_, view->depleted_mines)) return;
+            if (const auto mine = mining_node(actor, guest_world_); mine && mine->index < GlassRockIndexBit) {
                 const auto index = static_cast<std::uint16_t>(mine->index);
                 const auto& spent = view->depleted_mines;
-                mirror_mining(actor, *mine, std::binary_search(spent.begin(), spent.end(), index));
+                const bool depleted = std::binary_search(spent.begin(), spent.end(), index);
+                if (!depleted && !mine->depleted) {
+                    const auto prior = guest_unspent_mines_.find(index);
+                    if (prior == guest_unspent_mines_.end() || !usable(prior->second.Get())) {
+                        guest_unspent_mines_.insert_or_assign(index, enemy_identity(actor));
+                    }
+                } else if (depleted || (!object_field(actor, L"InteractingCharacter") && stock_idle(actor))) {
+                    const auto prior = guest_unspent_mines_.find(index);
+                    if (prior != guest_unspent_mines_.end() && prior->second.Get() == actor) {
+                        if (!depleted && mine->hits > 0 && mine->hits <= 8 && completed_mines_.size() < MaxPendingMining) {
+                            completed_mines_.push_back({view->map, index, static_cast<std::uint8_t>(mine->hits)});
+                        }
+                        guest_unspent_mines_.erase(prior);
+                    }
+                }
+                mirror_mining(actor, *mine, depleted);
             } else {
                 suppress_actor(actor);
             }
@@ -814,6 +890,7 @@ public:
         clear_guest();
         sources_.clear();
         spent_mines_.clear();
+        host_mines_.clear();
         host_world_ = nullptr;
         map_ = 0;
         next_host_sample_ = 0;

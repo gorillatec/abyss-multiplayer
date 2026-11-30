@@ -85,6 +85,10 @@ public:
     std::uint32_t take_local_loot_request();
     /// Queues authenticated loot claims for host-side native processing.
     void queue_loot_claims(std::vector<GuestLootClaim> claims);
+    /// Queues native excavation reports for the host game thread.
+    void queue_mining_completions(std::vector<GuestMiningCompletion> completions);
+    /// Returns excavations completed through the local player's stock mining interaction.
+    std::vector<MiningCompletion> take_mining_completions();
     /// Retrieves inventory grants produced by completed host claims.
     std::vector<LootGrant> take_host_loot_grants();
     /// Queues confirmed host inventory grants for the local game thread.

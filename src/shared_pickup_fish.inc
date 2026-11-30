@@ -35,17 +35,30 @@
         return FilletPickup{body, std::move(mesh), *fish};
     }
 
-    /// Keeps the completed phase and uses the fish Blueprint's normal terminal actor destruction.
+    /// Starts the stock fish fade and preserves the cut tail without awarding items to the host.
     static bool consume_fish(AActor* actor) {
         if (!fish_on_ground(actor)) return false;
-        auto* phase = stock_integer(actor, L"InteractionPhase");
-        if (!phase || *phase != 0) return false;
-        const auto prior = hide(actor, false); // The exact phase gate also disallows stale stock interaction input.
-        if (!prior) return false;
-        *phase = 2; // The Blueprint marks a successful fillet with this phase before actor cleanup.
-        actor->K2_DestroyActor();
-        if (!usable(prior->actor.Get())) return true;
-        *phase = 0;
-        restore(*prior);
-        return false;
+        auto* phase = stock_integer(actor, L"InteractionPhase"); // Stock phase 2 ends normal cut input.
+        auto* enabled = static_cast<FBoolProperty*>(scalar(actor, L"bInteractable", L"BoolProperty", 1,
+                                                          actor->GetClassPrivate()->GetPropertiesSize()));
+        auto* fade = actor->GetFunctionByNameInChain(L"FishFadeOut"); // This Blueprint entry only plays its timeline.
+        auto* timeline = object_field(actor, L"Timeline_FadeOut");
+        auto* timeline_class = find(L"/Script/Engine.TimelineComponent");
+        auto* lifespan = function(L"/Script/Engine.Actor:SetLifeSpan", 1, 8);
+        auto* duration = lifespan ? scalar(lifespan, L"InLifespan", L"FloatProperty", sizeof(float),
+                                           lifespan->GetParmsSize()) : nullptr;
+        if (!phase || *phase != 0 || !enabled || !usable(fade) || fade->GetOuterPrivate() != actor->GetClassPrivate() ||
+            fade->GetNumParms() || fade->GetParmsSize() || !timeline || !usable(timeline_class) ||
+            timeline->GetClassPrivate() != timeline_class || timeline->GetOuterPrivate() != actor ||
+            native_float(timeline, L"/Script/Engine.TimelineComponent:GetTimelineLength") != 1.0f || !duration) return false;
+
+        *phase = 2;
+        enabled->SetPropertyValueInContainer(actor, false);
+        actor->SetActorEnableCollision(false);
+        actor->SetActorTickEnabled(false); // Its interaction tick expects a local cutting pawn. The component ticks separately.
+        actor->ProcessEvent(fade, nullptr);
+        alignas(8) std::array<std::byte, 8> frame{};
+        *duration->ContainerPtrToValuePtr<float>(frame.data()) = MaxFishFadeMs / 1000.0f;
+        actor->ProcessEvent(lifespan, frame.data()); // Retire at the end of the stock cut tail.
+        return true;
     }

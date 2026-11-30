@@ -82,7 +82,7 @@
     static std::optional<Gather> gather(AActor* actor, UWorld* world, bool require_available = true) {
         if (!usable(actor) || !usable(world) || pickup_world(actor) != world ||
             !gathering_class(actor->GetClassPrivate()) || stock_number(actor, L"LureItemID") != 0 ||
-            !enemy_flag(actor, L"bAddible").value_or(false)) return std::nullopt;
+            stock_number(actor, L"EventNo") != 0 || !enemy_flag(actor, L"bAddible").value_or(false)) return std::nullopt;
         const auto survey = enemy_flag(actor, L"bSurveyCountup");
         if (!survey || (*survey && (!actor->HasAnyFlags(RF_WasLoaded) ||
                                     !actor->GetPathName().starts_with(MapDirectory)))) return std::nullopt;
@@ -107,15 +107,14 @@
         return resource;
     }
 
-    /// Changes only the stock component visibility requested by the completed gathering state.
-    static void gather_visibility(UObject* component, bool show) {
-        auto* call = function(L"/Script/Engine.SceneComponent:SetVisibility", 2, 8);
-        if (!component || !call || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
-        auto* visibility = scalar(call, L"bNewVisibility", L"BoolProperty", 1, call->GetParmsSize());
-        if (!visibility) return;
-        alignas(16) std::array<std::byte, 8> frame{};
-        static_cast<FBoolProperty*>(visibility)->SetPropertyValueInContainer(frame.data(), show);
-        component->ProcessEvent(call, frame.data());
+    /// Resolves a stock visual-only Blueprint entry point with no parameters.
+    static UFunction* gather_visual_event(UObject* target, UObject* owner, const wchar_t* path) {
+        auto* entry = find(path);
+        if (!usable(target) || !usable(owner) || !target->IsA(static_cast<UClass*>(owner)) ||
+            !usable(entry) || !entry->IsA<UFunction>()) return nullptr;
+        auto* event = static_cast<UFunction*>(entry);
+        return event->GetOuterPrivate() == owner && !event->HasAnyFunctionFlags(FUNC_Native | FUNC_Static) &&
+            event->GetNumParms() == 0 && event->GetParmsSize() == 0 ? event : nullptr;
     }
 
     /// Commits the host's native record before awarding the stock base quantity to the guest.
@@ -123,12 +122,23 @@
         const auto current = usable(actor) ? gather(actor, pickup_world(actor)) : std::nullopt;
         if (!current || current->state != resource.state || current->map != resource.map ||
             current->index != resource.index || current->item != resource.item || current->survey != resource.survey) return false;
+        auto* owner = find(GatheringClass);
+        auto* fade_before = gather_visual_event(actor, owner,
+            L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C:MeshBeforeFadeOut");
+        auto* fade_after = gather_visual_event(actor, owner,
+            L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C:MeshAfterFadeIn");
         auto* enabled = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
-        if (!enabled || !gathering_state(resource, true) || gathering_state(resource) != 1) return false;
+        if (!fade_before || !fade_after || !enabled || !gathering_state(resource, true) || gathering_state(resource) != 1) return false;
         static_cast<FBoolProperty*>(enabled)->SetPropertyValueInContainer(actor, false);
-        gather_visibility(gather_mesh(actor), false);
-        gather_visibility(object_field(actor, L"MeshAfter"), true);
-        gather_visibility(object_field(actor, L"ActionHelp"), false);
+        actor->ProcessEvent(fade_before, nullptr);
+        actor->ProcessEvent(fade_after, nullptr);
+        auto* help = object_field(actor, L"ActionHelp");
+        auto* help_type = find(L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickActionHelpComponent.BP_GimmickActionHelpComponent_C");
+        if (auto* hide_help = gather_visual_event(help, help_type,
+                L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickActionHelpComponent.BP_GimmickActionHelpComponent_C:HideHelp");
+            hide_help && help->GetOuterPrivate() == actor) {
+            help->ProcessEvent(hide_help, nullptr);
+        }
         auto* collision = object_field(actor, L"InteractionCollision");
         if (auto* disable = function(L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled", 1, 8);
             collision && disable && collision->IsA(static_cast<UClass*>(disable->GetOuterPrivate()))) {
@@ -139,10 +149,15 @@
                 collision->ProcessEvent(disable, frame.data());
             }
         }
-        auto* particles = object_field(actor, L"PS_CollectionPoint");
+        auto* marker = scalar(actor, L"PS_CollectionPoint", L"ObjectProperty", sizeof(UObject*),
+                              actor->GetClassPrivate()->GetPropertiesSize());
+        auto** marker_slot = marker ? marker->ContainerPtrToValuePtr<UObject*>(actor) : nullptr;
+        auto* particles = marker_slot ? *marker_slot : nullptr;
         if (auto* stop = function(L"/Script/Engine.ActorComponent:Deactivate", 0, 8);
-            particles && stop && particles->IsA(static_cast<UClass*>(stop->GetOuterPrivate()))) {
+            usable(particles) && stop && particles->GetOuterPrivate() == actor &&
+            particles->IsA(static_cast<UClass*>(stop->GetOuterPrivate()))) {
             particles->ProcessEvent(stop, nullptr);
+            if (*marker_slot == particles) *marker_slot = nullptr;
         }
         return true;
     }
@@ -163,63 +178,107 @@ public:
 private:
     /// A stock mining node is addressed by its authored current-map index.
     struct MiningNode {
-        std::int32_t index{};
+        std::int32_t index{}, map{}; // Stable stock placement index and owning save map.
+        std::int32_t hits{}, item{}, terminal_count{}; // Exact saved state and authored final stage.
         bool depleted{}; // Read from the native persistent hit count, never inferred from motion.
+        bool minigame{}; // The newer stock Blueprint uses an explicit save map.
+        bool crystal{}; // The exact legacy crystal authors null entries as broken stages.
+        UObject* state{}; // Native state owned by the current game instance.
         UObject* rock{}; // Stock mesh component altered by a completed mining interaction.
         UObject* interaction{}; // Stock collision component used to enter mining.
-        UObject* terminal{}; // The stock mesh at RockLife - 1.
+        const FScriptArray* stages{}; // Authored mesh stages for this game-thread operation.
+        UObject* marker{}; // Optional stock particle marker on a modern rock.
     };
 
-    /// Uses the stock native getter also called when the mining Blueprint loads.
-    static std::optional<std::int32_t> mining_hits(UObject* state, std::int32_t index) {
-        auto* get = function(L"/Script/MadeInAbyss.MIAGimmickState:GetMiningPointStateCurrentMap", 3, 16);
-        if (!state || !get || !state->IsA(static_cast<UClass*>(get->GetOuterPrivate()))) return std::nullopt;
-        const auto size = get->GetParmsSize();
-        auto* key = scalar(get, L"Index", L"IntProperty", sizeof(index), size);
-        auto* hits = scalar(get, L"PickelCount", L"IntProperty", sizeof(std::int32_t), size);
-        if (!key || !hits || !scalar(get, L"ItemId", L"IntProperty", sizeof(std::int32_t), size)) return std::nullopt;
+    /// Calls the same native state entry points as each stock mining Blueprint.
+    static std::optional<std::pair<std::int32_t, std::int32_t>> mining_record(
+        const MiningNode& node, std::optional<std::int32_t> commit = {}) {
+        auto* call = function(node.minigame ?
+            (commit ? L"/Script/MadeInAbyss.MIAGimmickState:SetMiningPointState" :
+                      L"/Script/MadeInAbyss.MIAGimmickState:GetMiningPointState") :
+            (commit ? L"/Script/MadeInAbyss.MIAGimmickState:SetMiningPointStateCurrentMap" :
+                      L"/Script/MadeInAbyss.MIAGimmickState:GetMiningPointStateCurrentMap"), node.minigame ? 4u : 3u, 16);
+        if (!usable(node.state) || !call || !node.state->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return std::nullopt;
+        const auto size = call->GetParmsSize();
+        auto* key = scalar(call, L"Index", L"IntProperty", sizeof(node.index), size);
+        auto* map = node.minigame ? scalar(call, L"MapNo", L"IntProperty", sizeof(node.map), size) : nullptr;
+        auto* hits = scalar(call, L"PickelCount", L"IntProperty", sizeof(node.hits), size);
+        auto* item = scalar(call, L"ItemId", L"IntProperty", sizeof(node.item), size);
+        if (!key || (node.minigame && !map) || !hits || !item) return std::nullopt;
         alignas(16) std::array<std::byte, 16> frame{};
-        *key->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = index;
-        state->ProcessEvent(get, frame.data());
-        return *hits->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+        *key->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = node.index;
+        if (map) *map->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = node.map;
+        auto* native_hits = hits->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+        auto* native_item = item->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+        if (commit) {
+            *native_hits = *commit;
+            *native_item = node.item;
+        }
+        node.state->ProcessEvent(call, frame.data());
+        return std::pair{*native_hits, *native_item};
     }
 
-    /// Restricts the read to the effective retail stone and crystal placements using the legacy logic.
+    /// Validates the authored rock mesh for a positive stock hit count.
+    static std::optional<UObject*> mining_stage(const MiningNode& node, std::int32_t hits) {
+        if (!node.stages || hits <= 0 || hits > node.terminal_count || hits > node.stages->Num()) return std::nullopt;
+        const auto* stages = static_cast<UObject* const*>(node.stages->GetData());
+        if (!stages) return std::nullopt;
+        auto* asset = stages[hits - 1];
+        if (!asset && node.crystal && hits > 1) return asset;
+        auto* type = static_cast<UClass*>(find(L"/Script/Engine.StaticMesh"));
+        if (!usable(asset) || !usable(type) || !asset->IsA(type) ||
+            !asset->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Gimmicks/005/")) return std::nullopt;
+        return asset;
+    }
+
+    /// Restricts the read to the three stock mining classes and their authored map placements.
     static std::optional<MiningNode> mining_node(AActor* actor, UWorld* world) {
-        if (!usable(actor) || pickup_world(actor) != world) return std::nullopt;
+        if (!usable(actor) || !usable(world) || pickup_world(actor) != world || !actor->HasAnyFlags(RF_WasLoaded) ||
+            !actor->GetPathName().starts_with(MapDirectory)) return std::nullopt;
         constexpr std::wstring_view Stone = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint.BP_GM_MiningPoint_C";
         constexpr std::wstring_view Crystal = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint_Crystal.BP_GM_MiningPoint_Crystal_C";
+        constexpr std::wstring_view Minigame = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_NewMiningPoint.BP_GM_NewMiningPoint_C";
         auto* type = actor->GetClassPrivate();
         const auto path = type->GetPathName();
-        auto* parent = find(L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_GM_MiningPoint_Logic.BP_GM_MiningPoint_Logic_C");
-        if ((path != Stone && path != Crystal) || !usable(parent) || type->GetSuperClass() != parent) return std::nullopt;
+        const bool minigame = path == Minigame;
+        const bool crystal = path == Crystal;
+        if (!minigame && !crystal && path != Stone) return std::nullopt;
+        auto* parent = find(minigame ?
+            L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_NewMiningPoint_Logic.BP_NewMiningPoint_Logic_C" :
+            L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_GM_MiningPoint_Logic.BP_GM_MiningPoint_Logic_C");
+        if (!usable(parent) || type->GetSuperClass() != parent) return std::nullopt;
 
         const auto index = stock_number(actor, L"MiningPointIndex");
-        const auto life = stock_number(actor, L"RockLife");
+        const auto life = minigame ? 3 : stock_number(actor, L"RockLife").value_or(0); // The stock minigame has three trial meshes.
         auto* rock = object_field(actor, L"RockStaticMeshLogic");
         auto* interaction = object_field(actor, L"InteractionCollisionLogic");
         auto* array = scalar(actor, L"RockStaticMeshes", L"ArrayProperty", sizeof(FScriptArray), type->GetPropertiesSize());
         auto* inner = array ? static_cast<FArrayProperty*>(array)->GetInner() : nullptr;
         auto* static_component = static_cast<UClass*>(find(L"/Script/Engine.StaticMeshComponent"));
         auto* primitive = static_cast<UClass*>(find(L"/Script/Engine.PrimitiveComponent"));
-        auto* static_mesh = static_cast<UClass*>(find(L"/Script/Engine.StaticMesh"));
-        if (!index || *index <= 0 || !life || *life <= 0 || !rock || !interaction ||
-            !usable(static_component) || !usable(primitive) || !usable(static_mesh) ||
+        if (!index || *index <= 0 || life <= 0 || !rock || !interaction ||
+            !usable(static_component) || !usable(primitive) ||
             !rock->IsA(static_component) || !interaction->IsA(primitive) || !inner ||
             inner->GetClass().GetFName().ToString() != L"ObjectProperty" || inner->GetElementSize() != sizeof(UObject*)) {
             return std::nullopt;
         }
         const auto* stages = array->ContainerPtrToValuePtr<FScriptArray>(actor);
-        const auto* assets = static_cast<UObject* const*>(stages->GetData());
-        if (stages->Num() < *life || stages->Num() > 8 || stages->Max() < stages->Num() || !assets) return std::nullopt;
-        auto* terminal = assets[*life - 1];
-        if (!usable(terminal) || !terminal->IsA(static_mesh)) return std::nullopt;
+        if (stages->Num() < life || stages->Num() > 8 || (minigame && stages->Num() != life) ||
+            stages->Max() < stages->Num() || !stages->GetData()) return std::nullopt;
         auto* game = object_field(world, L"OwningGameInstance");
-        if (stock_number(game, L"PlayMapNo").value_or(0) <= 0) return std::nullopt;
-        auto* state = object_field(game, L"GimmickState");
-        const auto hits = mining_hits(state, *index);
-        if (!hits || *hits < 0) return std::nullopt;
-        return MiningNode{*index, *hits >= *life, rock, interaction, terminal};
+        const auto map = stock_number(game, L"PlayMapNo").value_or(0);
+        if (map <= 0) return std::nullopt;
+        MiningNode node{*index, map, 0, 0, life, false, minigame, crystal,
+                        object_field(game, L"GimmickState"), rock, interaction, stages};
+        auto* marker = minigame ? object_field(actor, L"PS_CollectionPoint") : nullptr;
+        auto* marker_type = static_cast<UClass*>(find(GatherMarkerComponent));
+        if (marker && usable(marker_type) && marker->IsA(marker_type) && marker->GetOuterPrivate() == actor) node.marker = marker;
+        const auto record = mining_record(node);
+        if (!record || record->first < 0 || (minigame && record->first > life) || !mining_stage(node, life)) return std::nullopt;
+        node.hits = record->first;
+        node.item = record->second;
+        node.depleted = minigame ? node.hits > 0 : node.hits >= life;
+        return node;
     }
 
     /// Saves local gameplay appearance so a host mirror can be undone after leaving.
@@ -229,6 +288,7 @@ private:
         std::uint8_t rock_collision{}, interaction_collision{};
         bool enabled{}; // Original bInteractable.
         bool redrawn{}; // A host depletion changed this locally unspent rock.
+        std::optional<bool> marker_visible{}; // Original visibility of the exact stock particle component.
     };
 
     /// Reads or applies only the audited primitive's native collision enum.
@@ -247,6 +307,52 @@ private:
         return *value <= 3 ? std::optional(*value) : std::nullopt;
     }
 
+    /// Hides or restores only the verified stock mining indicator.
+    static void mining_marker_visibility(UObject* marker, bool visible) {
+        auto* change = function(L"/Script/Engine.SceneComponent:SetVisibility", 2, 8);
+        if (!usable(marker) || !change || !marker->IsA(static_cast<UClass*>(change->GetOuterPrivate()))) return;
+        auto* field = scalar(change, L"bNewVisibility", L"BoolProperty", 1, change->GetParmsSize());
+        if (!field) return;
+        alignas(8) std::array<std::byte, 8> frame{};
+        static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(frame.data(), visible);
+        marker->ProcessEvent(change, frame.data());
+    }
+
+    /// Projects the stock terminal mesh and collision controls without awarding an item.
+    static bool finish_mining_visual(AActor* actor, const MiningNode& node, UObject* mesh, FBoolProperty* enabled) {
+        if (object_field(node.rock, L"StaticMesh") != mesh && !bind_item_static_mesh(node.rock, mesh)) return false;
+        const auto disabled = std::uint8_t{0};
+        if (mining_collision(node.interaction) != disabled) mining_collision(node.interaction, disabled);
+        if (!node.minigame && mining_collision(node.rock) != disabled) mining_collision(node.rock, disabled);
+        enabled->SetPropertyValueInContainer(actor, false);
+        if (node.marker) mining_marker_visibility(node.marker, false);
+        auto* owner = find(L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C");
+        if (auto* hide = gather_visual_event(actor, owner,
+                L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C:HideActionHelp")) {
+            actor->ProcessEvent(hide, nullptr);
+        }
+        return true;
+    }
+
+    /// Commits a completed guest strike count to the host's exact native record.
+    static bool commit_mining(AActor* actor, const MiningNode& prior, std::optional<std::int32_t> strikes = {}) {
+        const auto current = usable(actor) ? mining_node(actor, pickup_world(actor)) : std::nullopt;
+        if (!current || current->depleted || current->state != prior.state || current->map != prior.map ||
+            current->index != prior.index || current->minigame != prior.minigame || current->terminal_count != prior.terminal_count ||
+            !interactable(actor) || object_field(actor, L"InteractingCharacter")) return false;
+        const auto completed = strikes.value_or(current->terminal_count);
+        if (completed <= current->hits || (!current->minigame && completed != current->terminal_count)) return false;
+        const auto mesh = mining_stage(*current, completed);
+        const auto extent = actor->GetClassPrivate()->GetPropertiesSize();
+        auto* enabled = scalar(actor, L"bInteractable", L"BoolProperty", 1, extent);
+        auto* count = scalar(actor, L"PickelCount", L"IntProperty", sizeof(completed), extent);
+        if (!mesh || !enabled || !count || !mining_record(*current, completed)) return false;
+        if (mining_record(*current) != std::pair{completed, current->item}) return false;
+        *count->ContainerPtrToValuePtr<std::int32_t>(actor) = completed;
+        finish_mining_visual(actor, *current, *mesh, static_cast<FBoolProperty*>(enabled));
+        return true; // The persistent native state controls the award even if a visual component disappears.
+    }
+
     /// Restores the intact stock mesh only if the guest did not independently finish before authority began.
     static void restore_mining_rock(const MiningNode& node, MiningLease& lease) {
         if (!lease.redrawn || node.depleted) return;
@@ -256,7 +362,16 @@ private:
         lease.redrawn = false;
     }
 
-    /// Leaves the guest's stock save untouched and suppresses new local mining interactions.
+    /// Restores native interaction and graphics for a lease, without rewriting the stock save.
+    static void restore_mining(AActor* actor, const MiningNode& node, MiningLease& lease, FBoolProperty* enabled) {
+        if (node.depleted) return;
+        restore_mining_rock(node, lease);
+        enabled->SetPropertyValueInContainer(actor, lease.enabled);
+        mining_collision(node.interaction, lease.interaction_collision);
+        if (lease.marker_visible && node.marker) mining_marker_visibility(node.marker, *lease.marker_visible);
+    }
+
+    /// Keeps unspent rocks playable and applies a reversible terminal presentation for a spent host rock.
     void mirror_mining(AActor* actor, const MiningNode& node, bool depleted) {
         if (!usable(actor)) return;
         auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
@@ -269,8 +384,15 @@ private:
         }
         /// Two live placements must not borrow one another's state.
         if (lease != mining_leases_.end() && lease->second.actor.Get() != actor) return;
+        if (!depleted) {
+            if (lease != mining_leases_.end()) {
+                restore_mining(actor, node, lease->second, enabled);
+                mining_leases_.erase(lease);
+            }
+            return;
+        }
+        if (node.depleted || !stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return;
         if (lease == mining_leases_.end()) {
-            if (node.depleted || !stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return;
             const auto identity = enemy_identity(actor);
             const auto rock = mining_collision(node.rock);
             const auto interaction = mining_collision(node.interaction);
@@ -278,19 +400,14 @@ private:
             if (identity.Get() != actor || !rock || !interaction ||
                 !std::string_view(mesh).starts_with("/Game/MadeInAbyss/Maps/Gimmicks/005/")) return;
             lease = mining_leases_.emplace(node.index,
-                MiningLease{identity, mesh, *rock, *interaction, enabled->GetPropertyValueInContainer(actor), false}).first;
+                MiningLease{identity, mesh, *rock, *interaction, enabled->GetPropertyValueInContainer(actor), false,
+                            node.marker ? enemy_flag(node.marker, L"bVisible") : std::nullopt}).first;
         }
 
-        enabled->SetPropertyValueInContainer(actor, false);
-        if (mining_collision(node.interaction) != 0) mining_collision(node.interaction, std::uint8_t{0});
-        auto& prior = lease->second;
-        if (depleted && !node.depleted) {
-            if (object_field(node.rock, L"StaticMesh") == node.terminal || bind_item_static_mesh(node.rock, node.terminal)) {
-                if (mining_collision(node.rock) != 0) mining_collision(node.rock, std::uint8_t{0});
-                prior.redrawn = true;
-            }
-        } else {
-            restore_mining_rock(node, prior);
+        if (lease->second.redrawn) return;
+        if (const auto mesh = mining_stage(node, node.terminal_count);
+            mesh && finish_mining_visual(actor, node, *mesh, enabled)) {
+            lease->second.redrawn = true;
         }
     }
 
@@ -300,10 +417,8 @@ private:
             auto* actor = static_cast<AActor*>(lease.actor.Get());
             const auto node = usable(actor) ? mining_node(actor, pickup_world(actor)) : std::nullopt;
             if (!node || node->index != index || node->depleted) continue;
-            restore_mining_rock(*node, lease);
             auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
-            if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, lease.enabled);
-            mining_collision(node->interaction, lease.interaction_collision);
+            if (field) restore_mining(actor, *node, lease, static_cast<FBoolProperty*>(field));
         }
         mining_leases_.clear();
     }

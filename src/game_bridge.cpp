@@ -4375,6 +4375,13 @@ struct GameBridge::Impl {
     std::vector<RemotePlayer> desired;
     std::vector<PeerHealth> desired_health; // The connected party, including peers on other maps.
     ULONGLONG local_at{};
+    /// The exact stock death that allows the host to keep presenting its last shared loot.
+    struct HostLootDeath {
+        MapId map{}; // The shared gameplay map before the death.
+        Campaign campaign{}; // A retry must return to the same campaign to retain native loot.
+        EffectIdentity pawn; // The dead local pawn cannot consume its own retry hold.
+    };
+    std::optional<HostLootDeath> host_loot_death; // Guarded by the network mailbox.
     std::optional<RestoreRequest> restore_request; // Pending local game-thread work.
     std::optional<bool> restore_result; // Consumed once by the network pump.
     std::uint64_t restore_generation{}; // Increasing request identity.
@@ -4777,7 +4784,7 @@ struct GameBridge::Impl {
     }
 
     /// Clears the previous map even if a network frame is still in flight.
-    void clear_world() {
+    void clear_world(bool retrying_host = false) {
         menu_session_running = false;
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
@@ -4788,7 +4795,7 @@ struct GameBridge::Impl {
         projectile_capture.clear();
         projectile_display.clear();
         pending_proxy_hits.clear();
-        loot_native.clear();
+        if (!retrying_host) loot_native.clear();
         loot_display.clear();
         loot_prompt.clear();
         cancel_loot_action();
@@ -4867,11 +4874,18 @@ struct GameBridge::Impl {
         incoming_hit_confirmation_map = 0;
         incoming_damage_map = 0;
         host_loot.reset();
+        if (!retrying_host) host_loot_death.reset();
         accepted_loot_claims.clear();
         accepted_mining.clear();
         local_mining.clear();
         local_loot_request = 0;
         loot_button.store(false);
+    }
+
+    /// Reads the death hold without leaving the mailbox locked during native work.
+    std::optional<HostLootDeath> host_death() {
+        const std::lock_guard<std::mutex> lock(mailbox);
+        return spawn_role == SpawnRole::host ? host_loot_death : std::nullopt;
     }
 
     /// Publishes a completed position before signaling the join handshake.
@@ -5325,7 +5339,7 @@ struct GameBridge::Impl {
         auto* controller = usable(pawn) ? object_field(pawn, L"Controller") : nullptr;
         if (!controller || pawn->GetWorld() != world_hint ||
             object_field(controller, L"Pawn") != pawn || !locally_controlled(controller)) {
-            clear_world();
+            clear_world(host_death().has_value());
             if (log) {
                 log("Local gameplay pawn left its world or lost possession.");
             }
@@ -5463,7 +5477,7 @@ struct GameBridge::Impl {
         if (!usable(world) || !controller || object_field(controller, L"Pawn") != actor ||
             !locally_controlled(controller)) {
             if (actor == pawn_hint) {
-                clear_world();
+                clear_world(host_death().has_value());
             }
             return;
         }
@@ -5473,7 +5487,7 @@ struct GameBridge::Impl {
         }
         prepare_spawn_gate();
         if (actor != pawn_hint || world != world_hint) {
-            clear_world();
+            clear_world(host_death().has_value());
             pawn_hint = actor;
             pawn_identity = actor;
             world_hint = world;
@@ -5482,6 +5496,12 @@ struct GameBridge::Impl {
             possessed_at = now;
         }
         last_frame = now;
+        const auto death = host_death();
+        const bool retry_pawn = death && !death->pawn.matches(actor);
+        if (death && (!map || !supported_level(level) ||
+            (retry_pawn && map == death->map && campaign == death->campaign && now - possessed_at < RestorePawnReady))) {
+            return; // Ignore stock game-over pawns and wait for the replacement's world to initialize.
+        }
         const auto shared_menu_world = session_running.load();
         if (menu_session_running != shared_menu_world) {
             menu_session_running = shared_menu_world;
@@ -5508,6 +5528,9 @@ struct GameBridge::Impl {
         const auto attack = action ? action->instance : 0; // Keep this contact's action identity after publication.
         auto effects = local_effects(actor, now); // Reuse the current cosmetic state until activation changes.
         const auto health = local_health(actor, now); // Session health changes travel reliably.
+        if (retry_pawn && map == death->map && campaign == death->campaign && (!health || health->current <= 0.0f)) {
+            return; // The stock retry still owns this pawn until its living health is available.
+        }
         auto locomotion = local_locomotion_animation(actor, now); // Current stock locomotion loop.
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
@@ -5566,6 +5589,10 @@ struct GameBridge::Impl {
             }
             local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
                                 std::move(effects), health, std::move(locomotion), sampled_vitals};
+            if (retry_pawn || (death && (map != death->map || campaign != death->campaign))) {
+                host_loot_death.reset();
+                if (log) log("The host's gameplay pawn returned after the stock death sequence.");
+            }
             local_at = now;
             if (enemies_sample) {
                 local_enemy_view = std::make_shared<EnemyView>(std::move(*enemies_sample));
@@ -5696,9 +5723,11 @@ struct GameBridge::Impl {
         std::vector<GuestLootClaim> claims;
         std::vector<GuestMiningCompletion> excavations;
         std::vector<LootGrant> incoming;
+        PeerId loot_host{}; // A retained roster can outlast the host's pawn during a stock retry.
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             view = desired_loot;
+            loot_host = enemy_host;
             claims.swap(accepted_loot_claims);
             excavations.swap(accepted_mining);
             incoming.swap(incoming_loot_grants);
@@ -5780,6 +5809,13 @@ struct GameBridge::Impl {
                 log("Guest received claimable stock pickups from the host.");
             }
             loot_display.show(world, map, pose, *view, enemy_mirror, now, log);
+            if (std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
+                return loot_host && peer.peer == loot_host && peer.map == map;
+            })) {
+                cancel_loot_action();
+                loot_prompt.clear();
+                return;
+            }
             auto* controller = object_field(player, L"Controller");
             if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
                 !stock_menu_flag(controller, L"bOpenedSystemMenu") && !stock_menu_flag(controller, L"bIsEventPlay")) {
@@ -5791,7 +5827,7 @@ struct GameBridge::Impl {
                 const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
                 if (loot_action) {
                     const bool owns_source = !loot_action->id || (!stock && std::any_of(view->items.begin(), view->items.end(), [&](const LootVisual& row) {
-                        return row.id == loot_action->id && !row.fade_ms && close_to_loot(pose, row.pose);
+                        return row.id == loot_action->id && !row.fade_ms && close_to_loot(pose, row);
                     }));
                     const auto phase = stock_loot_animation_phase(player, loot_action->animation);
                     if (!loot_movement.owns(player) || !owns_source || !phase || now >= loot_action->expires_at) {
@@ -5836,8 +5872,8 @@ struct GameBridge::Impl {
                         }
                         char text[100];
                         if (std::isfinite(closest)) {
-                            std::snprintf(text, sizeof(text), "Nearest shared loot is %.0f cm away. Reach is %.0f cm.",
-                                          std::sqrt(closest), LootClaimReachCm);
+                            std::snprintf(text, sizeof(text), "Nearest shared loot is %.0f cm away and outside its stock interaction area.",
+                                          std::sqrt(closest));
                             log(text);
                         } else {
                             log("The host has no claimable loot in the current view.");
@@ -6129,6 +6165,11 @@ struct GameBridge::Impl {
         if (receiver == pawn_hint && receiver == pawn_identity.Get()) {
             stock_hud_hidden = true;
             health_hud.clear();
+            const std::lock_guard<std::mutex> lock(mailbox);
+            if (!host_loot_death && spawn_role == SpawnRole::host && map && supported_level(level)) {
+                host_loot_death = HostLootDeath{map, campaign, EffectIdentity(receiver)};
+                if (log) log("Keeping the shared loot view through the host's stock death sequence.");
+            }
         }
         return false;
     }
@@ -6196,6 +6237,11 @@ struct GameBridge::Impl {
     void on_init_game_state(AGameModeBase* mode) noexcept {
         try {
             if (active.load() && usable(mode) && bind_game_thread(GetCurrentThreadId())) {
+                auto* world = mode->GetWorld();
+                if (usable(world) && world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Title/")) {
+                    const std::lock_guard<std::mutex> lock(mailbox);
+                    host_loot_death.reset();
+                }
                 prepare_spawn_gate();
             }
         } catch (...) {
@@ -6416,11 +6462,15 @@ void GameBridge::stop() {
     impl_->restore_result.reset();
 }
 
-std::optional<LocalPlayer> GameBridge::local_player() const {
+std::optional<LocalPlayer> GameBridge::local_player(bool* retain_host_loot) const {
+    if (retain_host_loot) *retain_host_loot = false;
     if (!impl_->active.load()) {
         return std::nullopt;
     }
     std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (retain_host_loot) {
+        *retain_host_loot = impl_->spawn_role == Impl::SpawnRole::host && impl_->host_loot_death.has_value();
+    }
     auto player = impl_->local;
     if (player && game_time_ms() - impl_->local_at >= PawnTickGap) {
         player->pose.velocity = {};
@@ -6513,6 +6563,7 @@ void GameBridge::set_spawn_role(bool hosting, bool guest) {
     if (!impl_->active.load()) return;
     impl_->spawn_role = hosting == guest ? Impl::SpawnRole::idle :
         hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
+    if (impl_->spawn_role != Impl::SpawnRole::host) impl_->host_loot_death.reset();
     impl_->apply_spawn_role_locked();
 }
 

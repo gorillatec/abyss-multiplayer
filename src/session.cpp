@@ -65,7 +65,7 @@ static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float))
               "A complete enemy roster must fit in one Steam message.");
 static_assert(MaxSharedLoot <= std::numeric_limits<std::uint8_t>::max());
 static_assert(25 + MaxDepletedMines * sizeof(std::uint16_t) +
-              MaxSharedLoot * (12 + sizeof(std::uint32_t) + MaxLootMeshPath + 10 * sizeof(float)) <= MaxHostLootPayload,
+              MaxSharedLoot * (14 + sizeof(std::uint32_t) + MaxLootMeshPath + 15 * sizeof(float)) <= MaxHostLootPayload,
               "A complete loot delta with replacements must fit in one Steam message.");
 
 /// Verifies a scalar before it participates in later game or interpolation math.
@@ -104,6 +104,7 @@ bool valid_stock_path(std::string_view path) {
 /// Limits network visuals to canonical stock item and corpse packages.
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath ||
+        (!(item.reach == LootReach{}) && !valid_loot_reach(item.reach)) ||
         (item.fade_ms && (!carve_loot(item.kind) ||
          item.fade_ms > (item.kind == LootKind::fish ? MaxFishFadeMs : MaxCorpseFadeMs)))) return false;
     if (separate_loot_pose(item.kind)) {
@@ -134,9 +135,10 @@ bool valid_loot_visual(const LootVisual& item) {
            mesh.substr(slash + 1, dot - slash - 1) == mesh.substr(dot + 1);
 }
 
-/// A source's asset and link need no repetition when only its pose changes.
+/// A source's asset, link and reach need no repetition when only its pose changes.
 bool same_loot_description(const LootVisual& first, const LootVisual& second) {
-    return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy && first.mesh == second.mesh;
+    return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy &&
+           first.mesh == second.mesh && first.reach == second.reach;
 }
 
 /// A running fade does not require repeated timing updates for existing viewers.
@@ -844,7 +846,7 @@ bool Session::changed(const Pose& old_pose, const Pose& new_pose) {
            dx * dx + dy * dy + dz * dz >= MovementThresholdCm * MovementThresholdCm;
 }
 
-void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
+void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot) {
     now_ms_ = now_ms;
     for (auto shot = projectiles_.begin(); shot != projectiles_.end();) {
         if (shot->second.expires <= now_ms) shot = projectiles_.erase(shot);
@@ -867,7 +869,9 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     }
     if (!player || !player->map) {
         if (local_.map) {
-            change_map(0, {});
+            change_map(0, {}, 0, Campaign::unknown, retain_host_loot);
+        } else if (!retain_host_loot && host_loot_suspended()) {
+            clear_loot();
         }
         return;
     }
@@ -925,12 +929,21 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms) {
     }
 }
 
-void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign) {
+void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot) {
     const MapId prior_map = local_.map;
     clear_spawn_requests();
     clear_enemies();
     last_projectile_spawn_ = 0;
-    clear_loot();
+    if (role_ == SessionRole::host && retain_host_loot && !map && prior_map && loot_.map == prior_map) {
+        suspended_loot_campaign_ = local_.campaign;
+        loot_claims_.clear();
+        mining_completions_.clear();
+    } else if (suspended_loot_campaign_ && map && map == loot_.map && campaign == *suspended_loot_campaign_) {
+        suspended_loot_campaign_.reset();
+        for (auto& [peer, guest] : guests_) guest.loot_requests.clear();
+    } else {
+        clear_loot();
+    }
     local_.map = map;
     advance(local_.epoch);
     local_.sequence = 0;
@@ -2008,7 +2021,7 @@ void Session::clear_spawn_requests() {
 }
 
 void Session::update_loot(const LootView& view) {
-    if (role_ != SessionRole::host || overflowed_) return;
+    if (role_ != SessionRole::host || overflowed_ || host_loot_suspended()) return;
     if (!view.map || view.map != local_.map) {
         if (loot_.map) clear_loot();
         return;
@@ -2020,7 +2033,7 @@ void Session::update_loot(const LootView& view) {
         const auto& item = view.items[index];
         const auto pose = valid_sample(item.pose);
         if (!pose || !valid_loot_visual(item) || (!carve_loot(item.kind) && committed_loot_.count(item.id))) continue;
-        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body, item.fade_ms});
+        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body, item.fade_ms, item.reach});
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
     std::stable_sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) {
@@ -2085,6 +2098,9 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
             append(bytes, static_cast<std::uint8_t>(item.kind));
             append(bytes, item.enemy);
             append_text(bytes, item.mesh);
+            for (const auto offset : item.reach.offset) append_scalar(bytes, offset);
+            append_scalar(bytes, item.reach.radius);
+            append_scalar(bytes, item.reach.half_height);
         }
         append_scalar(bytes, item.pose.x);
         append_scalar(bytes, item.pose.y);
@@ -2122,6 +2138,8 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
 
 void Session::clear_loot() {
     const bool had_view = loot_.map != 0;
+    const bool suspended = host_loot_suspended(); // Award packets already earned during the hold remain valid for their guest epoch.
+    suspended_loot_campaign_.reset();
     loot_ = {};
     displayed_loot_ = {};
     loot_requests_.clear();
@@ -2129,8 +2147,9 @@ void Session::clear_loot() {
     loot_claims_.clear();
     mining_completions_.clear();
     loot_grants_.clear();
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
-        return loot_packet(static_cast<Kind>(pending.packet.bytes.front()));
+    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [suspended](const Pending& pending) {
+        const auto kind = static_cast<Kind>(pending.packet.bytes.front());
+        return loot_packet(kind) && (!suspended || kind != Kind::loot_grant);
     }), outbox_.end());
     if (role_ != SessionRole::host) {
         loot_revision_ = 0;
@@ -2166,11 +2185,15 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
             std::uint8_t kind{};
             if (!reader.read(kind) || !reader.read(item.enemy) || !reader.text(item.mesh, MaxLootMeshPath)) return;
             item.kind = static_cast<LootKind>(kind);
+            for (auto& offset : item.reach.offset) if (!reader.scalar(offset, MaxLootReachOffsetCm)) return;
+            if (!reader.scalar(item.reach.radius, MaxLootReachSizeCm) ||
+                !reader.scalar(item.reach.half_height, MaxLootReachSizeCm)) return;
         } else {
             if (!base || !known) return;
             item.kind = position->kind;
             item.enemy = position->enemy;
             item.mesh = position->mesh;
+            item.reach = position->reach;
         }
         if (!reader.scalar(item.pose.x, CoordinateLimit) ||
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||
@@ -2237,11 +2260,11 @@ const LootView& Session::visible_loot() const {
 }
 
 bool Session::submit_loot_claim(std::uint32_t id) {
-    if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !latest_local_pose_ ||
+    if (role_ != SessionRole::guest || !host_peer_ || !replicas_.count(host_peer_) || !admitted_ || overflowed_ || !latest_local_pose_ ||
         !loot_.map || loot_.map != local_.map || loot_requests_.size() >= MaxPendingLootPerPeer ||
         loot_requests_.count(id) || committed_loot_.count(id)) return false;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
-    if (source == loot_.items.end() || source->fade_ms || !close_to_loot(*latest_local_pose_, source->pose)) return false;
+    if (source == loot_.items.end() || !close_to_loot(*latest_local_pose_, *source)) return false;
     /// A reliable current pose allows stationary players to pick up items without a movement heartbeat.
     send_local_pose(*latest_local_pose_, true);
     last_motion_ms_ = now_ms_;
@@ -2265,11 +2288,21 @@ void Session::receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* 
         now_ms_ - guest.pose_at > LootClaimPoseAgeMs || loot_claims_.size() >= MaxPendingLootClaims ||
         guest.loot_requests.size() >= MaxPendingLootPerPeer ||
         !reader.read(epoch) || epoch != guest.presence.epoch || !reader.read(map) || map != loot_.map ||
-        !reader.read(id) || !reader.empty() || guest.loot_requests.count(id) || committed_loot_.count(id)) return;
+        !reader.read(id) || !id || !reader.empty() || guest.loot_requests.count(id)) return;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
-    if (source == loot_.items.end() || source->fade_ms || !close_to_loot(guest.presence.pose, source->pose)) return;
-    loot_claims_.push_back({peer, map, id, guest.appearance, guest.presence.pose});
+    if (source == loot_.items.end() || committed_loot_.count(id) || !close_to_loot(guest.presence.pose, *source)) {
+        /// The current volume can change after the guest sees its prompt. Release that request for retry.
+        const auto queued = std::count_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
+            return pending.packet.peer == peer && pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::loot_grant);
+        });
+        if (static_cast<std::size_t>(queued) < MaxPendingLootPerPeer) {
+            guest.loot_requests.insert(id);
+            send_loot_grant({peer, map, id, {}});
+        }
+        return;
+    }
     guest.loot_requests.insert(id);
+    loot_claims_.push_back({peer, map, id, guest.appearance, guest.presence.pose});
 }
 
 std::vector<GuestLootClaim> Session::take_loot_claims() {
@@ -2277,7 +2310,7 @@ std::vector<GuestLootClaim> Session::take_loot_claims() {
 }
 
 bool Session::submit_mining_completion(const MiningCompletion& node) {
-    if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !latest_local_pose_ ||
+    if (role_ != SessionRole::guest || !host_peer_ || !replicas_.count(host_peer_) || !admitted_ || overflowed_ || !latest_local_pose_ ||
         !node.map || node.map != local_.map || node.map != loot_.map || !node.index ||
         (node.index & GlassRockIndexBit) || !node.hits || node.hits > 8 ||
         std::binary_search(loot_.depleted_mines.begin(), loot_.depleted_mines.end(), node.index)) {
@@ -2316,12 +2349,14 @@ std::vector<GuestMiningCompletion> Session::take_mining_completions() {
 
 bool Session::send_loot_grant(const LootGrant& grant) {
     const bool awarded = !grant.items.empty(); // An empty result releases a declined claim for retry.
-    if (role_ != SessionRole::host || !grant.id || !grant.map || grant.map != local_.map || grant.map != loot_.map ||
+    if (role_ != SessionRole::host || !grant.id || !grant.map || grant.map != loot_.map ||
+        (!host_loot_suspended() && grant.map != local_.map) ||
         overflowed_ || grant.items.size() > MaxLootStacks || (awarded && committed_loot_.count(grant.id)) ||
         (grant.survey && grant.items.size() != 1) ||
         !std::all_of(grant.items.begin(), grant.items.end(), valid_loot_stack)) return false;
     const auto found = guests_.find(grant.peer);
-    if (found == guests_.end() || found->second.presence.map != grant.map || found->second.presence.campaign != local_.campaign ||
+    const auto campaign = suspended_loot_campaign_.value_or(local_.campaign);
+    if (found == guests_.end() || found->second.presence.map != grant.map || found->second.presence.campaign != campaign ||
         !found->second.loot_requests.count(grant.id)) return false;
     auto bytes = packet(Kind::loot_grant);
     append(bytes, found->second.presence.epoch);
@@ -2348,7 +2383,7 @@ bool Session::send_loot_grant(const LootGrant& grant) {
             loot_.items.erase(removed);
             advance(loot_revision_);
             for (auto& [peer, viewer] : guests_) {
-                if (viewer.presence.map == loot_.map && viewer.presence.campaign == local_.campaign) {
+                if (viewer.presence.map == loot_.map && viewer.presence.campaign == campaign) {
                     send_loot(peer, viewer, &previous, previous_revision);
                 }
             }
@@ -2672,6 +2707,11 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             if (subject == host_peer_) {
                 clear_projectiles();
                 last_projectile_spawn_ = 0;
+                /// Retain transmitted claim IDs to accept awards earned before the host vanished.
+                outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+                    const auto opcode = static_cast<Kind>(pending.packet.bytes.front());
+                    return opcode == Kind::loot_claim || opcode == Kind::mining_complete;
+                }), outbox_.end());
             }
             replicas_.erase(found);
         }
@@ -2712,6 +2752,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             if (subject == host_peer_) {
                 clear_projectiles();
                 last_projectile_spawn_ = 0;
+                loot_requests_.clear(); // Earlier reliable awards precede the new host appearance.
             }
             replicas_.insert_or_assign(subject, next);
         }

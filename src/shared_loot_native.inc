@@ -353,6 +353,7 @@ private:
 #include "shared_pickup_drops.inc"
 #include "shared_pickup_fish.inc"
 #include "shared_tree_apples.inc"
+#include "shared_loot_reach.inc"
 
     /// Calls the exact stock cutter's GetItems and copies only its verified inventory fields.
     static std::optional<std::vector<LootStack>> carve_items(AActor* corpse) {
@@ -701,6 +702,7 @@ public:
             if (source == sources_.end() || !same_source(source->second, entry)) {
                 auto visual = capture_loot_visual(entry);
                 if (!visual) continue;
+                visual->reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, entry.pose).value_or(LootReach{});
                 const auto identity = enemy_identity(entry.actor);
                 const auto corpse = entry.corpse ? enemy_identity(entry.corpse) : FWeakObjectPtr{};
                 if (identity.Get() != entry.actor || corpse.Get() != entry.corpse) continue;
@@ -713,6 +715,9 @@ public:
             auto& cached = source->second;
             if (cached.consumed) continue;
             if (!cached.visual.enemy) cached.visual.enemy = entry.enemy; // A later identity can complete the handoff.
+            const auto& old_pose = cached.visual.pose;
+            const bool moved = entry.kind == SourceKind::drop && (old_pose.x != entry.pose.x || old_pose.y != entry.pose.y ||
+                old_pose.z != entry.pose.z || old_pose.yaw != entry.pose.yaw);
             if (entry.kind == SourceKind::drop) {
                 cached.visual.pose = entry.pose; // Native drops can settle or move before anyone picks them up.
                 if (cached.visual.kind == LootKind::ground_skeletal) {
@@ -720,6 +725,9 @@ public:
                         cached.visual.body = body;
                     }
                 }
+            }
+            if (moved || !valid_loot_reach(cached.visual.reach)) {
+                cached.visual.reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, cached.visual.pose).value_or(LootReach{});
             }
             view.items.push_back(cached.visual);
         }
@@ -734,7 +742,7 @@ public:
         auto* actor = static_cast<AActor*>(entry->second.Get());
         const auto node = mining_node(actor, world);
         if (!node || node->index != completed.node.index || node->depleted ||
-            !close_to_loot(completed.claimant, actor_pose(actor)) || !commit_mining(actor, *node, completed.node.hits)) return false;
+            !close_to_mining(completed.claimant, actor_pose(actor)) || !commit_mining(actor, *node, completed.node.hits)) return false;
         next_host_sample_ = 0;
         return true;
     }
@@ -762,7 +770,14 @@ public:
             return decline("Host declined shared loot because its native actor was unavailable.");
         }
         const auto pose = actor_pose(actor);
-        if (!finite(pose) || !close_to_loot(claim.claimant, pose)) {
+        auto* corpse = static_cast<AActor*>(source.corpse.Get());
+        const auto reach = stock_loot_reach(actor, source.kind, corpse, pose);
+        LootVisual current_volume; // The live native shape may have moved since the previous reliable snapshot.
+        current_volume.pose = pose;
+        current_volume.kind = source.visual.kind;
+        if (reach) current_volume.reach = *reach;
+        if (!reach || !close_to_loot(claim.claimant, current_volume) ||
+            (source.kind == SourceKind::corpse && !stock_corpse_reachable(player, corpse, claim.claimant))) {
             return decline("Host declined shared loot because the native source was out of reach.");
         }
         if (source.kind == SourceKind::corpse) {

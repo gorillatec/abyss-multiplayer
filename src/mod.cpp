@@ -69,7 +69,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.68");
+        ModVersion = STR("0.1.69");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -133,7 +133,8 @@ public:
         }
 
         const auto guest_contacts = game_.take_local_enemy_hits(); // Read contacts before the actor snapshot that produced them.
-        auto local = game_.local_player();
+        bool retain_host_loot{}; // The pawn and its death hold come from one game-thread snapshot.
+        auto local = game_.local_player(&retain_host_loot);
         if (role_ == SessionRole::host && !host_world_ready_ && local) {
             open_host_world(local->campaign);
         }
@@ -144,14 +145,20 @@ public:
             if (const auto result = game_.take_restore_result()) {
                 restoring_ = false;
                 session_.complete_restore(*result);
-                local = game_.local_player();
+                local = game_.local_player(&retain_host_loot);
                 write_log(*result ? "Saved player checkpoint restored." : "Saved player checkpoint could not be fully restored.");
             } else {
                 local.reset();
             }
         }
         observe_map(local ? local->map : 0);
-        session_.update(local, now);
+        const auto send_loot_grants = [&] {
+            for (const auto& grant : game_.take_host_loot_grants()) {
+                if (session_.send_loot_grant(grant) && !grant.items.empty()) write_log("Host sent shared loot to its claimant.");
+            }
+        };
+        if (session_.host_loot_suspended()) send_loot_grants(); // Settle prior receipts before exposing the replacement pawn.
+        session_.update(local, now, retain_host_loot);
         if (const auto enemies = game_.local_enemies()) {
             session_.update_enemies(*enemies, now);
         }
@@ -196,9 +203,7 @@ public:
         game_.queue_loot_claims(session_.take_loot_claims());
         for (const auto& mine : game_.take_mining_completions()) session_.submit_mining_completion(mine);
         game_.queue_mining_completions(session_.take_mining_completions());
-        for (const auto& grant : game_.take_host_loot_grants()) {
-            if (session_.send_loot_grant(grant) && !grant.items.empty()) write_log("Host sent shared loot to its claimant.");
-        }
+        send_loot_grants();
         game_.queue_loot_grants(session_.take_loot_grants());
         if (positions_ && now >= next_checkpoint_) {
             next_checkpoint_ = now + CheckpointIntervalMs;

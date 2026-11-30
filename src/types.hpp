@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -441,6 +443,27 @@ struct LootBodyTransform {
     }
 };
 
+/// Stock overlap primitive in world centimeters, independent of the rendered mesh.
+struct LootReach {
+    std::array<float, 3> offset{}; ///< The collision center relative to the authoritative anchor, in world axes.
+    float radius{}; ///< A zero radius marks a display-only source.
+    float half_height{}; ///< Equal to radius for a sphere.
+    bool operator==(const LootReach& other) const {
+        return offset == other.offset && radius == other.radius && half_height == other.half_height;
+    }
+};
+
+inline constexpr float MaxLootReachOffsetCm = 2000.0f; ///< Bounds stock offsets in one reliable row.
+inline constexpr float MaxLootReachSizeCm = 1000.0f; ///< Bounds each upright stock interaction primitive.
+
+/// Validates stock shape dimensions before using them for either prompt or claim.
+inline bool valid_loot_reach(const LootReach& reach) {
+    return reach.radius > 0.0f && reach.half_height >= reach.radius && reach.half_height <= MaxLootReachSizeCm &&
+           std::all_of(reach.offset.begin(), reach.offset.end(), [](float value) {
+               return std::isfinite(value) && std::abs(value) <= MaxLootReachOffsetCm;
+           });
+}
+
 /// A display-only copy of a stock loot source on the host's map.
 struct LootVisual {
     std::uint32_t id{}; ///< Never reused within the host instance.
@@ -450,9 +473,10 @@ struct LootVisual {
     Pose pose{}; ///< Authoritative stock interaction anchor.
     std::optional<LootBodyTransform> body{}; ///< Separate pose for a skeletal pickup or bait marker.
     std::uint16_t fade_ms{}; ///< Remaining native fade, or zero while the source can be claimed.
+    LootReach reach{}; ///< The native source overlap volume, sent with its reliable description.
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
-               fade_ms == other.fade_ms && pose.x == other.pose.x && pose.y == other.pose.y &&
+               fade_ms == other.fade_ms && reach == other.reach && pose.x == other.pose.x && pose.y == other.pose.y &&
                pose.z == other.pose.z && pose.yaw == other.pose.yaw;
     }
 };
@@ -465,8 +489,8 @@ struct LootView {
     std::vector<std::uint16_t> depleted_mines{}; ///< Stock rock indices whose host interaction is finished.
 };
 
-/// Applies the same boundary to the guest's selection and the host's claim.
-inline constexpr float LootClaimReachCm = 250.0f;
+/// Mining completions retain a separate bound around the authored rock.
+inline constexpr float MiningClaimReachCm = 250.0f;
 
 /// Measures distance from a pickup's interaction anchor.
 inline float loot_distance_squared(const Pose& player, const Pose& anchor) {
@@ -474,20 +498,60 @@ inline float loot_distance_squared(const Pose& player, const Pose& anchor) {
     return x * x + y * y + z * z;
 }
 
-/// Checks pickup reach against the current authenticated pose.
-inline bool close_to_loot(const Pose& player, const Pose& anchor) {
-    return loot_distance_squared(player, anchor) <= LootClaimReachCm * LootClaimReachCm;
+/// Checks the dedicated native mining completion boundary.
+inline bool close_to_mining(const Pose& player, const Pose& anchor) {
+    return loot_distance_squared(player, anchor) <= MiningClaimReachCm * MiningClaimReachCm;
 }
 
-/// Finds the closest claimable host source, including the boundary itself.
+/// Stock seeker interaction capsule dimensions, distinct from the movement collision capsule.
+inline constexpr float LootPlayerRadiusCm = 30.0f;
+inline constexpr float LootPlayerHalfHeightCm = 80.0f;
+
+/// Resolves the horizontal forward axis used by both stock interaction components.
+inline std::array<float, 2> loot_forward(const Pose& player) {
+    constexpr float radians_per_degree = 0.01745329252f;
+    const auto heading = player.yaw * radians_per_degree;
+    return {std::cos(heading), std::sin(heading)};
+}
+
+/// Tests the source capsule against the appropriate stock player interaction component.
+inline bool overlaps_loot(const Pose& player, const std::array<float, 2>& forward, const LootVisual& item) {
+    const auto& reach = item.reach;
+    if (item.fade_ms || !valid_loot_reach(reach)) return false;
+    const auto x = item.pose.x + reach.offset[0] - player.x;
+    const auto y = item.pose.y + reach.offset[1] - player.y;
+    const auto z = item.pose.z + reach.offset[2] - player.z;
+    const auto segment = reach.half_height - reach.radius; // A sphere has no axial segment.
+    if (item.kind == LootKind::corpse) {
+        /// The forward DemolitionCollision box tests dead skeletal bodies.
+        const auto longitudinal = std::max(0.0f, std::abs(x * forward[0] + y * forward[1] - 60.0f) - 30.0f);
+        const auto lateral = std::max(0.0f, std::abs(y * forward[0] - x * forward[1]) - 40.0f);
+        const auto vertical = std::max(0.0f, std::abs(z + 35.0f) - 50.0f - segment);
+        return longitudinal * longitudinal + lateral * lateral + vertical * vertical <= reach.radius * reach.radius;
+    }
+    /// GimmickInteractionCollision is the usual offset upright capsule.
+    const auto dx = x - 15.0f * forward[0];
+    const auto dy = y - 15.0f * forward[1];
+    const auto dz = std::max(0.0f, std::abs(z - 20.0f) - (LootPlayerHalfHeightCm - LootPlayerRadiusCm) - segment);
+    const auto radius = LootPlayerRadiusCm + reach.radius;
+    return dx * dx + dy * dy + dz * dz <= radius * radius;
+}
+
+/// Applies stock pickup overlap to the player's current authenticated pose.
+inline bool close_to_loot(const Pose& player, const LootVisual& item) {
+    return overlaps_loot(player, loot_forward(player), item);
+}
+
+/// Selects the nearest anchor among overlapping claimable host sources.
 inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player) {
     if (view.map != map) return 0;
-    float closest = LootClaimReachCm * LootClaimReachCm;
+    const auto forward = loot_forward(player);
+    float closest{};
     std::uint32_t id{};
     for (const auto& item : view.items) {
-        if (item.fade_ms) continue;
+        if (!overlaps_loot(player, forward, item)) continue;
         const auto distance = loot_distance_squared(player, item.pose);
-        if (distance <= closest) {
+        if (!id || distance <= closest) {
             closest = distance;
             id = item.id;
         }

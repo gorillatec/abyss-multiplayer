@@ -15,6 +15,7 @@ namespace {
 // Stable peer IDs and two unrelated map IDs for deterministic local tests.
 constexpr PeerId Host = 1, A = 2, B = 3, C = 4;
 constexpr MapId First = 111, Second = 222;
+constexpr LootReach TestPickupReach{{}, 60.0f, 60.0f}; // Spherical overlap for synthetic stock sources.
 
 // These assertions also stay active in Release builds.
 void require(bool condition, const char* description) {
@@ -1799,7 +1800,8 @@ void shares_gather_survey_receipt() {
     observer.update(sample(First), 0);
     net.flush();
     const LootView view{First, {{9, LootKind::gather, 0,
-        "/Game/MadeInAbyss/Maps/Gimmicks/051/S_Gm051_katakukisou01.S_Gm051_katakukisou01", sample(First).pose}}};
+        "/Game/MadeInAbyss/Maps/Gimmicks/051/S_Gm051_katakukisou01.S_Gm051_katakukisou01",
+        sample(First).pose, {}, 0, TestPickupReach}}};
     host.update_loot(view);
     net.flush();
     require(guest.submit_loot_claim(9), "guest can claim an authored stock resource");
@@ -1956,11 +1958,12 @@ void large_loot_window() {
     const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
     LootView view{First, {}};
     for (std::uint32_t id = 1; id <= MaxSharedLoot + 1; ++id) {
-        view.items.push_back({id, LootKind::ground, 0, mesh, here.pose});
+        view.items.push_back({id, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach});
     }
     const LootBodyTransform fish_pose{{12.0f, 20.0f, 3.0f}, {0.0f, 90.0f, 5.0f}};
     view.items.front() = {1, LootKind::fish, 0,
-        "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu", here.pose, fish_pose};
+        "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu",
+        here.pose, fish_pose, 0, TestPickupReach};
     host.update_loot(view);
     const auto baseline = take(host);
     require(baseline.reliable && baseline.peer == A && baseline.bytes.size() > MaxSessionPayload &&
@@ -2016,8 +2019,8 @@ void replicates_loot_deltas() {
 
     const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
     const std::string other = "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat";
-    LootView view{First, {{9, LootKind::ground, 0, mesh, here.pose},
-                          {10, LootKind::ground, 0, other, sample(First, 70).pose}}, {14}};
+    LootView view{First, {{9, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach},
+                          {10, LootKind::ground, 0, other, sample(First, 70).pose, {}, 0, TestPickupReach}}, {14}};
     host.update_loot(view);
     const auto baseline = take(host);
     require(baseline.reliable && baseline.peer == A && !host.next_packet(), "loot begins with one same-map baseline");
@@ -2040,7 +2043,7 @@ void replicates_loot_deltas() {
     require(first.visible_loot().items[0].pose.x == 22 && first.visible_loot().items[1].mesh == other &&
             first.visible_loot().depleted_mines == view.depleted_mines, "ordered deltas preserve unchanged assets and reject replay");
 
-    view.items[1] = {11, LootKind::ground, 0, other, sample(First, 50).pose};
+    view.items[1] = {11, LootKind::ground, 0, other, sample(First, 50).pose, {}, 0, TestPickupReach};
     host.update_loot(view);
     deliver(first, Host, take(host));
     require(first.visible_loot().items.size() == 2 && first.visible_loot().items[1].id == 11,
@@ -2085,10 +2088,10 @@ void shares_loot_with_one_winner() {
 
     const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
     const LootBodyTransform body{{70.0f, 25.0f, 12.0f}, {-12.0f, 92.0f, 7.0f}};
-    LootView view{First, {{9, LootKind::ground, 0, mesh, position.pose},
-                          {10, LootKind::corpse, 7, {}, position.pose, body},
+    LootView view{First, {{9, LootKind::ground, 0, mesh, position.pose, {}, 0, TestPickupReach},
+                          {10, LootKind::corpse, 7, {}, position.pose, body, 0, TestPickupReach},
                           {11, LootKind::ground, 0, "/Game/Other/Bad.Bad", position.pose},
-                          {12, LootKind::ground, 0, mesh, sample(First, 400).pose},
+                          {12, LootKind::ground, 0, mesh, sample(First, 400).pose, {}, 0, TestPickupReach},
                           {13, LootKind::ground, 0, mesh, position.pose, body}}};
     view.depleted_mines = {21, 10, 21, 0};
     view.items.push_back({14, LootKind::gather, 0, "/Game/MadeInAbyss/Maps/Gimmicks/053/S_053.S_053", position.pose});
@@ -2179,29 +2182,67 @@ void shares_loot_with_one_winner() {
     require(other.visible_loot().items.empty() && second.visible_loot().items.empty(), "host travel releases old loot authority");
 }
 
-// Client selection and authoritative claiming agree at a recorded Grand Bridge Way approach.
+// The same cooked-volume model governs guest prompts and authenticated host claims.
 void pickup_reach_matches_host() {
     Network net{A};
     auto& host = net.sessions[Host];
     auto& guest = net.sessions[A];
-    const Pose anchor{2680.0f, -160.0f, 1327.679f};
+    const Pose anchor{2680.0f, -160.0f, 1320.0f};
+    const LootReach reaches{{20.0f, -10.0f, 40.0f}, 55.0f, 90.0f}; // An upright source capsule, off the mesh origin.
     auto standing = sample(First);
-    standing.pose = {2644.046f, 55.352f, 1362.449f}; // The last v0.1.59 guest checkpoint.
+    standing.pose = {anchor.x - 80.0f, anchor.y - 10.0f, anchor.z + 20.0f}; // Exactly touching the capsule side.
     host.update(sample(First), 0);
     guest.update(standing, 0);
     net.flush();
-    const LootView view{First, {{16, LootKind::gather, 0,
-        "/Game/MadeInAbyss/Maps/Gimmicks/052/S_Gm052_RedPG01.S_Gm052_RedPG01", anchor}}};
+    LootView view{First, {{16, LootKind::gather, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/052/S_Gm052_RedPG01.S_Gm052_RedPG01", anchor, {}, 0, reaches}}};
+    auto display_only = view.items.front();
+    display_only.id = 17;
+    display_only.reach = {};
+    view.items.push_back(display_only);
+    auto malformed = view.items.front();
+    malformed.id = 18;
+    malformed.reach.half_height = 54.0f;
+    view.items.push_back(malformed);
     host.update_loot(view);
     net.flush();
+    require(guest.visible_loot().items.size() == 2 && guest.visible_loot().items[0].reach == reaches &&
+            !guest.submit_loot_claim(17), "the reliable row preserves stock reach and rejects malformed or absent claim geometry");
     const auto selected = nearest_loot(guest.visible_loot(), First, standing.pose);
     require(selected == 16 && guest.submit_loot_claim(selected),
-            "the guest can select and claim the source from 221 cm");
+            "the guest can select and claim a touching stock volume");
     net.flush();
     require(host.take_loot_claims().size() == 1, "the host accepts the same pickup reach");
-    require(nearest_loot(view, First, {anchor.x + LootClaimReachCm, anchor.y, anchor.z}) == 16 &&
-            !nearest_loot(view, First, {anchor.x + LootClaimReachCm + 1, anchor.y, anchor.z}) &&
-            !nearest_loot(view, Second, standing.pose), "pickup reach is inclusive and scoped to the current map");
+
+    auto separated = standing.pose;
+    separated.x -= 1.0f;
+    auto turned = standing.pose;
+    turned.yaw = 180.0f;
+    const Pose high{anchor.x + 5.0f, anchor.y - 10.0f, anchor.z + 190.0f};
+    const Pose too_high{high.x, high.y, high.z + 1.0f};
+    require(!nearest_loot(view, First, separated) && !nearest_loot(view, First, turned) &&
+            nearest_loot(view, First, high) == 16 && !nearest_loot(view, First, too_high) &&
+            !nearest_loot(view, Second, standing.pose), "stock pickup honors forward offset, height and map boundaries");
+
+    const LootVisual body{1, LootKind::corpse, 9, {}, {0.0f, 115.0f, -35.0f}, {}, 0, {{}, 25.0f, 25.0f}};
+    require(close_to_loot({0.0f, 0.0f, 0.0f, 90.0f}, body) && !close_to_loot({}, body),
+            "a carcass uses the oriented forward demolition box");
+
+    require(host.send_loot_grant({A, First, 16, {}}), "the first native claim can be declined");
+    net.flush();
+    require(guest.submit_loot_claim(16), "the guest can send a claim from its last received shape");
+    view.items[0].reach.offset[0] += 15.0f;
+    host.update_loot(view);
+    net.flush();
+    require(guest.visible_loot().items[0].reach == view.items[0].reach &&
+            !nearest_loot(guest.visible_loot(), First, standing.pose), "a reach-only delta changes the guest preview");
+    require(host.take_loot_claims().empty(), "the host declines a claim outside its newer stock shape");
+    host.update_loot(view);
+    require(!host.next_packet(), "static reach metadata is only sent when changed");
+    view.items[0].reach = reaches;
+    host.update_loot(view);
+    net.flush();
+    require(guest.submit_loot_claim(16), "a stale-volume denial lets the player retry when the source is in reach");
 }
 
 // A stock skeletal pickup shares its visual transform and uses the ordinary one-winner claim path.
@@ -2217,7 +2258,7 @@ void shares_stock_pickup_assets() {
     net.flush();
 
     const LootBodyTransform fruit_pose{{10, 12, 125}, {15, 25, 35}};
-    const LootVisual fruit{1, LootKind::fruit, 0, std::string(StockAppleMesh), here.pose, fruit_pose};
+    const LootVisual fruit{1, LootKind::fruit, 0, std::string(StockAppleMesh), here.pose, fruit_pose, 0, TestPickupReach};
     const LootView view{First, {fruit}};
     host.update_loot(view);
     net.flush();
@@ -2248,17 +2289,17 @@ void shares_stock_pickup_assets() {
     net.flush();
     require(first.visible_loot().items.empty(), "skeletal pickup must use the verified stock apple asset");
 
-    const LootVisual bait{3, LootKind::gather_marker, 0, std::string(StockBaitMarker), here.pose, fruit_pose};
-    const LootVisual detached{4, LootKind::ground_skeletal, 0, std::string(StockAppleMesh), here.pose, fruit_pose};
+    const LootVisual bait{3, LootKind::gather_marker, 0, std::string(StockBaitMarker), here.pose, fruit_pose, 0, TestPickupReach};
+    const LootVisual detached{4, LootKind::ground_skeletal, 0, std::string(StockAppleMesh), here.pose, fruit_pose, 0, TestPickupReach};
     const LootVisual lure{5, LootKind::ground_lure, 0,
-        "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat", here.pose};
+        "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat", here.pose, {}, 0, TestPickupReach};
     const LootVisual pluck{6, LootKind::gather_pluck, 0,
-        "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056.S_Gm056", here.pose};
+        "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056.S_Gm056", here.pose, {}, 0, TestPickupReach};
     const LootVisual take_out{7, LootKind::gather_take_out, 0,
-        "/Game/MadeInAbyss/Maps/Gimmicks/043/S_Gm043.S_Gm043", here.pose};
+        "/Game/MadeInAbyss/Maps/Gimmicks/043/S_Gm043.S_Gm043", here.pose, {}, 0, TestPickupReach};
     const LootVisual bait_mesh{8, LootKind::gather_bait, 0,
-        "/Game/MadeInAbyss/Maps/Gimmicks/047/S_Gm047.S_Gm047", here.pose};
-    const LootVisual fecal{9, LootKind::ground_take_out, 0, std::string(StockFecalMesh), here.pose};
+        "/Game/MadeInAbyss/Maps/Gimmicks/047/S_Gm047.S_Gm047", here.pose, {}, 0, TestPickupReach};
+    const LootVisual fecal{9, LootKind::ground_take_out, 0, std::string(StockFecalMesh), here.pose, {}, 0, TestPickupReach};
     auto invalid_lure = lure;
     invalid_lure.id = 10;
     invalid_lure.body = fruit_pose;
@@ -2289,7 +2330,7 @@ void replicates_corpse_fade() {
     observer.update(here, 0);
     net.flush();
     const std::string mesh = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
-    LootView corpse{First, {{1, LootKind::corpse, 9, mesh, here.pose}}};
+    LootView corpse{First, {{1, LootKind::corpse, 9, mesh, here.pose, {}, 0, TestPickupReach}}};
     host.update_loot(corpse);
     net.flush();
     require(claimant.submit_loot_claim(1), "an authenticated live carcass is initially claimable");
@@ -2337,7 +2378,7 @@ void replicates_corpse_fade() {
 
     LootView fish{First, {{4, LootKind::fish, 0,
         "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu",
-        here.pose, LootBodyTransform{}}}};
+        here.pose, LootBodyTransform{}, 0, TestPickupReach}}};
     host.update_loot(fish);
     net.flush();
     require(claimant.submit_loot_claim(4), "a stock fish can be filleted");
@@ -2642,6 +2683,75 @@ void requests_stock_spawns() {
     require(host.take_spawn_requests().empty(), "guest travel cancels an already-queued spawn");
 }
 
+// Host death pauses claims but leaves the same map's authoritative stock loot visible.
+void retains_shared_loot_during_host_death() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& observer = net.sessions[B];
+    auto here = sample(First);
+    here.level = 1;
+    here.campaign = Campaign::deep;
+    host.update(here, 0);
+    guest.update(here, 0);
+    observer.update(here, 0);
+    net.flush();
+
+    const std::string mesh = "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat";
+    const LootVisual earned{41, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach};
+    const LootVisual aborted{42, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach};
+    const LootView stock{First, {earned, aborted}, {5}};
+    host.update_loot(stock);
+    net.flush();
+    require(guest.submit_loot_claim(41) && guest.submit_loot_claim(42), "both original claims reach the host before death");
+    net.flush();
+    require(host.take_loot_claims().size() == 2, "only one of the two pending claims committed in the native world");
+
+    host.update(std::nullopt, 1, true);
+    host.update_loot({});
+    net.flush();
+    require(host.host_loot_suspended() && !visible(guest, Host) && guest.visible_loot().items == stock.items &&
+            observer.visible_loot().depleted_mines == stock.depleted_mines,
+            "verified host death hides the pawn and retains the loot and excavated rocks");
+    require(!observer.submit_loot_claim(42) && !observer.submit_mining_completion({First, 6, 3}),
+            "guests cannot send new interactions while the host pawn is gone");
+    const LootGrant receipt{A, First, 41, {{3903, 1, -1}}};
+    require(host.send_loot_grant(receipt) && !host.send_loot_grant(receipt),
+            "a native award earned before death can still be queued once");
+    net.flush();
+    require(guest.take_loot_grants().size() == 1 && observer.take_loot_grants().empty() &&
+            guest.visible_loot().items == std::vector<LootVisual>{aborted} &&
+            observer.visible_loot().items == std::vector<LootVisual>{aborted},
+            "the award survives host absence and removes the source for all viewers");
+
+    host.update(here, 2);
+    host.update_loot(stock); // A stale stock snapshot cannot resurrect a committed source.
+    net.flush();
+    require(!host.host_loot_suspended() && visible(guest, Host) &&
+            guest.visible_loot().items == std::vector<LootVisual>{aborted} && guest.submit_loot_claim(42),
+            "same-map return retains commits and releases an abandoned request for retry");
+    net.flush();
+    require(host.take_loot_claims().size() == 1, "the retried claim reaches native authority again");
+
+    host.update(std::nullopt, 3, true);
+    require(host.send_loot_grant({A, First, 42, {{3903, 1, -1}}}), "the retiring world can finish an already-earned grant");
+    auto away = here;
+    away.map = Second;
+    away.level = 2;
+    host.update(away, 4, true);
+    net.flush();
+    require(!host.host_loot_suspended() && !guest.visible_loot().map && guest.take_loot_grants().size() == 1,
+            "real travel clears the held view after delivering its earned award");
+
+    host.update(here, 5);
+    host.update_loot(stock);
+    net.flush();
+    host.update(std::nullopt, 6, true);
+    host.update(std::nullopt, 7);
+    net.flush();
+    require(!host.host_loot_suspended() && !guest.visible_loot().map, "an ended death hold clears the old map view");
+}
+
 } // namespace
 
 // Runs the focused multiplayer protocol and routing checks.
@@ -2686,6 +2796,7 @@ int main() {
     pickup_reach_matches_host();
     replicates_corpse_fade();
     reports_stock_excavation();
+    retains_shared_loot_during_host_death();
     replicates_stock_projectiles();
     requests_stock_spawns();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");

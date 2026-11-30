@@ -30,7 +30,7 @@ public:
     /// Stops publication and schedules retirement of the bridge's visual actors.
     void stop();
     /// Returns the latest playable map and pose while the snapshot is fresh.
-    std::optional<LocalPlayer> local_player() const;
+    std::optional<LocalPlayer> local_player(bool* retain_host_loot = nullptr) const;
     /// Queues an authoritative checkpoint to apply to the local pawn on the game thread.
     void request_restore(PlayerCheckpoint checkpoint);
     /// Discards queued work and any result from the previous connection.

@@ -40,7 +40,10 @@ public:
     void on_message(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
     /// Samples the local player at a monotonic millisecond timestamp.
-    void update(std::optional<LocalPlayer> player, std::uint64_t now_ms);
+    void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false);
+
+    /// Existing stock loot awards must leave before a returning host advertises its pawn again.
+    bool host_loot_suspended() const { return suspended_loot_campaign_.has_value(); }
 
     /// Publishes the host's bounded enemy view to guests in its current map.
     void update_enemies(const EnemyView& view, std::uint64_t now_ms);
@@ -190,7 +193,7 @@ private:
 
     /// Handles the controlled pawn entering a different map or leaving gameplay.
     void change_map(MapId map, const Pose& pose, std::uint32_t level = 0,
-                    Campaign campaign = Campaign::unknown);
+                    Campaign campaign = Campaign::unknown, bool retain_host_loot = false);
 
     /// Sends the guest's current map and initial pose to the host reliably.
     void send_map();
@@ -355,6 +358,7 @@ private:
     LootView loot_; // Last checked native view or complete authenticated delta base.
     LootView displayed_loot_; // Filters locally committed claims before their host removal arrives.
     std::uint32_t loot_revision_{}; // Reliable revision for the current host world.
+    std::optional<Campaign> suspended_loot_campaign_; // Binds retained loot to the exact campaign during verified host death.
     std::set<std::uint32_t> loot_requests_; // Guest intents retained across ordinary roster removals.
     std::set<std::uint32_t> committed_loot_; // Distinct source IDs awarded in this map lifetime.
     std::vector<GuestLootClaim> loot_claims_; // Native host validations still pending.

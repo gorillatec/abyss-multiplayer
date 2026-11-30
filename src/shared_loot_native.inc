@@ -851,21 +851,22 @@ public:
                 const auto index = static_cast<std::uint16_t>(mine->index);
                 const auto& spent = view->depleted_mines;
                 const bool depleted = std::binary_search(spent.begin(), spent.end(), index);
+                const auto prior = guest_unspent_mines_.find(index);
+                const bool saw_intact = prior != guest_unspent_mines_.end() && prior->second.Get() == actor;
                 if (!depleted && !mine->depleted) {
-                    const auto prior = guest_unspent_mines_.find(index);
                     if (prior == guest_unspent_mines_.end() || !usable(prior->second.Get())) {
                         guest_unspent_mines_.insert_or_assign(index, enemy_identity(actor));
                     }
-                } else if (depleted || (!object_field(actor, L"InteractingCharacter") && stock_idle(actor))) {
-                    const auto prior = guest_unspent_mines_.find(index);
-                    if (prior != guest_unspent_mines_.end() && prior->second.Get() == actor) {
-                        if (!depleted && mine->hits > 0 && mine->hits <= 8 && completed_mines_.size() < MaxPendingMining) {
-                            completed_mines_.push_back({view->map, index, static_cast<std::uint8_t>(mine->hits)});
-                        }
-                        guest_unspent_mines_.erase(prior);
+                } else if (depleted) {
+                    if (mirror_mining(actor, *mine, true, saw_intact) && saw_intact) guest_unspent_mines_.erase(prior);
+                    return;
+                } else if (saw_intact && !object_field(actor, L"InteractingCharacter") && stock_idle(actor)) {
+                    if (mine->hits > 0 && mine->hits <= 8 && completed_mines_.size() < MaxPendingMining) {
+                        completed_mines_.push_back({view->map, index, static_cast<std::uint8_t>(mine->hits)});
                     }
+                    guest_unspent_mines_.erase(prior);
                 }
-                mirror_mining(actor, *mine, depleted);
+                mirror_mining(actor, *mine, false);
             } else {
                 suppress_actor(actor);
             }

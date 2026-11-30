@@ -10,6 +10,8 @@ This first milestone shows other players on the same playable Made in Abyss map.
 
 Steam names appear above nearby party members. The stock inventory and system menus keep the shared world running during multiplayer.
 
+Living remote players block player movement through a stock-sized capsule. Players who enter at the same spot can move apart before their capsules start blocking.
+
 A Steam lobby holds up to 16 players, including the host. On the verified retail build, the host can give all 15 guests independent stock combat proxies on the same map. The mod adds native party slots as needed, keeps stock companions in their original slots, and releases each guest's pawn when that guest leaves.
 
 Shared encounters show up to 24 supported roaming enemies from the host world within 45 metres of a party member on the same map, or 60 metres for stock flying enemies. Living guest visuals use their stock physics assets for pawn movement collision. The supported retail build blocks guest-local creation from verified ordinary simple, reinforcement, and ambient raid spawners, including during map load and save restoration. Existing local copies are suspended when a guest shares the host's map. Scripted, event, QTE, and other unaudited encounters follow the game's local rules.
@@ -22,7 +24,7 @@ Supported stock pickaxes and hatchets can report normal melee contact to the hos
 
 The host owns supported floor pickups, Hegui Fruit, ordinary gathering nodes, caught fish, and ordinary enemy carcasses. The host publishes up to 128 nearby sources, and only one player can collect each source. Guests use the matching stock pickup, gathering, or dismantle animation where available. The guest sends the claim at the animation's contact marker and the host sends the removal and reward. Hegui Fruit uses the stock tree slot, and gathering can record the stock survey progress. Drops update their location when they move. On removal, the carcass stops accepting claims and plays the stock fade.
 
-Loose items use their stock pickup disappearance. Gathering uses the host's stock mesh transition, fish use the stock fillet fade, and carcasses use the enemy death fade. Guests can use the stock excavation of an intact supported rock. Completed rocks and Map 26's three ordinary glass barriers follow the host's state. Excavation rewards come from the local stock minigame, so simultaneous attempts on the same rock can still race.
+Loose items use their stock pickup disappearance. Gathering uses the host's stock mesh transition, fish use the stock fillet fade, and carcasses use the enemy death fade. Guests can use the stock excavation of an intact supported rock. Completed legacy stones use the stock fade on both peers. Map 26's three ordinary glass barriers follow the host's state. Excavation rewards come from the local stock minigame, so simultaneous attempts on the same rock can still race.
 
 The mod writes `Mods/AbyssMultiplayer/multiplayer.log` inside the UE4SS directory. Use the [live verification checklist](tests/manual.md) for the first group test.
 

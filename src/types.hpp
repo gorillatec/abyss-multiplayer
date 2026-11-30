@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -13,6 +14,9 @@ namespace abyss {
 
 /// Authenticated Steam user identity.
 using PeerId = std::uint64_t;
+
+inline constexpr std::size_t MaxPlayers = 16; ///< One host and up to fifteen Steam guests.
+inline constexpr std::size_t MaxGuests = MaxPlayers - 1; ///< Maximum remote peers at any endpoint.
 
 /// Stable identity of a loaded map. Zero denotes travel or a non-playable world.
 using MapId = std::uint64_t;
@@ -301,10 +305,11 @@ struct EnemyDamage {
 
 /// A confirmed receipt moving from the host's game thread to its session.
 struct HostEnemyDamage {
-    PeerId peer{};
-    MapId map{};
-    std::uint32_t enemy{};
-    float amount{};
+    PeerId peer{}; ///< Authenticated guest represented by the stock pawn.
+    MapId map{}; ///< Host map that produced the damage.
+    std::uint32_t enemy{}; ///< Host roster actor that caused the damage.
+    float amount{}; ///< Measured loss of native health.
+    std::uint32_t appearance{}; ///< Identifies the guest's exact map visit.
 };
 
 inline constexpr std::uint16_t MaxSilkfangBindMs = 30000; ///< Bounded by the stock web lifetime.

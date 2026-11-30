@@ -17,15 +17,16 @@ enum class Kind : std::uint8_t {
     enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect, silkfang_trap
 };
 
-/// Seven guests leaves room for the host in a party of eight.
-constexpr std::size_t MaxGuests = 7;
-constexpr std::size_t MaxOutbox = 256; // Fits a new enemy roster and clip state for all seven guests.
-constexpr std::size_t MaxPendingEnemyDamage = 16; // Damage events are bounded independently of pose and roster state.
-constexpr std::size_t MaxQueuedSilkfangTraps = 8; // One native companion can have only one active web lease.
+constexpr std::size_t HostOutboxLimit = 2304; // Allows one full-party visibility and enemy-state burst.
+constexpr std::size_t GuestOutboxLimit = 256; // A guest sends only to the host.
+constexpr std::size_t MaxPendingEnemyDamage = 16; // Per recipient, independent of pose and roster state.
+constexpr std::size_t MaxQueuedSilkfangTraps = MaxGuests * 2; // One bind and release per viewer in the host queue.
+constexpr std::size_t MaxPendingSilkfangTraps = 8; // Each guest has only one active stock web lease.
 constexpr std::uint8_t MaxHitEffectsPerSlot = 8; // Stock impacts are cosmetic and may be dropped under load.
-constexpr std::size_t MaxQueuedHitEffects = 32; // Count each viewer's packet against the reliable queue.
+constexpr std::size_t MaxQueuedHitEffects = MaxGuests * 4; // Four full-party broadcasts before dropping cosmetic effects.
+constexpr std::size_t MaxPendingHitEffects = 32; // Independently bound one viewer's inbox.
 constexpr std::size_t MaxPendingProjectileEvents = MaxStockProjectiles * 2; // One launch and one stop per active effect.
-constexpr std::size_t MaxQueuedProjectilePackets = 64; // Cosmetic traffic cannot fill the reliable session queue.
+constexpr std::size_t MaxQueuedProjectilePackets = MaxGuests * 8; // Cosmetic traffic cannot fill the reliable session queue.
 constexpr std::uint64_t ProjectileStopGraceMs = 1000; // Allows a native end near the lifetime deadline to settle.
 constexpr std::size_t MaxPendingLootClaims = MaxGuests * MaxPendingLootPerPeer;
 constexpr std::size_t MaxPendingLootGrants = MaxPendingLootPerPeer;
@@ -1669,7 +1670,7 @@ std::vector<GuestEnemyHit> Session::take_enemy_hits() {
 /// Reports a committed swing only to the guest whose stock contact produced it.
 bool Session::confirm_enemy_hit(const HostEnemyHitConfirmation& impact) {
     const auto& strike = impact.strike;
-    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= MaxOutbox - 1 ||
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit - 1 ||
         strike.map != local_.map || strike.map != enemies_.map ||
         !strike.hit.enemy || !strike.hit.attack || impact.cue > MaxEnemyContactCue ||
         impact.blood > MaxEnemyContactBlood) return false;
@@ -1710,7 +1711,7 @@ bool Session::send_shared_hit_effect(const SharedHitEffect& effect, PeerId exclu
     const auto queued = static_cast<std::size_t>(std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
         return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::shared_hit_effect);
     }));
-    if (!viewers || queued + viewers > MaxQueuedHitEffects || outbox_.size() + viewers >= MaxOutbox) return false;
+    if (!viewers || queued + viewers > MaxQueuedHitEffects || outbox_.size() + viewers >= HostOutboxLimit) return false;
 
     const auto serial = advance(shared_hit_serial_);
     ++shared_hits_sent_;
@@ -1736,21 +1737,22 @@ std::vector<SharedHitEffect> Session::take_shared_hit_effects() {
     return std::exchange(shared_hit_effects_, {});
 }
 
-bool Session::send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount) {
-    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= MaxOutbox || !map || !enemy ||
+bool Session::send_enemy_damage(const HostEnemyDamage& hit) {
+    const auto& [peer, map, enemy, amount, appearance] = hit;
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit || !map || !enemy || !appearance ||
         map != local_.map || map != enemies_.map || amount <= 0.0f || !valid_scalar(amount, MaxEnemyDamage)) {
         return false;
     }
     const auto found = guests_.find(peer);
-    if (found == guests_.end() || found->second.presence.map != map ||
+    if (found == guests_.end() || found->second.presence.map != map || found->second.appearance != appearance ||
         found->second.presence.campaign != local_.campaign || !found->second.enemy_revision ||
         std::none_of(enemies_.enemies.begin(), enemies_.enemies.end(), [enemy](const EnemyVisual& entry) {
             return entry.id == enemy;
         })) {
         return false;
     }
-    const auto pending = std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& message) {
-        return message.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_damage);
+    const auto pending = std::count_if(outbox_.begin(), outbox_.end(), [peer](const Pending& message) {
+        return message.packet.peer == peer && message.packet.bytes.front() == static_cast<std::uint8_t>(Kind::enemy_damage);
     });
     if (static_cast<std::size_t>(pending) >= MaxPendingEnemyDamage) {
         return false;
@@ -1772,7 +1774,7 @@ std::vector<EnemyDamage> Session::take_enemy_damage() {
 
 bool Session::send_silkfang_trap(const HostSilkfangTrap& event) {
     const auto& trap = event.trap;
-    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= MaxOutbox || !trap.map ||
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit || !trap.map ||
         trap.map != local_.map || trap.map != enemies_.map || !trap.id ||
         trap.duration_ms > MaxSilkfangBindMs) return false;
     const auto peer = guests_.find(event.peer);
@@ -1802,7 +1804,7 @@ bool Session::can_queue_projectiles(std::size_t viewers, bool spawning) const {
     });
     const auto reserve = spawning ? MaxGuests : 0; // Leave room for a separate stop reaching the full party.
     return !overflowed_ && static_cast<std::size_t>(queued) + viewers <= MaxQueuedProjectilePackets - reserve &&
-           outbox_.size() + viewers <= MaxOutbox - reserve;
+           outbox_.size() + viewers <= HostOutboxLimit - reserve;
 }
 
 bool Session::publish_projectile_spawn(MapId map, const StockProjectileSpawn& spawn) {
@@ -1927,7 +1929,7 @@ bool Session::SpawnBudget::reserve(std::uint64_t placement, std::uint64_t now) {
 
 bool Session::submit_spawn_request(std::uint64_t placement) {
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !placement ||
-        !local_.map || enemy_authority_map() != local_.map || !latest_local_pose_ || outbox_.size() + 2 > MaxOutbox) return false;
+        !local_.map || enemy_authority_map() != local_.map || !latest_local_pose_ || outbox_.size() + 2 > GuestOutboxLimit) return false;
     const auto host = replicas_.find(host_peer_);
     if (host == replicas_.end() || host->second.map != local_.map || !host->second.epoch ||
         !local_spawn_budget_.reserve(placement, now_ms_)) return false;
@@ -2575,7 +2577,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             !reader.read(trap.id) || !trap.id || !reader.read(trap.duration_ms) ||
             trap.duration_ms > MaxSilkfangBindMs || !reader.empty()) return;
         if (trap.duration_ms) {
-            if (!newer_epoch(trap.id, last_silkfang_bind_) || silkfang_traps_.size() >= MaxQueuedSilkfangTraps - 1) return;
+            if (!newer_epoch(trap.id, last_silkfang_bind_) || silkfang_traps_.size() >= MaxPendingSilkfangTraps - 1) return;
             last_silkfang_bind_ = active_silkfang_bind_ = trap.id;
         } else {
             if (trap.id != active_silkfang_bind_) return;
@@ -2596,7 +2598,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         for (auto& value : effect.rotation) if (!reader.scalar(value, 360.0f)) return;
         if (!reader.empty() || !valid_shared_hit_effect(effect)) return;
         received_shared_hit_serial_ = serial;
-        if (shared_hit_effects_.size() < MaxQueuedHitEffects) shared_hit_effects_.push_back(effect);
+        if (shared_hit_effects_.size() < MaxPendingHitEffects) shared_hit_effects_.push_back(effect);
         return;
     }
     if (kind == Kind::enemy_action) {
@@ -2692,7 +2694,8 @@ void Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
             outbox_.erase(matching);
         }
     }
-    if (outbox_.size() >= MaxOutbox) {
+    const auto capacity = role_ == SessionRole::host ? HostOutboxLimit : GuestOutboxLimit;
+    if (outbox_.size() >= capacity) {
         if (!reliable) {
             return;
         }

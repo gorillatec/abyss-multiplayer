@@ -65,7 +65,7 @@ public:
     /// Consumes host-authenticated visual only impacts for the local guest.
     std::vector<SharedHitEffect> take_shared_hit_effects();
     /// Reports one native, host-observed enemy hit to its same-map guest.
-    bool send_enemy_damage(PeerId peer, MapId map, std::uint32_t enemy, float amount);
+    bool send_enemy_damage(const HostEnemyDamage& hit);
     /// Hands authenticated, non-duplicate damage events to the guest game thread.
     std::vector<EnemyDamage> take_enemy_damage();
     /// Routes verified stock web binds and releases only to their same-map victim.

@@ -19,6 +19,13 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 
 After the two-player test, repeat the movement, travel, and leave cases with multiple guests. Keep the host session active as one guest travels or disconnects. For later performance checks record player count, host frame time, and send queue growth.
 
+## Group combat and lobby capacity
+
+- With a host and four guests on copied saves, use a map where the host has no stock companion. Spread out around several ordinary enemies, then have all guests land hits at the same time. Confirm the host sees the damage on each enemy and that each guest loses HP only when their own proxy is hit.
+- Have a guest leave the map during combat. Check that the other three guests can still fight and receive damage. When the departing guest returns, check that a fresh hit reaches that guest and damage from the previous visit does not.
+- Repeat with a stock companion in the host party. Verify that the companion remains in the party and that all four guests still fight and take damage independently.
+- With 16 Steam accounts, invite 15 guests. Move the whole group on the same map and check visibility on a guest that joined near the end. Spread out across several supported encounters and check that late arrivals can land hits and receive damage while earlier guests stay in combat. Check the host frame rate during that test.
+
 ## Two games on one PC
 
 Build the separate `tests/frame-pacing` CMake project with the SDK paths from the main build. In the test kit, put its `main.dll` in `Mods/AbyssTestFramePacing/dlls` and put an empty `enabled.txt` in `Mods/AbyssTestFramePacing`. Add `-AbyssTestFramePacing` to each copied-profile launch, alongside `-SaveToUserDir`.

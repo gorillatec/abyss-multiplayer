@@ -6,6 +6,20 @@ struct EnemyGuestTarget {
     std::uint32_t appearance{}; // Authenticated visit owning the active Party slot.
 };
 
+constexpr int StockPartySlots = 5; // The retail GameMode creates five slots, including the local player.
+constexpr int MaxSharedPartySlots = StockPartySlots + static_cast<int>(MaxGuests); // Never take a stock supporter's slot.
+constexpr std::size_t MaxNativeGuestTargets = MaxGuests;
+
+/// A game-thread copy of the currently authenticated native companion targets.
+struct EnemyGuestTargetList {
+    std::array<EnemyGuestTarget, MaxNativeGuestTargets> entries{};
+    std::size_t count{};
+
+    const EnemyGuestTarget* begin() const { return entries.data(); }
+    const EnemyGuestTarget* end() const { return entries.data() + count; }
+    bool empty() const { return !count; }
+};
+
 constexpr float GuestThreatRadius = 2000.0f; // Admission prefilter only. The stock tree controls the attack range.
 
 /// Accepts damage attribution only from a stock enemy with ordinary placement provenance.
@@ -132,7 +146,8 @@ std::optional<float> stock_kill_z(UWorld* world) {
 }
 
 /// Gives one admitted guest an invisible native target while preserving the real local pawn.
-class EnemyGuestTargets {
+class EnemyGuestTargetLease {
+    friend class EnemyGuestTargets;
     static constexpr auto SequenceClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
     static constexpr auto GameModeClass = L"/Script/MadeInAbyss.MIAGameModeBase";
     static constexpr ULONGLONG MoveInterval = 50; // The independent cosmetic proxy handles rendering at frame rate.
@@ -160,6 +175,7 @@ class EnemyGuestTargets {
             return peer == player && map == world_map && appearance == visit;
         }
     };
+    using AdmissionFailures = std::vector<AdmissionFailure>;
 
     FWeakObjectPtr pawn_; // Authenticated guest's exact owned sequence pawn.
     FWeakObjectPtr host_; // Original possessed local pawn in Party slot zero.
@@ -174,7 +190,6 @@ class EnemyGuestTargets {
     const char* last_admission_blocker_{}; // Logs a repeated prerequisite failure once per uninterrupted attempt.
     float minimum_health_{}; // Stops exposing a damaged dummy to the native death path.
     float target_health_{}; // Last measured native HP of the active companion.
-    std::vector<AdmissionFailure> admission_failures_; // At most one failure record per present guest.
     PeerId guest_{};
     MapId map_{};
     std::uint32_t appearance_{};
@@ -210,7 +225,8 @@ class EnemyGuestTargets {
         if (!values || values->GetClass().GetFName().ToString() != L"ObjectProperty" ||
             values->GetElementSize() != sizeof(UObject*) || prop->GetOwnerVariant().ToUObject() != find(GameModeClass)) return nullptr;
         auto* slots = prop->ContainerPtrToValuePtr<FScriptArray>(mode);
-        return slots->GetData() && slots->Num() >= 2 && slots->Num() <= 16 ? slots : nullptr;
+        return slots->GetData() && slots->Num() >= StockPartySlots && slots->Num() <= MaxSharedPartySlots &&
+               slots->Max() >= slots->Num() ? slots : nullptr;
     }
 
     /// GetParty calls this stock virtual status check before considering any target.
@@ -234,7 +250,7 @@ class EnemyGuestTargets {
         auto* actor = scalar(call, L"Actor", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
         if (!index || !actor) return false;
         const auto count = slots->Num(); // Observe all other slots across the original setter.
-        std::array<UObject*, 16> before{};
+        std::array<UObject*, MaxSharedPartySlots> before{};
         std::copy_n(entries, count, before.begin());
         before[slot] = replacement;
         alignas(16) std::array<std::byte, 16> frame{};
@@ -584,27 +600,46 @@ class EnemyGuestTargets {
                 referenced = ordinary_enemy(enemy, world);
                 return;
             }
-            alignas(16) std::array<std::byte, 24> frame{};
-            std::memcpy(key->ContainerPtrToValuePtr<void>(frame.data()), &name, sizeof(name));
-            controller->ProcessEvent(call, frame.data());
-            referenced = *out->ContainerPtrToValuePtr<UObject*>(frame.data()) == target;
+            const auto references = [&](FName actor_key) {
+                alignas(16) std::array<std::byte, 24> frame{};
+                *key->ContainerPtrToValuePtr<FName>(frame.data()) = actor_key;
+                controller->ProcessEvent(call, frame.data());
+                return *out->ContainerPtrToValuePtr<UObject*>(frame.data()) == target;
+            };
+            referenced = references(name);
+            if (!referenced && stock_strength_sucker_target_candidate(enemy)) {
+                // The stock Strength-sucker approaches PlayerActor separately from its combat target.
+                const FName player(L"PlayerActor", FNAME_Find);
+                referenced = !player.GetComparisonIndex() || references(player);
+            }
         });
         return referenced || !enumerated;
     }
 
-    /// Tests the current stock encounter without touching the enemy's targeting logic.
-    static bool nearby_threat(AActor* enemy, UWorld* world, Pose guest_pose, bool preparing = false) {
-        if (!usable(enemy) || enemy->GetWorld() != world || enemy_flag(enemy, L"bHidden").value_or(true)) return false;
-        const auto pose = actor_pose(enemy);
+    /// Applies the cheap broad-phase distance before reading native encounter state.
+    static float threat_distance_squared(Pose pose, Pose guest_pose) {
         const auto dx = pose.x - guest_pose.x;
         const auto dy = pose.y - guest_pose.y;
         const auto dz = pose.z - guest_pose.z;
-        const auto squared = dx * dx + dy * dy + dz * dz; // Cheap proximity check ahead of tree and ownership reads.
-        if (squared > GuestThreatRadius * GuestThreatRadius || !stock_ambient_guest_damage_source(enemy, world)) return false;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    /// Reads one stock creature's targeting eligibility for every guest in this census.
+    static float threat_radius(AActor* enemy, UWorld* world, bool preparing) {
+        if (enemy_flag(enemy, L"bHidden").value_or(true) || !stock_ambient_guest_damage_source(enemy, world)) return 0.0f;
         const auto range = guest_target_range(enemy, preparing);
-        if (range <= 0.0f || squared > range * range) return false;
+        if (range <= 0.0f) return 0.0f;
         const auto hp = native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-        return hp && *hp > 0.0f;
+        return hp && *hp > 0.0f ? range : 0.0f;
+    }
+
+    /// Tests the current stock encounter without touching the enemy's targeting logic.
+    static bool nearby_threat(AActor* enemy, UWorld* world, Pose guest_pose, bool preparing = false) {
+        if (!usable(enemy) || enemy->GetWorld() != world) return false;
+        const auto squared = threat_distance_squared(actor_pose(enemy), guest_pose);
+        if (!std::isfinite(squared) || squared > GuestThreatRadius * GuestThreatRadius) return false;
+        const auto radius = threat_radius(enemy, world, preparing);
+        return radius > 0.0f && squared <= radius * radius;
     }
 
     /// Finds a supported live threat with one native class census and no spawner writes.
@@ -647,12 +682,12 @@ class EnemyGuestTargets {
     }
 
     /// A failed admission gets one retry; an integrity failure of a live lease does not.
-    void refuse_presence(bool retry = false, std::optional<Pose> blocked_at = {}) {
-        const auto prior = std::find_if(admission_failures_.begin(), admission_failures_.end(), [&](const auto& failure) {
+    void refuse_presence(AdmissionFailures& failures, bool retry = false, std::optional<Pose> blocked_at = {}) {
+        const auto prior = std::find_if(failures.begin(), failures.end(), [&](const auto& failure) {
             return failure.matches(guest_, map_, appearance_);
         });
-        if (prior == admission_failures_.end()) {
-            admission_failures_.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0, blocked_at});
+        if (prior == failures.end()) {
+            failures.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0, blocked_at});
         } else {
             prior->retry_at = 0;
             prior->blocked_at = blocked_at;
@@ -660,8 +695,8 @@ class EnemyGuestTargets {
     }
 
     /// Clears local identities once the owned pawn and native helpers have retired.
-    void reset_lease(ULONGLONG now) {
-        for (auto& failure : admission_failures_) {
+    void reset_lease(ULONGLONG now, AdmissionFailures& failures) {
+        for (auto& failure : failures) {
             if (failure.retry_at == AwaitingCleanup && failure.matches(guest_, map_, appearance_)) {
                 /// Losing a weak handle alone does not prove that the failed pawn was destroyed.
                 failure.retry_at = state_ == State::destroying ? now + RetryDelay : 0;
@@ -688,7 +723,7 @@ class EnemyGuestTargets {
     }
 
     /// Releases the Party and movement pair before waiting for stock target references.
-    void retire(ULONGLONG now) {
+    void retire(ULONGLONG now, AdmissionFailures& failures) {
         if (state_ == State::empty) return;
         target_health_ = 0.0f;
         auto* target = static_cast<AActor*>(pawn_.Get());
@@ -699,9 +734,9 @@ class EnemyGuestTargets {
         }
         if (state_ != State::destroying && usable(mode) && slot_target) {
             auto* slots = party(mode);
-            if (!slots || slot_ <= 0 || slot_ >= slots->Num()) return;
+            if (!slots || slot_ <= 0) return;
             auto* entries = static_cast<UObject**>(slots->GetData());
-            if (entries[slot_] == slot_target && !exchange_slot(mode, nullptr, slot_, slot_target, nullptr)) return;
+            if (slot_ < slots->Num() && entries[slot_] == slot_target && !exchange_slot(mode, nullptr, slot_, slot_target, nullptr)) return;
             slots = party(mode);
             if (!slots) return;
             entries = static_cast<UObject**>(slots->GetData());
@@ -715,7 +750,7 @@ class EnemyGuestTargets {
         }
         if (!target && !rope_.Get() && !swing_.Get()) {
             if (state_ == State::destroying && log_) log_("Host retired the guest enemy target.");
-            reset_lease(now);
+            reset_lease(now, failures);
             return;
         }
         if (state_ == State::destroying || now < next_census_) return;
@@ -743,7 +778,8 @@ class EnemyGuestTargets {
     }
 
     /// Uses a vacant nonzero Party slot and preserves all existing stock members.
-    void admit(AActor* host, UWorld* world, const RemotePlayer& peer, bool retry_placement, float floor) {
+    void admit(AActor* host, UWorld* world, const RemotePlayer& peer, bool retry_placement, float floor,
+               ULONGLONG now, AdmissionFailures& failures) {
         auto* mode = authority_mode(host, world);
         if (!mode) return report_admission_block("native game mode");
         auto* slots = party(mode);
@@ -776,6 +812,7 @@ class EnemyGuestTargets {
                     if ((!retry_placement || (safe_position(peer.pose, floor) && set_pose(target, peer.pose))) &&
                         exchange_slot(mode, host, slot_, nullptr, target)) {
                         state_ = State::active;
+                        lease_until_ = now + LeaseGrace;
                         last_admission_blocker_ = nullptr;
                         if (log_) log_("Host admitted one invisible guest target for native combat.");
                         return;
@@ -785,13 +822,13 @@ class EnemyGuestTargets {
         }
         report_admission_block(admission_stage_);
         if (began_spawn_) {
-            refuse_presence(true, state_ == State::destroying ? std::optional{peer.pose} : std::nullopt);
+            refuse_presence(failures, true, state_ == State::destroying ? std::optional{peer.pose} : std::nullopt);
         } else {
             const bool waiting_for_animation = admission_stage_ && std::string_view(admission_stage_) == "stock host animation";
             // Wait for the next stock animation update, or give a blocked spawn location longer to clear.
             next_census_ = game_time_ms() + (waiting_for_animation ? CensusInterval : 2000);
         }
-        clear();
+        clear(now, failures);
     }
 
 public:
@@ -824,94 +861,271 @@ public:
         return target && target->pawn == pawn ? std::exchange(target_health_, current) : 0.0f;
     }
 
-    /// Drives one native pawn from authorized same-map poses, with an optional validated melee request.
-    void update(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
-                ULONGLONG now, GameBridge::Log log, PeerId melee_peer = {}) {
+    /// Drives or safely retires this pawn. Admission is ordered by the pool.
+    void update_existing(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
+                         ULONGLONG now, GameBridge::Log log, std::optional<float> floor, bool competing,
+                         std::span<const PeerId> melee_peers, AdmissionFailures& failures) {
         log_ = log;
         if (state_ == State::retiring || state_ == State::destroying) {
-            retire(now);
+            retire(now, failures);
             return;
         }
-        std::erase_if(admission_failures_, [&](const auto& failure) {
-            const auto peer = std::find_if(peers.begin(), peers.end(), [&](const auto& peer) {
-                return failure.matches(peer.peer, peer.map, peer.appearance);
-            });
-            if (peer == peers.end()) return true;
-            if (failure.retry_at || !failure.blocked_at || !finite(peer->pose)) return false;
-            const auto& blocked = *failure.blocked_at;
-            return std::hypot(peer->pose.x - blocked.x, peer->pose.y - blocked.y, peer->pose.z - blocked.z) >= NewPlacementDistance;
+        if (state_ != State::active) return;
+        if (!floor || host_.Get() != host || map_ != map) { clear(now, failures); return; }
+        const auto peer = std::find_if(peers.begin(), peers.end(), [&](const auto& entry) {
+            return entry.peer == guest_ && entry.appearance == appearance_ && entry.map == map &&
+                   entry.combat_alive && safe_position(entry.pose, *floor);
         });
-        const auto floor = map && guest_combat_world(host, world) ? stock_kill_z(world) : std::nullopt;
-        const bool playable = floor.has_value();
-        const auto permitted = [map, &floor](const RemotePlayer& peer) {
-            return peer.peer && peer.map == map && peer.appearance && peer.combat_alive && floor && safe_position(peer.pose, *floor);
-        };
-        if (state_ == State::active) {
-            if (!playable || host_.Get() != host || map_ != map) { clear(); return; }
-            const auto peer = std::find_if(peers.begin(), peers.end(), [&](const auto& entry) {
-                return entry.peer == guest_ && entry.appearance == appearance_ && permitted(entry);
-            });
-            if (peer == peers.end()) { clear(); return; }
-            if (now < next_move_) return;
-            next_move_ = now + MoveInterval;
-            const auto target = active_target();
-            if (!target) { clear(); return; }
-            const auto hp = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-            if (!hp || *hp < minimum_health_ || !living_party_member(target->pawn) ||
-                !target->pawn->GetActorEnableCollision() || object_field(target->pawn, L"Controller")) {
-                refuse_presence();
-                clear();
-                return;
-            }
-            // Keep the verified pawn through quiet periods while it has only one eligible guest to serve.
-            // Recreating it near the next enemy can fail stock spawn collision and strand both damage paths.
-            const bool competing_guest = std::any_of(peers.begin(), peers.end(), [&](const auto& entry) {
-                return entry.peer != guest_ && permitted(entry);
-            });
-            if (competing_guest) {
-                auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
-                if (!threat_nearby && now >= next_census_) {
-                    next_census_ = now + CensusInterval;
-                    threat_nearby = find_threat(host, world, peer->pose);
-                }
-                if (threat_nearby || peer->peer == melee_peer) lease_until_ = now + LeaseGrace;
-                if (now >= lease_until_) { clear(); return; }
-            } else {
-                lease_until_ = now + LeaseGrace;
-            }
-            if (!hide_visuals(target->pawn) || !isolate_movement(target->pawn) || !set_pose(target->pawn, peer->pose)) {
-                refuse_presence();
-                clear();
-            }
+        if (peer == peers.end()) { clear(now, failures); return; }
+        if (now < next_move_) return;
+        next_move_ = now + MoveInterval;
+        const auto target = active_target();
+        if (!target) { clear(now, failures); return; }
+        const auto hp = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        if (!hp || *hp < minimum_health_ || !living_party_member(target->pawn) ||
+            !target->pawn->GetActorEnableCollision() || object_field(target->pawn, L"Controller")) {
+            refuse_presence(failures);
+            clear(now, failures);
             return;
         }
-        if (peers.empty() || now < next_census_) return;
-        if (!playable) {
-            if (melee_peer) report_admission_block("host combat world unavailable");
-            return;
-        }
-        next_census_ = now + CensusInterval;
-        for (const auto& peer : peers) {
-            const auto failure = std::find_if(admission_failures_.begin(), admission_failures_.end(), [&](const auto& entry) {
-                return entry.matches(peer.peer, peer.map, peer.appearance);
-            });
-            const bool refused = failure != admission_failures_.end() && (!failure->retry_at || now < failure->retry_at);
-            if (!refused && permitted(peer) &&
-                (melee_peer ? peer.peer == melee_peer : find_threat(host, world, peer.pose, true))) {
-                admit(host, world, peer, failure != admission_failures_.end() && failure->blocked_at.has_value(), *floor);
-                if (state_ == State::active) lease_until_ = now + LeaseGrace;
-                return;
+        // Existing proxies keep their seats while fighting. Quiet seats can serve a waiting guest.
+        if (competing) {
+            auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
+            if (!threat_nearby && now >= next_census_) {
+                next_census_ = now + CensusInterval;
+                threat_nearby = find_threat(host, world, peer->pose);
             }
+            if (threat_nearby || std::ranges::find(melee_peers, guest_) != melee_peers.end()) lease_until_ = now + LeaseGrace;
+            if (now >= lease_until_) { clear(now, failures); return; }
+        } else {
+            lease_until_ = now + LeaseGrace;
+        }
+        if (!hide_visuals(target->pawn) || !isolate_movement(target->pawn) || !set_pose(target->pawn, peer->pose)) {
+            refuse_presence(failures);
+            clear(now, failures);
         }
     }
 
-    /// Unleases on leaving the map or session; subsequent game-thread ticks finish retirement.
-    void clear() {
+    /// Unleases on leaving the map or session; subsequent ticks finish retirement.
+    void clear(ULONGLONG now, AdmissionFailures& failures) {
         if (state_ == State::active) {
             state_ = State::retiring;
             next_census_ = 0;
             if (log_) log_("Host began retiring the guest combat proxy.");
         }
-        retire(game_time_ms());
+        retire(now, failures);
+    }
+};
+
+/// Owns verified native proxies without replacing any stock Party member.
+class EnemyGuestTargets {
+    using Lease = EnemyGuestTargetLease;
+    static constexpr ULONGLONG StrikeAdmissionInterval = 100; // Space constructions when verified melee is already waiting.
+    std::array<Lease, MaxNativeGuestTargets> leases_; // Borrow only vacant stock indices.
+    Lease::AdmissionFailures failures_; // Blocks repeated admission of the same failed guest across seats.
+    ULONGLONG next_admit_{}; // Keep passive discovery on the ordinary stock census interval.
+    ULONGLONG next_strike_admit_{}; // A verified strike can request a pawn sooner without repeating the world census.
+    std::size_t next_peer_{}; // Start the admission walk after the last selected peer.
+    FWeakObjectPtr expanded_mode_; // Only this verified retail GameMode may have a mod-owned tail.
+    int expanded_width_{StockPartySlots}; // Last observed width after our own engine array mutation.
+
+    /// Accepts only a living, authenticated guest in the same safe stock world.
+    static bool permitted(const RemotePlayer& peer, MapId map, float floor) {
+        return peer.peer && peer.map == map && peer.appearance && peer.combat_alive && Lease::safe_position(peer.pose, floor);
+    }
+
+    /// Refuses admission into a Party whose extension was created outside this pool.
+    FScriptArray* owned_layout(AActor* mode) const {
+        auto* slots = Lease::party(mode);
+        return slots && (slots->Num() == StockPartySlots ||
+            (expanded_mode_.Get() == mode && slots->Num() == expanded_width_)) ? slots : nullptr;
+    }
+
+    /// FScriptArray changes Num before its allocator call, so all required engine services must already exist.
+    static bool allocator_ready() {
+        return GMalloc && *GMalloc && UnrealInitializer::StaticStorage::bVersionedContainerIsInitialized &&
+            FMalloc::VTableLayoutMap.contains(L"Realloc") && FMalloc::VTableLayoutMap.contains(L"QuantizeSize");
+    }
+
+    /// Checks the exact retail layout before borrowing a new trailing seat.
+    bool can_expand(AActor* mode, const FScriptArray* slots) const {
+        auto* expanded = expanded_mode_.Get();
+        return slots && slots->Num() < MaxSharedPartySlots && (!expanded || expanded == mode) && allocator_ready() &&
+               guest_spawn_native::verified_executor().entry;
+    }
+
+    /// Appends one zero slot through UE's allocator and verifies every existing occupant.
+    bool expand(AActor* mode, FScriptArray* slots) {
+        if (!can_expand(mode, slots)) return false;
+        const auto identity = enemy_identity(mode);
+        if (identity.Get() != mode) return false;
+        const auto count = slots->Num();
+        const auto* entries = static_cast<UObject* const*>(slots->GetData());
+        std::array<UObject*, MaxSharedPartySlots> before{};
+        std::copy_n(entries, count, before.begin());
+        if (slots->AddZeroed(1, sizeof(UObject*), alignof(UObject*)) != count) return false;
+        auto* grown = Lease::party(mode);
+        if (grown != slots || grown->Num() != count + 1) return false;
+        entries = static_cast<UObject* const*>(grown->GetData());
+        if (entries[count] || !std::equal(before.begin(), before.begin() + count, entries)) return false;
+        expanded_mode_ = identity;
+        expanded_width_ = count + 1;
+        return true;
+    }
+
+    /// Trims only our verified unused tail after its pawns and helper references retire.
+    void trim() {
+        auto* mode = static_cast<AActor*>(expanded_mode_.Get());
+        auto* slots = Lease::party(mode);
+        if (!mode || (slots && slots->Num() == StockPartySlots)) {
+            expanded_mode_ = FWeakObjectPtr{};
+            expanded_width_ = StockPartySlots;
+            return;
+        }
+        if (!slots || slots->Num() != expanded_width_ || !allocator_ready() ||
+            std::any_of(leases_.begin(), leases_.end(), [&](const Lease& lease) {
+            return lease.slot_ >= StockPartySlots && lease.mode_.Get() == mode;
+        })) return;
+        const auto* entries = static_cast<UObject* const*>(slots->GetData());
+        if (std::any_of(entries + StockPartySlots, entries + expanded_width_, [](UObject* actor) { return actor != nullptr; })) return;
+        std::array<UObject*, StockPartySlots> before{};
+        std::copy_n(entries, StockPartySlots, before.begin());
+        slots->Remove(StockPartySlots, expanded_width_ - StockPartySlots, sizeof(UObject*), alignof(UObject*));
+        if (const auto* trimmed = Lease::party(mode); trimmed && trimmed->Num() == StockPartySlots &&
+            std::equal(before.begin(), before.end(), static_cast<UObject* const*>(trimmed->GetData()))) {
+            expanded_mode_ = FWeakObjectPtr{};
+            expanded_width_ = StockPartySlots;
+        }
+    }
+
+public:
+    /// Copies active, exact Party recipients without allocating.
+    EnemyGuestTargetList active_targets() const {
+        EnemyGuestTargetList result;
+        for (const auto& lease : leases_) {
+            if (auto target = lease.active_target()) result.entries[result.count++] = *target;
+        }
+        return result;
+    }
+
+    /// Resolves the currently admitted native pawn for this authenticated peer.
+    std::optional<EnemyGuestTarget> active_target(PeerId peer) const {
+        for (const auto& lease : leases_) if (peer && lease.guest_ == peer) return lease.active_target();
+        return std::nullopt;
+    }
+
+    /// Resolves the exact currently admitted recipient of a native damage or trap callback.
+    std::optional<EnemyGuestTarget> target_for(UObject* pawn) const {
+        for (const auto& lease : leases_) if (lease.owns_pawn(pawn)) return lease.active_target();
+        return std::nullopt;
+    }
+
+    /// Includes partially initialized and retiring pawns for the proxy-only death guard.
+    bool owns_pawn(UObject* pawn) const {
+        return std::any_of(leases_.begin(), leases_.end(), [pawn](const Lease& lease) { return lease.owns_pawn(pawn); });
+    }
+
+    /// Records the native result for this pawn only.
+    float replace_target_health(AActor* pawn, float current) {
+        for (auto& lease : leases_) if (lease.owns_pawn(pawn)) return lease.replace_target_health(pawn, current);
+        return 0.0f;
+    }
+
+    /// Advances existing leases and admits at most one native pawn per census.
+    void update(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
+                ULONGLONG now, GameBridge::Log log, std::span<const PeerId> melee_peers = {}) {
+        std::erase_if(failures_, [&](const auto& failure) {
+            const auto peer = std::find_if(peers.begin(), peers.end(), [&](const auto& row) {
+                return failure.matches(row.peer, row.map, row.appearance);
+            });
+            if (peer == peers.end()) return true;
+            if (failure.retry_at || !failure.blocked_at || !finite(peer->pose)) return false;
+            const auto& blocked = *failure.blocked_at;
+            return std::hypot(peer->pose.x - blocked.x, peer->pose.y - blocked.y, peer->pose.z - blocked.z) >=
+                   Lease::NewPlacementDistance;
+        });
+        const auto floor = map && guest_combat_world(host, world) ? stock_kill_z(world) : std::nullopt;
+        auto* mode = floor && !peers.empty() ? Lease::authority_mode(host, world) : nullptr;
+        auto* slots = owned_layout(mode);
+        const auto* party = slots ? static_cast<UObject* const*>(slots->GetData()) : nullptr;
+        const auto capacity = party && party[0] == host ? std::count_if(party + 1, party + slots->Num(),
+            [&](UObject* occupant) { return !occupant || owns_pawn(occupant); }) : 0;
+        const auto eligible = floor ? std::count_if(peers.begin(), peers.end(), [&](const RemotePlayer& peer) {
+            return permitted(peer, map, *floor);
+        }) : 0;
+        const bool competing = eligible > capacity && !can_expand(mode, slots);
+        for (auto& lease : leases_) {
+            lease.update_existing(host, world, map, peers, now, log, floor, competing, melee_peers, failures_);
+        }
+        if (expanded_width_ > StockPartySlots) trim();
+        const bool quiet_census = now >= next_admit_;
+        const bool priority = !melee_peers.empty() && now >= next_strike_admit_;
+        if (!floor || !eligible || (!quiet_census && !priority)) return;
+        const auto vacant = std::find_if(leases_.begin(), leases_.end(), [now](const Lease& lease) {
+            return lease.state_ == Lease::State::empty && now >= lease.next_census_;
+        });
+        if (vacant == leases_.end()) return;
+        slots = owned_layout(mode);
+        party = slots ? static_cast<UObject* const*>(slots->GetData()) : nullptr;
+        if (!party || party[0] != host) return;
+        const bool needs_slot = std::find(party + 1, party + slots->Num(), nullptr) == party + slots->Num();
+        if (needs_slot && !can_expand(mode, slots)) return;
+        if (priority) next_strike_admit_ = now + StrikeAdmissionInterval;
+        if (quiet_census) next_admit_ = now + Lease::CensusInterval;
+
+        /// Holds a waiting guest and the first stock threat that can prewarm its pawn.
+        struct Candidate {
+            const RemotePlayer* peer{};
+            bool retry{};
+            AActor* threat{};
+        };
+        std::vector<Candidate> waiting;
+        waiting.reserve(peers.size());
+        for (std::size_t offset = 0; offset < peers.size(); ++offset) {
+            const auto& peer = peers[(next_peer_ + offset) % peers.size()];
+            if (!permitted(peer, map, *floor) || std::any_of(leases_.begin(), leases_.end(), [&](const Lease& lease) {
+                return lease.guest_ == peer.peer;
+            })) continue;
+            const auto failure = std::find_if(failures_.begin(), failures_.end(), [&](const auto& row) {
+                return row.matches(peer.peer, peer.map, peer.appearance);
+            });
+            if (failure != failures_.end() && (!failure->retry_at || now < failure->retry_at)) continue;
+            waiting.push_back({&peer, failure != failures_.end() && failure->blocked_at.has_value()});
+        }
+        if (waiting.empty()) return;
+        auto chosen = priority ? std::find_if(waiting.begin(), waiting.end(), [&](const Candidate& row) {
+            return std::ranges::find(melee_peers, row.peer->peer) != melee_peers.end();
+        }) : waiting.end();
+        if (chosen == waiting.end()) {
+            if (!quiet_census) return;
+            for_each_enemy(host, world, [&](AActor* enemy) {
+                // One world scan supplies the prewarm witness for every waiting guest.
+                const auto pose = actor_pose(enemy);
+                float radius = -1.0f; // Only query the stock creature if someone is within the broad phase.
+                for (auto& row : waiting) {
+                    if (row.threat) continue;
+                    const auto squared = Lease::threat_distance_squared(pose, row.peer->pose);
+                    if (!std::isfinite(squared) || squared > GuestThreatRadius * GuestThreatRadius) continue;
+                    if (radius < 0.0f) radius = Lease::threat_radius(enemy, world, true);
+                    if (radius > 0.0f && squared <= radius * radius) row.threat = enemy;
+                }
+            });
+            chosen = std::find_if(waiting.begin(), waiting.end(), [](const Candidate& row) { return row.threat != nullptr; });
+        }
+        if (chosen == waiting.end()) return;
+        if (needs_slot && !expand(mode, slots)) return;
+        next_strike_admit_ = now + StrikeAdmissionInterval;
+        next_peer_ = (static_cast<std::size_t>(chosen->peer - peers.data()) + 1) % peers.size();
+        vacant->threat_ = chosen->threat ? enemy_identity(chosen->threat) : FWeakObjectPtr{};
+        vacant->admit(host, world, *chosen->peer, chosen->retry, *floor, now, failures_);
+    }
+
+    /// Leaves stock-owned seats alone and starts cleanup for each owned pawn.
+    void clear() {
+        const auto now = game_time_ms();
+        for (auto& lease : leases_) lease.clear(now, failures_);
+        if (expanded_width_ > StockPartySlots) trim();
+        next_admit_ = next_strike_admit_ = 0;
+        next_peer_ = 0;
     }
 };

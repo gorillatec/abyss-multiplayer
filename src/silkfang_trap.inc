@@ -13,7 +13,7 @@ class SilkfangTrapBridge {
         FWeakObjectPtr strand;
         ULONGLONG expires{};
     };
-    std::optional<HostLease> host_; // The native host owns one guest target at a time.
+    std::vector<HostLease> host_; // At most one active stock web on each owned companion.
     std::uint32_t next_id_{}; // Unique across the successive leases in this process.
     FWeakObjectPtr guest_; // The local stock pawn affected by our receipt.
     std::uint32_t guest_id_{};
@@ -78,22 +78,28 @@ class SilkfangTrapBridge {
     }
 
     /// Reports the end of an already witnessed native bind.
-    std::optional<HostSilkfangTrap> end_host(bool recover_proxy = false) {
-        const auto lease = std::exchange(host_, std::nullopt);
-        if (!lease) return std::nullopt;
+    HostSilkfangTrap end_host(std::size_t index, bool recover_proxy = false) {
+        const auto lease = host_[index];
+        host_.erase(host_.begin() + index); // Native release can synchronously reenter this observer.
         if (recover_proxy) {
             // An abruptly destroyed strand can skip ReleaseTrap and leave the stock root looping.
-            auto* victim = static_cast<AActor*>(lease->victim.Get());
+            auto* victim = static_cast<AActor*>(lease.victim.Get());
             if (rooted(victim).value_or(false)) release_native(victim);
         }
-        auto event = lease->event;
+        auto event = lease.event;
         event.trap.duration_ms = 0;
         return event;
     }
 
+    /// A callback belongs to a specific live pawn and authenticated visit.
+    static bool matches(const HostLease& lease, const EnemyGuestTarget& target) {
+        return lease.victim.Get() == target.pawn && lease.event.peer == target.peer &&
+               lease.event.appearance == target.appearance && lease.event.trap.map == target.map;
+    }
+
 public:
     /// Avoids inspecting the native Party when there is no bind to track.
-    bool host_bound() const { return host_.has_value(); }
+    bool host_bound() const { return !host_.empty(); }
 
     /// Observes the actual stock trap callback after it has run on the leased companion.
     std::optional<HostSilkfangTrap> observe(AActor* host, const EnemyGuestTarget& target, UFunction* event,
@@ -106,12 +112,19 @@ public:
         if (event->GetOuterPrivate() != find(PlayerLogic) || event->GetNumParms() != (is_bind ? 3 : 1)) return std::nullopt;
         auto* type = type_field(event);
         if (!type || *type->ContainerPtrToValuePtr<std::uint8_t>(frame) != SpidersThread) return std::nullopt;
+        const auto current = std::find_if(host_.begin(), host_.end(), [&](const HostLease& lease) {
+            return lease.victim.Get() == target.pawn;
+        });
         if (!is_bind) {
-            return host_ && host_->victim.Get() == target.pawn ? end_host() : std::nullopt;
+            if (current != host_.end() && matches(*current, target)) {
+                return end_host(static_cast<std::size_t>(current - host_.begin()));
+            }
+            return std::nullopt;
         }
         const auto duration = bind_duration(event, frame);
         auto* world = target.pawn->GetWorld();
-        if (!duration || host_ || !guest_combat_world(host, world)) return std::nullopt;
+        if (!duration || current != host_.end() || host_.size() >= MaxGuests ||
+            !guest_combat_world(host, world)) return std::nullopt;
         AActor* source{};
         bool ambiguous{}; // A second strand would make the native callback's provenance ambiguous.
         const bool enumerated = for_each_stock_actor(host, world, StrandClass, [&](AActor* strand) {
@@ -125,18 +138,24 @@ public:
         if (strand.Get() != source || victim.Get() != target.pawn) return std::nullopt;
         if (++next_id_ == 0) ++next_id_;
         const HostSilkfangTrap receipt{target.peer, target.appearance, {target.map, next_id_, *duration}};
-        host_ = HostLease{receipt, victim, strand, now + *duration};
+        host_.push_back({receipt, victim, strand, now + *duration});
         return receipt;
     }
 
-    /// Releases the remote lease if the native source or victim is gone.
-    std::optional<HostSilkfangTrap> update_host(const std::optional<EnemyGuestTarget>& target,
-                                                MapId map, ULONGLONG now) {
-        if (!host_) return std::nullopt;
-        if (!target || target->peer != host_->event.peer || target->appearance != host_->event.appearance ||
-            map != host_->event.trap.map ||
-            host_->victim.Get() != target->pawn || !host_->strand.Get() || now >= host_->expires) return end_host(true);
-        return std::nullopt;
+    /// Releases only leases whose source or authenticated victim is gone.
+    template<class Targets>
+    std::vector<HostSilkfangTrap> update_host(const Targets& targets, MapId map, ULONGLONG now) {
+        std::vector<HostSilkfangTrap> ended;
+        for (std::size_t index = 0; index < host_.size();) {
+            const auto& lease = host_[index];
+            if (map == lease.event.trap.map && lease.strand.Get() && now < lease.expires &&
+                std::any_of(targets.begin(), targets.end(), [&](const auto& target) { return matches(lease, target); })) {
+                ++index;
+            } else {
+                ended.push_back(end_host(index, true));
+            }
+        }
+        return ended;
     }
 
     /// Applies a confirmed bind or release to this client's real possessed pawn.
@@ -177,7 +196,7 @@ public:
 
     /// Native state belongs to the outgoing world.
     void clear() {
-        end_host(true);
+        while (!host_.empty()) end_host(host_.size() - 1, true);
         clear_guest();
     }
 };

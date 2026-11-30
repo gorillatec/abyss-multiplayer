@@ -946,15 +946,16 @@ void bounded_outbox() {
 
 // Verifies the room cap and latest-state coalescing during a burst.
 void full_party() {
-    Network net{2, 3, 4, 5, 6, 7, 8, 9};
+    constexpr PeerId Extra = MaxPlayers + 1;
+    Network net{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, Extra};
     for (auto& [peer, session] : net.sessions) {
         session.update(sample(First, static_cast<float>(peer)), 0);
     }
     net.flush();
-    for (PeerId peer = Host; peer <= 8; ++peer) {
-        require(net.sessions[peer].visible_remotes().size() == 7, "each member sees the seven admitted peers");
+    for (PeerId peer = Host; peer <= MaxPlayers; ++peer) {
+        require(net.sessions[peer].visible_remotes().size() == MaxGuests, "all sixteen members see fifteen other peers");
     }
-    require(net.sessions[9].visible_remotes().empty(), "extra peer is outside the room cap");
+    require(net.sessions[Extra].visible_remotes().empty(), "seventeenth peer is outside the room cap");
     for (std::uint64_t tick = 1; tick <= 16; ++tick) {
         net.sessions[A].update(sample(First, static_cast<float>(10 * tick)), 70 * tick);
     }
@@ -965,6 +966,30 @@ void full_party() {
     const auto latest_remote = visible(net.sessions[B], A);
     require(latest_remote && latest_remote->pose.x == 160 && latest_remote->sequence == 16,
             "latest pose and sequence survive a backlog");
+
+    auto& host = net.sessions[Host];
+    for (PeerId peer = Host; peer <= MaxPlayers; ++peer) {
+        auto& session = net.sessions[peer];
+        session.update(sample(First, 200 + static_cast<float>(peer)), 1'200);
+        if (peer != Host) deliver(host, peer, take(session));
+    }
+    std::size_t wave{};
+    while (host.next_packet()) {
+        const auto packet = take(host);
+        require(!packet.reliable && packet.bytes.size() == 47, "the full party still sends compact movement snapshots");
+        deliver(net.sessions[packet.peer], Host, packet);
+        ++wave;
+    }
+    require(wave == MaxGuests * MaxGuests && !host.overflowed(), "one full party's simultaneous motion fits the host queue");
+    require(peer_pose(net.sessions[MaxPlayers], A).x == 202 && peer_pose(net.sessions[A], MaxPlayers).x == 216,
+            "movement routes between the first and last admitted guests");
+
+    host.on_peer_left(MaxPlayers);
+    net.sessions[MaxPlayers].on_peer_left(Host);
+    host.on_peer_joined(Extra);
+    net.flush();
+    require(!visible(host, MaxPlayers) && visible(host, Extra) && net.sessions[Extra].visible_remotes().size() == MaxGuests,
+            "a departure makes room without dropping any existing remote");
 }
 
 // A busy native map can carry more than eight live enemies without splitting its reliable roster.
@@ -1555,6 +1580,12 @@ void replicates_airborne_enemy_death() {
             "stock touchdown and delayed airborne packets do not move the settled corpse");
 }
 
+// Captures the game-side receipt identity from the host's current visible guest.
+HostEnemyDamage stock_damage(const Session& host, PeerId peer, MapId map, std::uint32_t enemy, float amount) {
+    const auto target = visible(host, peer);
+    return {peer, map, enemy, amount, target ? target->appearance : 0};
+}
+
 // Delivers every native damage event once, within its authenticated map visit.
 void replicates_enemy_damage() {
     Network net{A, B, C};
@@ -1575,15 +1606,19 @@ void replicates_enemy_damage() {
     EnemyView enemies{First, {}};
     enemies.enemies.push_back({7, "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body",
                               sample(First).pose, {50, 50}});
-    require(!host.send_enemy_damage(A, First, 7, 12), "damage waits for a known host enemy roster");
+    const auto original = stock_damage(host, A, First, 7, 12);
+    require(!host.send_enemy_damage(original), "damage waits for a known host enemy roster");
     host.update_enemies(enemies, 0);
-    require(!host.send_enemy_damage(B, First, 7, 12) && !host.send_enemy_damage(C, First, 7, 12) &&
-            !guest.send_enemy_damage(Host, First, 7, 12) && !host.send_enemy_damage(A, First, 8, 12),
+    require(!host.send_enemy_damage({B, First, 7, 12, original.appearance}) &&
+            !host.send_enemy_damage(stock_damage(host, C, First, 7, 12)) && !guest.send_enemy_damage(original) &&
+            !host.send_enemy_damage(stock_damage(host, A, First, 8, 12)) && !host.send_enemy_damage({A, First, 7, 12, 0}),
             "enemy damage can go only from the host to an eligible same-map and campaign guest with a known source");
-    require(!host.send_enemy_damage(A, First, 7, 0) && !host.send_enemy_damage(A, First, 7, 1001) &&
-            !host.send_enemy_damage(A, First, 7, std::numeric_limits<float>::quiet_NaN()),
+    require(!host.send_enemy_damage(stock_damage(host, A, First, 7, 0)) &&
+            !host.send_enemy_damage(stock_damage(host, A, First, 7, 1001)) &&
+            !host.send_enemy_damage(stock_damage(host, A, First, 7, std::numeric_limits<float>::quiet_NaN())),
             "host refuses invalid damage amounts");
-    require(host.send_enemy_damage(A, First, 7, 12.5f) && host.send_enemy_damage(A, First, 7, 6),
+    require(host.send_enemy_damage(stock_damage(host, A, First, 7, 12.5f)) &&
+            host.send_enemy_damage(stock_damage(host, A, First, 7, 6)),
             "two separate stock hits remain separate events");
 
     // A changed host roster may replace an earlier unsent one, but it still precedes damage.
@@ -1627,7 +1662,8 @@ void replicates_enemy_damage() {
             received[1].serial == 2 && received[1].enemy == 7 && received[1].amount == 6,
             "valid native events apply once, in serial order, even if the source visual is stale or dead");
 
-    require(host.send_enemy_damage(A, First, 7, 8) && host.send_enemy_damage(A, First, 7, 9),
+    require(host.send_enemy_damage(stock_damage(host, A, First, 7, 8)) &&
+            host.send_enemy_damage(stock_damage(host, A, First, 7, 9)),
             "another native receipt can follow previous damage");
     deliver(guest, Host, take(host));
     const auto old_map = take(host);
@@ -1641,9 +1677,12 @@ void replicates_enemy_damage() {
     deliver(guest, Host, old_map);
     require(guest.take_enemy_damage().empty(), "a delayed hit from a previous visit cannot cross the viewer epoch");
 
-    require(host.send_enemy_damage(A, First, 7, 7), "host can send on the new map visit");
+    const auto current = stock_damage(host, A, First, 7, 7);
+    require(original.appearance != current.appearance && !host.send_enemy_damage(original),
+            "a game-thread receipt from the previous visit cannot be stamped with the new viewer epoch");
+    require(host.send_enemy_damage(current), "host can send on the new map visit");
     deliver(guest, Host, take(host));
-    require(host.send_enemy_damage(A, First, 7, 9), "pending outgoing damage is tracked separately");
+    require(host.send_enemy_damage(current), "pending outgoing damage is tracked separately");
     host.update(elsewhere, 1'000);
     while (host.next_packet()) {
         const auto packet = take(host);
@@ -1666,21 +1705,87 @@ void bounds_enemy_damage_backlog() {
                               sample(First).pose, {50, 50}});
     host.update_enemies(enemies, 0);
     net.flush();
+    const auto hit = stock_damage(host, A, First, 7, 3);
     for (int index = 0; index < 16; ++index) {
-        require(host.send_enemy_damage(A, First, 7, 3), "bounded damage event queued");
+        require(host.send_enemy_damage(hit), "bounded damage event queued");
     }
-    require(!host.send_enemy_damage(A, First, 7, 3) && !host.overflowed(), "outgoing damage backlog stops at sixteen");
+    require(!host.send_enemy_damage(hit) && !host.overflowed(), "outgoing damage backlog stops at sixteen per guest");
     net.flush();
-    require(host.send_enemy_damage(A, First, 7, 4), "a later burst can enter the drained transport queue");
+    require(host.send_enemy_damage(hit), "a later burst can enter the drained transport queue");
     const auto excess = take(host);
     deliver(guest, Host, excess);
     require(guest.take_enemy_damage().size() == 16, "incoming damage backlog stops at sixteen");
     deliver(guest, Host, excess);
     require(guest.take_enemy_damage().empty(), "a discarded excess event is still deduplicated later");
-    require(host.send_enemy_damage(A, First, 7, 4), "fresh damage resumes after the guest consumes older events");
+    require(host.send_enemy_damage(hit), "fresh damage resumes after the guest consumes older events");
     net.flush();
     guest.on_peer_left(Host);
     require(guest.take_enemy_damage().empty(), "disconnect clears the pending guest inbox");
+}
+
+// Drives a full roster and concurrent native combat receipts through all fifteen guest sessions.
+void full_party_combat() {
+    Network net{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    auto& host = net.sessions[Host];
+    host.update(sample(First), 0);
+    for (PeerId peer = A; peer <= MaxPlayers; ++peer) {
+        net.sessions[peer].update(melee_player(1, peer % 2 == 0), 0);
+    }
+    net.flush();
+
+    auto attack = std::make_shared<ActionAnimation>();
+    attack->asset = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/A_1180_Charge_Attack.A_1180_Charge_Attack";
+    attack->instance = 1;
+    attack->clip_end = 1;
+    EnemyView enemies{First, {}};
+    for (std::uint32_t enemy = 1; enemy <= MaxSharedEnemies; ++enemy) {
+        enemies.enemies.push_back({enemy, "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body",
+                                   sample(First, 100).pose, {50, 50}, attack});
+    }
+    host.update_enemies(enemies, 0);
+    require(!host.overflowed(), "a full authoritative enemy roster and all clips fit one full-party burst");
+    net.flush();
+
+    for (PeerId peer = A; peer <= MaxPlayers; ++peer) {
+        auto& guest = net.sessions[peer];
+        const auto enemy = static_cast<std::uint32_t>(peer);
+        const auto& visible_enemies = guest.visible_enemies().enemies;
+        require(visible_enemies.size() == MaxSharedEnemies && visible_enemies.back().animation,
+                "every guest receives every row and its current animation");
+        require(guest.submit_enemy_hit({enemy, 1}), "each guest can submit its own simultaneous strike");
+        deliver(host, peer, take(guest));
+    }
+    const auto hits = host.take_enemy_hits();
+    require(hits.size() == MaxGuests, "matching action IDs from fifteen guests are independently accepted");
+    for (const auto& hit : hits) {
+        require(hit.hit.enemy == hit.peer && hit.appearance != 0 && host.confirm_enemy_hit({hit, 0, 0}),
+                "each confirmed contact remains associated with its authenticated striker");
+    }
+
+    const auto busy_guest = stock_damage(host, A, First, 2, 15);
+    for (int index = 0; index < 16; ++index) {
+        require(host.send_enemy_damage(busy_guest), "one guest can fill only its own native damage queue");
+    }
+    require(!host.send_enemy_damage(busy_guest), "one saturated guest remains bounded");
+    for (PeerId peer = B; peer <= MaxPlayers; ++peer) {
+        require(host.send_enemy_damage(stock_damage(host, peer, First, static_cast<std::uint32_t>(peer), static_cast<float>(peer))),
+                "another guest's saturated damage queue does not block an independent receipt");
+    }
+    require(!host.overflowed(), "simultaneous confirmed contact and native damage stay within the host limit");
+    net.flush();
+
+    require(host.take_enemy_damage().empty(), "host does not receive its own outgoing native damage");
+    for (PeerId peer = A; peer <= MaxPlayers; ++peer) {
+        auto& guest = net.sessions[peer];
+        const auto damage = guest.take_enemy_damage();
+        const auto confirmed = guest.take_confirmed_enemy_hits();
+        const std::size_t count = peer == A ? 16 : 1;
+        require(damage.size() == count && damage.front().enemy == peer && damage.front().serial == 1 &&
+                damage.back().serial == count && damage.front().amount == (peer == A ? 15.0f : static_cast<float>(peer)),
+                "native damage serials and amounts stay private to each victim");
+        require(confirmed.size() == 1 && confirmed.front().hit.enemy == peer && confirmed.front().hit.attack == 1,
+                "each guest receives exactly its own contact confirmation");
+    }
 }
 
 // Carries one stock survey completion only with its verified claimant inventory grant.
@@ -2477,6 +2582,7 @@ int main() {
     replicates_airborne_enemy_death();
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
+    full_party_combat();
     routes_silkfang_trap();
     shares_hit_effects_with_observers();
     shares_loot_with_one_winner();

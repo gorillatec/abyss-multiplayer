@@ -26,15 +26,14 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "32"; // Adds the stock moth material selector to the enemy roster.
+constexpr char LobbyVersion[] = "33"; // Requires support for the full sixteen-player lobby.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.
-constexpr int MaxPlayers = 8;
 constexpr std::size_t MaxPayload = MaxSessionPayload;
 static_assert(MaxHostLootPayload <= k_cbMaxSteamNetworkingSocketsMessageSizeSend);
-constexpr std::size_t MaxEvents = 256;
 constexpr int ReceiveBatch = 16;
+constexpr std::size_t MaxEvents = MaxGuests * ReceiveBatch + MaxPlayers; // All sockets plus one set of control events.
 constexpr std::size_t CallbackCapacity = 128;
 constexpr auto MembershipGrace = std::chrono::milliseconds(2500);
 constexpr auto PersonaPollInterval = std::chrono::seconds(1);
@@ -222,7 +221,7 @@ struct SteamTransport::Impl {
             log("Could not open the Steam P2P listener.");
             return;
         }
-        const auto call = matchmaking_->CreateLobby(k_ELobbyTypePrivate, MaxPlayers);
+        const auto call = matchmaking_->CreateLobby(k_ELobbyTypePrivate, static_cast<int>(MaxPlayers));
         if (call == k_uAPICallInvalid) {
             log("Could not request a private Steam lobby.");
             close_session();
@@ -365,7 +364,7 @@ struct SteamTransport::Impl {
             personas_.erase(peer);
             return {};
         }
-        if (cached == personas_.end() && personas_.size() >= MaxPlayers - 1) {
+        if (cached == personas_.end() && personas_.size() >= MaxGuests) {
             return {};
         }
         auto& label = personas_[peer];
@@ -387,7 +386,7 @@ struct SteamTransport::Impl {
     void incoming(const Signal& signal) {
         if (signal.id == 0 || signal.id == local_id_ ||
             !CSteamID(signal.id).BIndividualAccount() || !CSteamID(signal.id).IsValid() ||
-            connections_.size() >= MaxPlayers - 1 || find_peer(signal.id) != connections_.end()) {
+            connections_.size() >= MaxGuests || find_peer(signal.id) != connections_.end()) {
             sockets_->CloseConnection(signal.connection, 0, nullptr, false);
             return;
         }

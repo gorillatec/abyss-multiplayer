@@ -22,7 +22,7 @@ namespace abyss {
 namespace {
 
 /// Bounds the number of queued messages pumped during one loader update.
-constexpr int BatchLimit = 128;
+constexpr int BatchLimit = 256; // Fits one 16-player movement update with room for control messages.
 /// Poll transport faster than the 60 Hz movement send target.
 constexpr std::uint64_t PumpIntervalMs = 8;
 constexpr std::uint64_t CheckpointIntervalMs = 5000; // Avoid writing during each movement update.
@@ -69,7 +69,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.64");
+        ModVersion = STR("0.1.65");
         ModDescription = STR("Same-map player movement over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -182,7 +182,7 @@ public:
         for (const auto& hit : game_.take_witnessed_hits()) session_.send_shared_hit_effect(hit.effect, hit.exclude);
         game_.queue_enemy_hit_confirmations(session_.enemy_authority_map(), session_.take_confirmed_enemy_hits());
         for (const auto& hit : game_.take_host_enemy_damage()) {
-            if (session_.send_enemy_damage(hit.peer, hit.map, hit.enemy, hit.amount)) {
+            if (session_.send_enemy_damage(hit)) {
                 write_log("Host sent confirmed native enemy damage to the guest.");
             }
         }

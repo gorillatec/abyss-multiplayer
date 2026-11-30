@@ -23,6 +23,7 @@ bool stock_strength_sucker_target_candidate(UObject* enemy) {
 /// Lends audited player-zero enemies the authenticated stock guest pawn as an attack target.
 class PlayerZeroEnemyTargets {
     static constexpr auto Board = L"/Script/MadeInAbyss.MIAAIBlackboard";
+    static constexpr float CandidateRadius = 2000.0f; // Broad phase only. Stock attack rules still apply.
     static constexpr auto Checkpoint =
         L"/Game/MadeInAbyss/Enemies/1160Onituchibashi/Blueprints/TP_AttackPoint.TP_AttackPoint_C";
 
@@ -31,12 +32,24 @@ class PlayerZeroEnemyTargets {
         FWeakObjectPtr enemy; // The stock enemy whose blackboard was changed.
         FWeakObjectPtr controller; // The verified possession when we acquired it.
         FWeakObjectPtr prior; // The native target to restore if the lease still owns the key.
+        FWeakObjectPtr guest; // The exact companion written by this enemy's lease.
+        PeerId peer{};
+        MapId map{};
+        std::uint32_t appearance{};
         bool strength_sucker{}; // This tree also approaches PlayerActor before combat.
         bool superseded{}; // Keep stock's new target for the rest of this guest admission.
     };
 
+    /// One admitted companion and its current transform for this target scan.
+    struct Candidate {
+        AActor* pawn{};
+        PeerId peer{};
+        MapId map{};
+        std::uint32_t appearance{};
+        Pose pose{};
+    };
+
     std::vector<Lease> leases_; // Bounded by the shared enemy roster limit.
-    FWeakObjectPtr guest_; // The exact BP_Player_Seq active in the native party.
     ULONGLONG next_scan_{}; // Candidate checks need not follow transform ticks.
 
     /// Calls the stock actor blackboard getter or setter for an authored key.
@@ -158,9 +171,10 @@ class PlayerZeroEnemyTargets {
     }
 
     /// Returns each still-owned actor key independently and keeps any replacement chosen by stock.
-    static void release(const Lease& lease, AActor* guest) {
+    static void release(const Lease& lease) {
         auto* bird = static_cast<AActor*>(lease.enemy.Get());
         auto* controller = lease.controller.Get();
+        auto* guest = static_cast<AActor*>(lease.guest.Get());
         if (lease.superseded || !usable(bird) || !usable(controller) || !usable(guest) ||
             object_field(bird, L"Controller") != controller || object_field(controller, L"Pawn") != bird) return;
         auto* prior = static_cast<AActor*>(lease.prior.Get());
@@ -171,63 +185,111 @@ class PlayerZeroEnemyTargets {
         }
     }
 
+    /// Measures proximity without running native queries for distant players.
+    static float distance(Pose enemy, Pose target) {
+        return std::hypot(enemy.x - target.x, enemy.y - target.y, enemy.z - target.z);
+    }
+
+    /// Compares the host with the closest eligible guest under the exact stock attack conditions.
+    static const Candidate* nearest_guest(AActor* bird, UObject* controller, UWorld* world, bool strength_sucker,
+                                           AActor* host, Pose host_pose, Pose position,
+                                           std::span<const Candidate> guests, const Candidate* current = nullptr) {
+        float nearest = current ? distance(position, current->pose) : CandidateRadius;
+        const Candidate* selected = current;
+        for (const auto& guest : guests) {
+            const auto range = distance(position, guest.pose);
+            if (range < nearest && range < CandidateRadius &&
+                eligible(bird, controller, guest.pawn, world, true, strength_sucker)) {
+                nearest = range;
+                selected = &guest;
+            }
+        }
+        if (selected && distance(position, host_pose) <= nearest &&
+            eligible(bird, controller, host, world, true, strength_sucker)) return nullptr;
+        return selected;
+    }
+
 public:
-    /// Clears this guest's native substitutions before leaving its world or Party slot.
+    /// Avoids reading every native pawn between blackboard scans.
+    bool needs_scan(ULONGLONG now) const { return now >= next_scan_; }
+
+    /// Clears owned native substitutions before leaving the current world.
     void clear() {
-        auto* guest = static_cast<AActor*>(guest_.Get());
-        for (const auto& lease : leases_) release(lease, guest);
+        for (const auto& lease : leases_) release(lease);
         leases_.clear();
-        guest_ = FWeakObjectPtr{};
         next_scan_ = 0;
     }
 
-    /// Maintains independent native leases against the same admitted pawn.
-    template<class Visit>
-    void update(AActor* host, UWorld* world, AActor* guest, ULONGLONG now, GameBridge::Log log, Visit visit) {
+    /// Maintains an independent nearest eligible target for each audited stock enemy.
+    template<class Targets, class Visit>
+    void update(AActor* host, UWorld* world, const Targets& targets, ULONGLONG now, GameBridge::Log log, Visit visit) {
         constexpr auto GuestClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
         auto* host_controller = object_field(host, L"Controller");
-        if (!usable(host) || !usable(world) || !usable(guest) || host == guest || host->GetWorld() != world ||
-            guest->GetWorld() != world || guest->GetClassPrivate()->GetPathName() != GuestClass ||
-            object_field(guest, L"Controller") || enemy_flag(guest, L"bPlayableCharacter").value_or(true) ||
-            !enemy_flag(guest, L"bCanBeDamaged").value_or(false) || !host_controller ||
+        if (!usable(host) || !usable(world) || targets.empty() || host->GetWorld() != world || !host_controller ||
             enemy_flag(host_controller, L"bIsEventPlay").value_or(true)) {
             clear();
             return;
         }
-        if (guest_.Get() != guest) {
-            clear();
-            guest_ = enemy_identity(guest);
-            if (guest_.Get() != guest) return;
-        }
         if (now < next_scan_) return;
         next_scan_ = now + 200;
+
+        std::array<Candidate, MaxGuests> candidates{}; // Bounded scratch space for the current party scan.
+        std::size_t count{}; // Number of candidates that passed native and map validation.
+        for (const auto& target : targets) {
+            auto* guest = target.pawn;
+            if (count == candidates.size()) break;
+            if (!target.peer || !target.map || !target.appearance || !usable(guest) || guest == host ||
+                guest->GetWorld() != world || guest->GetClassPrivate()->GetPathName() != GuestClass ||
+                object_field(guest, L"Controller") || enemy_flag(guest, L"bPlayableCharacter").value_or(true) ||
+                !enemy_flag(guest, L"bCanBeDamaged").value_or(false)) continue;
+            const auto pose = actor_pose(guest);
+            if (finite(pose)) candidates[count++] = {guest, target.peer, target.map, target.appearance, pose};
+        }
+        const std::span<const Candidate> guests{candidates.data(), count}; // Only validated candidates enter stock targeting.
+        if (guests.empty()) {
+            clear();
+            return;
+        }
+        const auto host_pose = actor_pose(host);
         for (auto& lease : leases_) {
             auto* bird = static_cast<AActor*>(lease.enemy.Get());
             if (!usable(bird) || bird->GetWorld() != world) {
                 lease.enemy = FWeakObjectPtr{};
                 continue;
             }
+            const auto guest = std::find_if(guests.begin(), guests.end(), [&](const Candidate& candidate) {
+                return lease.guest.Get() == candidate.pawn && lease.peer == candidate.peer &&
+                       lease.map == candidate.map && lease.appearance == candidate.appearance;
+            });
+            if (guest == guests.end()) {
+                release(lease);
+                lease.enemy = FWeakObjectPtr{};
+                continue;
+            }
             if (lease.superseded) continue;
             auto* controller = lease.controller.Get();
             if (!usable(controller) || object_field(bird, L"Controller") != controller ||
-                object_field(controller, L"Pawn") != bird || blackboard_target(controller) != guest ||
-                (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") != guest)) {
-                release(lease, guest);
+                object_field(controller, L"Pawn") != bird || blackboard_target(controller) != guest->pawn ||
+                (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") != guest->pawn)) {
+                release(lease);
                 lease.superseded = true;
                 continue;
             }
-            if (ordinary_enemy(bird, world) &&
-                ((eligible(bird, controller, guest, world, false, lease.strength_sucker) &&
-                    (!lease.strength_sucker || blackboard_target(controller, nullptr, false, L"TargetFood") == nullptr)) ||
-                 (lease.strength_sucker && !between_attacks(bird)))) continue;
-            release(lease, guest);
+            if (ordinary_enemy(bird, world)) {
+                const bool ready = between_attacks(bird);
+                if (lease.strength_sucker && !ready) continue;
+                if (eligible(bird, controller, guest->pawn, world, false, lease.strength_sucker) &&
+                    (!lease.strength_sucker || blackboard_target(controller, nullptr, false, L"TargetFood") == nullptr)) {
+                    if (!ready || nearest_guest(bird, controller, world, lease.strength_sucker, host, host_pose,
+                                                 actor_pose(bird), guests, &*guest) == &*guest) continue;
+                }
+            }
+            release(lease);
             lease.enemy = FWeakObjectPtr{};
         }
         std::erase_if(leases_, [](const Lease& lease) { return !lease.enemy.Get(); });
         if (leases_.size() >= MaxSharedEnemies) return;
 
-        const auto guest_pose = actor_pose(guest);
-        const auto host_pose = actor_pose(host);
         const auto prior = enemy_identity(host);
         if (prior.Get() != host) return;
         visit([&](AActor* bird) {
@@ -235,24 +297,26 @@ public:
             if (leases_.size() >= MaxSharedEnemies || (!strength_sucker && !stock_hammerbeak_target_candidate(bird)) ||
                 std::any_of(leases_.begin(), leases_.end(), [&](const Lease& lease) { return lease.enemy.Get() == bird; })) return;
             const auto position = actor_pose(bird);
-            const auto distance = std::hypot(position.x - guest_pose.x, position.y - guest_pose.y, position.z - guest_pose.z);
             // The broad phase only avoids querying stock attack points on distant birds.
-            if (!std::isfinite(distance) || distance >= 2000.0f || !ordinary_enemy(bird, world)) return;
+            if (!finite(position) || std::none_of(guests.begin(), guests.end(), [&](const Candidate& guest) {
+                return distance(position, guest.pose) < CandidateRadius;
+            }) || !ordinary_enemy(bird, world)) return;
             auto* controller = object_field(bird, L"Controller");
             if (!controller || object_field(controller, L"Pawn") != bird || blackboard_target(controller) != host ||
                 (strength_sucker && (blackboard_target(controller, nullptr, false, L"PlayerActor") != host ||
                                      blackboard_target(controller, nullptr, false, L"TargetFood") != nullptr)) ||
-                !between_attacks(bird) || !eligible(bird, controller, guest, world, true, strength_sucker)) return;
-            const auto host_distance = std::hypot(position.x - host_pose.x, position.y - host_pose.y, position.z - host_pose.z);
-            if (host_distance <= distance && eligible(bird, controller, host, world, true, strength_sucker)) return;
+                !between_attacks(bird)) return;
+            const auto* guest = nearest_guest(bird, controller, world, strength_sucker, host, host_pose, position, guests);
+            if (!guest) return;
             const auto enemy = enemy_identity(bird);
             const auto owner = enemy_identity(static_cast<AActor*>(controller));
-            if (enemy.Get() != bird || owner.Get() != controller) return;
-            leases_.push_back({enemy, owner, prior, strength_sucker});
-            if (!blackboard_target(controller, guest, true) || blackboard_target(controller) != guest ||
-                (strength_sucker && (!blackboard_target(controller, guest, true, L"PlayerActor") ||
-                                     blackboard_target(controller, nullptr, false, L"PlayerActor") != guest))) {
-                release(leases_.back(), guest);
+            const auto victim = enemy_identity(guest->pawn);
+            if (enemy.Get() != bird || owner.Get() != controller || victim.Get() != guest->pawn) return;
+            leases_.push_back({enemy, owner, prior, victim, guest->peer, guest->map, guest->appearance, strength_sucker});
+            if (!blackboard_target(controller, guest->pawn, true) || blackboard_target(controller) != guest->pawn ||
+                (strength_sucker && (!blackboard_target(controller, guest->pawn, true, L"PlayerActor") ||
+                                     blackboard_target(controller, nullptr, false, L"PlayerActor") != guest->pawn))) {
+                release(leases_.back());
                 leases_.pop_back();
                 return;
             }

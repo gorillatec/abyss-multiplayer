@@ -6,7 +6,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Ste
 
 1. Download the mod ZIP and `MemberVariableLayout.ini` from the release assets. Use the same mod version on every PC. [Releases](https://github.com/gorillatec/abyss-multiplayer/releases)
 2. Install UE4SS 4.0.0. If you’re using an older mod release, check its notes for the loader version. [UE4SS 4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)
-3. In Steam, open **Manage → Browse local files**. From the folder Steam opens, go to `MadeInAbyss-BSFD\Binaries\Win64\ue4ss`. Older flat installs use `MadeInAbyss-BSFD\Binaries\Win64`.
+3. In Steam, open **Manage → Browse local files** and go to `MadeInAbyss-BSFD\Binaries\Win64`. Use the folder that contains `UE4SS.dll`. With UE4SS 4.0.0, it can be directly in `Win64` or in its `ue4ss` subfolder.
 4. Extract the mod ZIP into the folder with `UE4SS.dll`. Copy `MemberVariableLayout.ini` there too. If you already have that file, merge the three `[UClass]` entries. If `UE4SS.log` lists a custom working directory, put the INI there. [Layout file](extras/MemberVariableLayout.ini)
 
 ## Play

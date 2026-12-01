@@ -63,7 +63,10 @@ public:
                 }
                 ++entry;
             } else {
-                if (usable(actor)) actor->K2_DestroyActor();
+                if (usable(actor)) {
+                    if (gather_loot(entry->second.kind)) actor->SetActorHiddenInGame(true);
+                    actor->K2_DestroyActor();
+                }
                 entry = display_.erase(entry);
             }
         }

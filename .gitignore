@@ -1,5 +1,6 @@
 /build/
 /dist/
+/enabled.txt
 /tests/build/
 /tests/temp/
 /tests/local-playtest/

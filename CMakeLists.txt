@@ -29,7 +29,7 @@ foreach(input IN ITEMS
     "${STEAMWORKS_SDK}/redistributable_bin/win64/steam_api64.lib"
     "${STEAM_API_DLL}")
     if(NOT EXISTS "${input}")
-        message(FATAL_ERROR "Missing build input: ${input}. See README.md.")
+        message(FATAL_ERROR "Missing build input: ${input}. See CONTRIBUTING.md.")
     endif()
 endforeach()
 
@@ -101,4 +101,5 @@ target_link_libraries(AbyssMultiplayer PRIVATE
 
 install(TARGETS AbyssMultiplayer RUNTIME DESTINATION Mods/AbyssMultiplayer/dlls)
 install(FILES "${STEAM_API_DLL}" DESTINATION Mods/AbyssMultiplayer/dlls RENAME steam_api64.dll)
-install(FILES enabled.txt DESTINATION Mods/AbyssMultiplayer)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/AbyssMultiplayerRuntime/enabled.txt" CONTENT "")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/AbyssMultiplayerRuntime/enabled.txt" DESTINATION Mods/AbyssMultiplayer)

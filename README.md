@@ -4,9 +4,10 @@ This first milestone shows other players on the same playable Made in Abyss map.
 
 ## Play
 
-1. Install UE4SS v4.0.0 and use the same Abyss Multiplayer release on each PC. Extract the mod ZIP into the directory that contains `UE4SS.dll`, which is `MadeInAbyss-BSFD/Binaries/Win64/ue4ss` in the standard layout or `Win64` in the older flat layout. [Official UE4SS v4.0.0 release](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)
-2. For this test, run AbyssMultiplayer as the only multiplayer mod. Launch the game through Steam. The host presses **F6** to open the invitation dialog. The guest accepts the Steam invite while their game is open.
-3. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. Guests use the stock interaction button when **Dismantle** or **Pick up** appears. **F8** leaves the session.
+1. Install UE4SS v4.0.0 and use the same Abyss Multiplayer release on each PC. In Steam, choose **Manage → Browse local files**. From the folder Steam opens, go to `MadeInAbyss-BSFD\Binaries\Win64\ue4ss`. For an older flat install, go to `MadeInAbyss-BSFD\Binaries\Win64`. [Official UE4SS v4.0.0 release](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)
+2. Download `MemberVariableLayout.ini` from your release's **Assets** or from [extras/MemberVariableLayout.ini](extras/MemberVariableLayout.ini). Copy it beside `UE4SS.dll` in the folder from step 1. If `UE4SS.log` reports a custom working directory, use that directory. If the file already exists, merge the three `[UClass]` entries. On startup with UE4SS 4.0.0, the log should show `MemberVariableLayout.ini loaded` and `UClass::ClassDefaultObject = 0x178`.
+3. Extract the mod ZIP into that same UE4SS directory. For this test, run AbyssMultiplayer as the only multiplayer mod. Launch through Steam. The host presses **F6** to open the invitation dialog. The guest accepts while their game is open.
+4. Load gameplay on both sides and enter the same map. Move and turn both player characters. Leaving the map hides the other player's replica. Guests use the stock interaction button when **Dismantle** or **Pick up** appears. **F8** leaves the session.
 
 Steam names appear above nearby party members. The stock inventory and system menus keep the shared world running during multiplayer.
 

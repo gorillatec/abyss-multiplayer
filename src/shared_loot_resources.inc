@@ -38,6 +38,12 @@
     static constexpr auto ExplorerPackLogic =
         L"/Game/MadeInAbyss/Maps/Gimmicks/041/Blueprints/BP_BackpackOfExplorerLogic.BP_BackpackOfExplorerLogic_C";
 
+    /// Classifies loaded actors without searching for a Blueprint that may be absent from this map.
+    static bool explorer_pack_name(UClass* type) {
+        static const FName pack_name(L"BP_GM_BackpackOfExplorer_C", FNAME_Add);
+        return type && type->GetNamePrivate() == pack_name;
+    }
+
     /// A verified authored explorer bag and its current native reward and interaction data.
     struct ExplorerPack {
         UObject* state{}; // The host game's native CollectingState owner.
@@ -64,8 +70,12 @@
 
     /// Resolves stock authored bag geometry and the reward arguments without opening the backpack.
     static std::optional<ExplorerPack> explorer_pack(AActor* actor, UWorld* world, bool require_available = true) {
-        if (!usable(actor) || !usable(world) || pickup_world(actor) != world || !actor->HasAnyFlags(RF_WasLoaded) ||
-            actor->GetClassPrivate() != find(ExplorerPackClass) || actor->GetClassPrivate()->GetSuperClass() != find(ExplorerPackLogic)) {
+        if (!usable(actor)) return std::nullopt;
+        auto* type = actor->GetClassPrivate();
+        if (!explorer_pack_name(type) || type->GetPathName() != ExplorerPackClass) return std::nullopt;
+        auto* parent = type->GetSuperClass();
+        if (!usable(world) || pickup_world(actor) != world || !actor->HasAnyFlags(RF_WasLoaded) ||
+            !usable(parent) || parent->GetPathName() != ExplorerPackLogic) {
             return std::nullopt;
         }
         auto* game = object_field(world, L"OwningGameInstance");
@@ -183,11 +193,21 @@
 
     /// Matches the regular stock gathering Blueprints and their audited bait-only subclass.
     static bool gathering_class(UClass* type) {
-        auto* parent = find(GatheringClass);
-        if (!usable(parent) || !usable(type)) return false;
+        if (!type) return false;
         auto* base = type->GetSuperClass();
-        auto* bait = base != parent ? find(BaitGatheringClass) : nullptr;
-        if (base != parent && (!usable(bait) || base != bait || base->GetSuperClass() != parent)) return false;
+        if (!base) return false;
+        static const FName gather_name(L"BP_GimmickCollecting_C", FNAME_Add);
+        static const FName bait_name(L"BP_GM_ItemCollectingBaitBase_C", FNAME_Add);
+        const auto base_name = base->GetNamePrivate();
+        const bool regular = base_name == gather_name;
+        if (!regular && base_name != bait_name) return false;
+        if (!usable(type) || !usable(base)) return false;
+        if (regular) {
+            if (base->GetPathName() != GatheringClass) return false;
+        } else {
+            auto* parent = base->GetSuperClass();
+            if (base->GetPathName() != BaitGatheringClass || !usable(parent) || parent->GetPathName() != GatheringClass) return false;
+        }
         constexpr std::wstring_view Prefix = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_ItemCollecting";
         const auto path = type->GetPathName();
         const std::wstring_view exact = path;
@@ -198,7 +218,7 @@
             suffix.substr(0, 3).find_first_not_of(L"0123456789") != std::wstring_view::npos ||
             suffix.substr(3 + ClassPrefix.size(), 3) != suffix.substr(0, 3) || !suffix.ends_with(L"_C")) return false;
         const auto number = suffix.substr(0, 3);
-        return base == parent || number == L"047" || number == L"067" || number == L"068" || number == L"069";
+        return regular || number == L"047" || number == L"067" || number == L"068" || number == L"069";
     }
 
     /// Some stock bait nodes are visible only through their authored collection-point emitter.
@@ -222,8 +242,8 @@
 
     /// Keeps important rewards and dynamic scripted lookalikes outside the ordinary resource path.
     static std::optional<Gather> gather(AActor* actor, UWorld* world, bool require_available = true) {
-        if (!usable(actor) || !usable(world) || pickup_world(actor) != world ||
-            !gathering_class(actor->GetClassPrivate()) || stock_number(actor, L"LureItemID") != 0 ||
+        if (!usable(actor) || !gathering_class(actor->GetClassPrivate()) || !usable(world) || pickup_world(actor) != world ||
+            stock_number(actor, L"LureItemID") != 0 ||
             stock_number(actor, L"EventNo") != 0 || !enemy_flag(actor, L"bAddible").value_or(false)) return std::nullopt;
         const auto survey = enemy_flag(actor, L"bSurveyCountup");
         if (!survey || (*survey && (!actor->HasAnyFlags(RF_WasLoaded) ||
@@ -375,20 +395,25 @@ private:
 
     /// Restricts the read to the three stock mining classes and their authored map placements.
     static std::optional<MiningNode> mining_node(AActor* actor, UWorld* world) {
-        if (!usable(actor) || !usable(world) || pickup_world(actor) != world || !actor->HasAnyFlags(RF_WasLoaded) ||
+        if (!usable(actor)) return std::nullopt;
+        static const FName stone_name(L"BP_GM_MiningPoint_C", FNAME_Add);
+        static const FName crystal_name(L"BP_GM_MiningPoint_Crystal_C", FNAME_Add);
+        static const FName minigame_name(L"BP_GM_NewMiningPoint_C", FNAME_Add);
+        auto* type = actor->GetClassPrivate();
+        const auto name = type->GetNamePrivate();
+        const bool minigame = name == minigame_name;
+        const bool crystal = name == crystal_name;
+        if (!minigame && !crystal && name != stone_name) return std::nullopt;
+        if (!usable(world) || pickup_world(actor) != world || !actor->HasAnyFlags(RF_WasLoaded) ||
             !actor->GetPathName().starts_with(MapDirectory)) return std::nullopt;
         constexpr std::wstring_view Stone = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint.BP_GM_MiningPoint_C";
         constexpr std::wstring_view Crystal = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint_Crystal.BP_GM_MiningPoint_Crystal_C";
         constexpr std::wstring_view Minigame = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_NewMiningPoint.BP_GM_NewMiningPoint_C";
-        auto* type = actor->GetClassPrivate();
-        const auto path = type->GetPathName();
-        const bool minigame = path == Minigame;
-        const bool crystal = path == Crystal;
-        if (!minigame && !crystal && path != Stone) return std::nullopt;
-        auto* parent = find(minigame ?
+        if (type->GetPathName() != (minigame ? Minigame : crystal ? Crystal : Stone)) return std::nullopt;
+        auto* parent = type->GetSuperClass();
+        if (!usable(parent) || parent->GetPathName() != (minigame ?
             L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_NewMiningPoint_Logic.BP_NewMiningPoint_Logic_C" :
-            L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_GM_MiningPoint_Logic.BP_GM_MiningPoint_Logic_C");
-        if (!usable(parent) || type->GetSuperClass() != parent) return std::nullopt;
+            L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_GM_MiningPoint_Logic.BP_GM_MiningPoint_Logic_C")) return std::nullopt;
 
         const auto index = stock_number(actor, L"MiningPointIndex");
         const auto life = minigame ? 3 : stock_number(actor, L"RockLife").value_or(0); // The stock minigame has three trial meshes.

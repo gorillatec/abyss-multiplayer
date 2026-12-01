@@ -599,7 +599,6 @@ public:
         const auto* corpse_type = find(CorpseClass);
         const auto* fish_type = find(FilletClass);
         const auto* apple_type = find(DroppedAppleClass);
-        const auto* explorer_type = find(ExplorerPackClass);
         const auto* gather_type = find(GatheringClass);
         const auto* bait_type = find(BaitGatheringClass);
         static const FName stone_mine(L"BP_GM_MiningPoint_C", FNAME_Add);
@@ -625,7 +624,7 @@ public:
             }
             const bool carcass = type == corpse_type;
             const bool fishing = type == fish_type;
-            const bool backpack = type == explorer_type;
+            const bool backpack = explorer_pack_name(type);
             const auto* parent = type->GetSuperClass();
             const bool gathering = parent && (parent == gather_type || parent == bait_type);
             const auto published = sources_.find(actor);

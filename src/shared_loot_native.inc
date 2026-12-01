@@ -38,6 +38,15 @@ class SharedLootNative {
         bool collision{};
     };
 
+    static constexpr std::array GatherPartFields{L"MeshBefore", L"MeshAfter", L"PS_CollectionPoint"};
+
+    /// Original component visibility on one exact stock gathering actor.
+    struct GatherPartLease {
+        EffectIdentity identity; // Matches only the live component in the same owned field.
+        bool visible{};
+    };
+    using GatherParts = std::array<std::optional<GatherPartLease>, GatherPartFields.size()>;
+
     /// Native actor properties temporarily changed to prevent duplicate loot.
     struct VisibilityLease {
         FWeakObjectPtr actor;
@@ -45,6 +54,7 @@ class SharedLootNative {
         bool collision{};
         bool interactable{};
         std::optional<BodyLease> body;
+        std::optional<GatherParts> gather_parts{};
     };
 
     /// Verified stock inventory record for a ground pickup.
@@ -426,10 +436,42 @@ private:
         return prior;
     }
 
+    /// Matches each gathering field to its exact owned stock scene component type.
+    static UObject* gather_part(AActor* actor, std::size_t index) {
+        auto* component = pickup_scene(actor, GatherPartFields[index]);
+        const auto* type = index == 2 ? GatherMarkerComponent : L"/Script/Engine.StaticMeshComponent";
+        return component && component->GetClassPrivate() == find(type) ? component : nullptr;
+    }
+
+    /// Keeps stock fade callbacks from revealing a guest duplicate through its own mesh or marker.
+    static void hide_gather_parts(AActor* actor, GatherParts& parts) {
+        for (std::size_t index = 0; index < parts.size(); ++index) {
+            auto* component = gather_part(actor, index);
+            const auto visible = component ? enemy_flag(component, L"bVisible") : std::nullopt;
+            if (!visible) continue;
+            auto& part = parts[index];
+            if (!part || !part->identity.matches(component)) part = GatherPartLease{EffectIdentity(component), *visible};
+            if (*visible) pickup_visibility(component, false, false);
+        }
+    }
+
+    /// Restores visibility only for the exact components still owned by the original stock plant.
+    static void restore_gather_parts(AActor* actor, const GatherParts& parts) {
+        for (std::size_t index = 0; index < parts.size(); ++index) {
+            const auto& part = parts[index];
+            if (!part) continue;
+            auto* component = gather_part(actor, index);
+            if (component && part->identity.matches(component) && enemy_flag(component, L"bVisible") != part->visible) {
+                pickup_visibility(component, part->visible, false);
+            }
+        }
+    }
+
     /// Restores only native actor state captured by the matching lease.
     static void restore(const VisibilityLease& prior) {
         auto* actor = static_cast<AActor*>(prior.actor.Get());
         if (usable(actor)) {
+            if (prior.gather_parts) restore_gather_parts(actor, *prior.gather_parts);
             auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
                                  actor->GetClassPrivate()->GetPropertiesSize());
             if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, prior.interactable);
@@ -515,12 +557,14 @@ private:
             return prior.actor.Get() == actor;
         });
         if (state == hidden_.end()) {
+            const bool gathering = !dead && gather(actor, guest_world_, false).has_value();
             if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) :
-                !ground(actor, guest_world_) && !gather(actor, guest_world_, false) && !fish_on_ground(actor, false) &&
+                !gathering && !ground(actor, guest_world_) && !fish_on_ground(actor, false) &&
                     !quest_pickup(actor, guest_world_, false) && !tree_apple(actor, guest_world_) &&
                     !explorer_pack(actor, guest_world_, false)) return;
             auto prior = hide(actor, !dead);
             if (!prior) return;
+            if (gathering) hide_gather_parts(actor, prior->gather_parts.emplace());
             if (!dead || hide_body(dead, prior->body)) hidden_.push_back(std::move(*prior));
             else restore(*prior);
             return;
@@ -531,6 +575,7 @@ private:
             return;
         }
         if (dead) hide_body(dead, state->body);
+        if (state->gather_parts) hide_gather_parts(actor, *state->gather_parts);
         if (!enemy_flag(actor, L"bHidden").value_or(false) || actor->GetActorEnableCollision() ||
             enemy_flag(actor, L"bInteractable").value_or(false)) hide(actor, !dead);
     }

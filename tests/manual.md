@@ -21,6 +21,7 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | Pickup reach | Compare host and guest on equivalent loose items. Approach while facing the item, then turn away or stand on a ledge above it. The guest should have to enter the same stock pickup area. Try F7 outside it. Repeat with the stock Dismantle interaction. |
 | Explorer backpacks and Light Balls | On a map with a placed explorer backpack, have two guests try to claim the same bag. Confirm one guest receives the backpack's item stacks and the source disappears for everyone. Repeat with an unlit Light Ball on the host's map. |
 | Broken Mail Balloon | Use an ordinary grounded balloon on Map01. Check that the model is in the same place on both screens. Gather it as a guest and confirm that the balloon disappears on both screens and the guest receives the stock item. |
+| Harvested leaves | Gather Eternal Fortunes as a guest, then repeat with the host collecting. The guest should see the pickup disappear without a dark plant mesh remaining. Press F8 and check that the guest's own stock plants return. |
 | Busy pickup areas | Place two guests in different areas of the same map where there are many pickups. Check that both guests can find and collect their nearest items. Then move one guest to the other area and check their loot view updates. |
 | Host death and retry | Leave at least one shared item visible beside the guest, then die as the host and retry from the same map. The guest's loot should stay visible during the death sequence and become usable again as the host returns. Travel to a different map afterward and verify the old authority clears. |
 | Interrupted pickup | Have the guest start a pickup and get hit before their hand reaches the item. If the hit interrupts the animation, the item stays claimable. If two players try the same pickup, only the one whose pickup reaches the host first receives it. |
@@ -32,6 +33,7 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 
 ## Group combat and lobby capacity
 
+- For Kudara (Shadow), compare the host and guest using the same weapon, combo, and hit location. Read the enemy's HP on the host before and after each strike. Record body hits and weak-point hits separately.
 - With a host and four guests on copied saves, use a map where the host has no stock companion. Spread out around several ordinary enemies, then have all guests land hits at the same time. Confirm the host sees the damage on each enemy and that each guest loses HP only when their own proxy is hit.
 - Have a guest leave the map during combat. Check that the other three guests can still fight and receive damage. When the departing guest returns, check that a fresh hit reaches that guest and damage from the previous visit does not.
 - Repeat with a stock companion in the host party. Verify that the companion remains in the party and that all four guests still fight and take damage independently.

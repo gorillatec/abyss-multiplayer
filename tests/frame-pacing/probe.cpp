@@ -7,7 +7,11 @@
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -19,6 +23,9 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 namespace {
 using namespace RC::Unreal;
 constexpr float TestCap = 60.0f;
+using TickClock = std::chrono::steady_clock; // High-resolution intervals independent of the system clock.
+constexpr auto ReportInterval = std::chrono::seconds(2);
+constexpr float SlowTickMs = 50.0f; // Separates stalls from steady pacing near 30 ticks per second.
 
 // Only a launch explicitly using a copied user directory may change test settings.
 bool test_launch() {
@@ -97,8 +104,12 @@ struct PacingState {
     UClass* player{}; // The stock player class may load after the first actor tick.
     ULONGLONG next_lookup{};
     ULONGLONG next_cap{};
-    ULONGLONG started{};
-    unsigned ticks{};
+    AActor* sampled_pawn{}; // Identity only. A different pawn starts a new timing window.
+    UWorld* sampled_world{}; // Travel must not contribute a gap between worlds.
+    TickClock::time_point started{}; // First sampled tick in the current reporting window.
+    TickClock::time_point last_tick{}; // Baseline for the next interval.
+    std::array<float, 256> gaps_ms{}; // Two seconds normally contains at most 120 intervals at the test cap.
+    std::size_t gap_count{};
     bool focused{};
     float limit{};
 
@@ -109,6 +120,25 @@ struct PacingState {
         }
     }
 
+    // Reports the tick rate and the spread of individual tick gaps in the same window.
+    void report(TickClock::time_point now) {
+        const auto end = gaps_ms.begin() + static_cast<std::ptrdiff_t>(gap_count);
+        const auto longest = *std::max_element(gaps_ms.begin(), end);
+        const auto slow = std::count_if(gaps_ms.begin(), end, [](float gap) { return gap >= SlowTickMs; });
+        const auto rank = (95 * gap_count + 99) / 100; // Nearest rank, with at least one gap.
+        const auto p95 = gaps_ms.begin() + static_cast<std::ptrdiff_t>(rank - 1);
+        std::nth_element(gaps_ms.begin(), p95, end);
+        const auto elapsed = std::chrono::duration<double>(now - started).count();
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "%s game ticks %.1f/s, configured cap %.0f, p95 gap %.1f ms, max gap %.1f ms, %zu/%zu gaps >= %.0f ms\n",
+                      focused ? "Focused" : "Unfocused", static_cast<double>(gap_count) / elapsed, limit,
+                      *p95, longest, static_cast<std::size_t>(slow), gap_count, SlowTickMs);
+        write(line);
+        started = now;
+        gap_count = 0;
+    }
+
     void tick(AActor* actor) {
         if (!active.load() || !actor) return;
         if (!player) {
@@ -117,7 +147,11 @@ struct PacingState {
             next_lookup = now + 1000;
             player = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAPlayerBase"));
         }
-        if (!player || !actor->IsA(player) || !local_player(actor)) return;
+        if (!player || !actor->IsA(player)) return;
+        if (!local_player(actor)) {
+            if (actor == sampled_pawn) sampled_pawn = nullptr; // Do not include time spent unpossessed.
+            return;
+        }
         const auto now = GetTickCount64();
         if (now >= next_cap) {
             next_cap = now + 2000;
@@ -132,19 +166,20 @@ struct PacingState {
         DWORD pid{};
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         const bool now_focused = pid == GetCurrentProcessId();
-        if (!started || now_focused != focused) {
-            ticks = 0;
-            started = now;
+        auto* world = actor->GetWorld();
+        const auto sampled_at = TickClock::now();
+        if (actor != sampled_pawn || world != sampled_world || now_focused != focused) {
+            sampled_pawn = actor;
+            sampled_world = world;
+            gap_count = 0;
+            started = last_tick = sampled_at;
             focused = now_focused;
+            return; // Establish the first tick without assigning an interval to it.
         }
-        ++ticks;
-        if (now - started >= 2000) {
-            char line[128];
-            std::snprintf(line, sizeof(line), "%s game ticks %.1f/s, configured cap %.0f\n",
-                          focused ? "Focused" : "Unfocused", ticks * 1000.0 / (now - started), limit);
-            write(line);
-            ticks = 0;
-            started = now;
+        gaps_ms[gap_count++] = std::chrono::duration<float, std::milli>(sampled_at - last_tick).count();
+        last_tick = sampled_at;
+        if (sampled_at - started >= ReportInterval || gap_count == gaps_ms.size()) {
+            report(sampled_at);
         }
     }
 };

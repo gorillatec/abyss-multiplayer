@@ -41,4 +41,4 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 
 Build the separate `tests/frame-pacing` CMake project with the SDK paths from the main build. In the test kit, put its `main.dll` in `Mods/AbyssTestFramePacing/dlls` and put an empty `enabled.txt` in `Mods/AbyssTestFramePacing`. Add `-AbyssTestFramePacing` to each copied-profile launch, alongside `-SaveToUserDir`.
 
-Load a playable map on each client. This helper applies a 60 FPS cap through the game's settings, and `Mods/AbyssTestFramePacing/frame-pacing.log` reports game ticks while each window is focused or unfocused. To check rendered FPS, switch focus while both windows are visible and watch the FPS counter.
+Load a playable map on each client. This helper applies a 60 FPS cap through the game's settings. `Mods/AbyssTestFramePacing/frame-pacing.log` reports the gameplay tick rate, p95 and longest tick gaps, and the number of gaps of at least 50 ms while the window is focused or unfocused. To check rendered FPS, switch focus while both windows are visible and watch the FPS counter.

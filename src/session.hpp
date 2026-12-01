@@ -170,6 +170,7 @@ private:
         std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
         std::uint32_t damage_serial{}; // Host-issued event order for this connected viewer.
         std::uint32_t loot_revision{}; // Latest reliable loot baseline or delta queued for this map visit.
+        LootView sent_loot; // The bounded view this guest uses as its reliable delta base.
         std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
         SpawnBudget spawn_budget; // Incoming natural detection limit for the authenticated guest.
     };
@@ -267,7 +268,7 @@ private:
     bool can_queue_projectiles(std::size_t viewers, bool spawning) const;
 
     /// Sends one appearance baseline or the exact changes from its preceding revision.
-    void send_loot(PeerId peer, Guest& guest, const LootView* previous = nullptr, std::uint32_t previous_revision = 0);
+    void send_loot(PeerId peer, Guest& guest);
     /// Clears the active host loot revision and notifies guests.
     void clear_loot();
     /// Validates and applies a reliable loot roster or delta from the host.

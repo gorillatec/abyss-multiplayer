@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "36"; // Shares source overlap volumes in reliable loot rows.
+constexpr char LobbyVersion[] = "37"; // Adds the stock explorer backpack presentation.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.

@@ -31,7 +31,8 @@
     static std::optional<QuestPickup> quest_pickup(AActor* actor, UWorld* world, bool require_available = true) {
         if (!usable(actor) || !usable(world) || pickup_world(actor) != world ||
             !physical_pickup_class(actor->GetClassPrivate()->GetPathName()) || !actor->HasAnyFlags(RF_WasLoaded) ||
-            !actor->GetPathName().starts_with(MapDirectory) || !enemy_flag(actor, L"bInAdvance").value_or(false)) {
+            !actor->GetPathName().starts_with(MapDirectory) || !enemy_flag(actor, L"bInAdvance").value_or(false) ||
+            !available_light_ball_pickup(actor)) {
             return std::nullopt;
         }
         auto* instance = object_field(world, L"OwningGameInstance");
@@ -114,6 +115,8 @@ private:
         constexpr std::wstring_view allowed[] = {
             L"BP_GM_LureItemBase", L"BP_GM_BeastMeat", L"BP_GM_ChickenMeat", L"BP_GM_FishGut", L"BP_GM_FishMeat",
             L"BP_GM_HardMeat", L"BP_GM_InsectBody", L"BP_GM_LobsterMeat", L"BP_GM_SoftMeat", L"BP_GM_TailMeat",
+            L"LightBall/BP_GM_3001LightBall", L"LightBall/BP_GM_3005LightBall", L"LightBall/BP_GM_3007LightBall",
+            L"LightBall/BP_GM_3008LightBall", L"LightBall/BP_GM_3009LightBall",
             L"SmokeCandleTorch/BP_GM_4362SmokeCandle", L"SmokeCandleTorch/BP_GM_4363SmokeCandle",
             L"SmokeCandleTorch/BP_GM_4364Torch", L"SmokeCandleTorch/BP_GM_4365Torch",
         };

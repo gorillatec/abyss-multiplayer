@@ -370,7 +370,8 @@ struct GuestSpawnRequest {
 };
 
 /// Shared loot uses a compact reliable roster separate from movement.
-inline constexpr std::size_t MaxSharedLoot = 128; // The host's bounded nearby loot window.
+inline constexpr std::size_t MaxSharedLoot = 128; // Maximum loot sources in one guest's view.
+inline constexpr std::size_t MaxHostLootSources = MaxPlayers * MaxSharedLoot; // Leaves room for players in different areas.
 inline constexpr std::size_t MaxHostLootPayload = 32 * 1024; // Only reliable host loot snapshots and deltas.
 inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display window does not enlarge claim queues.
 inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session codec and transport size check.
@@ -384,7 +385,8 @@ inline constexpr std::size_t MaxPendingMining = MaxGuests * 2; ///< Bounds one-s
 /// Stock presentation and interaction family.
 enum class LootKind : std::uint8_t {
     ground = 1, corpse = 2, gather = 3, fish = 4, ground_skeletal = 5, gather_marker = 6,
-    ground_lure = 7, fruit = 8, gather_pluck = 9, gather_take_out = 10, gather_bait = 11, ground_take_out = 12
+    ground_lure = 7, fruit = 8, gather_pluck = 9, gather_take_out = 10, gather_bait = 11, ground_take_out = 12,
+    explorer_pack = 13
 };
 
 /// Identifies stock skeletal pickup sources cut before their items are awarded.
@@ -405,7 +407,7 @@ inline bool skeletal_loot(LootKind kind) {
 
 /// These sources place their model or marker independently from the action prompt.
 inline bool separate_loot_pose(LootKind kind) {
-    return skeletal_loot(kind) || kind == LootKind::gather_marker;
+    return skeletal_loot(kind) || gather_loot(kind) || kind == LootKind::explorer_pack;
 }
 
 /// Cooked mesh for the stock Ottobus pickup that uses Hold M TakeOut.
@@ -414,6 +416,9 @@ inline constexpr std::string_view StockFecalMesh =
 
 /// Cooked floor and tree apple model.
 inline constexpr std::string_view StockAppleMesh = "/Game/MadeInAbyss/Items/3901Apple/SK_3901Apple.SK_3901Apple";
+/// Cooked mesh used by the placed explorer backpack.
+inline constexpr std::string_view StockExplorerPackMesh =
+    "/Game/MadeInAbyss/Items/5024Backpack/S_5024Backpack.S_5024Backpack";
 /// Cooked gathering marker shared by the regular bait subclasses.
 inline constexpr std::string_view StockBaitMarker =
     "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_Point_Bait.PS_Collection_Point_Bait";

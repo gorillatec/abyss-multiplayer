@@ -15,7 +15,7 @@ class SharedLootNative {
     static constexpr float ViewRange = 6000.0f; // Discover world loot up to 60 m from a same-map player.
 
     /// Keeps the separate native stock records distinct even when they share one display kind.
-    enum class SourceKind { corpse, drop, gather, placed, fish, fruit };
+    enum class SourceKind { corpse, drop, gather, placed, fish, fruit, explorer_pack };
 
     /// Tracks one authoritative native source and its claim state.
     struct Source {
@@ -25,7 +25,7 @@ class SharedLootNative {
         std::int32_t index{}, item{}; // Live native record keys, checked again on claim.
         LootVisual visual; // Frozen geometry for this published source ID.
         bool consumed{};
-        std::optional<std::vector<LootStack>> rolled; // A retry must not reroll corpse materials.
+        std::optional<std::vector<LootStack>> rolled; // A retry must not reroll materials or other stock rewards.
         ULONGLONG fade_until{}; // Set only after the native enemy's exact fade timeline starts.
         bool fade_only{}; // The native enemy had no published stock loot actor.
         std::int32_t fruit_slot{-1}; // An attached apple always belongs to one native tree socket.
@@ -150,6 +150,7 @@ private:
     static std::optional<Drop> ground(AActor* actor, UWorld* world) {
         const auto type = actor->GetClassPrivate()->GetPathName();
         if (type != DroppedAppleClass && !physical_pickup_class(type)) return std::nullopt;
+        if (!available_light_ball_pickup(actor)) return std::nullopt;
         auto* lure_class = static_cast<UClass*>(find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_LureItemBase.BP_GM_LureItemBase_C"));
         const bool generated = type == DroppedAppleClass || (usable(lure_class) && actor->IsA(lure_class));
         if (generated ? !generated_pickup_idle(actor) : enemy_flag(actor, L"bInAdvance").value_or(true)) return std::nullopt;
@@ -305,6 +306,15 @@ private:
 
     /// Samples mesh geometry only when the source first enters the authoritative roster.
     static std::optional<LootVisual> capture_loot_visual(const Candidate& candidate) {
+        constexpr auto StaticMeshComponent = L"/Script/Engine.StaticMeshComponent";
+        if (candidate.kind == SourceKind::explorer_pack) {
+            const auto pack = explorer_pack(candidate.actor, pickup_world(candidate.actor), false);
+            if (!pack) return std::nullopt;
+            auto mesh = mesh_path(pack->mesh, L"StaticMesh");
+            if (mesh != StockExplorerPackMesh) return std::nullopt;
+            return LootVisual{0, LootKind::explorer_pack, 0, std::move(mesh), candidate.pose,
+                              corpse_body(candidate.actor, pack->mesh, StaticMeshComponent)};
+        }
         if (candidate.kind == SourceKind::corpse) {
             auto* component = object_field(candidate.corpse, L"Mesh");
             auto mesh = mesh_path(component, L"SkeletalMesh");
@@ -344,7 +354,8 @@ private:
             else if (actor_class == MarkingPickupClass ||
                 (candidate.kind == SourceKind::drop && generated_pickup_class(candidate.actor))) kind = LootKind::ground_lure;
         }
-        return LootVisual{0, kind, 0, std::move(mesh), candidate.pose, std::nullopt};
+        return LootVisual{0, kind, 0, std::move(mesh), candidate.pose,
+                          gathering ? corpse_body(candidate.actor, component, StaticMeshComponent) : std::nullopt};
     }
 
 #include "shared_loot_operations.inc"
@@ -506,7 +517,8 @@ private:
         if (state == hidden_.end()) {
             if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) :
                 !ground(actor, guest_world_) && !gather(actor, guest_world_, false) && !fish_on_ground(actor, false) &&
-                    !quest_pickup(actor, guest_world_, false) && !tree_apple(actor, guest_world_)) return;
+                    !quest_pickup(actor, guest_world_, false) && !tree_apple(actor, guest_world_) &&
+                    !explorer_pack(actor, guest_world_, false)) return;
             auto prior = hide(actor, !dead);
             if (!prior) return;
             if (!dead || hide_body(dead, prior->body)) hidden_.push_back(std::move(*prior));
@@ -587,6 +599,7 @@ public:
         const auto* corpse_type = find(CorpseClass);
         const auto* fish_type = find(FilletClass);
         const auto* apple_type = find(DroppedAppleClass);
+        const auto* explorer_type = find(ExplorerPackClass);
         const auto* gather_type = find(GatheringClass);
         const auto* bait_type = find(BaitGatheringClass);
         static const FName stone_mine(L"BP_GM_MiningPoint_C", FNAME_Add);
@@ -612,6 +625,7 @@ public:
             }
             const bool carcass = type == corpse_type;
             const bool fishing = type == fish_type;
+            const bool backpack = type == explorer_type;
             const auto* parent = type->GetSuperClass();
             const bool gathering = parent && (parent == gather_type || parent == bait_type);
             const auto published = sources_.find(actor);
@@ -627,9 +641,9 @@ public:
                 }
             }
             if (!carcass) {
-                if (!fishing && !gathering && type != apple_type && !physical_pickup_class(type->GetPathName())) return;
+                if (!fishing && !gathering && !backpack && type != apple_type && !physical_pickup_class(type->GetPathName())) return;
                 if (!enemy_flag(actor, L"bInteractable").value_or(false) &&
-                    !(known && (fishing || gathering) && object_field(actor, L"InteractingCharacter"))) return;
+                    !(known && (fishing || gathering || backpack) && object_field(actor, L"InteractingCharacter"))) return;
                 // Gathering and tree fruit availability comes from the host's stock records.
                 if (!gathering && type != apple_type && enemy_flag(actor, L"bHidden").value_or(true)) return;
                 if (!gathering && !fishing && stock_number(actor, L"InteractionPhase") == 2) {
@@ -659,7 +673,13 @@ public:
                 candidates.push_back(candidate);
                 return;
             }
-            if (fishing) {
+            if (backpack) {
+                const auto pack = explorer_pack(actor, world, !known);
+                if (pack && collecting_state(pack->state, pack->map, pack->index).value_or(1) <= 0 &&
+                    (interactable(actor) || (known && object_field(actor, L"InteractingCharacter")))) {
+                    candidates.push_back({actor, nullptr, SourceKind::explorer_pack, pack->index, 0, 0, pose, distance});
+                }
+            } else if (fishing) {
                 if (const auto fish = fish_on_ground(actor)) {
                     candidates.push_back({actor, nullptr, SourceKind::fish, fish->fish, 0, 0, pose, distance});
                 } else if (known && !published->second.consumed && stock_number(actor, L"InteractionPhase") == 1 &&
@@ -692,12 +712,12 @@ public:
         view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
         for (const auto& entry : sources_) {
             const auto& source = entry.second;
-            if (source.fade_until <= now || view.items.size() >= MaxSharedLoot) continue;
+            if (source.fade_until <= now || view.items.size() >= MaxHostLootSources) continue;
             view.items.push_back(source.visual);
             view.items.back().fade_ms = static_cast<std::uint16_t>(source.fade_until - now);
         }
         for (const auto& entry : candidates) {
-            if (view.items.size() >= MaxSharedLoot) break;
+            if (view.items.size() >= MaxHostLootSources) break;
             auto source = sources_.find(entry.actor);
             if (source == sources_.end() || !same_source(source->second, entry)) {
                 auto visual = capture_loot_visual(entry);
@@ -816,6 +836,17 @@ public:
             source.consumed = true;
             next_host_sample_ = 0;
             return LootGrant{claim.peer, claim.map, claim.id, {{AppleItem, 1, -1}}, true};
+        }
+        if (source.kind == SourceKind::explorer_pack) {
+            const auto pack = explorer_pack(actor, world);
+            if (!pack || pack->index != source.index) return decline("Host declined an unavailable explorer backpack.");
+            if (!source.rolled) source.rolled = explorer_rewards(*pack);
+            if (!source.rolled || source.rolled->empty() || !consume_explorer_pack(actor, *pack)) {
+                return decline("Host could not finalize the stock explorer backpack.");
+            }
+            source.consumed = true;
+            next_host_sample_ = 0;
+            return LootGrant{claim.peer, claim.map, claim.id, *source.rolled};
         }
         const auto still_named = [&](const auto& current) {
             return current && current->index == source.index && current->item == source.item;

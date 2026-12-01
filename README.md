@@ -12,7 +12,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Ste
 ## Play
 
 1. Launch the game through Steam. The host presses **F6** to open the Steam invite dialog. Guests accept the invite with the game open.
-2. Load the same campaign and meet on the same map. You can fight supported roaming enemies and share pickups, gathering, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
+2. Load the same campaign and meet on the same map. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
 3. Press **F8** to leave. If the host leaves, the session ends.
 
 The host saves each guest’s location, health, hunger, and stamina. Rejoin the same host in the same campaign to restore them.

@@ -6,25 +6,167 @@
     };
 
     /// Uses the same map and index fields as the shipped gathering Blueprint.
-    static std::optional<std::int32_t> gathering_state(const Gather& resource, bool consume = false) {
+    static std::optional<std::int32_t> collecting_state(UObject* owner, std::int32_t map_no, std::int32_t placement,
+                                                       bool consume = false) {
         auto* call = function(consume ? L"/Script/MadeInAbyss.MIAGimmickState:SetCollectingState" :
             L"/Script/MadeInAbyss.MIAGimmickState:GetCollectingState", 3, 16);
-        if (!usable(resource.state) || !call || !resource.state->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) {
+        if (!usable(owner) || !call || !owner->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) {
             return std::nullopt;
         }
         const auto size = call->GetParmsSize();
-        auto* map = scalar(call, L"MapNo", L"IntProperty", sizeof(resource.map), size);
-        auto* index = scalar(call, L"Index", L"IntProperty", sizeof(resource.index), size);
+        auto* map = scalar(call, L"MapNo", L"IntProperty", sizeof(map_no), size);
+        auto* index = scalar(call, L"Index", L"IntProperty", sizeof(placement), size);
         auto* value = scalar(call, L"CollectingState", L"IntProperty", sizeof(std::int32_t), size);
         if (!map || !index || !value) return std::nullopt;
 
         alignas(16) std::array<std::byte, 16> frame{};
-        *map->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = resource.map;
-        *index->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = resource.index;
+        *map->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = map_no;
+        *index->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = placement;
         auto* state = value->ContainerPtrToValuePtr<std::int32_t>(frame.data());
         if (consume) *state = 1; // This is the stock completed state.
-        resource.state->ProcessEvent(call, frame.data());
+        owner->ProcessEvent(call, frame.data());
         return *state;
+    }
+
+    /// Uses the shared stock collecting record for a regular gather site.
+    static std::optional<std::int32_t> gathering_state(const Gather& resource, bool consume = false) {
+        return collecting_state(resource.state, resource.map, resource.index, consume);
+    }
+
+    static constexpr auto ExplorerPackClass =
+        L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_BackpackOfExplorer.BP_GM_BackpackOfExplorer_C";
+    static constexpr auto ExplorerPackLogic =
+        L"/Game/MadeInAbyss/Maps/Gimmicks/041/Blueprints/BP_BackpackOfExplorerLogic.BP_BackpackOfExplorerLogic_C";
+
+    /// A verified authored explorer bag and its current native reward and interaction data.
+    struct ExplorerPack {
+        UObject* state{}; // The host game's native CollectingState owner.
+        std::int32_t map{}, index{}, floor{}, count{}; // Persisted placement and stock reward arguments.
+        UObject* mesh{}; // Owned BackpackMeshLogic of the exact cooked bag.
+        UObject* interaction{}; // Owned stock sphere used to measure the pickup's reach.
+    };
+
+    /// Keeps loose player equipment, scene props, and event-spawned bags outside this adapter.
+    static bool explorer_placement(std::wstring_view path, std::int32_t map) {
+        constexpr std::int32_t Maps[] = {5, 8, 11, 14, 22, 24, 25, 34, 35, 39, 43};
+        if (std::find(std::begin(Maps), std::end(Maps), map) == std::end(Maps) || !path.starts_with(MapDirectory)) return false;
+        const auto tail = path.substr(std::wstring_view(MapDirectory).size());
+        const wchar_t tens = L'0' + static_cast<wchar_t>(map / 10);
+        const wchar_t ones = L'0' + static_cast<wchar_t>(map % 10);
+        if (tail.size() < 20 || tail[0] != tens || tail[1] != ones || tail[2] != L'/' ||
+            tail[3] != L'M' || tail[4] != tens || tail[5] != ones) return false;
+        const auto dot = tail.find(L'.', 6);
+        const auto level = tail.find(L":PersistentLevel.BP_GM_BackpackOfExplorer", 6);
+        if (dot == std::wstring_view::npos || level == std::wstring_view::npos || dot >= level) return false;
+        const auto package = tail.substr(3, dot - 3);
+        return package.ends_with(L"_Gimmick") && tail.substr(dot + 1, level - dot - 1) == package;
+    }
+
+    /// Resolves stock authored bag geometry and the reward arguments without opening the backpack.
+    static std::optional<ExplorerPack> explorer_pack(AActor* actor, UWorld* world, bool require_available = true) {
+        if (!usable(actor) || !usable(world) || pickup_world(actor) != world || !actor->HasAnyFlags(RF_WasLoaded) ||
+            actor->GetClassPrivate() != find(ExplorerPackClass) || actor->GetClassPrivate()->GetSuperClass() != find(ExplorerPackLogic)) {
+            return std::nullopt;
+        }
+        auto* game = object_field(world, L"OwningGameInstance");
+        const auto map = stock_number(game, L"PlayMapNo");
+        if (!map || !explorer_placement(actor->GetPathName(), *map) || stock_number(actor, L"GimmickId") != 41) return std::nullopt;
+        const auto index = stock_number(actor, L"GimmickIndex");
+        const auto count = stock_number(actor, L"ItemNum");
+        auto* reward = scalar(actor, L"RewardKind", L"EnumProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
+        if (!reward) reward = scalar(actor, L"RewardKind", L"ByteProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
+        constexpr std::uint8_t ExplorerReward = 1; // Stock EDefeatRewardKind::DRK_Explorer.
+        if (!index || *index <= 0 || !count || *count <= 0 || *count > static_cast<int>(MaxLootStacks) || !reward ||
+            *reward->ContainerPtrToValuePtr<std::uint8_t>(actor) != ExplorerReward) return std::nullopt;
+        auto* mesh = object_field(actor, L"BackpackMeshLogic");
+        auto* collision = object_field(actor, L"InteractionCollisionLogic");
+        auto* mesh_type = static_cast<UClass*>(find(L"/Script/Engine.StaticMeshComponent"));
+        auto* collision_type = static_cast<UClass*>(find(L"/Script/Engine.SphereComponent"));
+        if (!usable(mesh_type) || !mesh || !mesh->IsA(mesh_type) || mesh->GetOuterPrivate() != actor ||
+            mesh_path(mesh, L"StaticMesh") != StockExplorerPackMesh || !usable(collision_type) || !collision ||
+            !collision->IsA(collision_type) || collision->GetOuterPrivate() != actor) return std::nullopt;
+        auto* state = object_field(game, L"GimmickState");
+        auto* stage = function(L"/Script/MadeInAbyss.MIAGameInstance:GetStageFloorNo", 1, 8);
+        auto* result = stage ? scalar(stage, L"ReturnValue", L"IntProperty", sizeof(std::int32_t), stage->GetParmsSize()) : nullptr;
+        if (!state || !result || !game->IsA(static_cast<UClass*>(stage->GetOuterPrivate()))) return std::nullopt;
+        alignas(8) std::array<std::byte, 8> floor_frame{};
+        game->ProcessEvent(stage, floor_frame.data());
+        const auto floor = *result->ContainerPtrToValuePtr<std::int32_t>(floor_frame.data());
+        const auto prior = collecting_state(state, *map, *index);
+        if (floor < 0 || floor > 10 || !prior || *prior < -1 ||
+            (require_available && (*prior > 0 || !stock_idle(actor) || object_field(actor, L"InteractingCharacter") ||
+                                   !interactable(actor) || !visible_part(mesh)))) return std::nullopt;
+        return ExplorerPack{state, *map, *index, floor, *count, mesh, collision};
+    }
+
+    /// Rolls exactly the stock explorer reward on the host. The caller keeps this result across claim retries.
+    static std::optional<std::vector<LootStack>> explorer_rewards(const ExplorerPack& pack) {
+        auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
+        auto* call = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetDefeatRewardItemList", 4, 32, true);
+        if (!usable(library) || !call || call->GetOuterPrivate() != library->GetClassPrivate()) return std::nullopt;
+        const auto size = call->GetParmsSize();
+        auto* kind = scalar(call, L"Kind", L"EnumProperty", 1, size);
+        if (!kind) kind = scalar(call, L"Kind", L"ByteProperty", 1, size);
+        auto* floor = scalar(call, L"Floor", L"IntProperty", sizeof(pack.floor), size);
+        auto* count = scalar(call, L"Num", L"IntProperty", sizeof(pack.count), size);
+        auto* out = scalar(call, L"ReturnValue", L"ArrayProperty", sizeof(FScriptArray), size);
+        auto* inner = out ? static_cast<FArrayProperty*>(out)->GetInner() : nullptr;
+        constexpr std::size_t ItemStride = 16; // Installed FMIAItem has Id, Num, Work and private padding.
+        if (!kind || !floor || !count || !inner || inner->GetClass().GetFName().ToString() != L"StructProperty" ||
+            inner->GetElementSize() != ItemStride) return std::nullopt;
+        auto* item = static_cast<FStructProperty*>(inner)->GetStruct().Get();
+        if (!usable(item) || item->GetPathName() != L"/Script/MadeInAbyss.MIAItem" || item->GetStructureSize() != ItemStride) {
+            return std::nullopt;
+        }
+        auto* id = scalar(item, L"Id", L"IntProperty", 4, ItemStride);
+        auto* quantity = scalar(item, L"Num", L"IntProperty", 4, ItemStride);
+        auto* work = scalar(item, L"Work", L"IntProperty", 4, ItemStride);
+        if (!id || !quantity || !work) return std::nullopt;
+        alignas(16) std::array<std::byte, 32> frame{};
+        *kind->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 1; // DRK_Explorer.
+        *floor->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = pack.floor;
+        *count->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = pack.count;
+        library->ProcessEvent(call, frame.data());
+        const auto clear = [](FScriptArray* array) { array->Empty(0, ItemStride, alignof(std::int32_t)); };
+        const std::unique_ptr<FScriptArray, decltype(clear)> items(out->ContainerPtrToValuePtr<FScriptArray>(frame.data()), clear);
+        auto* entries = static_cast<std::byte*>(items->GetData());
+        if (!entries || items->Num() <= 0 || items->Num() > static_cast<int>(MaxLootStacks)) return std::nullopt;
+        std::vector<LootStack> reward;
+        reward.reserve(items->Num());
+        for (int index = 0; index < items->Num(); ++index) {
+            auto* entry = entries + index * ItemStride;
+            const auto item_id = *id->ContainerPtrToValuePtr<std::int32_t>(entry);
+            const auto amount = *quantity->ContainerPtrToValuePtr<std::int32_t>(entry);
+            const auto uses = *work->ContainerPtrToValuePtr<std::int32_t>(entry);
+            if (!ordinary_item(item_id) || amount <= 0 || amount > 1000 || uses < -1) return std::nullopt;
+            reward.push_back({static_cast<std::uint32_t>(item_id), static_cast<std::uint32_t>(amount), uses});
+        }
+        return reward;
+    }
+
+    /// Commits the stock collecting flag and starts the bag's visual-only retirement.
+    static bool consume_explorer_pack(AActor* actor, const ExplorerPack& pack) {
+        const auto current = usable(actor) ? explorer_pack(actor, pickup_world(actor)) : std::nullopt;
+        if (!current || current->state != pack.state || current->map != pack.map || current->index != pack.index ||
+            current->floor != pack.floor || current->count != pack.count || current->mesh != pack.mesh ||
+            current->interaction != pack.interaction) return false;
+        auto* enabled = static_cast<FBoolProperty*>(scalar(actor, L"bInteractable", L"BoolProperty", 1,
+            actor->GetClassPrivate()->GetPropertiesSize()));
+        if (!enabled || !collecting_state(pack.state, pack.map, pack.index, true) ||
+            collecting_state(pack.state, pack.map, pack.index) != 1) return false;
+        enabled->SetPropertyValueInContainer(actor, false);
+        actor->SetActorEnableCollision(false);
+        auto* timeline = object_field(actor, L"Timeline_FadeOut");
+        auto* play = function(L"/Script/Engine.TimelineComponent:PlayFromStart", 0, 0);
+        if (timeline && timeline->GetOuterPrivate() == actor && play && timeline->IsA(static_cast<UClass*>(play->GetOuterPrivate())) &&
+            object_field(actor, L"MackpackMeshMaterial") && object_field(actor, L"MackpackMeshMaterial1") &&
+            object_field(actor, L"MackpackMeshMaterial2")) {
+            timeline->ProcessEvent(play, nullptr); // Timeline callbacks affect materials and then destroy, never award items.
+        } else {
+            actor->SetActorHiddenInGame(true);
+            actor->K2_DestroyActor();
+        }
+        return true;
     }
 
     /// Returns the authored visible gathering mesh rather than an arbitrary component.

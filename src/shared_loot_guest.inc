@@ -254,8 +254,9 @@ private:
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
         auto* text = text_parameter(convert, L"ReturnValue");
         if (!activate || !label || !input || !text) return false;
-        const bool gathering = gather_loot(kind);
-        const FString name{carve_loot(kind) ? L"Dismantle" : gathering ? L"Gather" : L"Pick up"};
+        const auto* prompt = kind == LootKind::gather_take_out ? L"Take" :
+            carve_loot(kind) ? L"Dismantle" : gather_loot(kind) ? L"Gather" : L"Pick up";
+        const FString name{prompt};
         alignas(16) std::array<std::byte, 48> conversion{};
         alignas(16) std::array<std::byte, 48> frame{}; // Zero is stock EGimmickInput::Activate.
         input->InitializeValue_InContainer(conversion.data());

@@ -2,6 +2,30 @@
     static constexpr auto DroppedAppleClass =
         L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C";
 
+    /// Keeps lit Light Balls and their active stock effect under the original local game.
+    static bool available_light_ball_pickup(AActor* actor) {
+        if (!usable(actor)) return false;
+        const auto path = actor->GetClassPrivate()->GetPathName();
+        constexpr std::wstring_view Directory = L"/Game/MadeInAbyss/Placeables/Gimmicks/LightBall/";
+        if (!path.starts_with(Directory)) return true; // The floor pickup allowlist checks exact classes separately.
+
+        auto* base = find(L"/Game/MadeInAbyss/Placeables/Gimmicks/LightBall/BP_GM_LightBallBase.BP_GM_LightBallBase_C");
+        const auto item = stock_number(actor, L"ItemId");
+        if (!usable(base) || actor->GetClassPrivate()->GetSuperClass() != base ||
+            !item || *item <= 0 || item != stock_number(actor, L"LureItemID") ||
+            !stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return false;
+
+        auto* device = object_field(actor, L"MIATimedDevice");
+        auto* active = function(L"/Script/MadeInAbyss.MIATimedDeviceComponent:IsActivated", 1, 8);
+        if (!device || !active || device->GetClassPrivate() != active->GetOuterPrivate() ||
+            device->GetOuterPrivate() != actor) return false;
+        auto* result = scalar(active, L"ReturnValue", L"BoolProperty", 1, active->GetParmsSize());
+        if (!result) return false;
+        alignas(8) std::array<std::byte, 8> frame{};
+        device->ProcessEvent(active, frame.data());
+        return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    }
+
     /// Recognizes the retail single-item pickup actors that share ordinary dropped records.
     static bool generated_pickup_class(AActor* actor) {
         if (!usable(actor)) return false;

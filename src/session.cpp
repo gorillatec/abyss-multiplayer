@@ -107,20 +107,20 @@ bool valid_loot_visual(const LootVisual& item) {
         (!(item.reach == LootReach{}) && !valid_loot_reach(item.reach)) ||
         (item.fade_ms && (!carve_loot(item.kind) ||
          item.fade_ms > (item.kind == LootKind::fish ? MaxFishFadeMs : MaxCorpseFadeMs)))) return false;
-    if (separate_loot_pose(item.kind)) {
-        if (item.body) {
-            for (const auto value : item.body->position) if (!valid_scalar(value, CoordinateLimit)) return false;
-            for (const auto angle : item.body->rotation) if (!valid_scalar(angle, 360.0f)) return false;
-        }
-        if (item.kind == LootKind::corpse) return item.mesh.empty() ? item.enemy != 0 : stock_enemy_mesh(item.mesh);
-        if (item.kind == LootKind::ground_skeletal || item.kind == LootKind::fruit) {
-            return !item.enemy && item.body && item.mesh == StockAppleMesh;
-        }
-        if (item.kind == LootKind::gather_marker) return !item.enemy && item.body && item.mesh == StockBaitMarker;
-        return !item.enemy && item.body && stock_fish_mesh(item.mesh);
+    if (item.body) {
+        if (!separate_loot_pose(item.kind)) return false;
+        for (const auto value : item.body->position) if (!valid_scalar(value, CoordinateLimit)) return false;
+        for (const auto angle : item.body->rotation) if (!valid_scalar(angle, 360.0f)) return false;
     }
+    if (item.kind == LootKind::corpse) return item.mesh.empty() ? item.enemy != 0 : stock_enemy_mesh(item.mesh);
+    if (item.kind == LootKind::ground_skeletal || item.kind == LootKind::fruit) {
+        return !item.enemy && item.body && item.mesh == StockAppleMesh;
+    }
+    if (item.kind == LootKind::gather_marker) return !item.enemy && item.body && item.mesh == StockBaitMarker;
+    if (item.kind == LootKind::fish) return !item.enemy && item.body && stock_fish_mesh(item.mesh);
     const std::string_view mesh = item.mesh;
-    if (item.kind == LootKind::ground_take_out) return !item.enemy && !item.body && mesh == StockFecalMesh;
+    if (item.kind == LootKind::ground_take_out) return !item.enemy && mesh == StockFecalMesh;
+    if (item.kind == LootKind::explorer_pack) return !item.enemy && mesh == StockExplorerPackMesh;
     constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
     constexpr std::string_view Placeables = "/Game/MadeInAbyss/Placeables/";
     constexpr std::string_view Gimmicks = "/Game/MadeInAbyss/Maps/Gimmicks/";
@@ -128,7 +128,7 @@ bool valid_loot_visual(const LootVisual& item) {
     const auto dot = mesh.rfind('.');
     const bool gathering = gather_loot(item.kind);
     const bool ground = item.kind == LootKind::ground || item.kind == LootKind::ground_lure || gathering;
-    return ground && !item.enemy && !item.body && valid_stock_path(mesh) &&
+    return ground && !item.enemy && valid_stock_path(mesh) &&
            (mesh.substr(0, Items.size()) == Items || mesh.substr(0, Placeables.size()) == Placeables ||
             (gathering && mesh.substr(0, Gimmicks.size()) == Gimmicks)) &&
            mesh.find("//") == std::string_view::npos && dot > slash + 1 &&
@@ -2027,7 +2027,7 @@ void Session::update_loot(const LootView& view) {
         return;
     }
     LootView next{view.map, {}};
-    const auto count = std::min(view.items.size(), MaxSharedLoot); // Bound native reads before validating them.
+    const auto count = std::min(view.items.size(), MaxHostLootSources); // Bound native reads before validating them.
     next.items.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
         const auto& item = view.items[index];
@@ -2055,42 +2055,52 @@ void Session::update_loot(const LootView& view) {
             if (prior && !changed(prior->pose, item.pose)) item.pose = prior->pose;
         }
     }
-    const bool unchanged = next.map == loot_.map && next.depleted_mines == loot_.depleted_mines &&
-        std::equal(next.items.begin(), next.items.end(), loot_.items.begin(), loot_.items.end(),
-            [](const LootVisual& first, const LootVisual& second) {
-                return same_loot_description(first, second) && same_loot_body_state(first, second) && !changed(first.pose, second.pose);
-            });
-    LootView previous; // Needed only when a new revision advances the shared native view.
-    const auto previous_revision = loot_revision_;
-    if (!unchanged) {
-        previous = std::move(loot_);
-        loot_ = std::move(next);
-        advance(loot_revision_);
-    } else {
-        // A newly eligible viewer gets the remaining fade without restarting existing viewers.
-        for (std::size_t index = 0; index < next.items.size(); ++index) {
-            loot_.items[index].fade_ms = next.items[index].fade_ms;
-        }
-    }
+    loot_ = std::move(next);
     for (auto& [peer, guest] : guests_) {
-        if (guest.presence.map == loot_.map && guest.presence.campaign == local_.campaign &&
-            guest.loot_revision != loot_revision_) send_loot(peer, guest, unchanged ? nullptr : &previous, previous_revision);
+        if (guest.presence.map == loot_.map && guest.presence.campaign == local_.campaign) send_loot(peer, guest);
     }
 }
 
-void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std::uint32_t previous_revision) {
-    const bool delta = previous && previous->map == loot_.map && previous_revision && guest.loot_revision == previous_revision;
+void Session::send_loot(PeerId peer, Guest& guest) {
+    std::vector<const LootVisual*> visible;
+    visible.reserve(loot_.items.size());
+    for (const auto& item : loot_.items) visible.push_back(&item);
+    if (visible.size() > MaxSharedLoot) {
+        std::partial_sort(visible.begin(), visible.begin() + MaxSharedLoot, visible.end(), [&](const auto* first, const auto* second) {
+            const auto a = loot_distance_squared(guest.presence.pose, first->pose);
+            const auto b = loot_distance_squared(guest.presence.pose, second->pose);
+            return a == b ? first->id < second->id : a < b;
+        });
+        visible.resize(MaxSharedLoot);
+        std::sort(visible.begin(), visible.end(), [](const auto* first, const auto* second) { return first->id < second->id; });
+    }
+    auto& previous = guest.sent_loot;
+    const bool delta = loot_.map && previous.map == loot_.map && guest.loot_revision;
+    if (delta && previous.depleted_mines == loot_.depleted_mines &&
+        std::equal(visible.begin(), visible.end(), previous.items.begin(), previous.items.end(),
+            [](const auto* item, const LootVisual& prior) {
+                return same_loot_description(*item, prior) && same_loot_body_state(*item, prior) && !changed(item->pose, prior.pose);
+            })) return;
+
+    const auto revision = advance(loot_revision_);
     auto bytes = packet(Kind::loot_roster);
     append(bytes, guest.presence.epoch);
-    append(bytes, loot_revision_);
+    append(bytes, revision);
     append(bytes, loot_.map);
-    append(bytes, delta ? previous_revision : 0u);
+    append(bytes, delta ? guest.loot_revision : 0u);
     const auto rows = bytes.size(); // Filled after skipping unchanged sources.
     append(bytes, std::uint8_t{0});
-    for (const auto& item : loot_.items) {
-        const auto* prior = delta ? find_loot_source(previous->items, item.id) : nullptr;
+    std::vector<LootVisual> sent;
+    sent.reserve(visible.size());
+    for (const auto* source : visible) {
+        const auto& item = *source;
+        const auto* prior = delta ? find_loot_source(previous.items, item.id) : nullptr;
         const bool describe = !prior || !same_loot_description(item, *prior);
-        if (!describe && same_loot_body_state(item, *prior) && !changed(item.pose, prior->pose)) continue;
+        if (!describe && same_loot_body_state(item, *prior) && !changed(item.pose, prior->pose)) {
+            sent.push_back(*prior); // Retain exactly the row that is already on the guest.
+            continue;
+        }
+        sent.push_back(item);
         ++bytes[rows];
         append(bytes, item.id);
         append(bytes, static_cast<std::uint8_t>(describe));
@@ -2118,14 +2128,16 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
     const auto removals = bytes.size(); // Sorted removed IDs need no item data.
     append(bytes, std::uint8_t{0});
     if (delta) {
-        for (const auto& item : previous->items) {
-            if (!find_loot_source(loot_.items, item.id)) {
+        for (const auto& item : previous.items) {
+            const auto current = std::lower_bound(visible.begin(), visible.end(), item.id,
+                [](const auto* source, std::uint32_t id) { return source->id < id; });
+            if (current == visible.end() || (*current)->id != item.id) {
                 ++bytes[removals];
                 append(bytes, item.id);
             }
         }
     }
-    const bool changed_mines = !delta || previous->depleted_mines != loot_.depleted_mines;
+    const bool changed_mines = !delta || previous.depleted_mines != loot_.depleted_mines;
     append(bytes, static_cast<std::uint8_t>(changed_mines));
     if (changed_mines) {
         append(bytes, static_cast<std::uint8_t>(loot_.depleted_mines.size()));
@@ -2133,11 +2145,14 @@ void Session::send_loot(PeerId peer, Guest& guest, const LootView* previous, std
     }
     /// Deltas depend on the preceding queued revision and must be delivered in order.
     enqueue(peer, true, std::move(bytes));
-    guest.loot_revision = loot_.map ? loot_revision_ : 0;
+    if (overflowed_) return;
+    previous.map = loot_.map;
+    previous.depleted_mines = loot_.depleted_mines;
+    previous.items = std::move(sent);
+    guest.loot_revision = loot_.map ? revision : 0;
 }
 
 void Session::clear_loot() {
-    const bool had_view = loot_.map != 0;
     const bool suspended = host_loot_suspended(); // Award packets already earned during the hold remain valid for their guest epoch.
     suspended_loot_campaign_.reset();
     loot_ = {};
@@ -2155,7 +2170,6 @@ void Session::clear_loot() {
         loot_revision_ = 0;
         return;
     }
-    if (had_view) advance(loot_revision_);
     for (auto& [peer, guest] : guests_) {
         guest.loot_requests.clear();
         if (guest.loot_revision) send_loot(peer, guest);
@@ -2290,7 +2304,8 @@ void Session::receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* 
         !reader.read(epoch) || epoch != guest.presence.epoch || !reader.read(map) || map != loot_.map ||
         !reader.read(id) || !id || !reader.empty() || guest.loot_requests.count(id)) return;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
-    if (source == loot_.items.end() || committed_loot_.count(id) || !close_to_loot(guest.presence.pose, *source)) {
+    if (source == loot_.items.end() || !find_loot_source(guest.sent_loot.items, id) ||
+        committed_loot_.count(id) || !close_to_loot(guest.presence.pose, *source)) {
         /// The current volume can change after the guest sees its prompt. Release that request for retry.
         const auto queued = std::count_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
             return pending.packet.peer == peer && pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::loot_grant);
@@ -2378,13 +2393,10 @@ bool Session::send_loot_grant(const LootGrant& grant) {
             [&](const auto& item) { return item.id == grant.id; });
         // The native cut fade owns visual retirement, even when the grant reaches this thread first.
         if (removed != loot_.items.end() && !carve_loot(removed->kind)) {
-            const auto previous = loot_; // Ordinary collected items can disappear immediately.
-            const auto previous_revision = loot_revision_;
             loot_.items.erase(removed);
-            advance(loot_revision_);
             for (auto& [peer, viewer] : guests_) {
                 if (viewer.presence.map == loot_.map && viewer.presence.campaign == campaign) {
-                    send_loot(peer, viewer, &previous, previous_revision);
+                    send_loot(peer, viewer);
                 }
             }
         }
@@ -2508,6 +2520,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         guest.enemy_revision = 0;
         guest.first_enemy_revision = 0;
         guest.loot_revision = 0;
+        guest.sent_loot = {};
         guest.loot_requests.clear();
         guest.latest_action = 0;
         guest.last_enemy_attack = 0;

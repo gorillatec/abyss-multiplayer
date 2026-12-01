@@ -2005,6 +2005,52 @@ void large_loot_window() {
     require(host.take_loot_claims().size() == MaxPendingLootPerPeer, "the host receives only the bounded requests");
 }
 
+// Two guests in busy areas each get the items they can reach, even when the combined world exceeds one view.
+void each_guest_gets_nearby_loot() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    const auto here = sample(First);
+    const auto there = sample(First, 8000);
+    host.update(here, 0);
+    first.update(here, 0);
+    second.update(there, 0);
+    net.flush();
+
+    const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    LootView world{First, {}};
+    for (std::uint32_t id = 1; id <= 2 * MaxSharedLoot; ++id) {
+        const auto& pose = id <= MaxSharedLoot ? here.pose : there.pose;
+        world.items.push_back({id, LootKind::ground, 0, mesh, pose, {}, 0, TestPickupReach});
+    }
+    host.update_loot(world);
+    net.flush();
+    require(first.visible_loot().items.size() == MaxSharedLoot && first.visible_loot().items.front().id == 1 &&
+            second.visible_loot().items.size() == MaxSharedLoot && second.visible_loot().items.front().id == MaxSharedLoot + 1,
+            "a busy group cannot exclude another guest's nearby pickup");
+    host.update_loot(world);
+    require(!host.next_packet(), "unchanged guest windows send no loot packets");
+
+    const auto second_pickup = static_cast<std::uint32_t>(MaxSharedLoot + 1);
+    require(second.submit_loot_claim(second_pickup), "a guest can claim a nearby source outside the first guest's window");
+    net.flush();
+    require(host.take_loot_claims().size() == 1 && host.send_loot_grant({B, First, second_pickup, {{3915, 1, -1}}}),
+            "the host commits the pickup from the wider world catalogue");
+    net.flush();
+    require(second.take_loot_grants().size() == 1 && first.visible_loot().items.front().id == 1 &&
+            std::none_of(second.visible_loot().items.begin(), second.visible_loot().items.end(),
+                [&](const auto& item) { return item.id == second_pickup; }),
+            "a pickup retires once from its viewer windows");
+
+    second.update(here, 100);
+    net.flush();
+    host.update_loot(world);
+    net.flush();
+    require(second.visible_loot().items == first.visible_loot().items,
+            "walking into a different area reconciles the guest window without a map reload");
+}
+
 // Verifies exact loot deltas, ordered delivery, and a fresh baseline after entering the world.
 void replicates_loot_deltas() {
     Network net{A, B};
@@ -2296,7 +2342,8 @@ void shares_stock_pickup_assets() {
     const LootVisual pluck{6, LootKind::gather_pluck, 0,
         "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056.S_Gm056", here.pose, {}, 0, TestPickupReach};
     const LootVisual take_out{7, LootKind::gather_take_out, 0,
-        "/Game/MadeInAbyss/Maps/Gimmicks/043/S_Gm043.S_Gm043", here.pose, {}, 0, TestPickupReach};
+        "/Game/MadeInAbyss/Items/4372BrokenInformShip/S_4372BrokenInformShip.S_4372BrokenInformShip", here.pose,
+        LootBodyTransform{{-31.124f, 9.629f, 0}, {}}, 0, TestPickupReach};
     const LootVisual bait_mesh{8, LootKind::gather_bait, 0,
         "/Game/MadeInAbyss/Maps/Gimmicks/047/S_Gm047.S_Gm047", here.pose, {}, 0, TestPickupReach};
     const LootVisual fecal{9, LootKind::ground_take_out, 0, std::string(StockFecalMesh), here.pose, {}, 0, TestPickupReach};
@@ -2316,6 +2363,47 @@ void shares_stock_pickup_assets() {
             "stock pickup and gather presentations round-trip without adding a separate animation payload");
     require(first.submit_loot_claim(3) && gather_loot(pluck.kind) && gather_loot(take_out.kind) && gather_loot(bait_mesh.kind),
             "stock bait marker retains its gathering anchor and static variants keep the Gather interaction");
+    require(first.submit_loot_claim(7), "the grounded stock mail balloon remains a claimable gathering pickup");
+    net.flush();
+    require(host.take_loot_claims().size() == 2 && host.send_loot_grant({A, First, 7, {{4373, 1, -1}}}),
+            "the host grants the broken mail balloon to its claimant");
+    net.flush();
+    require(first.take_loot_grants().size() == 1 && second.take_loot_grants().empty() &&
+            std::none_of(second.visible_loot().items.begin(), second.visible_loot().items.end(),
+                [](const auto& row) { return row.id == 7; }), "the broken balloon disappears for the other guest");
+}
+
+// An authored explorer backpack grants its entire stock roll to one claimant.
+void shares_explorer_backpack_rewards() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    const auto here = sample(First);
+    host.update(here, 0);
+    first.update(here, 0);
+    second.update(here, 0);
+    net.flush();
+    const LootVisual pack{1, LootKind::explorer_pack, 0, std::string(StockExplorerPackMesh), here.pose, {}, 0, TestPickupReach};
+    const LootVisual light{2, LootKind::ground, 0, "/Game/MadeInAbyss/Items/3005Shpere/S_3005Shpere.S_3005Shpere",
+                           here.pose, {}, 0, TestPickupReach};
+    auto wrong_mesh = pack;
+    wrong_mesh.id = 3;
+    wrong_mesh.mesh = light.mesh;
+    host.update_loot({First, {pack, light, wrong_mesh}});
+    net.flush();
+    require(first.visible_loot().items == std::vector<LootVisual>{pack, light} && second.visible_loot().items.size() == 2,
+            "stock backpacks and unlit Light Balls are shared, and an unrelated backpack mesh is rejected");
+    require(first.submit_loot_claim(1) && second.submit_loot_claim(1), "both guests can request the explorer pack");
+    net.flush();
+    require(host.take_loot_claims().size() == 2 &&
+            host.send_loot_grant({A, First, 1, {{3915, 1, -1}, {3901, 2, -1}}}) &&
+            !host.send_loot_grant({B, First, 1, {{3915, 1, -1}}}), "only one guest wins the backpack reward");
+    net.flush();
+    const auto won = first.take_loot_grants();
+    require(won.size() == 1 && won.front().items.size() == 2 && second.take_loot_grants().empty() &&
+            first.visible_loot().items == std::vector<LootVisual>{light} && second.visible_loot().items == first.visible_loot().items,
+            "the host sends every reward stack to the winner and removes only the claimed source");
 }
 
 // A native corpse remains visible during its one-shot host fade but cannot be claimed.
@@ -2791,8 +2879,10 @@ int main() {
     shares_loot_with_one_winner();
     shares_gather_survey_receipt();
     large_loot_window();
+    each_guest_gets_nearby_loot();
     replicates_loot_deltas();
     shares_stock_pickup_assets();
+    shares_explorer_backpack_rewards();
     pickup_reach_matches_host();
     replicates_corpse_fade();
     reports_stock_excavation();

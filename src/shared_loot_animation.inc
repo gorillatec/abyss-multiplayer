@@ -94,6 +94,8 @@ std::string_view stock_loot_montage_name(LootKind kind) {
         return "AM_Seeker_C_Hold_Pick";
     case LootKind::gather_pluck:
         return "AM_Seeker_C_PluckUp";
+    case LootKind::explorer_pack:
+        return "AM_Seeker_C_PickUpLugage";
     case LootKind::ground_take_out:
     case LootKind::gather_take_out:
         return "AM_Seeker_C_Hold_M_TakeOut";

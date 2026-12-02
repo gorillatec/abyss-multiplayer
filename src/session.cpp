@@ -72,7 +72,8 @@ static_assert(MaxDepletedGathers <= std::numeric_limits<std::uint8_t>::max());
 static_assert(MaxHarvestedPlants <= std::numeric_limits<std::uint8_t>::max());
 static_assert(29 + MaxDepletedMines * sizeof(std::uint16_t) + MaxDepletedGathers * sizeof(std::uint64_t) +
               MaxSharedLoot * (14 + sizeof(std::uint32_t) + MaxLootMeshPath + 15 * sizeof(float)) +
-              MaxHarvestedPlants * (2 + 2 * sizeof(std::uint64_t) + 2 * MaxLootMeshPath + 6 * sizeof(float)) <= MaxHostLootPayload,
+              MaxHarvestedPlants * (4 + 2 * sizeof(std::uint64_t) + 2 * MaxLootMeshPath + 6 * sizeof(float) +
+                                    sizeof(std::uint32_t) + 2 * sizeof(std::uint16_t) + MaxHarvestMaterialLeaf) <= MaxHostLootPayload,
               "A complete loot delta with replacements must fit in one Steam message.");
 
 /// Verifies a scalar before it participates in later game or interpolation math.
@@ -110,7 +111,11 @@ bool valid_stock_path(std::string_view path) {
 
 /// Keeps harvested plant visuals in the exact stock mesh directory, separate from pickup authority.
 bool valid_harvested_plant(const HarvestedPlant& plant) {
-    return valid_gather_placement_key(plant.placement) && valid_harvested_plant_assets(plant.mesh, plant.material) &&
+    const bool fade = plant.source_id ?
+        plant.before_ms && plant.before_ms <= MaxHarvestFadeMs && plant.after_ms && plant.after_ms <= MaxHarvestFadeMs &&
+            valid_harvest_material_leaf(plant.before_material) :
+        !plant.before_ms && !plant.after_ms && plant.before_material.empty();
+    return fade && valid_gather_placement_key(plant.placement) && valid_harvested_plant_assets(plant.mesh, plant.material) &&
            std::all_of(plant.body.position.begin(), plant.body.position.end(), [](float value) { return valid_scalar(value, CoordinateLimit); }) &&
            std::all_of(plant.body.rotation.begin(), plant.body.rotation.end(), [](float value) { return valid_scalar(value, 360.0f); });
 }
@@ -2581,6 +2586,13 @@ void Session::send_loot(PeerId peer, Guest& guest) {
         append_text(bytes, plant->material);
         for (const auto axis : plant->body.position) append_scalar(bytes, axis);
         for (const auto angle : plant->body.rotation) append_scalar(bytes, angle);
+        append(bytes, static_cast<std::uint8_t>(plant->source_id != 0));
+        if (plant->source_id) {
+            append(bytes, plant->source_id);
+            append(bytes, plant->before_ms);
+            append(bytes, plant->after_ms);
+            append_text(bytes, plant->before_material);
+        }
     }
     const auto harvest_removals = bytes.size();
     append(bytes, std::uint8_t{0});
@@ -2727,6 +2739,10 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
             !reader.text(plant.mesh, MaxLootMeshPath) || !reader.text(plant.material, MaxLootMeshPath)) return;
         for (auto& axis : plant.body.position) if (!reader.scalar(axis, CoordinateLimit)) return;
         for (auto& angle : plant.body.rotation) if (!reader.scalar(angle, 360.0f)) return;
+        std::uint8_t fade{};
+        if (!reader.read(fade) || fade > 1) return;
+        if (fade && (!reader.read(plant.source_id) || !plant.source_id || !reader.read(plant.before_ms) ||
+                     !reader.read(plant.after_ms) || !reader.text(plant.before_material, MaxHarvestMaterialLeaf))) return;
         if (!valid_harvested_plant(plant)) return;
         harvested_keys[index] = plant.placement;
         const auto position = std::lower_bound(harvested.begin(), harvested.end(), plant.placement,

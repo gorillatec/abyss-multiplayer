@@ -6860,7 +6860,7 @@ void GameBridge::start() {
         if (event_pre != Hook::ERROR_ID) {
             event_post = Hook::RegisterProcessEventPostCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
                 if (shared->active.load() && shared->menu_is_open.load() && shared->game_thread.load() == GetCurrentThreadId()) {
-                    try { shared->multiplayer_menu.clicked(receiver, notify); }
+                    try { shared->multiplayer_menu.button_event(receiver, notify); }
                     catch (...) { shared->report("A multiplayer menu action could not be completed."); }
                 }
                 shared->on_footstep(notify, frame, true);

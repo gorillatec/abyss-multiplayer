@@ -63,3 +63,12 @@ Load a playable map on each client. This helper applies a 60 FPS cap through the
 - On v0.1.75 and the candidate build, use the same copied profiles, PCControls settings, map location, and 60 FPS test cap. Run the [discovery probe](stock-discovery/README.md) with **Ctrl+F11** while entering Netherworld Gate and again after nearby objects stream in. Repeat by the explorer backpack and Hammerbeak spawners in Map 11. Compare registry and census memberships, motion packet rates, and frame gaps.
 - On fresh sources, collect Ouba Leaf, pick up inactive Light Balls 3001 and 3009, and gather the Map 11 explorer backpack. Have two guests contest the same pickup, then stream out and rejoin. Check for one award, consistent removal, and consistent placed state. Active Light Balls, luminous bullet 3105, and the scripted Map 26 glass barrier at index 91 should follow their existing stock paths.
 - Watch both players' stock companions move, attack, and take hits. Verify enemy hit cues and blood, and the stock Hammerbeak landing and corpse pose. Repeat the **Shift** and **A**/**D** sprint comparison. Record which client saw each action and any remaining visual mismatch.
+# F6 multiplayer menu
+
+Use copied saves with PCControls enabled. Enter gameplay and press F6. Check that the stock parchment, font, and button art render. Scroll the save and player lists separately. Close the menu with Escape and confirm movement and the pointer return to their prior state.
+
+- Use **Invite Friends** to open Steam's overlay and join as a guest. Verify the guest appears in both menus. While the menu is open, confirm the other player can still move.
+- Create a named slot, move the host and guest, then load it. Confirm that both return to their saved checkpoints. Repeat from different maps in the same campaign and after reconnecting. Disconnect a guest during a load, then rejoin and check the saved location again.
+- Teleport one guest and then the party. Try a guest on another map in the same campaign. Check that teleporting preserves health, hunger, and stamina.
+- With PvP off, a stock Pickel or Machete swing should leave the other player unharmed. Turn PvP on and test host-to-guest, guest-to-host, and guest-to-guest strikes on the host's map. Check health, hit reactions, a missed swing, an attack through a wall, and disabling the setting during a session.
+- Start a new server. Check that the previous party disconnects, the named save slots are still available, and the PvP setting survives. Close and reopen the game to check persistence again.

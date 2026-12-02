@@ -301,6 +301,22 @@ struct GuestEnemyHit {
     bool machete{}; ///< Weapon family validated against the active stock swing.
 };
 
+/// Local stock weapon contact with a rendered player's current appearance.
+struct PvpContact {
+    MapId map{};
+    PeerId target{};
+    std::uint32_t appearance{}, attack{}, rule{};
+};
+
+/// The host supplies both identities, the attack origin and stock weapon offense.
+struct PvpStrike {
+    PvpContact contact;
+    PeerId attacker{};
+    std::uint32_t attacker_appearance{};
+    Pose origin;
+    float damage{};
+};
+
 /// Describes one stock impact presented to the player who landed the strike.
 struct EnemyHitConfirmation {
     EnemyHit hit; ///< Attack ID also deduplicates the reliable receipt.

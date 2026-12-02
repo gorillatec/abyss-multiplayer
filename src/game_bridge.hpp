@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "types.hpp"
+#include "multiplayer_menu.hpp"
 
 namespace abyss {
 
@@ -32,7 +33,15 @@ public:
     /// Returns the latest playable map and pose while the snapshot is fresh.
     std::optional<LocalPlayer> local_player(bool* retain_host_loot = nullptr) const;
     /// Queues an authoritative checkpoint to apply to the local pawn on the game thread.
-    void request_restore(PlayerCheckpoint checkpoint);
+    void request_restore(PlayerCheckpoint checkpoint, bool same_map_only = false);
+    /// Queues F6 or Escape for the locally owned widget.
+    void request_menu(bool toggle, bool close);
+    /// Shares a changed menu snapshot without any native calls from the networking thread.
+    void publish_menu(MenuView view);
+    /// Reports whether the game thread has taken input for the menu.
+    bool menu_open() const;
+    /// Reads native button commands on the session owner thread.
+    std::vector<MenuCommand> take_menu_commands();
     /// Discards queued work and any result from the previous connection.
     void cancel_restore();
     /// Consumes a finished or timed-out restore result once.
@@ -56,6 +65,10 @@ public:
     std::vector<EnemyHit> take_local_enemy_hits();
     /// Queues the host's validated hit requests for the game thread.
     void queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits);
+    /// Transfers the authenticated PvP rule and strikes to the game thread.
+    void publish_pvp(std::uint32_t rule, PeerId local_id, bool hosting, std::vector<PvpStrike> strikes);
+    std::optional<PvpContact> take_pvp_contact();
+    std::vector<PvpStrike> take_approved_pvp_strikes();
     /// Moves confirmed melee feedback between the native damage call and the attacking guest.
     std::vector<HostEnemyHitConfirmation> take_host_hit_confirmations();
     /// A stock hit and the player who already sees it through local combat.

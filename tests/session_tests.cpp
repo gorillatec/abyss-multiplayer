@@ -531,6 +531,116 @@ void restores_last_playable_location() {
             net.sessions[Host].checkpoints()[0].second.map == Second, "restored map is published after completion");
 }
 
+/// Party controls send reliable destinations only to authenticated guests in the right context.
+void routes_party_teleports_and_slot_restores() {
+    constexpr PeerId different_campaign = 5;
+    Network net{A, B, C, different_campaign};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    auto& other_map = net.sessions[C];
+    auto current = sample(First, 12, {40, 0, 0});
+    current.level = 1;
+    current.campaign = Campaign::deep;
+    auto other = sample(Second, 19);
+    other.level = 11;
+    other.campaign = Campaign::deep;
+    auto incompatible = current;
+    incompatible.campaign = Campaign::hello;
+    host.update(current, 30);
+    first.update(current, 30);
+    second.update(current, 30);
+    other_map.update(other, 30);
+    net.sessions[different_campaign].update(incompatible, 30);
+    net.flush();
+
+    require(!first.teleport_to_host(A) && !host.teleport_to_host(Host) && !host.teleport_to_host(different_campaign),
+            "guest, self and cross-campaign party teleports are rejected");
+    require(host.teleport_to_host(A) == 1, "host can teleport one same-map guest");
+    const auto target = take(host);
+    require(target.peer == A && target.reliable && !host.next_packet(), "selected teleport is a single reliable event");
+    deliver(first, B, target);
+    deliver(host, A, target);
+    auto unreliable = target;
+    unreliable.reliable = false;
+    deliver(first, Host, unreliable);
+    require(!first.take_peer_restore() && !host.next_packet(), "only the authenticated host's reliable command is accepted");
+    deliver(first, Host, target);
+    const auto moved = first.take_peer_restore();
+    require(moved && moved->same_map_only && moved->checkpoint.map == First && moved->checkpoint.pose.x == 12 &&
+            moved->checkpoint.pose.velocity.x == 0 && !moved->checkpoint.vitals,
+            "teleport uses the host's position without touching the guest's gauges or velocity");
+    deliver(first, Host, target);
+    require(!first.take_peer_restore(), "replaying an accepted teleport has no effect");
+
+    require(host.teleport_to_host() == 3, "teleport everyone addresses each same-campaign guest once");
+    net.flush();
+    const auto cross_map = other_map.take_peer_restore();
+    require(first.take_peer_restore() && second.take_peer_restore() && cross_map && !cross_map->same_map_only &&
+            cross_map->checkpoint.map == First && !cross_map->checkpoint.vitals &&
+            !net.sessions[different_campaign].take_peer_restore(), "party teleport can travel within the same campaign");
+    other_map.complete_peer_restore(true);
+    require(!other_map.next_packet(), "an ordinary cross-map teleport sends no named-slot acknowledgment");
+
+    const PlayerCheckpoint saved{Second, other.level, Campaign::deep, other.pose, PlayerVitals{64, 25, 16}};
+    const auto checkpoint_for = [&host](PeerId id) -> std::optional<PlayerCheckpoint> {
+        for (const auto& [peer, checkpoint] : host.checkpoints()) if (peer == id) return checkpoint;
+        return std::nullopt;
+    };
+    require(checkpoint_for(A).has_value(), "guest has a checkpoint before loading a named slot");
+    require(!first.restore_peer(B, saved) && !host.restore_peer(Host, saved) && !host.restore_peer(90, saved),
+            "only the host can load a slot for a connected guest");
+    auto wrong_campaign = saved;
+    wrong_campaign.campaign = Campaign::hello;
+    require(!host.restore_peer(A, wrong_campaign), "slot cannot switch the guest campaign");
+    require(host.restore_peer(A, saved), "same-campaign slot restore may use a different map");
+    require(!checkpoint_for(A), "stale checkpoint stops being writable as soon as a named restore is queued");
+    const auto load = take(host);
+    auto damaged = load;
+    damaged.bytes.pop_back();
+    deliver(first, Host, damaged);
+    require(!first.take_peer_restore(), "an incomplete slot restore is rejected");
+    deliver(first, Host, load);
+    const auto restore = first.take_peer_restore();
+    require(restore && !restore->same_map_only && restore->checkpoint.map == Second &&
+            restore->checkpoint.vitals == saved.vitals && !first.take_restore(),
+            "a valid slot restores both saved destination and gauges without touching admission");
+    first.complete_peer_restore(true);
+    const auto ack = take(first);
+    deliver(host, B, ack);
+    auto unreliable_ack = ack;
+    unreliable_ack.reliable = false;
+    deliver(host, A, unreliable_ack);
+    require(host.take_peer_restore_results().empty(), "restoration acknowledgment must be reliable and belong to its recipient");
+    deliver(host, A, ack);
+    deliver(host, A, ack);
+    const auto restored = host.take_peer_restore_results();
+    require(restored.size() == 1 && restored[0].peer == A && restored[0].restored && !checkpoint_for(A),
+            "successful native completion is acknowledged once without exposing a stale checkpoint");
+    other.vitals = saved.vitals;
+    first.update(other, 60);
+    net.flush();
+    require(checkpoint_for(A) && checkpoint_for(A)->map == Second && checkpoint_for(A)->vitals == saved.vitals,
+            "the fresh reliable map sample and gauges resume saving after successful restore");
+
+    require(host.restore_peer(B, saved), "second guest can attempt the same named checkpoint");
+    net.flush();
+    require(second.take_peer_restore().has_value(), "second guest receives a separate command");
+    second.complete_peer_restore(false);
+    second.update(other, 60);
+    net.flush();
+    const auto failure = host.take_peer_restore_results();
+    require(failure.size() == 1 && failure[0].peer == B && !failure[0].restored && !checkpoint_for(B),
+            "a failed command cannot be written over by later guest map or vitals packets");
+
+    require(host.restore_peer(A, saved), "a new reliable command is scoped to the current guest visit");
+    const auto old_visit = take(host);
+    first.update(current, 90);
+    first.update(other, 120);
+    deliver(first, Host, old_visit);
+    require(!first.take_peer_restore(), "travel and return reject an unsent command from the old visit");
+}
+
 // Persists valid guest stats at low cadence and privately sends them back on rejoin.
 void restores_guest_vitals() {
     Network net{A, B};
@@ -1646,6 +1756,96 @@ LocalPlayer melee_player(std::uint32_t instance, bool pickax = false) {
     action->clip_end = 1;
     player.action_animation = std::move(action);
     return player;
+}
+
+void routes_stock_pvp() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& victim = net.sessions[B];
+    auto& other_map = net.sessions[C];
+    auto here = sample(First, 120);
+    here.health = PlayerHealth{100, 100};
+    auto swinging = melee_player(1);
+    swinging.health = here.health;
+    auto elsewhere = here;
+    elsewhere.map = Second;
+    host.update(here, 100);
+    guest.update(swinging, 100);
+    victim.update(here, 100);
+    other_map.update(elsewhere, 100);
+    net.flush();
+    const auto victim_view = visible(guest, B);
+    const auto host_view = visible(guest, Host);
+    require(victim_view && host_view && !guest.pvp_enabled() &&
+            !guest.submit_pvp_contact({First, B, victim_view->appearance, 1, 0}), "PvP defaults off");
+
+    host.set_pvp_enabled(true);
+    net.flush();
+    const auto rule = host.pvp_rule();
+    guest.set_pvp_enabled(false);
+    require(rule && guest.pvp_rule() == rule && victim.pvp_rule() == rule,
+            "guests receive the host rule and cannot change it");
+    require(!guest.submit_pvp_contact({First, B, victim_view->appearance + 100, 1, rule}) &&
+            guest.submit_pvp_contact({First, B, victim_view->appearance, 1, rule}) &&
+            !guest.submit_pvp_contact({First, Host, host_view->appearance, 1, rule}),
+            "one stock swing reports only one target of its current appearance");
+    deliver(host, A, take(guest)); // The one reliable position refresh.
+    const auto intent = take(guest);
+    auto forged = intent;
+    forged.bytes.push_back(30);
+    deliver(host, A, forged);
+    deliver(host, C, intent);
+    auto unreliable = intent;
+    unreliable.reliable = false;
+    deliver(host, A, unreliable);
+    require(host.take_pvp_strikes().empty(), "malformed, cross-map and unreliable intents cannot deal damage");
+    deliver(host, A, intent);
+    deliver(host, A, intent);
+    const auto approved = host.take_pvp_strikes();
+    require(approved.size() == 1 && approved.front().attacker == A && approved.front().contact.target == B &&
+            approved.front().damage == 25.0f, "the host derives offense and deduplicates the swing");
+    net.flush(); // Finish forwarding the reliable pose before testing the separately approved hit.
+    require(!victim.send_pvp_damage(approved.front()) && host.send_pvp_damage(approved.front()),
+            "only the host can send a native damage confirmation");
+    const auto damage = take(host);
+    require(damage.peer == B && damage.reliable, "damage is addressed only to the validated victim");
+    deliver(victim, A, damage);
+    deliver(guest, Host, damage);
+    deliver(other_map, Host, damage);
+    require(victim.take_pvp_strikes().empty() && guest.take_pvp_strikes().empty() && other_map.take_pvp_strikes().empty(),
+            "forged host damage and a receipt delivered to a different player are ignored");
+    deliver(victim, Host, damage);
+    deliver(victim, Host, damage);
+    const auto received = victim.take_pvp_strikes();
+    require(received.size() == 1 && received.front().damage == 25.0f && received.front().contact.target == B,
+            "duplicate authenticated receipts apply only once");
+
+    swinging = melee_player(2, true);
+    swinging.health = here.health;
+    guest.update(swinging, 500);
+    host.update(here, 500);
+    net.flush();
+    require(guest.submit_pvp_contact({First, Host, host_view->appearance, 2, rule}), "guest can strike the host");
+    net.flush();
+    const auto host_strike = host.take_pvp_strikes();
+    require(host_strike.size() == 1 && host_strike.front().contact.target == Host && host_strike.front().damage == 30.0f &&
+            !host.send_pvp_damage(host_strike.front()), "a strike against the host stays on its native game thread");
+
+    host.update(swinging, 900);
+    const auto host_target = visible(host, B);
+    require(host_target && host.submit_pvp_contact({First, B, host_target->appearance, 2, rule}),
+            "a host's stock weapon can strike a guest");
+    const auto host_swing = host.take_pvp_strikes();
+    require(host_swing.size() == 1 && host_swing.front().attacker == Host, "hosted swings use the host's real identity");
+    host.set_pvp_enabled(false);
+    require(!host.send_pvp_damage(host_swing.front()), "turning PvP off cancels an uncommitted approval");
+    net.flush();
+    require(!guest.pvp_enabled() && !victim.pvp_enabled(), "all guests receive the host's disable rule");
+    host.set_pvp_enabled(true);
+    net.flush();
+    require(host.pvp_rule() != rule && !host.send_pvp_damage(host_swing.front()),
+            "enabling PvP again keeps old approvals invalid");
 }
 
 // Damage admission uses the host's roster and the guest's authenticated action and pose.
@@ -3632,6 +3832,7 @@ int main() {
     sends_a_prompt_stop();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();
+    routes_party_teleports_and_slot_restores();
     restores_guest_vitals();
     replicates_outfit_once();
     replicates_held_items_and_actions();
@@ -3653,6 +3854,7 @@ int main() {
     stock_moth_material_variant();
     shared_enemies();
     validates_enemy_hit_intents();
+    routes_stock_pvp();
     replicates_enemy_actions();
     replicates_enemy_presentation();
     replicates_enemy_death();

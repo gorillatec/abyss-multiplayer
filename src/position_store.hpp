@@ -4,8 +4,23 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace abyss {
+
+/// A numbered checkpoint snapshot displayed in the host's save list.
+struct CheckpointSlot {
+    std::uint64_t id{}; ///< Zero is reserved for creating a new snapshot.
+    std::string name; ///< UTF-8 name displayed to the host.
+    std::uint32_t level{}; ///< Map the host occupied when this snapshot was taken.
+};
+
+/// Player state keyed by authenticated Steam account.
+using CheckpointRecord = std::pair<PeerId, PlayerCheckpoint>;
+using CheckpointRecords = std::vector<CheckpointRecord>;
 
 /// One host-owned directory of reconnect checkpoints for a co-op world.
 class PositionStore {
@@ -19,8 +34,36 @@ public:
     /// Replaces a checkpoint only after writing and flushing the new record.
     bool save(PeerId player, const PlayerCheckpoint& checkpoint) const noexcept;
 
+    /// Reopens the selected profile, falling back to the original autosave directory.
+    static PositionStore open_active(std::filesystem::path default_directory);
+
+    /// Displays this profile's server name.
+    const std::string& server_name() const noexcept { return server_name_; }
+
+    /// Enumerates all explicit snapshots in this host's campaign.
+    std::vector<CheckpointSlot> slots() const noexcept;
+
+    /// Captures current locations and existing offline checkpoints in one atomic file.
+    std::optional<std::uint64_t> save_slot(std::uint64_t id, std::string_view name, PeerId host,
+                                          const CheckpointRecords& current) const noexcept;
+
+    /// Validates the complete snapshot before returning the records for a restore.
+    std::optional<CheckpointRecords> load_slot(std::uint64_t id) const noexcept;
+
+    /// Switches autosave only after the new profile has all of its starting records.
+    std::optional<PositionStore> activate_profile(std::string_view name,
+                                                  const CheckpointRecords& records = {}) const noexcept;
+
+    /// Loads the host's PvP preference across sessions and campaigns.
+    bool pvp_enabled() const noexcept;
+
+    /// Stores the host preference before changing the running session.
+    bool save_pvp(bool enabled) const noexcept;
+
 private:
     std::filesystem::path directory_; // Local directory owned by the authenticated host.
+    std::filesystem::path root_; // Campaign directory shared by all the host's profiles.
+    std::string server_name_{"Abyss Multiplayer"}; // Default label for the original profile.
 };
 
 /// Finds this host account's default checkpoint directory for one campaign.

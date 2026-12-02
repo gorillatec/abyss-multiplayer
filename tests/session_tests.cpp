@@ -2381,7 +2381,7 @@ void replicates_loot_deltas() {
     host.update_loot(view);
     const auto move = take(host);
     const auto mines = take(host);
-    require(move.reliable && move.bytes.size() == 45 && mines.reliable && mines.bytes.size() == 29 && !host.next_packet(),
+    require(move.reliable && move.bytes.size() == 46 && mines.reliable && mines.bytes.size() == 30 && !host.next_packet(),
             "a changed pose sends only its ID and pose, and mining sends no loot rows");
     deliver(first, Host, mines);
     require(first.visible_loot().items[0].pose.x == 0 && first.visible_loot().depleted_mines.size() == 1,
@@ -2416,6 +2416,66 @@ void replicates_loot_deltas() {
     net.flush();
     require(first.visible_loot().items[0].pose.x == 77 && second.visible_loot().items.size() == 1 &&
             second.visible_loot().items[0].pose.x == 77, "both viewers remain synchronized after grant-before-removal");
+}
+
+// Keeps the native collected appearance separate from the claimable loot roster.
+void replicates_collected_plants() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& active = net.sessions[A];
+    auto& newcomer = net.sessions[B];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    auto other_campaign = here;
+    other_campaign.campaign = Campaign::hello;
+    host.update(here, 0);
+    active.update(here, 0);
+    newcomer.update(other_campaign, 0);
+    net.flush();
+
+    const auto old_plant = gather_placement_key(3, 4201);
+    const auto ouba = gather_placement_key(7, 4205);
+    LootView view{First, {{9, LootKind::gather_pluck, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056_Ooba01.S_Gm056_Ooba01", here.pose, {}, 0, TestPickupReach}},
+        {}, {old_plant}};
+    host.update_loot(view);
+    const auto prior = take(host);
+    require(prior.peer == A && prior.reliable && !host.next_packet(), "plants are scoped to the same campaign");
+    deliver(active, Host, prior);
+    require(active.visible_loot().depleted_gathers == view.depleted_gathers && active.visible_loot().items.size() == 1,
+            "the full view shows existing spent plants and one available plant separately");
+
+    view.items.clear();
+    view.depleted_gathers = {ouba, 0, old_plant, ouba};
+    host.update_loot(view);
+    const auto harvested = take(host);
+    require(harvested.reliable && harvested.bytes.size() == 38 && !host.next_packet(),
+            "a harvest removes one loot source and sends only the newly spent placement");
+    auto malformed = harvested;
+    std::fill(malformed.bytes.end() - sizeof(ouba), malformed.bytes.end(), std::uint8_t{});
+    deliver(active, Host, malformed);
+    deliver(active, B, harvested);
+    require(active.visible_loot().items.size() == 1 && active.visible_loot().depleted_gathers.size() == 1,
+            "malformed and non-host updates leave earlier loot and plant state intact");
+    deliver(active, Host, harvested);
+    deliver(active, Host, prior);
+    require(active.visible_loot().items.empty() && active.take_loot_grants().empty() && !active.submit_loot_claim(9) &&
+            active.visible_loot().depleted_gathers == std::vector<std::uint64_t>({old_plant, ouba}),
+            "the stock spent appearance survives stale packets and cannot be claimed again");
+    host.update_loot(view);
+    require(!host.next_packet(), "unchanged spent plants are silent");
+
+    newcomer.update(here, 100);
+    net.flush();
+    require(newcomer.visible_loot().depleted_gathers == active.visible_loot().depleted_gathers,
+            "late viewers receive settled collected plants in their first full state");
+
+    view.depleted_gathers = {old_plant};
+    host.update_loot(view);
+    net.flush();
+    require(active.visible_loot().depleted_gathers == view.depleted_gathers &&
+            newcomer.visible_loot().depleted_gathers == view.depleted_gathers,
+            "a native reset removes the old spent appearance on both viewers");
 }
 
 // Exercises the reliable loot view, claims racing for one source, and a single idempotent grant.
@@ -3188,6 +3248,7 @@ int main() {
     large_loot_window();
     each_guest_gets_nearby_loot();
     replicates_loot_deltas();
+    replicates_collected_plants();
     shares_stock_pickup_assets();
     shares_explorer_backpack_rewards();
     pickup_reach_matches_host();

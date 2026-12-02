@@ -52,8 +52,8 @@
         UObject* interaction{}; // Owned stock sphere used to measure the pickup's reach.
     };
 
-    /// Keeps loose player equipment, scene props, and event-spawned bags outside this adapter.
-    static bool explorer_placement(std::wstring_view path, std::int32_t map) {
+    /// Recognizes a numbered stock gimmick placement with the expected actor name.
+    static bool stock_gimmick_placement(std::wstring_view path, std::int32_t map, std::wstring_view name) {
         if (map < 1 || map > 99 || !path.starts_with(MapDirectory)) return false;
         const auto tail = path.substr(std::wstring_view(MapDirectory).size());
         const wchar_t tens = L'0' + static_cast<wchar_t>(map / 10);
@@ -61,15 +61,17 @@
         if (tail.size() < 20 || tail[0] != tens || tail[1] != ones || tail[2] != L'/' ||
             tail[3] != L'M' || tail[4] != tens || tail[5] != ones) return false;
         const auto dot = tail.find(L'.', 6);
-        constexpr std::wstring_view Actor = L":PersistentLevel.BP_GM_BackpackOfExplorer";
-        const auto level = tail.find(Actor, 6);
+        constexpr std::wstring_view Level = L":PersistentLevel.";
+        const auto level = tail.find(Level, 6);
         if (dot == std::wstring_view::npos || level == std::wstring_view::npos || dot >= level) return false;
         const auto package = tail.substr(3, dot - 3);
         const auto package_suffix = package.substr(3);
         const bool gimmick = package_suffix == L"_Gimmick" ||
             (package_suffix.size() == 9 && package_suffix[0] >= L'A' && package_suffix[0] <= L'Z' &&
              package_suffix.substr(1) == L"_Gimmick");
-        const auto instance = tail.substr(level + Actor.size());
+        const auto actor = tail.substr(level + Level.size());
+        if (!actor.starts_with(name)) return false;
+        const auto instance = actor.substr(name.size());
         const auto suffix = instance.find_first_not_of(L"0123456789");
         const bool numbered = suffix == std::wstring_view::npos ||
             (instance[suffix] == L'_' && suffix + 1 < instance.size() &&
@@ -89,7 +91,8 @@
         }
         auto* game = object_field(world, L"OwningGameInstance");
         const auto map = stock_number(game, L"PlayMapNo");
-        if (!map || !explorer_placement(actor->GetPathName(), *map) || stock_number(actor, L"GimmickId") != 41) return std::nullopt;
+        if (!map || !stock_gimmick_placement(actor->GetPathName(), *map, L"BP_GM_BackpackOfExplorer") ||
+            stock_number(actor, L"GimmickId") != 41) return std::nullopt;
         const auto index = stock_number(actor, L"GimmickIndex");
         const auto count = stock_number(actor, L"ItemNum");
         auto* reward = scalar(actor, L"RewardKind", L"EnumProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
@@ -293,6 +296,19 @@
                 !interactable(actor)) return std::nullopt;
         }
         return resource;
+    }
+
+    /// Identifies an ordinary authored gathering plant with a genuine native post-collection mesh.
+    static std::uint64_t spent_gather_placement(AActor* actor, const Gather& node) {
+        auto* type = actor->GetClassPrivate();
+        auto* parent = type->GetSuperClass();
+        if (!actor->HasAnyFlags(RF_WasLoaded) || !usable(parent) || parent->GetPathName() != GatheringClass) return 0;
+        const auto name = type->GetNamePrivate().ToString();
+        const std::wstring_view class_name = name;
+        if (!class_name.ends_with(L"_C") ||
+            !stock_gimmick_placement(actor->GetPathName(), node.map, class_name.substr(0, class_name.size() - 2))) return 0;
+        auto* mesh = gather_part(actor, 1); // MeshAfter keeps its local authored mesh and material configuration.
+        return mesh && object_field(mesh, L"StaticMesh") ? gather_placement_key(node.index, node.item) : 0;
     }
 
     /// Resolves a stock visual-only Blueprint entry point with no parameters.

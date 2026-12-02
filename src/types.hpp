@@ -406,6 +406,7 @@ inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
 inline constexpr std::uint16_t MaxFishFadeMs = 467; ///< Remaining stock fillet clip after contact.
 inline constexpr std::size_t MaxDepletedMines = 240; ///< Fits large stock maps and the one-byte reliable roster count.
+inline constexpr std::size_t MaxDepletedGathers = 224; ///< Bounded stock plant states within the 32 KiB loot envelope.
 inline constexpr std::uint16_t GlassRockIndexBit = 0x8000; ///< Keeps glass obstructions separate from mining indices.
 inline constexpr std::size_t MaxPendingMining = MaxGuests * 2; ///< Bounds one-shot native mining reports.
 /// Stock presentation and interaction family.
@@ -512,12 +513,26 @@ struct LootVisual {
     }
 };
 
-/// Snapshot of shared loot and depleted stock mining points for one map.
+/// Combines an authored gathering placement with its stock reward ID.
+inline std::uint64_t gather_placement_key(std::int32_t index, std::int32_t item) {
+    return index > 0 && item > 0 ? (std::uint64_t(static_cast<std::uint32_t>(index)) << 32) |
+        static_cast<std::uint32_t>(item) : 0;
+}
+
+/// Rejects missing and out-of-range native fields before using a placement key.
+inline bool valid_gather_placement_key(std::uint64_t key) {
+    const auto index = key >> 32;
+    const auto item = static_cast<std::uint32_t>(key);
+    return index && index <= 0x7fffffffu && item && item <= 0x7fffffffu;
+}
+
+/// Snapshot of shared loot and depleted stock gathering and mining points for one map.
 struct LootView {
     MapId map{};
     std::vector<LootVisual> items; ///< Current display-only loot roster.
 
     std::vector<std::uint16_t> depleted_mines{}; ///< Stock rock indices whose host interaction is finished.
+    std::vector<std::uint64_t> depleted_gathers{}; ///< Authored plant placements with a collected stock appearance.
 };
 
 /// Mining completions retain a separate bound around the authored rock.

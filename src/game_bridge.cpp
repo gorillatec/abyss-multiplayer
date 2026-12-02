@@ -4576,7 +4576,8 @@ struct GameBridge::Impl {
     std::shared_ptr<const MenuView> menu_view; // Immutable UI snapshot from the session thread.
     std::vector<MenuCommand> menu_commands; // Completed clicks waiting for the session owner.
     std::atomic<ULONGLONG> menu_toggle_until{0}; // F6 expires while stock gameplay is paused.
-    std::atomic<bool> menu_close{false}; // Escape or explicit close request.
+    std::atomic<bool> menu_close{false}; // Explicit menu close, including F8.
+    std::atomic<bool> menu_escape{false}; // Escape dismisses a confirmation before the menu itself.
     std::atomic<bool> menu_is_open{false}; // Shared input ownership status.
     ULONGLONG local_at{};
     /// The exact stock death that allows the host to keep presenting its last shared loot.
@@ -5774,13 +5775,14 @@ struct GameBridge::Impl {
     void tick_multiplayer_menu(UObject* controller) {
         const bool toggle = menu_toggle_until.exchange(0) > game_time_ms();
         const bool close = menu_close.exchange(false);
-        if (!toggle && !close && !multiplayer_menu.visible()) return;
+        const bool escape = menu_escape.exchange(false);
+        if (!toggle && !close && !escape && !multiplayer_menu.visible()) return;
         std::shared_ptr<const MenuView> view;
         {
             const std::lock_guard lock(mailbox);
             view = menu_view;
         }
-        multiplayer_menu.tick(controller, toggle, close, view ? *view : MenuView{}, log);
+        multiplayer_menu.tick(controller, toggle, close, escape, view ? *view : MenuView{}, log);
         menu_is_open.store(multiplayer_menu.visible());
         auto commands = multiplayer_menu.take_commands();
         if (!commands.empty()) {
@@ -6906,9 +6908,10 @@ void GameBridge::request_restore(PlayerCheckpoint checkpoint, bool same_map_only
                                                   ++impl_->restore_generation, false, same_map_only};
 }
 
-void GameBridge::request_menu(bool toggle, bool close) {
+void GameBridge::request_menu(bool toggle, bool close, bool escape) {
     if (toggle) impl_->menu_toggle_until.store(game_time_ms() + PawnTickGap);
     if (close) impl_->menu_close.store(true);
+    if (escape) impl_->menu_escape.store(true);
 }
 
 void GameBridge::publish_menu(MenuView view) {

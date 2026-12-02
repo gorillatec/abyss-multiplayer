@@ -140,8 +140,8 @@ bool set_font(UObject* text, int size) {
     return true;
 }
 
-/// Configures an unattached brush as a nine-slice using a cooked sprite's atlas dimensions.
-bool stock_brush(const StructStorage& brush, std::string_view path, std::array<float, 4> margins) {
+/// Configures an unattached brush using a cooked sprite's atlas dimensions.
+bool stock_brush(const StructStorage& brush, std::string_view path, std::array<float, 4> margins, bool sliced = true) {
     auto* sprite = load_typed_asset(path, L"/Script/Paper2D.PaperSprite", L"PaperSprite");
     if (!brush.type || !sprite) {
         return false;
@@ -166,7 +166,7 @@ bool stock_brush(const StructStorage& brush, std::string_view path, std::array<f
     }
     std::memcpy(border.data, margins.data(), sizeof(margins));
     std::memcpy(size.data, dimensions.data(), sizeof(dimensions));
-    *draw->ContainerPtrToValuePtr<std::uint8_t>(brush.data) = 1; // ESlateBrushDrawType::Box.
+    *draw->ContainerPtrToValuePtr<std::uint8_t>(brush.data) = sliced ? 1 : 3; // ESlateBrushDrawType::Box or Image.
     *resource->ContainerPtrToValuePtr<UObject*>(brush.data) = sprite; // Slate handles PaperSprite atlas UVs.
     return true;
 }
@@ -186,8 +186,9 @@ bool set_parchment(UObject* image) {
                        {.09f, .16f, .09f, .10f});
 }
 
-/// Applies the game's option-tab sprites as the normal, hovered and pressed button brushes.
-bool set_button_style(UObject* button) {
+/// Assigns an authored atlas sprite to each requested state of a native button.
+bool set_button_art(UObject* button, std::string_view normal, std::string_view focus,
+                    std::array<float, 4> margins, bool slot, bool keep_color_when_disabled = false) {
     if (!is_a(button, L"/Script/UMG.Button")) {
         return false;
     }
@@ -198,23 +199,61 @@ bool set_button_style(UObject* button) {
         return false;
     }
     const auto blank = image_brush(defaults); // Removes inherited core-style resources before assigning stock sprites.
-    constexpr std::array<float, 4> margins{.16f, .18f, .16f, .18f};
-    constexpr std::string_view normal = "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateNml.SPR_OptionTabPlateNml";
-    constexpr std::string_view focus = "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateFocus.SPR_OptionTabPlateFocus";
     if (!blank.type) {
         return false;
     }
-    for (const auto* state : {L"Normal", L"Hovered", L"Pressed"}) {
+    constexpr std::array<std::wstring_view, 4> states{L"Normal", L"Hovered", L"Pressed", L"Disabled"};
+    for (const auto state : states) {
         const auto target = struct_storage(style.type, style.data, style.type->GetStructureSize(),
-                                           state, L"/Script/SlateCore.SlateBrush");
+                                           state.data(), L"/Script/SlateCore.SlateBrush");
         if (!target.field) {
             return false;
         }
         target.field->CopyCompleteValue(target.data, blank.data);
-        if (!stock_brush(target, state == std::wstring_view(L"Normal") ? normal : focus, margins)) {
+        if (state == L"Disabled" && !slot && !keep_color_when_disabled) {
+            auto* draw = scalar(target.type, L"DrawAs", L"ByteProperty", sizeof(std::uint8_t), target.type->GetStructureSize());
+            if (!draw) {
+                return false;
+            }
+            *draw->ContainerPtrToValuePtr<std::uint8_t>(target.data) = 0; // Let Slate dim the normal brush.
+            continue;
+        }
+        const auto sprite = state == L"Normal" || state == L"Disabled" ? normal : focus;
+        if (!stock_brush(target, sprite, margins, !slot)) {
             return false;
         }
     }
+    return true;
+}
+
+/// Preserves the game's option-tab artwork for the action buttons.
+bool set_button_style(UObject* button, bool keep_color_when_disabled = false) {
+    return set_button_art(button,
+        "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateNml.SPR_OptionTabPlateNml",
+        "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateFocus.SPR_OptionTabPlateFocus",
+        {.16f, .18f, .16f, .18f}, false, keep_color_when_disabled);
+}
+
+/// Uses the rectangular save-menu artwork for both lists, including empty rows.
+bool set_slot_style(UObject* button, bool selectable) {
+    constexpr std::string_view idle = "/Game/MadeInAbyss/UI/Save/Textures/SPR_SaveSlot01.SPR_SaveSlot01";
+    constexpr std::string_view focus = "/Game/MadeInAbyss/UI/Save/Textures/SPR_SaveSlot02.SPR_SaveSlot02";
+    return set_button_art(button, idle, selectable ? focus : idle, {}, true);
+}
+
+/// Keeps the label inside the artwork using UE4.25's native button-slot padding.
+bool set_button_padding(UObject* slot, const std::array<float, 4>& padding) {
+    auto* call = function(L"/Script/UMG.ButtonSlot:SetPadding", 1, sizeof(padding));
+    if (!call || !is_a(slot, L"/Script/UMG.ButtonSlot")) {
+        return false;
+    }
+    alignas(16) std::array<std::byte, sizeof(padding)> frame{};
+    const auto margin = struct_storage(call, frame.data(), call->GetParmsSize(), L"InPadding", L"/Script/SlateCore.Margin");
+    if (!margin.type || margin.type->GetStructureSize() != sizeof(padding)) {
+        return false;
+    }
+    std::memcpy(margin.data, padding.data(), sizeof(padding));
+    slot->ProcessEvent(call, frame.data());
     return true;
 }
 

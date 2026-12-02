@@ -34,8 +34,8 @@ public:
     std::optional<LocalPlayer> local_player(bool* retain_host_loot = nullptr) const;
     /// Queues an authoritative checkpoint to apply to the local pawn on the game thread.
     void request_restore(PlayerCheckpoint checkpoint, bool same_map_only = false);
-    /// Queues F6 or Escape for the locally owned widget.
-    void request_menu(bool toggle, bool close);
+    /// Queues F6, an explicit close, or Escape for the locally owned widget.
+    void request_menu(bool toggle, bool close, bool escape = false);
     /// Shares a changed menu snapshot without any native calls from the networking thread.
     void publish_menu(MenuView view);
     /// Reports whether the game thread has taken input for the menu.

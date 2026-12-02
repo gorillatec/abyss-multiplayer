@@ -22,9 +22,9 @@ The host saves each guest’s location, health, hunger, and stamina. Rejoin the 
 
 ### Host controls
 
-- **New save** captures the party's checkpoints. Enter an optional name first. Select an existing slot to update it with **Save** or restore it with **Load**. Checkpoints cover maps, positions, facing, and available health, hunger, and stamina. The game's own saves still hold inventory and story progress.
+- **New save** captures the party's checkpoints. You can also select the first empty slot and choose **Save**. Enter an optional name first. Select an existing slot to update it with **Save** or restore it with **Load**. Checkpoints cover maps, positions, facing, and available health, hunger, and stamina. The game's own saves still hold inventory and story progress.
 - Select a player and choose **Teleport to me**, or choose **Teleport everyone**. Guests must be in the same campaign and have a loaded character.
-- **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies.
+- **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The menu shows **PvP on** in green.
 - **New server** creates a fresh lobby and disconnects the current party. Named save slots stay available.
 
 ## Troubleshooting

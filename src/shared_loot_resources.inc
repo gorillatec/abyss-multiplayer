@@ -53,7 +53,8 @@
     };
 
     /// Recognizes a numbered stock gimmick placement with the expected actor name.
-    static bool stock_gimmick_placement(std::wstring_view path, std::int32_t map, std::wstring_view name) {
+    static bool stock_gimmick_placement(std::wstring_view path, std::int32_t map, std::wstring_view name,
+                                        bool numbered_name = false) {
         if (map < 1 || map > 99 || !path.starts_with(MapDirectory)) return false;
         const auto tail = path.substr(std::wstring_view(MapDirectory).size());
         const wchar_t tens = L'0' + static_cast<wchar_t>(map / 10);
@@ -72,6 +73,7 @@
         const auto actor = tail.substr(level + Level.size());
         if (!actor.starts_with(name)) return false;
         const auto instance = actor.substr(name.size());
+        if (numbered_name && (instance.empty() || instance.front() < L'0' || instance.front() > L'9')) return false;
         const auto suffix = instance.find_first_not_of(L"0123456789");
         const bool numbered = suffix == std::wstring_view::npos ||
             (instance[suffix] == L'_' && suffix + 1 < instance.size() &&
@@ -298,17 +300,14 @@
         return resource;
     }
 
-    /// Identifies an ordinary authored gathering plant with a genuine native post-collection mesh.
+    /// Identifies an ordinary authored gathering plant independently of its streamed mesh assets.
     static std::uint64_t spent_gather_placement(AActor* actor, const Gather& node) {
         auto* type = actor->GetClassPrivate();
         auto* parent = type->GetSuperClass();
         if (!actor->HasAnyFlags(RF_WasLoaded) || !usable(parent) || parent->GetPathName() != GatheringClass) return 0;
-        const auto name = type->GetNamePrivate().ToString();
-        const std::wstring_view class_name = name;
-        if (!class_name.ends_with(L"_C") ||
-            !stock_gimmick_placement(actor->GetPathName(), node.map, class_name.substr(0, class_name.size() - 2))) return 0;
-        auto* mesh = gather_part(actor, 1); // MeshAfter keeps its local authored mesh and material configuration.
-        return mesh && object_field(mesh, L"StaticMesh") ? gather_placement_key(node.index, node.item) : 0;
+        // The map editor renumbers authored copies independently of the concrete stock class suffix.
+        return stock_gimmick_placement(actor->GetPathName(), node.map, L"BP_GM_ItemCollecting", true)
+            ? gather_placement_key(node.index, node.item) : 0;
     }
 
     /// Resolves a stock visual-only Blueprint entry point with no parameters.

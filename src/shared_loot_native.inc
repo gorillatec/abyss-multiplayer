@@ -456,16 +456,19 @@ private:
     }
 
     /// Shows only the stock collected mesh once the host has committed this authored plant.
-    static void display_gather_parts(AActor* actor, GatherParts& parts, bool spent) {
+    static bool display_gather_parts(AActor* actor, GatherParts& parts, bool spent) {
+        auto* after = spent ? gather_part(actor, 1) : nullptr;
+        const bool collected_visible = after && object_field(after, L"StaticMesh");
         for (std::size_t index = 0; index < parts.size(); ++index) {
-            auto* component = gather_part(actor, index);
+            auto* component = spent && index == 1 ? after : gather_part(actor, index);
             const auto visible = component ? enemy_flag(component, L"bVisible") : std::nullopt;
             if (!visible) continue;
             auto& part = parts[index];
             if (!part || !part->identity.matches(component)) part = GatherPartLease{EffectIdentity(component), *visible};
-            const bool shown = spent && index == 1; // The completed native branch displays MeshAfter alone.
+            const bool shown = collected_visible && index == 1; // The completed native branch displays MeshAfter alone.
             if (*visible != shown) pickup_visibility(component, shown, false);
         }
+        return collected_visible;
     }
 
     /// Restores visibility only for the exact components still owned by the original stock plant.
@@ -607,8 +610,8 @@ private:
     void show_gather_lease(AActor* actor, GatherLease& lease) const {
         const bool spent = lease.placement && std::binary_search(guest_spent_gathers_.begin(), guest_spent_gathers_.end(),
                                                                  lease.placement);
-        display_gather_parts(actor, lease.parts, spent);
-        if (enemy_flag(actor, L"bHidden") == spent) actor->SetActorHiddenInGame(!spent);
+        const bool shown = display_gather_parts(actor, lease.parts, spent);
+        if (enemy_flag(actor, L"bHidden") == shown) actor->SetActorHiddenInGame(!shown);
     }
 
 public:
@@ -721,7 +724,8 @@ public:
             const auto node = gathering ? gather(actor, world, false) : std::nullopt;
             const auto collected = node ? gathering_state(*node) : std::nullopt;
             if (node && collected) {
-                if (const auto placement = spent_gather_placement(actor, *node)) {
+                if (const auto placement = spent_gather_placement(actor, *node);
+                    placement && (*collected <= 0 || object_field(gather_part(actor, 1), L"StaticMesh"))) {
                     gather_observations.push_back({actor, node->index, placement, *collected > 0});
                 }
             }
@@ -970,6 +974,7 @@ public:
         if (const auto node = source.kind == SourceKind::gather ? gather(actor, world) : std::nullopt; still_named(node)) {
             if (!consume_gather(actor, *node)) return decline("Host could not finalize the stock gathering node.");
             source.consumed = true;
+            next_host_sample_ = 0; // Publish the collected mesh state with the removal of the pickup.
             return LootGrant{claim.peer, claim.map, claim.id, {{static_cast<std::uint32_t>(node->item), 1, -1}}, node->survey};
         }
         if (const auto pickup = source.kind == SourceKind::placed ? quest_pickup(actor, world) : std::nullopt; still_named(pickup)) {

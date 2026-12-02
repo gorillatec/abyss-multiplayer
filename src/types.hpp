@@ -233,6 +233,34 @@ struct PeerHealth {
 inline constexpr std::size_t MaxSharedEnemies = 24; ///< One bounded roster for the party's active encounters.
 inline constexpr std::size_t MaxEnemyMeshPath = 128; ///< Stock enemy mesh packages fit in one roster row.
 inline constexpr std::size_t MaxSessionPayload = 4096; ///< Fits a complete reliable roster without fragmentation in the mod.
+inline constexpr std::uint8_t MaxEnemyContactCue = 5; ///< Stock impact fields in Pickel, Machete, Gun, Bow, Reg order.
+inline constexpr std::uint8_t MaxEnemyContactBlood = 1; ///< Selects the native enemy's configured particle.
+
+/// Cosmetic assets read from one live stock enemy. Sent separately from roster and motion.
+struct EnemyPresentation {
+    std::string sound_bank; ///< EnemySoundAsset used by stock sound notifies.
+    std::array<std::string, MaxEnemyContactCue> impacts; ///< Stock weapon impact cues.
+    std::string blood; ///< BloodyEffectParticle configured on this actor.
+    std::string death; ///< Last compatible sequence authored by the native death montage.
+    float death_position{}; ///< Sequence-local time at the end of the stock montage segment.
+    bool operator==(const EnemyPresentation& other) const {
+        return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
+            death == other.death && death_position == other.death_position;
+    }
+};
+
+/// Accepts a canonical stock asset path. The game bridge also checks its Unreal type before playback.
+inline bool stock_enemy_cosmetic_path(std::string_view path, std::string_view root) {
+    if (path.size() > 192 || path.substr(0, root.size()) != root || path.find("//") != std::string_view::npos ||
+        path.find("..") != std::string_view::npos ||
+        path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") != std::string_view::npos) return false;
+    const auto slash = path.rfind('/'), dot = path.find('.');
+    return dot != std::string_view::npos && slash != std::string_view::npos && dot > slash + 1 &&
+           path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+}
+
+inline constexpr std::string_view EnemySoundRoot = "/Game/MadeInAbyss/Sounds/";
+inline constexpr std::string_view EnemyParticleRoot = "/Game/MadeInAbyss/Effects/";
 
 /// The stock 1200 family shares one mesh and uses a different body material for each variant.
 enum class MothVariant : std::uint8_t { stock_1200, stock_1201, strength_sucker };
@@ -247,6 +275,7 @@ struct EnemyVisual {
     std::shared_ptr<const ActionAnimation> animation{}; ///< Current host playback segment, shared only on change.
     std::array<std::int8_t, 2> vine_aim{}; ///< Vine-stopper aim yaw and pitch in whole degrees.
     MothVariant moth_variant{}; ///< Stock material selector, carried only in this family's reliable roster rows.
+    std::shared_ptr<const EnemyPresentation> presentation{}; ///< Cached native cosmetic assets.
 };
 
 /// A roster applies only to one playable map. Zero clears the roster.
@@ -272,14 +301,11 @@ struct GuestEnemyHit {
     bool machete{}; ///< Weapon family validated against the active stock swing.
 };
 
-inline constexpr std::uint8_t MaxEnemyContactCue = 8; ///< Bounded stock impact cue index.
-inline constexpr std::uint8_t MaxEnemyContactBlood = 2; ///< Ordinary and insect stock blood particles.
-
 /// Describes one stock impact presented to the player who landed the strike.
 struct EnemyHitConfirmation {
     EnemyHit hit; ///< Attack ID also deduplicates the reliable receipt.
-    std::uint8_t cue{}; ///< Index with no network-supplied asset path.
-    std::uint8_t blood{}; ///< Zero if the native enemy has no recognized blood particle.
+    std::uint8_t cue{}; ///< Index into the stock enemy's configured impact cues.
+    std::uint8_t blood{}; ///< Zero if the native enemy has no configured blood particle.
 };
 
 /// Retains the session identity while a confirmed native hit leaves the game thread.
@@ -667,7 +693,7 @@ inline constexpr std::size_t MaxStockCompanions = 4; ///< Native Party slots oth
 
 /// Recognizes stock supporter rows and the audited named story-only Party actors.
 inline bool stock_companion_id(std::uint16_t id) {
-    return (id >= 1 && id <= 3) || (id >= 5 && id <= 11) || id == 150 || id == 490 || id == 530;
+    return id > 0 && id <= 999; // Game-thread SDK lookup confirms the actual retail row and actor.
 }
 
 /// One stock Party slot's presentation, owned by the enclosing authenticated player.

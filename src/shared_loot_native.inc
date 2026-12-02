@@ -158,17 +158,19 @@ private:
     }
 
     static std::optional<Drop> ground(AActor* actor, UWorld* world) {
+        if (!usable(actor) || !usable(world) || pickup_world(actor) != world) return std::nullopt;
         const auto type = actor->GetClassPrivate()->GetPathName();
-        if (type != DroppedAppleClass && !physical_pickup_class(type)) return std::nullopt;
-        if (!available_light_ball_pickup(actor)) return std::nullopt;
-        auto* lure_class = static_cast<UClass*>(find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_LureItemBase.BP_GM_LureItemBase_C"));
-        const bool generated = type == DroppedAppleClass || (usable(lure_class) && actor->IsA(lure_class));
+        const auto family = floor_family(actor->GetClassPrivate());
+        if (type != DroppedAppleClass && family == FloorFamily::none) return std::nullopt;
+        if (family == FloorFamily::timed && !available_timed_pickup(actor)) return std::nullopt;
+        const bool generated = type == DroppedAppleClass || family == FloorFamily::food;
         if (generated ? !generated_pickup_idle(actor) : enemy_flag(actor, L"bInAdvance").value_or(true)) return std::nullopt;
         const auto item = stock_number(actor, L"ItemId");
         const auto index = stock_number(actor, L"GimmickIndex");
         auto* state = object_field(object_field(world, L"OwningGameInstance"), L"GimmickState");
         if (!item || !important_item(*item) || !index || *index < 0 || (generated && !*index) ||
-            dropped_id(state, *index) != item) return std::nullopt;
+            dropped_id(state, *index) != item ||
+            (family == FloorFamily::food && !registered_food_pickup(actor, world, *item))) return std::nullopt;
         return Drop{state, *index, *item};
     }
 
@@ -362,7 +364,9 @@ private:
         if (!gathering) {
             if (actor_class == FecalClass && mesh == StockFecalMesh) kind = LootKind::ground_take_out;
             else if (actor_class == MarkingPickupClass ||
-                (candidate.kind == SourceKind::drop && generated_pickup_class(candidate.actor))) kind = LootKind::ground_lure;
+                (candidate.kind == SourceKind::drop && floor_family(candidate.actor->GetClassPrivate()) == FloorFamily::food)) {
+                kind = LootKind::ground_lure;
+            }
         }
         return LootVisual{0, kind, 0, std::move(mesh), candidate.pose,
                           gathering ? corpse_body(candidate.actor, component, StaticMeshComponent) : std::nullopt};
@@ -650,6 +654,7 @@ public:
         static const FName crystal_mine(L"BP_GM_MiningPoint_Crystal_C", FNAME_Add);
         static const FName new_mine(L"BP_GM_NewMiningPoint_C", FNAME_Add);
         std::vector<Candidate> candidates;
+        std::unordered_map<std::int32_t, AActor*> collecting_slots; // A null owner marks an ambiguous native record.
         const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
             auto* type = actor->GetClassPrivate();
             const auto name = type->GetNamePrivate();
@@ -672,6 +677,12 @@ public:
             const bool backpack = explorer_pack_name(type);
             const auto* parent = type->GetSuperClass();
             const bool gathering = parent && (parent == gather_type || parent == bait_type);
+            if (backpack || gathering) {
+                if (const auto slot = collecting_slot(actor)) {
+                    const auto [owner, first] = collecting_slots.try_emplace(*slot, actor);
+                    if (!first && owner->second != actor) owner->second = nullptr;
+                }
+            }
             const auto published = sources_.find(actor);
             const auto known = published != sources_.end() && published->second.actor.Get() == actor;
             if (fishing && known && published->second.kind == SourceKind::fish) {
@@ -685,7 +696,7 @@ public:
                 }
             }
             if (!carcass) {
-                if (!fishing && !gathering && !backpack && type != apple_type && !physical_pickup_class(type->GetPathName())) return;
+                if (!fishing && !gathering && !backpack && type != apple_type && floor_family(type) == FloorFamily::none) return;
                 if (!enemy_flag(actor, L"bInteractable").value_or(false) &&
                     !(known && (fishing || gathering || backpack) && object_field(actor, L"InteractingCharacter"))) return;
                 // Gathering and tree fruit availability comes from the host's stock records.
@@ -762,6 +773,7 @@ public:
         }
         for (const auto& entry : candidates) {
             if (view.items.size() >= MaxHostLootSources) break;
+            if (entry.kind == SourceKind::explorer_pack && collecting_slots[entry.index] != entry.actor) continue;
             auto source = sources_.find(entry.actor);
             if (source == sources_.end() || !same_source(source->second, entry)) {
                 auto visual = capture_loot_visual(entry);
@@ -883,7 +895,9 @@ public:
         }
         if (source.kind == SourceKind::explorer_pack) {
             const auto pack = explorer_pack(actor, world);
-            if (!pack || pack->index != source.index) return decline("Host declined an unavailable explorer backpack.");
+            if (!pack || pack->index != source.index || !unique_explorer_pickup(player, actor, world, source.index)) {
+                return decline("Host declined an unavailable explorer backpack.");
+            }
             if (!source.rolled) source.rolled = explorer_rewards(*pack);
             if (!source.rolled || source.rolled->empty() || !consume_explorer_pack(actor, *pack)) {
                 return decline("Host could not finalize the stock explorer backpack.");

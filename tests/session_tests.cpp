@@ -208,7 +208,8 @@ void shares_stock_companions() {
     const auto replacement = take(owner);
     require(replacement.reliable && !owner.next_packet(), "a slot replacement is one reliable descriptor");
     auto malformed = replacement;
-    malformed.bytes[10] = 4; // This supporter ID is absent from the stock table.
+    malformed.bytes[10] = 255;
+    malformed.bytes[11] = 255; // Outside the bounded stock ID envelope.
     deliver(host, A, malformed);
     malformed = replacement;
     malformed.reliable = false;
@@ -1549,8 +1550,8 @@ void validates_enemy_hit_intents() {
     deliver(host, A, hatchet);
     require(host.take_enemy_hits().empty(), "a reliable replay cannot apply a completed swing twice");
     require(hits[0].machete && !guest.confirm_enemy_hit({hits[0], 2}) &&
-            !host.confirm_enemy_hit({hits[0], 9}) && !host.confirm_enemy_hit({hits[0], 2, 3}) &&
-            host.confirm_enemy_hit({hits[0], 2, 2}), "only bounded stock feedback can follow a native host confirmation");
+            !host.confirm_enemy_hit({hits[0], 9}) && !host.confirm_enemy_hit({hits[0], 2, 2}) &&
+            host.confirm_enemy_hit({hits[0], 2, 1}), "only bounded stock feedback can follow a native host confirmation");
     const auto confirmation = take(host);
     auto forged_cue = confirmation;
     forged_cue.bytes[forged_cue.bytes.size() - 2] = 9;
@@ -1567,7 +1568,7 @@ void validates_enemy_hit_intents() {
     deliver(guest, Host, confirmation);
     const auto heard = guest.take_confirmed_enemy_hits();
     require(confirmation.reliable && confirmation.peer == A && heard.size() == 1 && heard.front().hit.enemy == 7 &&
-            heard.front().hit.attack == 1 && heard.front().cue == 2 && heard.front().blood == 2,
+            heard.front().hit.attack == 1 && heard.front().cue == 2 && heard.front().blood == 1,
             "a confirmed native hit produces one reliable impact receipt for its attacker");
 
     host.update(sample(First), 500);
@@ -1623,6 +1624,70 @@ void validates_enemy_hit_intents() {
     guest.update(melee_player(4, true), 1'700);
     require(guest.visible_enemies().map == First && !guest.enemy_motion_fresh() &&
             !guest.submit_enemy_hit({7, 4}), "a retained enemy visual with stale motion cannot submit a contact");
+}
+
+// Checks sparse stock presentation independently of enemy roster and motion.
+void replicates_enemy_presentation() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.sessions[B].update(sample(Second), 0);
+    net.flush();
+
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
+    auto assets = std::make_shared<EnemyPresentation>();
+    assets->sound_bank = "/Game/MadeInAbyss/Sounds/Cue/A_1160Onitsuchibashi_Cue.A_1160Onitsuchibashi_Cue";
+    assets->impacts[1] = "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMeatMachete_Cue.A_DamageMeatMachete_Cue";
+    assets->blood = "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood.PS_Hit_Blood";
+    assets->death = "/Game/MadeInAbyss/Enemies/1160Onituchibashi/Animations/A_1160_Die_End.A_1160_Die_End";
+    assets->death_position = 0.8f;
+    EnemyView view{First, {{7, mesh, sample(First).pose, {50, 50}}}};
+    view.enemies.front().presentation = assets;
+    host.update_enemies(view, 0);
+    const auto roster = take(host);
+    const auto prior = take(host);
+    require(roster.bytes.size() == 20 + 41 + mesh.size() && prior.peer == A && prior.reliable && !host.next_packet(),
+            "stock asset details stay outside the existing enemy roster and are scoped to the same map");
+    deliver(guest, Host, prior);
+    deliver(guest, Host, roster);
+    deliver(guest, B, prior);
+    auto malformed = prior;
+    malformed.bytes[22] = 'x'; // Break the canonical stock sound path.
+    deliver(guest, Host, malformed);
+    auto unreliable = prior;
+    unreliable.reliable = false;
+    deliver(guest, Host, unreliable);
+    require(!guest.visible_enemies().enemies.front().presentation,
+            "untrusted, malformed and out-of-order asset records do not change presentation");
+    deliver(guest, Host, prior);
+    require(*guest.visible_enemies().enemies.front().presentation == *assets,
+            "the actual authored enemy sound, impact, blood, and terminal pose arrive intact");
+
+    view.enemies.front().presentation = std::make_shared<EnemyPresentation>(*assets);
+    host.update_enemies(view, 20);
+    require(!host.next_packet(), "unchanged asset content sends nothing");
+    auto updated = std::make_shared<EnemyPresentation>(*assets);
+    updated->death_position = 1.0f;
+    view.enemies.front().presentation = updated;
+    host.update_enemies(view, 40);
+    view.enemies.front().health.current = 35;
+    host.update_enemies(view, 60);
+    deliver(guest, Host, take(host));
+    deliver(guest, Host, take(host));
+    deliver(guest, Host, prior);
+    require(!host.next_packet() && *guest.visible_enemies().enemies.front().presentation == *updated,
+            "a queued change follows the updated roster and ignores prior roster details");
+
+    guest.update(sample(Second), 80);
+    net.flush();
+    guest.update(sample(First), 100);
+    net.flush();
+    host.update_enemies(view, 100);
+    net.flush();
+    require(*guest.visible_enemies().enemies.front().presentation == *updated,
+            "a late or returning viewer receives the current stock assets again");
 }
 
 // Checks enemy action lifetime without changing roster or movement packet sizes.
@@ -3110,6 +3175,7 @@ int main() {
     shared_enemies();
     validates_enemy_hit_intents();
     replicates_enemy_actions();
+    replicates_enemy_presentation();
     replicates_enemy_death();
     replicates_airborne_enemy_death();
     replicates_enemy_damage();

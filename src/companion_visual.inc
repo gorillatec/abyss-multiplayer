@@ -1,6 +1,6 @@
 /// Draws remote stock Party companions as inert, independently owned mesh actors.
 class CompanionDisplay {
-    /// Cooked DT_ModularCharaInfo idle/walk/run asset for one stock identity.
+    /// Verified cooked fallbacks for known identities if the in-game database is unavailable.
     struct Profile {
         std::uint16_t id;
         std::string_view motion;
@@ -88,11 +88,28 @@ class CompanionDisplay {
         return true;
     }
 
-    /// Loads only an identity's cooked idle/walk/run blend from the stock asset table.
-    static UObject* stock_blend(std::uint16_t stock_id) {
+    /// A compatible authored blend and whether its speed axis includes a moving pose.
+    struct StockBlend {
+        UObject* asset{};
+        bool moving{};
+    };
+
+    /// Loads the same local stock locomotion selected by the database's authored character row.
+    static std::optional<StockBlend> stock_blend(std::uint16_t stock_id, UObject* skeleton) {
+        if (!usable(skeleton)) return std::nullopt;
+        const auto compatible = [skeleton](std::string_view path) -> std::optional<StockBlend> {
+            if (path.empty()) return std::nullopt;
+            auto* blend = load_typed_asset(path, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
+            const auto samples = stance_samples(blend, skeleton);
+            if (!samples || samples->front().first != 0.0f || !samples->front().second) return std::nullopt;
+            return StockBlend{blend, (*samples)[1].second != nullptr};
+        };
+        const auto character = CompanionCapture::character_for_display(stock_id);
+        if (character > 0) {
+            if (auto blend = compatible(database_companion_blend(character))) return blend;
+        }
         const auto profile = std::ranges::find(Profiles, stock_id, &Profile::id);
-        return profile == std::end(Profiles) ? nullptr :
-            load_typed_asset(blend_path(profile->motion), L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
+        return profile == std::end(Profiles) ? std::nullopt : compatible(blend_path(profile->motion));
     }
 
     /// Uses the buffered movement speed for the companion's native idle/walk/run blend.
@@ -194,15 +211,14 @@ class CompanionDisplay {
         const auto look = peer_appearance({}, *sample.assets);
         if (!usable(look.asset) || mesh_slot(look.asset) != MeshSlot::body) return false;
         auto* skeleton = object_field(look.asset, L"Skeleton");
-        auto* blend = stock_blend(sample.stock_id);
-        const auto samples = skeleton ? stance_samples(blend, skeleton) : std::nullopt;
-        if (!samples || samples->front().first != 0.0f || !samples->front().second) return false;
+        const auto blend = stock_blend(sample.stock_id, skeleton);
+        if (!blend) return false;
         auto* type = static_cast<UClass*>(find(MeshActorClass));
         auto* actor = usable(type) ? mesh_actor(world, type, sample.pose, look.asset) : nullptr;
         if (!actor) return false;
         auto* body = object_field(actor, L"SkeletalMeshComponent");
         replica.actor = actor;
-        if (!body || replica.actor.Get() != actor || !play(body, blend) || !set_blend_input(body, 0)) {
+        if (!body || replica.actor.Get() != actor || !play(body, blend->asset) || !set_blend_input(body, 0)) {
             actor->K2_DestroyActor();
             replica.actor = FWeakObjectPtr{};
             return false;
@@ -223,7 +239,7 @@ class CompanionDisplay {
         replica.renew_at = now + 3000;
         replica.retry_at = 0;
         replica.blend_percent = 0;
-        replica.moving_blend = (*samples)[1].second != nullptr;
+        replica.moving_blend = blend->moving;
         return true;
     }
 
@@ -251,8 +267,9 @@ class CompanionDisplay {
         const auto percent = movement_percent(replica, pose);
         if (!replica.restore_blend && percent == replica.blend_percent) return;
         auto* mesh = object_field(actor, L"SkeletalMeshComponent");
-        auto* blend = replica.restore_blend ? stock_blend(replica.stock_id) : nullptr;
-        if (mesh && (!replica.restore_blend || (blend && play(mesh, blend))) && set_blend_input(mesh, percent)) {
+        const auto blend = replica.restore_blend ? stock_blend(replica.stock_id, object_field(object_field(mesh, L"SkeletalMesh"), L"Skeleton")) : std::nullopt;
+        if (mesh && (!replica.restore_blend || (blend && play(mesh, blend->asset))) && set_blend_input(mesh, percent)) {
+            if (blend) replica.moving_blend = blend->moving;
             replica.restore_blend = false;
             replica.blend_percent = percent;
         } else replica.retry_at = now + 1000;

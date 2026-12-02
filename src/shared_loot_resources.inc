@@ -54,18 +54,27 @@
 
     /// Keeps loose player equipment, scene props, and event-spawned bags outside this adapter.
     static bool explorer_placement(std::wstring_view path, std::int32_t map) {
-        constexpr std::int32_t Maps[] = {5, 8, 11, 14, 22, 24, 25, 34, 35, 39, 43};
-        if (std::find(std::begin(Maps), std::end(Maps), map) == std::end(Maps) || !path.starts_with(MapDirectory)) return false;
+        if (map < 1 || map > 99 || !path.starts_with(MapDirectory)) return false;
         const auto tail = path.substr(std::wstring_view(MapDirectory).size());
         const wchar_t tens = L'0' + static_cast<wchar_t>(map / 10);
         const wchar_t ones = L'0' + static_cast<wchar_t>(map % 10);
         if (tail.size() < 20 || tail[0] != tens || tail[1] != ones || tail[2] != L'/' ||
             tail[3] != L'M' || tail[4] != tens || tail[5] != ones) return false;
         const auto dot = tail.find(L'.', 6);
-        const auto level = tail.find(L":PersistentLevel.BP_GM_BackpackOfExplorer", 6);
+        constexpr std::wstring_view Actor = L":PersistentLevel.BP_GM_BackpackOfExplorer";
+        const auto level = tail.find(Actor, 6);
         if (dot == std::wstring_view::npos || level == std::wstring_view::npos || dot >= level) return false;
         const auto package = tail.substr(3, dot - 3);
-        return package.ends_with(L"_Gimmick") && tail.substr(dot + 1, level - dot - 1) == package;
+        const auto package_suffix = package.substr(3);
+        const bool gimmick = package_suffix == L"_Gimmick" ||
+            (package_suffix.size() == 9 && package_suffix[0] >= L'A' && package_suffix[0] <= L'Z' &&
+             package_suffix.substr(1) == L"_Gimmick");
+        const auto instance = tail.substr(level + Actor.size());
+        const auto suffix = instance.find_first_not_of(L"0123456789");
+        const bool numbered = suffix == std::wstring_view::npos ||
+            (instance[suffix] == L'_' && suffix + 1 < instance.size() &&
+             instance.substr(suffix + 1).find_first_not_of(L"0123456789") == std::wstring_view::npos);
+        return gimmick && numbered && tail.substr(dot + 1, level - dot - 1) == package;
     }
 
     /// Resolves stock authored bag geometry and the reward arguments without opening the backpack.
@@ -107,6 +116,23 @@
             (require_available && (*prior > 0 || !stock_idle(actor) || object_field(actor, L"InteractingCharacter") ||
                                    !interactable(actor) || !visible_part(mesh)))) return std::nullopt;
         return ExplorerPack{state, *map, *index, floor, *count, mesh, collision};
+    }
+
+    /// Includes other stock collecting actors that can own the same native record as an explorer bag.
+    static std::optional<std::int32_t> collecting_slot(AActor* actor) {
+        auto* type = actor->GetClassPrivate();
+        if (!(explorer_pack_name(type) && type->GetPathName() == ExplorerPackClass) && !gathering_class(type)) return std::nullopt;
+        const auto slot = stock_number(actor, L"GimmickIndex");
+        return slot && *slot > 0 ? slot : std::nullopt;
+    }
+
+    /// Refuses to commit an explorer record claimed by a second loaded stock collecting actor.
+    static bool unique_explorer_pickup(AActor* player, AActor* bag, UWorld* world, std::int32_t index) {
+        bool unique = true;
+        const bool checked = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
+            if (unique && actor != bag && collecting_slot(actor) == index) unique = false;
+        }, pickup_world);
+        return checked && unique;
     }
 
     /// Rolls exactly the stock explorer reward on the host. The caller keeps this result across claim retries.

@@ -1,18 +1,98 @@
-/// Stock visual bursts owned by the authored companion action or damage-react animation.
-bool stock_companion_action_particle(std::string_view path) {
-    constexpr std::string_view Paths[] = {
-        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk1_01.PS_Reg_Atk1_01",
-        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk2_01.PS_Reg_Atk2_01",
-        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk3_01.PS_Reg_Atk3_01",
-        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk4_01.PS_Reg_Atk4_01",
-        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk5_01.PS_Reg_Atk5_01",
-        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Chaarge_Atk1_01.PS_Reg_Chaarge_Atk1_01",
-        "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Evade_Trail1.PS_Chr0001_Evade_Trail1",
-        "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_S.PS_Blood_S",
-        "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_M.PS_Blood_M",
-        "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_L.PS_Blood_L",
+/// Reads one stock database row with its exact native reflected lifetime.
+template <class Read>
+auto read_companion_row(const wchar_t* name, const wchar_t* type_path, std::int32_t id, Read read) -> decltype(read(AnimRow{})) {
+    auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
+    auto* query = function(name, 2, 512, true);
+    if (!usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) return {};
+    const auto size = query->GetParmsSize();
+    auto* key = scalar(query, L"ID", L"IntProperty", sizeof(id), size);
+    auto* result = query->GetPropertyByNameInChain(L"ReturnValue");
+    auto* type = result && result->GetClass().GetFName().ToString() == L"StructProperty" ?
+        static_cast<FStructProperty*>(result)->GetStruct().Get() : nullptr;
+    if (!key || !usable(type) || type->GetPathName() != type_path || type->GetStructureSize() <= 0 ||
+        scalar(query, L"ReturnValue", L"StructProperty", type->GetStructureSize(), size) != result) return {};
+    alignas(16) std::array<std::byte, 512> frame{};
+    *key->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = id;
+    result->InitializeValue_InContainer(frame.data());
+    const auto destroy = [result](void* params) { result->DestroyValue_InContainer(params); };
+    const std::unique_ptr<void, decltype(destroy)> cleanup{frame.data(), destroy};
+    library->ProcessEvent(query, frame.data());
+    const AnimRow row{type, result->ContainerPtrToValuePtr<void>(frame.data())};
+    return animation_field<std::int32_t>(row, L"ID", L"IntProperty") == id ? read(row) : decltype(read(row)){};
+}
+
+/// Resolves the stock table key to the actual character. Only witnessed rows enter the cache.
+std::optional<std::int32_t> database_supporter_character(std::uint16_t id) {
+    if (!stock_companion_id(id) || id == 150 || id == 490 || id == 530) return std::nullopt;
+    static std::array<std::pair<std::uint16_t, std::int32_t>, 32> rows{}; // Game-thread metadata only.
+    static std::size_t next{};
+    const auto cached = std::ranges::find_if(rows, [id](const auto& row) { return row.first == id; });
+    if (cached != rows.end()) return cached->second;
+    const auto character = read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
+        L"/Script/MadeInAbyss.MIASupporterInfo", id, [](AnimRow row) {
+            return animation_field<std::int32_t>(row, L"CharaID", L"IntProperty");
+        });
+    if (!character || *character <= 0 || *character > 9999) return std::nullopt;
+    rows[next++ % rows.size()] = {id, *character};
+    return character;
+}
+
+/// Reads one authored soft reference without loading that reference as an arbitrary UObject.
+std::string companion_soft_path(AnimRow row, const wchar_t* name) {
+    auto* source = row.type->GetPropertyByNameInChain(name);
+    auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
+    auto* convert = function(L"/Script/Engine.KismetSystemLibrary:Conv_SoftObjectReferenceToString", 2, 96, true);
+    if (!source || !usable(library) || !convert || convert->GetOuterPrivate() != library->GetClassPrivate()) return {};
+    const auto width = source->GetElementSize();
+    if (width <= 0 || width > 64 ||
+        scalar(row.type, name, L"SoftObjectProperty", width, row.type->GetStructureSize()) != source) return {};
+    const auto size = convert->GetParmsSize();
+    auto* reference = scalar(convert, L"SoftObjectReference", L"SoftObjectProperty", width, size);
+    auto* output = scalar(convert, L"ReturnValue", L"StrProperty", sizeof(FString), size);
+    if (!reference || !output) return {};
+    alignas(16) std::array<std::byte, 96> frame{};
+    reference->InitializeValue_InContainer(frame.data());
+    output->InitializeValue_InContainer(frame.data());
+    const auto destroy = [reference, output](void* params) {
+        output->DestroyValue_InContainer(params);
+        reference->DestroyValue_InContainer(params);
     };
-    return std::ranges::find(Paths, path) != std::end(Paths);
+    const std::unique_ptr<void, decltype(destroy)> cleanup{frame.data(), destroy};
+    reference->CopyCompleteValue(reference->ContainerPtrToValuePtr<void>(frame.data()),
+                                 source->ContainerPtrToValuePtr<void>(row.data));
+    library->ProcessEvent(convert, frame.data());
+    const auto& result = *output->ContainerPtrToValuePtr<FString>(frame.data());
+    return result.Len() > 0 && result.Len() <= 192 ?
+        item_name(std::wstring_view(*result, static_cast<std::size_t>(result.Len()))) : std::string{};
+}
+
+/// Canonical stock character BlendSpace object paths are the only data-table assets executed visually.
+bool companion_blend_path(std::string_view path) {
+    const auto dot = path.find('.');
+    const auto slash = path.rfind('/');
+    return path.starts_with("/Game/MadeInAbyss/Characters/") && path.find("/BlendSpaces/") != std::string_view::npos &&
+           path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
+           path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") == std::string_view::npos &&
+           dot != std::string_view::npos && dot > slash + 1 && path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+}
+
+/// Gets the stock character's authored locomotion by database ID and caches its checked path.
+std::string database_companion_blend(std::int32_t character) {
+    static std::array<std::pair<std::int32_t, std::string>, 32> rows{}; // Only copied asset names survive the native query.
+    static std::size_t next{};
+    const auto cached = std::ranges::find_if(rows, [character](const auto& row) { return row.first == character; });
+    if (cached != rows.end()) return cached->second;
+    auto path = read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAModularCharaInfo",
+        L"/Script/MadeInAbyss.MIAModularCharaInfo", character, [](AnimRow row) { return companion_soft_path(row, L"IdleBlendSpace"); });
+    if (!companion_blend_path(path)) return {};
+    rows[next++ % rows.size()] = {character, path};
+    return path;
+}
+
+/// Accepts stock character/body effect paths only after the caller verifies the authored notify.
+bool stock_companion_action_particle(std::string_view path) {
+    return path.starts_with("/Game/MadeInAbyss/Effects/Character/") ||
+           path.starts_with("/Game/MadeInAbyss/Effects/Common/Blood/");
 }
 
 /// Samples visible stock supporters without taking ownership of their actors.
@@ -49,6 +129,8 @@ class CompanionCapture {
         EffectIdentity montage{}, sequence{}; // The actual stock action segment on this companion.
         float action_segment{}, action_elapsed{};
         std::uint32_t action_instance{}; // Reliable action identity, independent of movement updates.
+        std::array<std::string, 4> action_particles; // The same checked authored bursts the receiver presents.
+        ULONGLONG retain_particles_until{}; // Prevents replay of a lingering emitter after the action ends.
         EffectCapture observed{}; // Live emitters attached to the local native body.
         std::array<BloodContact, 2> contacts{};
         ULONGLONG next_effect{};
@@ -73,11 +155,35 @@ class CompanionCapture {
                consume(stem) && consume(L"AI.BP_") && consume(stem) && path == L"AI_C";
     }
 
+    /// Accepts a stock named class only when its cooked family agrees with the database character.
+    static bool named_character_class(std::wstring_view path, std::int32_t character) {
+        constexpr std::wstring_view Root = L"/Game/MadeInAbyss/Characters/";
+        if (!path.starts_with(Root)) return false;
+        auto stem = path.substr(Root.size());
+        stem = stem.substr(0, stem.find(L'/'));
+        if (stem.size() < 5 || stem.size() > 64 ||
+            stem.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring_view::npos) return false;
+        std::int32_t code{};
+        for (const auto piece : stem.substr(0, 4)) {
+            if (piece < L'0' || piece > L'9') return false;
+            code = code * 10 + (piece - L'0');
+        }
+        return code == character && named_class(path, stem);
+    }
+
     /// Reads the native supporter's own identifiers, never the combat dummy's fields.
     static std::uint16_t stock_identity(AActor* actor) {
         const auto character = animation_field<std::int32_t>({actor->GetClassPrivate(), actor}, L"CharaID", L"IntProperty");
         const auto supporter = animation_field<std::int32_t>({actor->GetClassPrivate(), actor}, L"SupporterID", L"IntProperty").value_or(0);
         const auto path = actor->GetClassPrivate()->GetPathName();
+        if (supporter > 0 && supporter <= 999) {
+            const auto id = static_cast<std::uint16_t>(supporter);
+            if (const auto stock = database_supporter_character(id)) {
+                if (character == *stock && (path == GenericSupporter || named_character_class(path, *stock))) return id;
+                // Stock Riko's named AI archetype may still carry an unset CharaID.
+                return id == 1 && *stock == 10 && character == 0 && named_class(path, L"0010Riko") ? id : 0;
+            }
+        }
         for (const auto& profile : Stock) {
             const bool exact_named = named_class(path, profile.stem);
             if (character != profile.character && !(exact_named && profile.character == 10 && character == 0)) continue;
@@ -132,9 +238,10 @@ class CompanionCapture {
     }
 
     /// Publishes a fresh descriptor only when the stock montage segment restarts or its timing changes.
-    static void sample_action(AActor* actor, Slot& slot, CompanionSample& row) {
+    static void sample_action(AActor* actor, Slot& slot, CompanionSample& row, ULONGLONG now) {
         const auto current = capture_action(actor);
         if (!current) {
+            if (row.action_animation) slot.retain_particles_until = now + 250;
             row.action_animation.reset();
             return;
         }
@@ -163,6 +270,14 @@ class CompanionCapture {
         action->clip_end = current->clip_end;
         action->blend_out = montage_blend_out(current->montage);
         action->looping = current->looping;
+        if (restarted) {
+            ActionPlayback marked; // Decode the render-only notifies once, without starting their original events.
+            marked.length = action_length(current->sequence).value_or(0.0f);
+            if (marked.length > 0.0f) read_action_particles(marked, current->sequence, *action, false, stock_companion_action_particle);
+            for (std::size_t index = 0; index < slot.action_particles.size(); ++index) {
+                slot.action_particles[index] = std::move(marked.particles[index].effect.asset);
+            }
+        }
         row.action_animation = std::move(action);
     }
 
@@ -195,8 +310,10 @@ class CompanionCapture {
             for (std::size_t index = 0; index < slot.observed.count; ++index) {
                 const auto& detail = *slot.observed.active[index].details;
                 // The verified damage event owns contact blood. Other attached injury emitters remain independent.
-                if (!stock_companion_action_particle(detail.asset) &&
-                    (detail.asset != StockContactBlood[0] || !slot.observed.active[index].component.address)) {
+                const bool authored = (row.action_animation || now < slot.retain_particles_until) &&
+                    std::ranges::find(slot.action_particles, detail.asset) != slot.action_particles.end();
+                if (!authored &&
+                    (detail.asset != StockHumanHitBlood || !slot.observed.active[index].component.address)) {
                     effects->active.push_back(detail);
                 }
             }
@@ -218,6 +335,13 @@ class CompanionCapture {
     }
 
 public:
+    /// Resolves the recorded stock identity consistently for the companion renderer.
+    static std::int32_t character_for_display(std::uint16_t id) {
+        if (const auto character = database_supporter_character(id)) return *character;
+        const auto fallback = std::ranges::find(Stock, id, &Identity::wire);
+        return fallback == std::end(Stock) ? 0 : fallback->character;
+    }
+
     /// Matches a previously discovered genuine native local supporter still in its assigned Party slot.
     bool owns(const UObject* actor) const { return owned_slot(actor).has_value(); }
 
@@ -238,7 +362,7 @@ public:
         if (std::hypot(dx, dy, dz) > 240.0f) return;
         const auto angle = pose->yaw * DegreesToRadians;
         CharacterEffect effect;
-        effect.asset = StockContactBlood[0];
+        effect.asset = StockHumanHitBlood;
         effect.location = {dx * std::cos(angle) + dy * std::sin(angle), dy * std::cos(angle) - dx * std::sin(angle), dz};
         effect.rotation = stock_blood_rotation(normal);
         effect.rotation[1] = std::remainder(effect.rotation[1] - pose->yaw, 360.0f);
@@ -318,7 +442,7 @@ public:
                 continue;
             }
             row.pose = *pose;
-            sample_action(actor, slot, row);
+            sample_action(actor, slot, row, now);
             sample_effects(actor, slot, row, now);
         }
         return roster_;

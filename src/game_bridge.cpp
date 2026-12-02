@@ -1339,12 +1339,59 @@ ActionAnimation presentation_timing(const ActionPlayback& playback, const Action
             .clip_end = action.clip_end, .looping = action.looping};
 }
 
-/// Keeps locomotion running on a local phase clock, including while an action plays.
-void advance_gait(MontagePlayback& playback, ULONGLONG elapsed) {
+/// Advances the loop from the phase where the current clip was bound.
+void advance_gait(MontagePlayback& playback, ULONGLONG elapsed, float initial_phase = 0.0f) {
     if (!playback.disabled && playback.length > 0.0f) {
-        const auto seconds = static_cast<double>(elapsed) * 0.001 * playback.scale;
+        const auto seconds = initial_phase + static_cast<double>(elapsed) * 0.001 * playback.scale;
         seek_montage(playback, static_cast<float>(std::fmod(seconds, playback.length)));
     }
+}
+
+/// Only stock moving ground loops share a foot cycle across clip changes.
+bool grounded_step_cycle(UObject* clip) {
+    const auto name = clip->GetName();
+    if (!name.starts_with(L"A_Seeker_") || name.find(L"WallClimb") != std::wstring::npos) return false;
+    constexpr std::wstring_view steps[]{L"_Walk", L"_Jog", L"_Run", L"_Dash"};
+    for (const auto step : steps) {
+        const auto start = name.find(step);
+        if (start == std::wstring::npos) continue;
+        const auto end = start + step.size();
+        if (end == name.size() || name[end] == L'_') return true;
+    }
+    return false;
+}
+
+/// Recognizes the stock upright loops without treating climb or jump poses as grounded.
+bool upright_player_loop(const RemotePlayer& peer, const Pose& presented) {
+    if (peer.action_animation || !peer.locomotion_animation || std::abs(peer.pose.velocity.z) > 10.0f ||
+        std::abs(presented.velocity.z) > 10.0f) return false;
+    constexpr std::string_view prefix = "/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_";
+    const std::string_view path = *peer.locomotion_animation;
+    if (!path.starts_with(prefix)) return false;
+    const auto suffix = path.substr(prefix.size());
+    const auto dot = suffix.find('.');
+    if (dot < 3 || dot == std::string_view::npos || suffix[1] != '_' ||
+        std::string_view("CFM").find(suffix[0]) == std::string_view::npos) return false;
+    auto gait = suffix.substr(2, dot - 2);
+    if (gait.ends_with("_Bkpk")) gait.remove_suffix(5);
+    return gait == "Idle" || gait == "Walk" || gait == "Jog" || gait == "Run" || gait == "Dash";
+}
+
+/// Reads the authored capsule-to-mesh height instead of the observer's current stance.
+std::optional<float> stock_upright_mesh_z(AActor* player) {
+    auto* stock = static_cast<UClass*>(find(L"/Game/MadeInAbyss/Core/Characters/Player/BP_Player.BP_Player_C"));
+    if (!usable(stock) || !player->IsA(stock)) return std::nullopt;
+    auto* defaults = player->GetClassPrivate()->GetClassDefaultObject().Get();
+    auto* mesh = object_field(defaults, L"Mesh");
+    if (!usable(defaults) || !defaults->HasAnyFlags(RF_ClassDefaultObject) || !mesh || mesh->GetOuterPrivate() != defaults) {
+        return std::nullopt;
+    }
+    using Vector = std::array<float, 3>; // A stock UE4.25 FVector uses three floats.
+    auto* relative = scalar(mesh, L"RelativeLocation", L"StructProperty", sizeof(Vector), mesh->GetClassPrivate()->GetPropertiesSize());
+    auto* vector_type = relative ? static_cast<FStructProperty*>(relative)->GetStruct().Get() : nullptr;
+    if (!usable(vector_type) || vector_type->GetPathName() != L"/Script/CoreUObject.Vector") return std::nullopt;
+    const auto z = (*relative->ContainerPtrToValuePtr<Vector>(mesh))[2];
+    return z >= -180.0f && z <= -20.0f ? std::optional<float>(z) : std::nullopt;
 }
 
 /// Applies local mesh alignment to the network pawn transform.
@@ -1453,6 +1500,34 @@ std::optional<float> action_notify_time(AnimRow event, float start, float end) {
     }
     const auto offset = animation_field<float>(event, L"TriggerTimeOffset", L"FloatProperty").value_or(0.0f);
     return std::isfinite(offset) ? std::clamp(*time + offset, start, end) : *time;
+}
+
+/// Finds the first authored right-foot contact without firing its stock notify.
+std::optional<float> right_foot_phase(UObject* clip, float length) {
+    auto* footstep = find(L"/Script/MadeInAbyss.MIAAN_PlayFootStepSe");
+    if (!usable(footstep)) return std::nullopt;
+    const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 64);
+    std::optional<float> first;
+    for (std::int32_t index = 0; index < rows.count; ++index) {
+        const auto event = rows.row(index);
+        auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
+        if (!usable(notify) || notify->GetClassPrivate() != footstep) continue;
+        auto* left = static_cast<FBoolProperty*>(scalar(notify, L"bIsLeftFoot", L"BoolProperty", 1,
+                                                       notify->GetClassPrivate()->GetPropertiesSize()));
+        if (!left || left->GetPropertyValueInContainer(notify)) continue;
+        /// Ground loops carry sequence-local links, never montage section offsets.
+        if (animation_field<UObject*>(event, L"LinkedSequence", L"ObjectProperty").value_or(nullptr) != clip ||
+            animation_field<UObject*>(event, L"LinkedMontage", L"ObjectProperty").value_or(nullptr) ||
+            animation_field<float>(event, L"SegmentBeginTime", L"FloatProperty") != 0.0f) continue;
+        const auto link = animation_field<std::uint8_t>(event, L"CachedLinkMethod", L"ByteProperty");
+        const auto value = animation_field<float>(event, L"LinkValue", L"FloatProperty");
+        if (!link || *link > 2 || !value) continue;
+        const auto seconds = *link == 2 ? *value * length : *value; // Proportional links store a normalized time.
+        if (std::isfinite(seconds) && seconds >= 0.0f && seconds < length && (!first || seconds < *first)) {
+            first = seconds;
+        }
+    }
+    return first ? std::optional<float>(*first / length) : std::nullopt;
 }
 
 /// The cooked sound cue orders weapon branches independently of the gameplay enum.
@@ -1881,11 +1956,20 @@ struct Proxy {
     MontagePlayback montage; // Private slot used for engine-blended remote poses.
     std::optional<Gait> gait; // The last locomotion state accepted by the component.
     std::string gait_stance; // Stance used for the current gait selection, empty for regular locomotion.
-    ULONGLONG gait_epoch{}; // Continuous clock for the loop when returning from an action.
+    ULONGLONG gait_epoch{}; // Original loop clock for idle, wall locomotion and other stock poses.
+    /// A grounded step clock starts at the corresponding fraction of the incoming clip.
+    struct StepCycle {
+        ULONGLONG started{};
+        float phase{}; // Clip seconds at the start of this binding.
+        std::optional<float> right_foot; // Authored normalized marker, read only when this clip binds.
+    };
+    std::optional<StepCycle> step_cycle;
     bool masculine{}; // Selects the locally observed Seeker clip family.
     ULONGLONG next_clip_attempt{}; // Limits repeated lookups when a clip is unavailable.
     Pose pose{};
     Pose offset{};
+    std::optional<float> standing_mesh_z; // Stock relative Z for exact upright ground loops.
+    float display_mesh_z{}; // Last offset applied to the visual, independent of its movement capsule.
     PoseBuffer motion; // Buffered authoritative samples for render-frame presentation.
     std::uint32_t appearance{};
     ULONGLONG renewed{};
@@ -2110,8 +2194,18 @@ bool valid_remote_effect(const CharacterEffect& effect) {
     }
     const bool silkfang_root = effect.anchor == EffectAnchor::body && effect.socket == "@00" &&
         effect.trail_start.empty() && effect.trail_end.empty() && stock_silkfang_burst(effect.asset);
+    constexpr std::string_view RegEffects = "/Game/MadeInAbyss/Effects/Character/Reg/";
+    std::string_view reg_asset = effect.asset;
+    const bool reg_socket = effect.anchor == EffectAnchor::body && effect.trail_start.empty() &&
+        effect.trail_end.empty() && reg_asset.starts_with(RegEffects) && [&] {
+            reg_asset.remove_prefix(RegEffects.size());
+            return (effect.socket == "base-R-Foot" && reg_asset == "PS_Reg_Atk4_01.PS_Reg_Atk4_01") ||
+                (effect.socket == "base-L-Forearm" && (reg_asset == "PS_Reg_Atk5_01.PS_Reg_Atk5_01" ||
+                    reg_asset == "PS_Reg_Chaarge_Atk1_01.PS_Reg_Chaarge_Atk1_01")) ||
+                (effect.socket == "base-R-Forearm" && reg_asset == "PS_Reg_Atk5_01.PS_Reg_Atk5_01");
+        }();
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
-        if (name == &effect.socket && (silkfang_root || uses_stock_root_socket(effect))) {
+        if (name == &effect.socket && (silkfang_root || reg_socket || uses_stock_root_socket(effect))) {
             continue;
         }
         if (name->size() > 64 ||
@@ -2305,7 +2399,7 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
 
 /// Copies approved stock bursts directly from the local animation.
 void read_action_particles(ActionPlayback& playback, UObject* clip, const ActionAnimation& action,
-                           bool silkfang_shot = false) {
+                           bool silkfang_shot = false, bool (*extra_stock)(std::string_view) = nullptr) {
     const auto end = action_clip_end(action, playback.length);
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
     std::size_t count{};
@@ -2326,7 +2420,8 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
         CharacterEffect effect{};
         effect.asset = item_name(particle->GetPathName());
         const bool allowed = silkfang_shot ? stock_silkfang_burst(effect.asset) :
-            std::string_view(effect.asset).starts_with(StockItemEffects) || effect.asset == StockAssaultParticle;
+            std::string_view(effect.asset).starts_with(StockItemEffects) || effect.asset == StockAssaultParticle ||
+            (extra_stock && extra_stock(effect.asset));
         if (!allowed) {
             continue;
         }
@@ -2365,7 +2460,9 @@ struct EffectStarts {
 };
 
 /// Reconciles at most four active instances without respawning completed bursts.
-EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const CharacterEffects>& desired, ULONGLONG now) {
+template <typename RenderProxy>
+EffectStarts sync_remote_effects(RenderProxy& proxy, const std::shared_ptr<const CharacterEffects>& desired, ULONGLONG now,
+                                 bool detach_hit_blood = false) {
     EffectStarts started;
     if (!desired || desired->active.size() > proxy.effects.size()) {
         for (auto& slot : proxy.effects) {
@@ -2417,7 +2514,9 @@ EffectStarts sync_remote_effects(Proxy& proxy, const std::shared_ptr<const Chara
         if (!slot->spawned && now >= slot->retry_at && now < slot->retry_until &&
             owner && valid_remote_effect(effect)) {
             slot->retry_at = now + 250;
-            if (spawn_remote_effect(*slot, owner, effect)) {
+            const bool detached = detach_hit_blood && effect.asset ==
+                "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood.PS_Hit_Blood";
+            if (spawn_remote_effect(*slot, owner, effect, detached)) {
                 started.particle |= effect.trail_start.empty();
                 started.trail |= !effect.trail_start.empty();
             }
@@ -5030,6 +5129,13 @@ struct GameBridge::Impl {
             return action_pose_time(presentation_timing(proxy.playback, *proxy.action), proxy.playback.length,
                                     now - proxy.playback.started_at);
         };
+        const auto advance_loop = [&] {
+            if (proxy.step_cycle) {
+                advance_gait(proxy.montage, now - proxy.step_cycle->started, proxy.step_cycle->phase);
+            } else {
+                advance_gait(proxy.montage, now - proxy.gait_epoch);
+            }
+        };
         auto gait_blend_ms = DefaultActionBlendMs; // A completed action can supply its authored fade duration.
         /// A rate or loop update for the same playback continues from its local phase.
         if (action && proxy.action && action != proxy.action && proxy.playback.length > 0.0f &&
@@ -5043,7 +5149,7 @@ struct GameBridge::Impl {
             /// Let a partial blend settle while holding the outgoing action's last pose.
             if (!proxy.montage.disabled && now < proxy.montage.blend_until) {
                 if (!proxy.action && proxy.gait) {
-                    advance_gait(proxy.montage, now - proxy.gait_epoch);
+                    advance_loop();
                 }
                 return;
             }
@@ -5052,6 +5158,7 @@ struct GameBridge::Impl {
                     gait_blend_ms = action_blend_ms(proxy.action->blend_out);
                 }
                 proxy.gait.reset();
+                proxy.step_cycle.reset();
                 proxy.clip = FWeakObjectPtr{};
                 proxy.next_clip_attempt = 0;
             }
@@ -5124,7 +5231,7 @@ struct GameBridge::Impl {
         const auto gait_state = stock_path.empty() ? stance : stock_path;
         const bool same_gait = proxy.gait == gait && proxy.gait_stance == gait_state;
         if (proxy.gait && (same_gait || now < proxy.montage.blend_until || now < proxy.next_clip_attempt)) {
-            advance_gait(proxy.montage, now - proxy.gait_epoch);
+            advance_loop();
             return;
         }
         if (now < proxy.next_clip_attempt) {
@@ -5147,7 +5254,18 @@ struct GameBridge::Impl {
         }
         bool bound = clip && proxy.clip.Get() == clip;
         if (clip && !bound) {
-            bound = length && play_montage(body, proxy.montage, clip, *length, 0.0f, now, gait_blend_ms);
+            const bool steps = length && grounded_step_cycle(clip);
+            const auto marker = steps ? right_foot_phase(clip, *length) : std::nullopt;
+            float phase{}; // First ground step starts at the authored clip opening.
+            if (steps && proxy.step_cycle && !proxy.montage.disabled && proxy.montage.length > 0.0f) {
+                advance_loop(); // Leave the outgoing crossfade at the same place in its step.
+                auto progress = std::clamp(proxy.montage.presented / proxy.montage.length, 0.0f, 1.0f);
+                if (marker && proxy.step_cycle->right_foot) progress += *marker - *proxy.step_cycle->right_foot;
+                phase = std::fmod(progress + 1.0f, 1.0f) * *length;
+            }
+            bound = length && play_montage(body, proxy.montage, clip, *length, phase, now, gait_blend_ms);
+            if (bound && steps) proxy.step_cycle = Proxy::StepCycle{now, phase, marker};
+            else proxy.step_cycle.reset();
             if (!bound) {
                 proxy.montage.disabled = true;
                 bound = play(body, clip);
@@ -5171,7 +5289,7 @@ struct GameBridge::Impl {
             proxy.clip = clip;
             proxy.gait = gait;
             proxy.gait_stance = gait_state;
-            advance_gait(proxy.montage, now - proxy.gait_epoch);
+            advance_loop();
         } else {
             proxy.next_clip_attempt = now + 500;
             report("Compatible remote locomotion clip is unavailable.");
@@ -5185,7 +5303,10 @@ struct GameBridge::Impl {
             report("Remote body is unavailable in this world.");
             return;
         }
-        auto* actor = spawn_actor(world, type, aligned(peer.pose, look.offset));
+        const auto standing_z = stock_upright_mesh_z(player);
+        auto display_offset = look.offset;
+        if (standing_z && upright_player_loop(peer, peer.pose)) display_offset.z = *standing_z;
+        auto* actor = spawn_actor(world, type, aligned(peer.pose, display_offset));
         if (!usable(actor)) {
             report("Unreal could not spawn the remote body.");
             return;
@@ -5208,6 +5329,8 @@ struct GameBridge::Impl {
         }
         proxy.pose = peer.pose;
         proxy.offset = look.offset;
+        proxy.standing_mesh_z = standing_z;
+        proxy.display_mesh_z = display_offset.z;
         proxy.motion.reset(peer, now);
         proxy.appearance = peer.appearance;
         proxy.assets = peer.appearance_assets;
@@ -5219,7 +5342,7 @@ struct GameBridge::Impl {
         animate(proxy, actor, peer.pose.velocity, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
         for (std::size_t index = 1; index < look.parts.size(); ++index) {
             if (look.parts[index].asset) {
-                proxy.parts[index] = spawn_part(world, type, component, aligned(peer.pose, look.offset), look.parts[index]);
+                proxy.parts[index] = spawn_part(world, type, component, aligned(peer.pose, display_offset), look.parts[index]);
             }
         }
         proxies.emplace(peer.peer, proxy);
@@ -5306,14 +5429,17 @@ struct GameBridge::Impl {
             /// The buffer ignores duplicate publications and late sequence numbers.
             proxy.motion.push(peer, now);
             const auto next = proxy.motion.sample(now);
+            auto display_offset = proxy.offset;
+            if (proxy.standing_mesh_z && upright_player_loop(peer, next)) display_offset.z = *proxy.standing_mesh_z;
             const float dx = next.x - proxy.pose.x;
             const float dy = next.y - proxy.pose.y;
             const float dz = next.z - proxy.pose.z;
             const float yaw = std::remainder(next.yaw - proxy.pose.yaw, 360.0f);
             const float distance = dx * dx + dy * dy + dz * dz;
-            if (distance >= 0.05f || std::abs(yaw) >= 0.02f) {
-                if (set_pose(actor, aligned(next, proxy.offset))) {
+            if (distance >= 0.05f || std::abs(yaw) >= 0.02f || display_offset.z != proxy.display_mesh_z) {
+                if (set_pose(actor, aligned(next, display_offset))) {
                     proxy.pose = next;
+                    proxy.display_mesh_z = display_offset.z;
                 } else {
                     report("Unreal rejected a remote body transform.");
                 }
@@ -6331,6 +6457,43 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Observes a real stock companion hit without firing the damage event on another client.
+    void on_companion_damage(UObject* recipient, UFunction* event, void* frame) noexcept {
+        if (!active.load() || !session_running.load() || game_thread.load() != GetCurrentThreadId() ||
+            !map || !recipient || !event || !frame) return;
+        static const FName damaged(L"OnDamaged", FNAME_Add);
+        if (event->GetNamePrivate() != damaged || event->GetNumParms() != 5) return;
+        try {
+            const bool victim_is_companion = companion_capture.owns(recipient);
+            const auto size = event->GetParmsSize();
+            auto* source = scalar(event, L"instigatorCharacter", L"ObjectProperty", sizeof(UObject*), size);
+            const bool from_companion = source && companion_capture.owns(*source->ContainerPtrToValuePtr<UObject*>(frame));
+            if (!victim_is_companion && !(from_companion && enemy_capture.load())) return;
+            if (!usable(recipient) || recipient->GetFunctionByNameInChain(L"OnDamaged") != event) return;
+            auto* damage = scalar(event, L"damageAmount", L"FloatProperty", sizeof(float), size);
+            auto* hit_type = static_cast<UScriptStruct*>(find(L"/Script/Engine.HitResult"));
+            if (!damage || !usable(hit_type)) return;
+            const auto value = *damage->ContainerPtrToValuePtr<float>(frame);
+            if (!std::isfinite(value) || value <= 0.0f) return;
+            auto* victim = static_cast<AActor*>(recipient);
+            const auto hit = companion_hit_point(event, frame, hit_type, victim);
+            if (!hit) return;
+            if (victim_is_companion) {
+                companion_capture.observe_damage(victim, hit->point, hit->normal, game_time_ms());
+                return;
+            }
+            const auto enemy = enemy_mirror.live_enemy_id(victim);
+            const auto blood = enemy ? stock_enemy_blood(victim) : 0;
+            if (!blood) return;
+            SharedHitEffect effect{map, enemy, hit->point, stock_blood_rotation(hit->normal), 0,
+                                   static_cast<std::uint8_t>(blood), 0};
+            const std::lock_guard<std::mutex> lock(mailbox);
+            if (witnessed_hits.size() < MaxPendingPartyHits) witnessed_hits.push_back({effect, 0});
+        } catch (...) {
+            // Visual feedback never changes the stock hit or damage result.
+        }
+    }
+
     /// Contains bridge exceptions within the UE4SS lifecycle callback.
     void on_tick(AActor* actor) noexcept {
         const auto thread = GetCurrentThreadId();
@@ -6397,6 +6560,7 @@ void GameBridge::start() {
             }
             shared->on_footstep(notify, frame, false);
             shared->on_stock_hit(receiver, notify, frame);
+            shared->on_companion_damage(receiver, notify, frame);
             try { shared->watch_guest_target_damage(receiver, notify, frame, false); }
             catch (...) { shared->native_enemy_receipts.clear(); }
         }, options(L"Observe stock events before dispatch"));

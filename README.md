@@ -27,7 +27,7 @@ The menu shows three save rows and four player rows. Filled rows beyond those co
 - **New save** captures the party's checkpoints. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.
 - Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Click your own player row to heal yourself. Heal refills a living character's health, stamina, and hunger and clears stock harmful conditions.
 - Use **Teleport everyone** to bring over all eligible guests. Use **Banned list** near **Leave** to review bans and unban players. Bans follow Steam accounts across the host's lobbies and game restarts.
-- **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The menu shows **PvP on** in green.
+- **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The same artwork fades between gray for **PvP off** and green for **PvP on**.
 - **New server** creates a fresh lobby and disconnects the current party. Named save slots stay available.
 
 Checkpoints record active Abyss Curse and wall-climb states. A saved climb resumes at a stock landing position. The game reassesses the curse during play and rebuilds hired companions during normal map loading. Story and quest progression remain in the stock campaign save.

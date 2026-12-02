@@ -147,13 +147,14 @@ class MultiplayerMenu {
     static constexpr float DropdownInset = 13.0f;
     static constexpr float DropdownGap = 8.0f;
     static constexpr float DropdownHeight = 4 * DropdownButtonHeight + 3 * DropdownGap + 2 * DropdownInset;
+    static constexpr ULONGLONG PvpFadeMs = 180; ///< Stock gray to green transition duration.
     static constexpr std::array<float, 4> PaperInk{0.075f, 0.043f, 0.021f, 1.0f};
     static constexpr std::array<float, 4> ButtonInk{0.95f, 0.88f, 0.69f, 1.0f};
 
     /// Keeps each click mapped to either a session action or a local row selection.
     enum class Control { pick_slot, pick_empty, pick_player, invite, leave, save, new_slot, load, duplicate, delete_slot,
                          new_server, teleport, teleport_all, heal, kick, ban, dismiss_actions,
-                         banned_list, close_bans, unban, pvp_off, pvp_on, confirm, cancel, close };
+                         banned_list, close_bans, unban, pvp, confirm, cancel, close };
 
     /// Chooses the stock brush and text alignment for a control.
     enum class Art { action, slot, orange, red };
@@ -195,6 +196,7 @@ public:
         dropdown_ = Dropdown::none;
         action_target_ = 0;
         bans_open_ = false;
+        pvp_fade_started_ = 0;
         commands_.clear();
         menu_ui::no_args(shell, L"/Script/UMG.Widget:RemoveFromParent");
         if (usable(owner)) {
@@ -227,6 +229,7 @@ public:
             if (log) log("Opened the stock-styled multiplayer menu.");
         }
         if (!previous_ || view != *previous_) refresh(view);
+        if (pvp_fade_started_) animate_pvp(game_time_ms());
     }
 
     /// Handles only this menu's bindings after the native click reaches its own button.
@@ -275,8 +278,7 @@ public:
         case Control::close_bans: show_bans(false); return;
         case Control::unban: send(MenuAction::unban, found->second.id); return;
         case Control::teleport_all: confirm(object, MenuAction::teleport_all); return;
-        case Control::pvp_off:
-        case Control::pvp_on: send(MenuAction::pvp); return;
+        case Control::pvp: send(MenuAction::pvp); return;
         }
     }
 
@@ -317,7 +319,7 @@ private:
                     Art art = Art::action, bool interactive = true) {
         auto* widget = create(L"/Script/UMG.Button");
         const bool tinted = art == Art::orange || art == Art::red;
-        const bool stock_row = art == Art::slot && control != Control::pvp_off && control != Control::banned_list;
+        const bool stock_row = art == Art::slot && control != Control::banned_list;
         const bool row = stock_row || tinted;
         auto* text = label(caption, row ? 13 : 14, art == Art::action || art == Art::red, !row);
         auto* slot = menu_ui::add(widget, text);
@@ -326,7 +328,7 @@ private:
         menu_ui::set_button_padding(slot, padding);
         menu_ui::set(slot, L"/Script/UMG.ButtonSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                      L"ByteProperty", std::uint8_t{0});
-        if (art == Art::action) menu_ui::set_button_style(widget, control == Control::pvp_on);
+        if (art == Art::action) menu_ui::set_button_style(widget);
         else menu_ui::set_slot_style(widget, stock_row && interactive);
         if (tinted) {
             const std::array<float, 4> tint = art == Art::orange ?
@@ -436,6 +438,23 @@ private:
                place(ban_list_, 259, 235, 501, VisibleBanRows * RowPitch, ban_dialog_);
     }
 
+    /// Keeps both visual states independent of the host-only input button.
+    bool build_pvp() {
+        auto* gray = create(L"/Script/UMG.Image");
+        pvp_color_ = create(L"/Script/UMG.Image");
+        auto* action = button(Control::pvp, L"PvP off");
+        if (!gray || !pvp_color_ || !action ||
+            !menu_ui::set_option_tab_image(gray) || !menu_ui::set_option_tab_image(pvp_color_)) return false;
+        menu_ui::enable(gray, false); // Slate applies its stock desaturation to the original artwork.
+        for (auto* layer : {gray, pvp_color_}) {
+            if (!menu_ui::set(layer, L"/Script/UMG.Widget:SetVisibility", L"InVisibility",
+                              L"EnumProperty", std::uint8_t{3}) || !place(layer, 526, 495, 184, 45)) return false;
+        }
+        return menu_ui::set(action, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor",
+                            L"StructProperty", std::array<float, 4>{0, 0, 0, 0}) &&
+               place(action, 526, 495, 184, 45);
+    }
+
     /// Uses a stock scroll box per list. The design scales to the viewport through UMG.
     bool build() {
         auto* paper = create(L"/Script/UMG.Image");
@@ -453,14 +472,12 @@ private:
             !place(entry_, 64, 495, 426, 45)) return false;
         if (!menu_ui::set_font(entry_, 14) ||
             !menu_ui::set_text(entry_, L"/Script/UMG.EditableTextBox:SetHintText", L"InText", L"Slot or server name (optional)")) return false;
-        pvp_off_ = button(Control::pvp_off, L"PvP off", 0, Art::slot);
-        pvp_on_ = button(Control::pvp_on, L"PvP on");
         ban_toggle_ = button(Control::banned_list, L"Banned list", 0, Art::slot);
         return place(button(Control::close, L"Close"), 824, 83, 132, 46) &&
                place(button(Control::invite, L"Invite Friends"), 764, 159, 192, 46) &&
                place(button(Control::new_slot, L"New save"), 64, 432, 148, 48) &&
                place(button(Control::teleport_all, L"Teleport everyone"), 526, 432, 430, 48) &&
-               place(pvp_off_, 526, 495, 184, 45) && place(pvp_on_, 526, 495, 184, 45) &&
+               build_pvp() &&
                place(button(Control::new_server, L"New server"), 723, 495, 233, 45) &&
                place(button(Control::leave, L"Leave"), 64, 553, 130, 46) &&
                place(ban_toggle_, 211, 555, 150, 42) && build_actions() && build_bans() && build_dialog();
@@ -533,6 +550,9 @@ private:
             menu_ui::show(ban_dialog_, false);
         }
         if (bans_open_ && (!previous_ || previous_->bans != view.bans)) refresh_bans(view.bans);
+        if (!previous_ || previous_->pvp_enabled != view.pvp_enabled) {
+            set_pvp_visual(view.pvp_enabled, previous_.has_value());
+        }
         previous_ = view;
         update_controls();
     }
@@ -668,8 +688,10 @@ private:
             case Control::banned_list: enabled &= view.can_manage_bans; break;
             case Control::unban:
             case Control::close_bans: enabled = !pending_ && bans_open_ && view.can_manage_bans; break;
-            case Control::pvp_off: enabled &= host && !view.pvp_enabled; break;
-            case Control::pvp_on: enabled &= host && view.pvp_enabled; break;
+            case Control::pvp:
+                enabled &= host;
+                caption = view.pvp_enabled ? L"PvP on" : L"PvP off";
+                break;
             case Control::pick_slot:
             case Control::pick_empty:
                 enabled &= host;
@@ -695,8 +717,32 @@ private:
             }
         }
         menu_ui::enable(entry_, base);
-        menu_ui::show(pvp_off_, !view.pvp_enabled);
-        menu_ui::show(pvp_on_, view.pvp_enabled);
+    }
+
+    /// Interpolates the original colored tab over its gray copy only while the state is changing.
+    void animate_pvp(ULONGLONG now) {
+        const auto t = std::min(1.0f, static_cast<float>(now - pvp_fade_started_) / static_cast<float>(PvpFadeMs));
+        const auto eased = t * t * (3.0f - 2.0f * t);
+        const auto opacity = pvp_from_ + (pvp_to_ - pvp_from_) * eased;
+        if (pvp_opacity_ != opacity) {
+            pvp_opacity_ = opacity;
+            menu_ui::set(pvp_color_, L"/Script/UMG.Widget:SetRenderOpacity", L"InOpacity", L"FloatProperty", opacity);
+        }
+        if (t >= 1.0f) pvp_fade_started_ = 0;
+    }
+
+    /// Initializes immediately on open and reverses smoothly if the player toggles mid-transition.
+    void set_pvp_visual(bool enabled, bool animate) {
+        const auto now = game_time_ms();
+        if (pvp_fade_started_) animate_pvp(now);
+        pvp_to_ = enabled ? 1.0f : 0.0f;
+        if (animate) {
+            pvp_from_ = pvp_opacity_;
+            pvp_fade_started_ = now;
+        } else {
+            pvp_opacity_ = pvp_to_;
+            menu_ui::set(pvp_color_, L"/Script/UMG.Widget:SetRenderOpacity", L"InOpacity", L"FloatProperty", pvp_opacity_);
+        }
     }
 
     /// Opens the confirmation popup with focus on Cancel before a destructive or party-wide action.
@@ -783,8 +829,11 @@ private:
     UObject* players_title_{}; ///< Current player count.
     UObject* entry_{}; ///< Optional name for newly created slot or server.
     UObject* server_{}; ///< Active lobby name.
-    UObject* pvp_off_{}; ///< Neutral stock backing when PvP is off.
-    UObject* pvp_on_{}; ///< Green stock backing when PvP is on.
+    UObject* pvp_color_{}; ///< Colored tab that fades over its stock desaturated copy.
+    ULONGLONG pvp_fade_started_{}; ///< Zero once the visual state is settled.
+    float pvp_from_{}; ///< Opacity at the start of a transition.
+    float pvp_to_{}; ///< Opacity for the current lobby rule.
+    float pvp_opacity_{}; ///< Last opacity applied to Slate.
     UObject* actions_layer_{}; ///< Outside-click surface shared by both row dropdowns.
     DropdownCard player_actions_; ///< Positioned by the selected player row.
     DropdownCard slot_actions_; ///< Positioned by the selected save row.

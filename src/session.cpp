@@ -71,10 +71,10 @@ static_assert(MaxSharedLoot <= std::numeric_limits<std::uint8_t>::max());
 static_assert(MaxDepletedGathers <= std::numeric_limits<std::uint8_t>::max());
 static_assert(MaxHarvestedPlants <= std::numeric_limits<std::uint8_t>::max());
 static_assert(29 + MaxDepletedMines * sizeof(std::uint16_t) + MaxDepletedGathers * sizeof(std::uint64_t) +
-              MaxSharedLoot * (14 + sizeof(std::uint32_t) + MaxLootMeshPath + 15 * sizeof(float)) +
+              MaxSharedLoot * (14 + sizeof(std::uint32_t) + MaxLootMeshPath + 24 * sizeof(float)) +
               MaxHarvestedPlants * (4 + 2 * sizeof(std::uint64_t) + 2 * MaxLootMeshPath + 6 * sizeof(float) +
                                     sizeof(std::uint32_t) + 2 * sizeof(std::uint16_t) + MaxHarvestMaterialLeaf) <= MaxHostLootPayload,
-              "A complete loot delta with replacements must fit in one Steam message.");
+              "A gathered row replaces the carcass-only two-byte fade allowance with a sparkle ID and nine floats.");
 
 /// Verifies a scalar before it participates in later game or interpolation math.
 bool valid_scalar(float value, float limit) {
@@ -123,6 +123,7 @@ bool valid_harvested_plant(const HarvestedPlant& plant) {
 /// Limits network visuals to canonical stock item and corpse packages.
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath ||
+        (item.sparkle && (!mesh_gather_loot(item.kind) || !valid_gather_sparkle(*item.sparkle))) ||
         (!(item.reach == LootReach{}) && !valid_loot_reach(item.reach)) ||
         (item.fade_ms && (!carve_loot(item.kind) ||
          item.fade_ms > (item.kind == LootKind::fish ? MaxFishFadeMs : MaxCorpseFadeMs)))) return false;
@@ -157,7 +158,7 @@ bool valid_loot_visual(const LootVisual& item) {
 /// A source's asset, link and reach need no repetition when only its pose changes.
 bool same_loot_description(const LootVisual& first, const LootVisual& second) {
     return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy &&
-           first.mesh == second.mesh && first.reach == second.reach;
+           first.mesh == second.mesh && first.reach == second.reach && first.sparkle == second.sparkle;
 }
 
 /// A running fade does not require repeated timing updates for existing viewers.
@@ -2418,7 +2419,7 @@ void Session::update_loot(const LootView& view) {
         const auto& item = view.items[index];
         const auto pose = valid_sample(item.pose);
         if (!pose || !valid_loot_visual(item) || (!carve_loot(item.kind) && committed_loot_.count(item.id))) continue;
-        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body, item.fade_ms, item.reach});
+        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body, item.fade_ms, item.reach, item.sparkle});
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
     std::stable_sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) {
@@ -2528,6 +2529,14 @@ void Session::send_loot(PeerId peer, Guest& guest) {
             for (const auto offset : item.reach.offset) append_scalar(bytes, offset);
             append_scalar(bytes, item.reach.radius);
             append_scalar(bytes, item.reach.half_height);
+            if (mesh_gather_loot(item.kind)) {
+                append(bytes, item.sparkle ? item.sparkle->blueprint : std::uint16_t{0});
+                if (item.sparkle) {
+                    for (const auto axis : item.sparkle->location) append_scalar(bytes, axis);
+                    for (const auto angle : item.sparkle->rotation) append_scalar(bytes, angle);
+                    for (const auto scale : item.sparkle->scale) append_scalar(bytes, scale);
+                }
+            }
         }
         append_scalar(bytes, item.pose.x);
         append_scalar(bytes, item.pose.y);
@@ -2668,12 +2677,24 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
             for (auto& offset : item.reach.offset) if (!reader.scalar(offset, MaxLootReachOffsetCm)) return;
             if (!reader.scalar(item.reach.radius, MaxLootReachSizeCm) ||
                 !reader.scalar(item.reach.half_height, MaxLootReachSizeCm)) return;
+            if (mesh_gather_loot(item.kind)) {
+                std::uint16_t blueprint{};
+                if (!reader.read(blueprint) || blueprint > 999) return;
+                if (blueprint) {
+                    auto& sparkle = item.sparkle.emplace();
+                    sparkle.blueprint = blueprint;
+                    for (auto& axis : sparkle.location) if (!reader.scalar(axis, 2500.0f)) return;
+                    for (auto& angle : sparkle.rotation) if (!reader.scalar(angle, 360.0f)) return;
+                    for (auto& scale : sparkle.scale) if (!reader.scalar(scale, 10.0f)) return;
+                }
+            }
         } else {
             if (!base || !known) return;
             item.kind = position->kind;
             item.enemy = position->enemy;
             item.mesh = position->mesh;
             item.reach = position->reach;
+            item.sparkle = position->sparkle;
         }
         if (!reader.scalar(item.pose.x, CoordinateLimit) ||
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||

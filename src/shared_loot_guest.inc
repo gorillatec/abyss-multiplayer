@@ -9,8 +9,9 @@ class SharedLootDisplay {
         EnemyDeathAppearance death;
         LootBodyTransform placement; // Last successfully applied stock visual transform.
         LootKind kind; // Keeps a stock fading mesh alive only through its authored tail.
-        bool fruit_sparkle{}; // The looping component belongs to this fruit replica.
-        ULONGLONG sparkle_attempt{}; // Retry sparingly if the stock tree class has not streamed in yet.
+        RemoteEffectSlot sparkle; // The looping stock marker belongs to the available pickup replica.
+        std::optional<GatherSparkle> gather_sparkle{}; // Last authenticated marker setup for a mesh-backed plant.
+        ULONGLONG sparkle_attempt{}; // Retry sparingly if the stock Blueprint class has not streamed in yet.
         ULONGLONG gather_retire_at{}; // Gives a reliable harvest row time to arrive after a grant.
     };
 
@@ -46,17 +47,36 @@ class SharedLootDisplay {
             {rotation[0], rotation[1], rotation[2]}, false, hit, true);
     }
 
-    /// Attaches the exact stock fruit sparkle with the Blueprint's gold particle settings.
-    static bool spawn_fruit_sparkle(AActor* actor, std::uint32_t pickup_id) {
-        constexpr std::string_view Asset =
+    /// Finds the authored component template on this loaded stock Blueprint class.
+    static UObject* collection_sparkle_template(UObject* owner) {
+        if (!usable(owner)) return nullptr;
+        const auto path = owner->GetPathName() + L":PS_CollectionPoint_GEN_VARIABLE";
+        auto* stock = find(path.c_str());
+        return usable(stock) && stock->GetOuterPrivate() == owner ? stock : nullptr;
+    }
+
+    /// Resolves the exact variant, falling back only through its verified gathering parents.
+    static UObject* plant_sparkle_template(std::uint16_t blueprint) {
+        auto digits = std::to_wstring(blueprint);
+        const auto name = L"BP_GM_ItemCollecting" + std::wstring(3 - digits.size(), L'0') + digits;
+        const auto path = L"/Game/MadeInAbyss/Placeables/Gimmicks/" + name + L"." + name + L"_C";
+        auto* object = find(path.c_str());
+        auto* type = usable(object) && object->IsA<UClass>() ? static_cast<UClass*>(object) : nullptr;
+        return SharedLootNative::gather_sparkle_template(type);
+    }
+
+    /// Attaches the stock marker with the exact Blueprint particle parameters.
+    static bool spawn_collection_sparkle(AActor* actor, UObject* stock, CharacterEffect effect, RemoteEffectSlot& sparkle,
+                                         bool fruit) {
+        constexpr std::string_view Grass =
             "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_PointGrass.PS_Collection_PointGrass";
-        auto* apple = find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C");
-        auto* stock = find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C:PS_CollectionPoint_GEN_VARIABLE");
+        constexpr std::string_view Default =
+            "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_Point.PS_Collection_Point";
         auto* particle_type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystemComponent"));
-        if (!usable(apple) || !usable(stock) || !usable(particle_type) || stock->GetOuterPrivate() != apple ||
-            stock->GetClassPrivate() != particle_type) return false;
+        if (!usable(stock) || !usable(particle_type) || stock->GetClassPrivate() != particle_type) return false;
         auto* asset = object_field(stock, L"Template");
-        if (!asset || item_name(asset->GetPathName()) != Asset) return false;
+        effect.asset = asset ? item_name(asset->GetPathName()) : std::string{};
+        if (effect.asset != Grass && (fruit || (effect.asset != Default && effect.asset != StockBaitMarker))) return false;
 
         const auto size = particle_type->GetPropertiesSize();
         auto* parameters = scalar(stock, L"InstanceParameters", L"ArrayProperty", sizeof(FScriptArray), size);
@@ -77,11 +97,6 @@ class SharedLootDisplay {
         if (source->Num() <= 0 || source->Num() > 32 || source->Max() < source->Num() || !source->GetData() ||
             !std::isfinite(max_distance) || max_distance <= 0.0f || max_distance > KeepRange) return false;
 
-        CharacterEffect effect;
-        effect.asset = Asset;
-        effect.instance = pickup_id;
-        effect.rotation[0] = -90.0f; // The replica is at AppleMesh, which is pitched +90 from the stock emitter's root.
-        RemoteEffectSlot sparkle;
         if (!spawn_remote_effect(sparkle, actor, effect, false, false)) return false;
         auto* component = owned_effect_component(sparkle);
         if (!component || component->GetOuterPrivate() != actor || component->GetClassPrivate() != particle_type) {
@@ -97,12 +112,31 @@ class SharedLootDisplay {
         return true;
     }
 
-    /// Keeps one stock sparkle on attached fruit and none on fallen apples.
-    static void show_fruit_sparkle(AActor* actor, Display& display, const LootVisual& item, ULONGLONG now) {
-        if (display.kind != LootKind::fruit || item.mesh != StockAppleMesh || display.fruit_sparkle ||
+    /// Displays the fruit marker or the exact host-authorized marker for this available plant.
+    static void show_pickup_sparkle(AActor* actor, Display& display, const LootVisual& item, ULONGLONG now) {
+        if (display.gather_sparkle != item.sparkle) {
+            stop_remote_effect(display.sparkle);
+            display.gather_sparkle = item.sparkle;
+            display.sparkle_attempt = 0;
+        }
+        const bool fruit = display.kind == LootKind::fruit && item.mesh == StockAppleMesh;
+        if ((!fruit && (!mesh_gather_loot(display.kind) || !item.sparkle || !valid_gather_sparkle(*item.sparkle))) ||
+            display.sparkle.spawned ||
             now < display.sparkle_attempt) return;
         display.sparkle_attempt = now + 1000;
-        display.fruit_sparkle = spawn_fruit_sparkle(actor, item.id);
+        CharacterEffect effect;
+        effect.instance = item.id;
+        UObject* stock{};
+        if (fruit) {
+            stock = collection_sparkle_template(find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C"));
+            effect.rotation[0] = -90.0f; // AppleMesh is pitched +90 relative to the native marker root.
+        } else {
+            stock = plant_sparkle_template(item.sparkle->blueprint);
+            effect.location = item.sparkle->location;
+            effect.rotation = item.sparkle->rotation;
+            effect.scale = item.sparkle->scale;
+        }
+        spawn_collection_sparkle(actor, stock, std::move(effect), display.sparkle, fruit);
     }
 
 public:
@@ -133,7 +167,7 @@ public:
                     entry->second.gather_retire_at = 0;
                     const auto placement = visual_pose(*item);
                     if (placement != entry->second.placement && place(actor, placement)) entry->second.placement = placement;
-                    show_fruit_sparkle(actor, entry->second, *item, now);
+                    show_pickup_sparkle(actor, entry->second, *item, now);
                 }
                 if (carve_loot(entry->second.kind)) {
                     const bool corpse = entry->second.kind == LootKind::corpse;
@@ -142,6 +176,7 @@ public:
                 }
                 ++entry;
             } else {
+                stop_remote_effect(entry->second.sparkle);
                 if (!item && usable(actor) && actor->GetWorld() == world && gather_loot(entry->second.kind) &&
                     entry->second.kind != LootKind::gather_marker) {
                     const auto spent = std::ranges::find(view.harvested_plants, entry->first, &HarvestedPlant::source_id);
@@ -194,7 +229,7 @@ public:
             if (identity.Get() == actor) {
                 Display visual{identity, {}, visual_pose(*nearest_source), nearest_source->kind};
                 if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
-                show_fruit_sparkle(actor, visual, *nearest_source, now);
+                show_pickup_sparkle(actor, visual, *nearest_source, now);
                 display_.emplace(nearest_source->id, std::move(visual));
                 return;
             }
@@ -258,7 +293,8 @@ public:
     /// Retires only display actors created by this module.
     /// Hides only the prompt currently borrowed by this module.
     void clear() {
-        for (const auto& [id, entry] : display_) {
+        for (auto& [id, entry] : display_) {
+            stop_remote_effect(entry.sparkle);
             if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) actor->K2_DestroyActor();
         }
         display_.clear();
@@ -329,6 +365,7 @@ private:
         if (!before_mid || !after_mid) return;
         HarvestFade fade{old->second.actor, EffectIdentity(before_mid), EffectIdentity(after_mid), now};
         if (!SharedLootNative::stock_fade_alpha(before_mid, 1.0f) || !SharedLootNative::stock_fade_alpha(after_mid, 0.0f)) return;
+        stop_remote_effect(old->second.sparkle); // Stock harvest deactivates the collection marker before the old mesh retires.
         display.fade = fade;
         display_.erase(old);
     }

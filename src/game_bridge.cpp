@@ -2181,8 +2181,12 @@ void sync_held_visual(Replica& proxy, UWorld* world, AActor* body_actor, Pose or
 
 /// Returns the owned replica component selected by a cosmetic effect.
 UObject* effect_component(UObject* owner, EffectAnchor anchor) {
-    auto* component = object_field(owner, L"SkeletalMeshComponent");
-    return component || anchor == EffectAnchor::body ? component : object_field(owner, L"StaticMeshComponent");
+    if (auto* component = object_field(owner, L"SkeletalMeshComponent")) return component;
+    if (anchor == EffectAnchor::held_item ||
+        (usable(owner) && owner->GetClassPrivate() == find(L"/Script/Engine.StaticMeshActor"))) {
+        return object_field(owner, L"StaticMeshComponent");
+    }
+    return nullptr;
 }
 
 /// Restricts local Silkfang cue playback to the two stock bursts in its normal shot.

@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "44"; // Adds authored harvest fade timing to the reliable loot view.
+constexpr char LobbyVersion[] = "45"; // Shares authored collection sparkles on mesh-based gathering nodes.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.

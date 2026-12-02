@@ -430,6 +430,11 @@ inline bool gather_loot(LootKind kind) {
            kind == LootKind::gather_take_out || kind == LootKind::gather_bait;
 }
 
+/// A gathering mesh can also carry the stock collection emitter at its own relative transform.
+inline bool mesh_gather_loot(LootKind kind) {
+    return gather_loot(kind) && kind != LootKind::gather_marker;
+}
+
 /// Both attached and detached stock apples use a skeletal mesh.
 inline bool skeletal_loot(LootKind kind) {
     return carve_loot(kind) || kind == LootKind::ground_skeletal || kind == LootKind::fruit;
@@ -499,6 +504,25 @@ inline bool valid_loot_reach(const LootReach& reach) {
            });
 }
 
+/// Authored collection emitter on a visible stock gathering mesh.
+struct GatherSparkle {
+    std::uint16_t blueprint{}; ///< Authored numeric suffix of the stock BP_GM_ItemCollecting class.
+    std::array<float, 3> location{}; ///< Emitter offset in centimeters relative to the shared mesh.
+    std::array<float, 3> rotation{}; ///< Emitter pitch, yaw and roll in degrees.
+    std::array<float, 3> scale{1, 1, 1}; ///< Authored emitter scale relative to that mesh.
+    bool operator==(const GatherSparkle& other) const {
+        return blueprint == other.blueprint && location == other.location && rotation == other.rotation && scale == other.scale;
+    }
+};
+
+/// Checks the stock Blueprint key and prevents unbounded emitter transforms.
+inline bool valid_gather_sparkle(const GatherSparkle& sparkle) {
+    return sparkle.blueprint > 0 && sparkle.blueprint <= 999 &&
+           std::all_of(sparkle.location.begin(), sparkle.location.end(), [](float value) { return std::abs(value) <= 2500.0f; }) &&
+           std::all_of(sparkle.rotation.begin(), sparkle.rotation.end(), [](float value) { return std::abs(value) <= 360.0f; }) &&
+           std::all_of(sparkle.scale.begin(), sparkle.scale.end(), [](float value) { return value > 0.0f && value <= 10.0f; });
+}
+
 /// A display-only copy of a stock loot source on the host's map.
 struct LootVisual {
     std::uint32_t id{}; ///< Never reused within the host instance.
@@ -509,9 +533,10 @@ struct LootVisual {
     std::optional<LootBodyTransform> body{}; ///< Separate pose for a skeletal pickup or bait marker.
     std::uint16_t fade_ms{}; ///< Remaining native fade, or zero while the source can be claimed.
     LootReach reach{}; ///< The native source overlap volume, sent with its reliable description.
+    std::optional<GatherSparkle> sparkle{}; ///< Optional authored emitter on a mesh-backed gather source.
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
-               fade_ms == other.fade_ms && reach == other.reach && pose.x == other.pose.x && pose.y == other.pose.y &&
+               fade_ms == other.fade_ms && reach == other.reach && sparkle == other.sparkle && pose.x == other.pose.x && pose.y == other.pose.y &&
                pose.z == other.pose.z && pose.yaw == other.pose.yaw;
     }
 };

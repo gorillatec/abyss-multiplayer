@@ -408,6 +408,8 @@ inline constexpr std::uint16_t MaxFishFadeMs = 467; ///< Remaining stock fillet 
 inline constexpr std::size_t MaxDepletedMines = 240; ///< Fits large stock maps and the one-byte reliable roster count.
 inline constexpr std::size_t MaxDepletedGathers = 224; ///< Bounded stock plant states within the loot envelope.
 inline constexpr std::size_t MaxHarvestedPlants = 64; ///< Nearby stock after-mesh fallbacks per viewer.
+inline constexpr std::size_t MaxHarvestMaterialLeaf = 64; ///< Compact before-material name within the after mesh's directory.
+inline constexpr std::uint16_t MaxHarvestFadeMs = 5000; ///< Upper bound for each authored opacity track.
 inline constexpr std::uint16_t GlassRockIndexBit = 0x8000; ///< Keeps glass obstructions separate from mining indices.
 inline constexpr std::size_t MaxPendingMining = MaxGuests * 2; ///< Bounds one-shot native mining reports.
 /// Stock presentation and interaction family.
@@ -533,8 +535,13 @@ struct HarvestedPlant {
     std::string mesh; ///< The host plant's actual cooked MeshAfter asset.
     std::string material; ///< Optional authored slot-zero material in the same stock directory.
     LootBodyTransform body{}; ///< Host component placement, separate from collectible loot.
+    std::uint32_t source_id{}; ///< Previously available host loot ID. Zero means a settled visual only.
+    std::string before_material{}; ///< Optional cooked before-material leaf in the same directory.
+    std::uint16_t before_ms{}, after_ms{}; ///< Stock before-fade and after-fade durations, in milliseconds.
     bool operator==(const HarvestedPlant& other) const {
-        return placement == other.placement && mesh == other.mesh && material == other.material && body == other.body;
+        return placement == other.placement && mesh == other.mesh && material == other.material && body == other.body &&
+               source_id == other.source_id && before_material == other.before_material &&
+               before_ms == other.before_ms && after_ms == other.after_ms;
     }
 };
 
@@ -552,6 +559,19 @@ inline bool valid_harvested_plant_assets(std::string_view mesh, std::string_view
     };
     return stock_asset(mesh) && (material.empty() || (stock_asset(material) &&
            mesh.substr(0, mesh.rfind('/')) == material.substr(0, material.rfind('/'))));
+}
+
+/// Accepts a leaf or an empty override, without allowing a supplied directory or object suffix.
+inline bool valid_harvest_material_leaf(std::string_view leaf) {
+    return leaf.size() <= MaxHarvestMaterialLeaf &&
+           leaf.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string_view::npos;
+}
+
+/// Reconstructs the stock before-material object path inside the validated after mesh's directory.
+inline std::string harvest_material_path(std::string_view mesh, std::string_view leaf) {
+    if (leaf.empty() || !valid_harvest_material_leaf(leaf) || !valid_harvested_plant_assets(mesh, {})) return {};
+    std::string path(mesh.substr(0, mesh.rfind('/') + 1));
+    return path.append(leaf).append(".").append(leaf);
 }
 
 /// Snapshot of shared loot and depleted stock gathering and mining points for one map.

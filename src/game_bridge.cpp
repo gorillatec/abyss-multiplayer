@@ -6022,8 +6022,8 @@ struct GameBridge::Impl {
                 reported_loot_ = true;
                 log("Guest received claimable stock pickups from the host.");
             }
-            loot_display.show(world, map, pose, *view, enemy_mirror, now, log);
             loot_display.show_harvested(world, pose, view->harvested_plants, loot_native, now);
+            loot_display.show(world, map, pose, *view, enemy_mirror, loot_native, now, log);
             if (std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
                 return loot_host && peer.peer == loot_host && peer.map == map;
             })) {

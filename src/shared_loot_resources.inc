@@ -553,6 +553,7 @@ private:
         return true;
     }
 
+public:
     /// Reads or restores the exact Alpha value used by the stock timeline.
     static std::optional<float> stock_fade_alpha(UObject* material, std::optional<float> restore = {}) {
         auto* call = function(restore ? L"/Script/Engine.MaterialInstanceDynamic:SetScalarParameterValue" :
@@ -586,45 +587,89 @@ private:
         return materials->Num() ? entries[0] : nullptr;
     }
 
-    /// Copies the verified stock after mesh, its slot-zero material and actual world component transform.
-    static std::optional<HarvestedPlant> capture_harvested_plant(AActor* actor, std::uint64_t placement) {
-        auto* mesh = gather_part(actor, 1);
-        auto* asset = object_field(mesh, L"StaticMesh");
+    /// Reads an owned plant mesh's authored material, omitting a verified mesh default when requested.
+    static std::optional<std::string> harvest_slot_material(UObject* mesh, UObject* asset, std::string_view directory_mesh,
+                                                           bool omit_default = false) {
         auto* mesh_type = find(L"/Script/Engine.StaticMesh");
-        if (!valid_gather_placement_key(placement) || !asset || !usable(mesh_type) || asset->GetClassPrivate() != mesh_type) {
-            return std::nullopt;
-        }
-        const auto body = corpse_body(actor, mesh, L"/Script/Engine.StaticMeshComponent");
-        auto path = mesh_path(mesh, L"StaticMesh");
+        if (!asset || !usable(mesh_type) || asset->GetClassPrivate() != mesh_type) return std::nullopt;
         const auto override = first_material_override(mesh);
-        if (!body || !override || !valid_harvested_plant_assets(path, {})) return std::nullopt;
+        if (!override) return std::nullopt;
         auto* material = *override;
-        std::string material_path;
-        if (material) {
-            if (!usable(material)) return std::nullopt;
-            if (material->GetClassPrivate() == find(L"/Script/Engine.MaterialInstanceDynamic")) {
-                if (material->GetOuterPrivate() != mesh) return std::nullopt;
-                material = object_field(material, L"Parent"); // The stock fade MID is owned by this mesh, not a replicable asset.
-                if (!material) return std::nullopt;
-            }
-            if (material->GetClassPrivate() == find(L"/Script/Engine.MaterialInstanceConstant")) {
-                material_path = item_name(material->GetPathName());
-            }
-            if (material_path.empty() || !valid_harvested_plant_assets(path, material_path)) {
-                // An out-of-package material may be the stock mesh's own default. No override is needed in that case.
-                auto* get = function(L"/Script/Engine.StaticMesh:GetMaterial", 2, 16);
-                auto* output = get ? scalar(get, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), get->GetParmsSize()) : nullptr;
-                if (!output || get->GetOuterPrivate() != mesh_type ||
-                    !scalar(get, L"MaterialIndex", L"IntProperty", sizeof(std::int32_t), get->GetParmsSize())) return std::nullopt;
-                alignas(8) std::array<std::byte, 16> frame{}; // Slot zero.
-                asset->ProcessEvent(get, frame.data());
-                if (*output->ContainerPtrToValuePtr<UObject*>(frame.data()) != material) return std::nullopt;
-                material_path.clear();
-            }
+        if (!material) return std::string{};
+        if (!usable(material)) return std::nullopt;
+        if (material->GetClassPrivate() == find(L"/Script/Engine.MaterialInstanceDynamic")) {
+            if (material->GetOuterPrivate() != mesh) return std::nullopt;
+            material = object_field(material, L"Parent"); // A stock fade MID belongs to its component, not the package.
+            if (!material) return std::nullopt;
         }
-        return HarvestedPlant{placement, std::move(path), std::move(material_path), *body};
+        auto path = material->GetClassPrivate() == find(L"/Script/Engine.MaterialInstanceConstant") ?
+            item_name(material->GetPathName()) : std::string{};
+        const bool can_send = !path.empty() && valid_harvested_plant_assets(directory_mesh, path);
+        if (can_send && !omit_default) return path;
+
+        auto* get = function(L"/Script/Engine.StaticMesh:GetMaterial", 2, 16);
+        auto* output = get ? scalar(get, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), get->GetParmsSize()) : nullptr;
+        if (output && get->GetOuterPrivate() == mesh_type &&
+            scalar(get, L"MaterialIndex", L"IntProperty", sizeof(std::int32_t), get->GetParmsSize())) {
+            alignas(8) std::array<std::byte, 16> frame{}; // A zero MaterialIndex reads the cooked slot zero.
+            asset->ProcessEvent(get, frame.data());
+            if (*output->ContainerPtrToValuePtr<UObject*>(frame.data()) == material) return std::string{};
+        }
+        return can_send ? std::optional(std::move(path)) : std::nullopt;
     }
 
+    /// Records a transition only for the exact earlier display and the live stock fade timelines.
+    static void capture_harvest_fade(AActor* actor, HarvestedPlant& plant, const LootVisual* prior) {
+        if (!prior || !prior->id || !gather_loot(prior->kind) || prior->kind == LootKind::gather_marker) return;
+        auto* before = gather_part(actor, 0);
+        auto* asset = object_field(before, L"StaticMesh");
+        if (!asset || mesh_path(before, L"StaticMesh") != prior->mesh || !valid_harvested_plant_assets(prior->mesh, {})) return;
+        auto material = harvest_slot_material(before, asset, plant.mesh, true);
+        if (!material) return;
+        if (!material->empty()) {
+            const auto slash = material->find_last_of('/');
+            const auto dot = material->find('.', slash);
+            *material = material->substr(slash + 1, dot - slash - 1);
+            if (!valid_harvest_material_leaf(*material)) return;
+        }
+
+        auto* field = scalar(actor, L"FadeOutTime", L"FloatProperty", sizeof(float), actor->GetClassPrivate()->GetPropertiesSize());
+        const auto time = field ? *field->ContainerPtrToValuePtr<float>(actor) : 0.0f;
+        if (!std::isfinite(time) || time <= 0.0f) return;
+        // Cooked MeshBeforeFadeOut uses 2/Time; MeshAfterFadeIn uses Time/2 on its own timeline.
+        const std::array rates{2.0f / time, time / 2.0f};
+        std::array<std::uint16_t, 2> duration{};
+        for (std::size_t index = 0; index < duration.size(); ++index) {
+            auto* timeline = gather_timeline(actor, index);
+            if (!timeline || native_float(timeline, L"/Script/Engine.TimelineComponent:GetTimelineLength") != 0.5f) return;
+            const auto rate = native_float(timeline, L"/Script/Engine.TimelineComponent:GetPlayRate");
+            if (!rate || !std::isfinite(*rate) || *rate <= 0.0f || std::abs(*rate - rates[index]) > 0.001f) return;
+            const auto ms = 500.0f / *rate;
+            if (!std::isfinite(ms) || ms < 1.0f || ms > MaxHarvestFadeMs) return;
+            duration[index] = static_cast<std::uint16_t>(std::lround(ms));
+        }
+        plant.source_id = prior->id;
+        plant.before_material = std::move(*material);
+        plant.before_ms = duration[0];
+        plant.after_ms = duration[1];
+    }
+
+    /// Copies the verified stock after mesh, material and actual world component transform.
+    static std::optional<HarvestedPlant> capture_harvested_plant(AActor* actor, std::uint64_t placement,
+                                                                const LootVisual* prior = nullptr) {
+        auto* mesh = gather_part(actor, 1);
+        auto* asset = object_field(mesh, L"StaticMesh");
+        auto path = mesh_path(mesh, L"StaticMesh");
+        if (!valid_gather_placement_key(placement) || !asset || !valid_harvested_plant_assets(path, {})) return std::nullopt;
+        const auto body = corpse_body(actor, mesh, L"/Script/Engine.StaticMeshComponent");
+        auto material = harvest_slot_material(mesh, asset, path);
+        if (!body || !material) return std::nullopt;
+        HarvestedPlant plant{placement, std::move(path), std::move(*material), *body};
+        capture_harvest_fade(actor, plant, prior);
+        return plant;
+    }
+
+private:
     /// Finds the two authored TimelineComponents on the verified stock plant.
     static UObject* gather_timeline(AActor* actor, std::size_t index) {
         auto* timeline = object_field(actor, index == 0 ? L"FadeOut" : L"Fade2In");

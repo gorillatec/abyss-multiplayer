@@ -2666,7 +2666,7 @@ void replicates_harvested_plant_fallbacks() {
     view.harvested_plants[1].body.rotation[2] += 5;
     host.update_loot(view);
     const auto delta = take(host);
-    require(delta.bytes.size() == 61 + gray.mesh.size() + gray.material.size() && !host.next_packet(),
+    require(delta.bytes.size() == 62 + gray.mesh.size() + gray.material.size() && !host.next_packet(),
             "one changed gray pose sends only its own row");
     auto malformed = delta;
     const auto material = std::search(malformed.bytes.begin(), malformed.bytes.end(), gray.material.begin(), gray.material.end());
@@ -2691,6 +2691,83 @@ void replicates_harvested_plant_fallbacks() {
     newcomer.update(sample(Second), 150);
     net.flush();
     require(newcomer.visible_loot().harvested_plants.empty(), "map travel retires every old plant fallback");
+}
+
+// Publishes the two authored Eternal Fortunes fade tracks without streaming material opacity.
+void replicates_stock_harvest_fade_timing() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& viewer = net.sessions[A];
+    auto& late = net.sessions[B];
+    const auto here = sample(First);
+    host.update(here, 0);
+    viewer.update(here, 0);
+    late.update(sample(Second), 0);
+    net.flush();
+
+    constexpr std::uint32_t Source = 44;
+    const auto eternal = gather_placement_key(8, 4207);
+    LootView view{First, {{Source, LootKind::gather_pluck, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/058/S_Gm057_Tokoshie01.S_Gm057_Tokoshie01", here.pose, {}, 0, TestPickupReach}}};
+    host.update_loot(view);
+    net.flush();
+    require(viewer.visible_loot().items.size() == 1 && viewer.visible_loot().items.front().id == Source,
+            "the viewer first sees the actual active Eternal Fortunes source");
+
+    const HarvestedPlant transition{eternal, "/Game/MadeInAbyss/Maps/Gimmicks/058/S_Gm057_Tokoshie02.S_Gm057_Tokoshie02",
+        "/Game/MadeInAbyss/Maps/Gimmicks/058/MI_Gm058After.MI_Gm058After", {{12, 22, 32}, {12, -45, 67}},
+        Source, "MI_Gm058", 250, 1000};
+    require(harvest_material_path(transition.mesh, transition.before_material) ==
+                "/Game/MadeInAbyss/Maps/Gimmicks/058/MI_Gm058.MI_Gm058" &&
+            harvest_material_path(transition.mesh, "../MI_Gm058").empty() &&
+            !valid_harvest_material_leaf("MI_Gm058.MI_Gm058") &&
+            !valid_harvest_material_leaf(std::string(MaxHarvestMaterialLeaf + 1, 'a')),
+            "a bounded native material leaf resolves only inside the stock plant's directory");
+    view.items.clear();
+    view.depleted_gathers = {eternal};
+    view.harvested_plants = {transition};
+    host.update_loot(view);
+    const auto fade = take(host);
+    require(fade.peer == A && fade.reliable && !host.next_packet(), "one reliable transition reaches the current viewer");
+
+    require(fade.bytes.size() > transition.before_material.size() + 10, "the changed row carries the before material leaf");
+    const auto leaf_at = fade.bytes.size() - 1 - transition.before_material.size(); // The row is followed by the zero removal count.
+    require(std::equal(transition.before_material.begin(), transition.before_material.end(), fade.bytes.begin() + leaf_at),
+            "corruption cases target the appended before material leaf");
+    const auto flag = leaf_at - 10; // Flag, source, two durations, and text length.
+    const auto rejected = [&](const auto& mutate) {
+        auto malformed = fade;
+        mutate(malformed.bytes);
+        deliver(viewer, Host, malformed);
+        require(viewer.visible_loot().items.size() == 1 && viewer.visible_loot().harvested_plants.empty(),
+                "malformed transition metadata cannot partially retire the active plant");
+    };
+    rejected([flag](auto& bytes) { bytes[flag] = 2; });
+    rejected([flag](auto& bytes) { std::fill_n(bytes.begin() + flag + 1, 4, std::uint8_t{0}); });
+    rejected([flag](auto& bytes) { std::fill_n(bytes.begin() + flag + 5, 2, std::uint8_t{0}); });
+    rejected([flag](auto& bytes) {
+        bytes[flag + 7] = static_cast<std::uint8_t>((MaxHarvestFadeMs + 1) & 0xff);
+        bytes[flag + 8] = static_cast<std::uint8_t>((MaxHarvestFadeMs + 1) >> 8);
+    });
+    rejected([flag](auto& bytes) { bytes[flag + 9] = static_cast<std::uint8_t>(MaxHarvestMaterialLeaf + 1); });
+    rejected([flag](auto& bytes) { bytes[flag + 10] = '/'; });
+    deliver(viewer, Host, fade);
+    require(viewer.visible_loot().items.empty() && !viewer.submit_loot_claim(Source) &&
+            viewer.visible_loot().harvested_plants == std::vector<HarvestedPlant>{transition},
+            "a validated transition retires the pickup and preserves both distinct stock durations");
+
+    view.harvested_plants[0].before_ms = 300;
+    host.update_loot(view);
+    net.flush();
+    deliver(viewer, Host, fade);
+    require(viewer.visible_loot().harvested_plants == view.harvested_plants && viewer.take_loot_grants().empty(),
+            "a replay cannot restart or overwrite a newer fade row or mint a grant");
+    host.update_loot(view);
+    require(!host.next_packet(), "settled timings send no frame updates");
+    late.update(here, 100);
+    net.flush();
+    require(late.visible_loot().items.empty() && late.visible_loot().harvested_plants == view.harvested_plants,
+            "late viewers receive the gray descriptor without an active source to replay");
 }
 
 // Gives distant viewers independent fallback bounds without taking an active pickup's slot.
@@ -3507,6 +3584,7 @@ int main() {
     replicates_loot_deltas();
     replicates_collected_plants();
     replicates_harvested_plant_fallbacks();
+    replicates_stock_harvest_fade_timing();
     harvested_fallbacks_keep_nearest_rows();
     shares_stock_pickup_assets();
     shares_explorer_backpack_rewards();

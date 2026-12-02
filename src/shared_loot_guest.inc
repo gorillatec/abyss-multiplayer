@@ -11,12 +11,21 @@ class SharedLootDisplay {
         LootKind kind; // Keeps a stock fading mesh alive only through its authored tail.
         bool fruit_sparkle{}; // The looping component belongs to this fruit replica.
         ULONGLONG sparkle_attempt{}; // Retry sparingly if the stock tree class has not streamed in yet.
+        ULONGLONG gather_retire_at{}; // Gives a reliable harvest row time to arrive after a grant.
+    };
+
+    /// Both inert meshes use private instances of the host's authored stock materials.
+    struct HarvestFade {
+        FWeakObjectPtr before;
+        EffectIdentity before_mid, after_mid;
+        ULONGLONG started{};
     };
 
     /// A settled plant copies the host's cooked mesh and material independently of the guest's save.
     struct HarvestedDisplay {
         FWeakObjectPtr actor;
         HarvestedPlant stock;
+        std::optional<HarvestFade> fade{};
     };
 
     /// Measures range from the stock pickup anchor.
@@ -98,8 +107,8 @@ class SharedLootDisplay {
 
 public:
     /// Reconciles display-only loot actors with the authoritative same-map roster.
-    void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies, ULONGLONG now,
-              GameBridge::Log log) {
+    void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies,
+              const SharedLootNative& native, ULONGLONG now, GameBridge::Log log) {
         if (view.map != map) {
             clear();
             return;
@@ -121,6 +130,7 @@ public:
             const bool retained = death.fade_started() ? death.fading(now) || (visible && item->kind == LootKind::corpse) : visible;
             if (retained && usable(actor) && actor->GetWorld() == world) {
                 if (item) {
+                    entry->second.gather_retire_at = 0;
                     const auto placement = visual_pose(*item);
                     if (placement != entry->second.placement && place(actor, placement)) entry->second.placement = placement;
                     show_fruit_sparkle(actor, entry->second, *item, now);
@@ -132,6 +142,19 @@ public:
                 }
                 ++entry;
             } else {
+                if (!item && usable(actor) && actor->GetWorld() == world && gather_loot(entry->second.kind) &&
+                    entry->second.kind != LootKind::gather_marker) {
+                    const auto spent = std::ranges::find(view.harvested_plants, entry->first, &HarvestedPlant::source_id);
+                    if (spent == view.harvested_plants.end() ||
+                        (!native.gathering_animation(spent->placement) && !harvested_.contains(spent->placement))) {
+                        auto& deadline = entry->second.gather_retire_at;
+                        if (!deadline) deadline = now + 350;
+                        if (now < deadline) {
+                            ++entry;
+                            continue;
+                        }
+                    }
+                }
                 if (usable(actor)) {
                     if (gather_loot(entry->second.kind)) actor->SetActorHiddenInGame(true);
                     actor->K2_DestroyActor();
@@ -147,6 +170,9 @@ public:
             }
             for (const auto& [placement, entry] : harvested_) {
                 if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) renew(actor);
+                if (entry.fade) {
+                    if (auto* before = static_cast<AActor*>(entry.fade->before.Get()); usable(before)) renew(before);
+                }
             }
         }
         if (now < spawn_at_) return;
@@ -193,9 +219,10 @@ public:
             const auto* plant = find_plant(entry->first);
             if (plant && *plant == entry->second.stock && usable(actor) && actor->GetWorld() == world &&
                 distance(*plant) < KeepRange * KeepRange && !native.gathering_animation(entry->first)) {
+                if (entry->second.fade) update_harvest_fade(entry->second, actor, now);
                 ++entry;
             } else {
-                retire_harvest(actor);
+                retire_harvested(entry->second);
                 entry = harvested_.erase(entry);
             }
         }
@@ -217,7 +244,9 @@ public:
         if (auto* actor = spawn_harvest(world, *nearest)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
-                harvested_.emplace(nearest->placement, HarvestedDisplay{identity, *nearest});
+                HarvestedDisplay display{identity, *nearest};
+                start_harvest_fade(world, display, actor, now);
+                harvested_.emplace(nearest->placement, std::move(display));
                 harvest_retry_.erase(nearest->placement);
                 return;
             }
@@ -234,7 +263,7 @@ public:
         }
         display_.clear();
         unavailable_.clear();
-        for (const auto& [placement, entry] : harvested_) retire_harvest(static_cast<AActor*>(entry.actor.Get()));
+        for (auto& [placement, entry] : harvested_) retire_harvested(entry);
         harvested_.clear();
         harvest_retry_.clear();
         renew_at_ = spawn_at_ = harvest_spawn_at_ = 0;
@@ -246,6 +275,92 @@ private:
         if (!usable(actor)) return;
         actor->SetActorHiddenInGame(true);
         actor->K2_DestroyActor();
+    }
+
+    /// Retires both sides of the handoff on travel, departure, or range eviction.
+    static void retire_harvested(HarvestedDisplay& display) {
+        if (display.fade) retire_harvest(static_cast<AActor*>(display.fade->before.Get()));
+        retire_harvest(static_cast<AActor*>(display.actor.Get()));
+    }
+
+    /// Creates the stock actor-owned slot-zero MID from the mesh's current material.
+    static UObject* harvest_mid(UObject* component) {
+        auto* call = function(L"/Script/Engine.PrimitiveComponent:CreateDynamicMaterialInstance", 4, 32);
+        if (!usable(component) || !call || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return nullptr;
+        const auto size = call->GetParmsSize();
+        auto* result = scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+        if (!result || !scalar(call, L"ElementIndex", L"IntProperty", sizeof(std::int32_t), size) ||
+            !scalar(call, L"SourceMaterial", L"ObjectProperty", sizeof(UObject*), size) ||
+            !scalar(call, L"OptionalName", L"NameProperty", sizeof(FName), size)) return nullptr;
+        alignas(16) std::array<std::byte, 32> frame{}; // Slot zero and the existing stock material.
+        component->ProcessEvent(call, frame.data());
+        auto* material = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+        return usable(material) && material->GetOuterPrivate() == component &&
+            material->GetClassPrivate() == find(L"/Script/Engine.MaterialInstanceDynamic") &&
+            SharedLootNative::first_material_override(component) == material ? material : nullptr;
+    }
+
+    /// Resolves the installed stock MID even when the engine has not assigned it a weak serial.
+    static UObject* harvest_fade_mid(AActor* actor, const EffectIdentity& identity) {
+        auto* component = object_field(actor, L"StaticMeshComponent");
+        if (!component || !identity.address) return nullptr;
+        auto* material = identity.weak.Get();
+        if (!material) material = SharedLootNative::first_material_override(component).value_or(nullptr);
+        return usable(material) && material->GetOuterPrivate() == component && identity.matches(material) ? material : nullptr;
+    }
+
+    /// Adopts a previously visible pickup. A late join has no outgoing actor and shows settled gray.
+    void start_harvest_fade(UWorld* world, HarvestedDisplay& display, AActor* after, ULONGLONG now) {
+        const auto& plant = display.stock;
+        if (!plant.source_id || !plant.before_ms || !plant.after_ms) return;
+        auto old = display_.find(plant.source_id);
+        if (old == display_.end() || !gather_loot(old->second.kind) || old->second.kind == LootKind::gather_marker) return;
+        auto* before = static_cast<AActor*>(old->second.actor.Get());
+        auto* body = usable(before) && before->GetWorld() == world ? object_field(before, L"StaticMeshComponent") : nullptr;
+        if (!body) return;
+        if (!plant.before_material.empty()) {
+            const auto path = harvest_material_path(plant.mesh, plant.before_material);
+            auto* material = path.empty() ? nullptr :
+                load_typed_asset(path, L"/Script/Engine.MaterialInstanceConstant", L"MaterialInstanceConstant");
+            if (!material || !apply_harvest_material(body, material)) return;
+        }
+        auto* before_mid = harvest_mid(body);
+        auto* after_mid = harvest_mid(object_field(after, L"StaticMeshComponent"));
+        if (!before_mid || !after_mid) return;
+        HarvestFade fade{old->second.actor, EffectIdentity(before_mid), EffectIdentity(after_mid), now};
+        if (!SharedLootNative::stock_fade_alpha(before_mid, 1.0f) || !SharedLootNative::stock_fade_alpha(after_mid, 0.0f)) return;
+        display.fade = fade;
+        display_.erase(old);
+    }
+
+    /// Advances the two authored linear Alpha tracks independently, then keeps the gray mesh opaque.
+    static void update_harvest_fade(HarvestedDisplay& display, AActor* after, ULONGLONG now) {
+        auto& fade = *display.fade;
+        const auto elapsed = now - fade.started;
+        const auto phase = [elapsed](std::uint16_t duration) {
+            return static_cast<float>(std::min(elapsed, static_cast<ULONGLONG>(duration))) / duration;
+        };
+        if (auto* before = static_cast<AActor*>(fade.before.Get()); usable(before)) {
+            if (elapsed >= display.stock.before_ms ||
+                !SharedLootNative::stock_fade_alpha(harvest_fade_mid(before, fade.before_mid), 1.0f - phase(display.stock.before_ms))) {
+                retire_harvest(before);
+                fade.before = FWeakObjectPtr{};
+            }
+        }
+        if (fade.after_mid.address) {
+            auto* after_mid = harvest_fade_mid(after, fade.after_mid);
+            if (SharedLootNative::stock_fade_alpha(after_mid, phase(display.stock.after_ms))) {
+                if (elapsed >= display.stock.after_ms) fade.after_mid = {};
+            } else {
+                auto* body = object_field(after, L"StaticMeshComponent");
+                const auto& path = display.stock.material;
+                auto* stock = path.empty() ? nullptr :
+                    load_typed_asset(path, L"/Script/Engine.MaterialInstanceConstant", L"MaterialInstanceConstant");
+                if (body && (path.empty() || stock)) apply_harvest_material(body, stock);
+                fade.after_mid = {};
+            }
+        }
+        if (!fade.before.Get() && !fade.after_mid.address) display.fade.reset();
     }
 
     /// Creates an inert plant using the host's settled material instead of a guest fade instance.

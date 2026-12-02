@@ -896,7 +896,14 @@ public:
             }
             auto& state = found->second;
             if (state.placement != observed.placement) state = SpentGather{observed.placement};
-            if (!state.appearance) state.appearance = capture_harvested_plant(observed.actor, state.placement);
+            if (!state.appearance) {
+                const auto source = sources_.find(observed.actor);
+                const auto* prior = source != sources_.end() && source->second.actor.Get() == observed.actor &&
+                    source->second.kind == SourceKind::gather &&
+                    gather_placement_key(source->second.index, source->second.item) == observed.placement
+                    ? &source->second.visual : nullptr;
+                state.appearance = capture_harvested_plant(observed.actor, state.placement, prior);
+            }
         }
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
             return left.distance < right.distance;

@@ -9,6 +9,35 @@ struct EnemyGuestTarget {
 constexpr int StockPartySlots = 5; // The retail GameMode creates five slots, including the local player.
 constexpr int MaxSharedPartySlots = StockPartySlots + static_cast<int>(MaxGuests); // Never take a stock supporter's slot.
 constexpr std::size_t MaxNativeGuestTargets = MaxGuests;
+constexpr auto StockGameModeClass = L"/Script/MadeInAbyss.MIAGameModeBase";
+
+/// Returns the current stock mode through the native world-context getter.
+AActor* stock_party_mode(AActor* player, UWorld* world) {
+    auto* call = function(L"/Script/Engine.GameplayStatics:GetGameMode", 2, 16, true);
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    auto* type = static_cast<UClass*>(find(StockGameModeClass));
+    if (!call || !usable(library) || !usable(type) || call->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
+    auto* in = scalar(call, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
+    auto* out = scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
+    if (!in || !out) return nullptr;
+    alignas(16) std::array<std::byte, 16> frame{}; // Two checked UObject pointers.
+    *in->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
+    library->ProcessEvent(call, frame.data());
+    auto* mode = *out->ContainerPtrToValuePtr<AActor*>(frame.data());
+    return usable(mode) && mode->IsA(type) && mode->GetWorld() == world ? mode : nullptr;
+}
+
+/// Reads Party's actual slot indices. The stock GetParty return array is compacted.
+FScriptArray* stock_party_slots(AActor* mode) {
+    if (!usable(mode)) return nullptr;
+    auto* prop = scalar(mode, L"Party", L"ArrayProperty", sizeof(FScriptArray), mode->GetClassPrivate()->GetPropertiesSize());
+    auto* values = prop ? static_cast<FArrayProperty*>(prop)->GetInner() : nullptr;
+    if (!values || values->GetClass().GetFName().ToString() != L"ObjectProperty" ||
+        values->GetElementSize() != sizeof(UObject*) || prop->GetOwnerVariant().ToUObject() != find(StockGameModeClass)) return nullptr;
+    auto* slots = prop->ContainerPtrToValuePtr<FScriptArray>(mode);
+    return slots->GetData() && slots->Num() >= StockPartySlots && slots->Num() <= MaxSharedPartySlots &&
+           slots->Max() >= slots->Num() ? slots : nullptr;
+}
 
 /// A game-thread copy of the currently authenticated native companion targets.
 struct EnemyGuestTargetList {
@@ -149,7 +178,6 @@ std::optional<float> stock_kill_z(UWorld* world) {
 class EnemyGuestTargetLease {
     friend class EnemyGuestTargets;
     static constexpr auto SequenceClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
-    static constexpr auto GameModeClass = L"/Script/MadeInAbyss.MIAGameModeBase";
     static constexpr ULONGLONG MoveInterval = 50; // The independent cosmetic proxy handles rendering at frame rate.
     static constexpr ULONGLONG CensusInterval = 500; // Limits native scans for threat discovery and safe retirement.
     static constexpr ULONGLONG LeaseGrace = 1000; // Preserve the target through a short lunge or a second melee strike.
@@ -201,34 +229,6 @@ class EnemyGuestTargetLease {
     ULONGLONG lease_until_{}; // Last valid nearby threat or authenticated melee request, plus grace.
     GameBridge::Log log_{};
 
-    /// Returns the exact host map mode through its native world-context getter.
-    static AActor* authority_mode(AActor* player, UWorld* world) {
-        auto* call = function(L"/Script/Engine.GameplayStatics:GetGameMode", 2, 16, true);
-        auto* library = find(L"/Script/Engine.Default__GameplayStatics");
-        auto* type = static_cast<UClass*>(find(GameModeClass));
-        if (!call || !usable(library) || !usable(type) || call->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
-        auto* in = scalar(call, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
-        auto* out = scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
-        if (!in || !out) return nullptr;
-        alignas(16) std::array<std::byte, 16> frame{}; // Two checked UObject pointers.
-        *in->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
-        library->ProcessEvent(call, frame.data());
-        auto* mode = *out->ContainerPtrToValuePtr<AActor*>(frame.data());
-        return usable(mode) && mode->IsA(type) && mode->GetWorld() == world ? mode : nullptr;
-    }
-
-    /// Reads Party's actual slot indices. The stock GetParty return array is compacted.
-    static FScriptArray* party(AActor* mode) {
-        if (!usable(mode)) return nullptr;
-        auto* prop = scalar(mode, L"Party", L"ArrayProperty", sizeof(FScriptArray), mode->GetClassPrivate()->GetPropertiesSize());
-        auto* values = prop ? static_cast<FArrayProperty*>(prop)->GetInner() : nullptr;
-        if (!values || values->GetClass().GetFName().ToString() != L"ObjectProperty" ||
-            values->GetElementSize() != sizeof(UObject*) || prop->GetOwnerVariant().ToUObject() != find(GameModeClass)) return nullptr;
-        auto* slots = prop->ContainerPtrToValuePtr<FScriptArray>(mode);
-        return slots->GetData() && slots->Num() >= StockPartySlots && slots->Num() <= MaxSharedPartySlots &&
-               slots->Max() >= slots->Num() ? slots : nullptr;
-    }
-
     /// GetParty calls this stock virtual status check before considering any target.
     static bool living_party_member(AActor* pawn) {
         auto* call = function(L"/Script/MadeInAbyss.MIACharacterBase:GetIsDead", 1, 8);
@@ -241,7 +241,7 @@ class EnemyGuestTargetLease {
 
     /// Changes one existing slot only when the current occupant matches the expected pointer.
     static bool exchange_slot(AActor* mode, AActor* host, int slot, UObject* expected, UObject* replacement) {
-        auto* slots = party(mode);
+        auto* slots = stock_party_slots(mode);
         auto* call = function(L"/Script/MadeInAbyss.MIAGameModeBase:AddParty", 2, 16);
         if (!call || !slots || slot <= 0 || slot >= slots->Num()) return false;
         auto* entries = static_cast<UObject**>(slots->GetData());
@@ -257,7 +257,7 @@ class EnemyGuestTargetLease {
         *index->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = slot;
         *actor->ContainerPtrToValuePtr<UObject*>(frame.data()) = replacement;
         mode->ProcessEvent(call, frame.data());
-        slots = party(mode);
+        slots = stock_party_slots(mode);
         return slots && slots->GetData() == entries && slots->Num() == count &&
                std::equal(before.begin(), before.begin() + count, entries);
     }
@@ -733,11 +733,11 @@ class EnemyGuestTargetLease {
             slot_target = static_cast<AActor*>(pawn_item_->GetUObject());
         }
         if (state_ != State::destroying && usable(mode) && slot_target) {
-            auto* slots = party(mode);
+            auto* slots = stock_party_slots(mode);
             if (!slots || slot_ <= 0) return;
             auto* entries = static_cast<UObject**>(slots->GetData());
             if (slot_ < slots->Num() && entries[slot_] == slot_target && !exchange_slot(mode, nullptr, slot_, slot_target, nullptr)) return;
-            slots = party(mode);
+            slots = stock_party_slots(mode);
             if (!slots) return;
             entries = static_cast<UObject**>(slots->GetData());
             if (std::find(entries, entries + slots->Num(), slot_target) != entries + slots->Num()) return;
@@ -780,9 +780,9 @@ class EnemyGuestTargetLease {
     /// Uses a vacant nonzero Party slot and preserves all existing stock members.
     void admit(AActor* host, UWorld* world, const RemotePlayer& peer, bool retry_placement, float floor,
                ULONGLONG now, AdmissionFailures& failures) {
-        auto* mode = authority_mode(host, world);
+        auto* mode = stock_party_mode(host, world);
         if (!mode) return report_admission_block("native game mode");
-        auto* slots = party(mode);
+        auto* slots = stock_party_slots(mode);
         if (!slots) return report_admission_block("native Party layout");
         auto* entries = static_cast<UObject**>(slots->GetData());
         if (entries[0] != host) return report_admission_block("host Party slot");
@@ -846,7 +846,7 @@ public:
         auto* pawn = static_cast<AActor*>(pawn_.Get());
         auto* host = static_cast<AActor*>(host_.Get());
         auto* mode = static_cast<AActor*>(mode_.Get());
-        auto* slots = party(mode);
+        auto* slots = stock_party_slots(mode);
         if (!usable(pawn) || !usable(host) || !slots || slot_ <= 0 || slot_ >= slots->Num() ||
             pawn->GetWorld() != host->GetWorld() || pawn->GetWorld() != mode->GetWorld()) return std::nullopt;
         const auto* entries = static_cast<UObject**>(slots->GetData());
@@ -936,7 +936,7 @@ class EnemyGuestTargets {
 
     /// Refuses admission into a Party whose extension was created outside this pool.
     FScriptArray* owned_layout(AActor* mode) const {
-        auto* slots = Lease::party(mode);
+        auto* slots = stock_party_slots(mode);
         return slots && (slots->Num() == StockPartySlots ||
             (expanded_mode_.Get() == mode && slots->Num() == expanded_width_)) ? slots : nullptr;
     }
@@ -964,7 +964,7 @@ class EnemyGuestTargets {
         std::array<UObject*, MaxSharedPartySlots> before{};
         std::copy_n(entries, count, before.begin());
         if (slots->AddZeroed(1, sizeof(UObject*), alignof(UObject*)) != count) return false;
-        auto* grown = Lease::party(mode);
+        auto* grown = stock_party_slots(mode);
         if (grown != slots || grown->Num() != count + 1) return false;
         entries = static_cast<UObject* const*>(grown->GetData());
         if (entries[count] || !std::equal(before.begin(), before.begin() + count, entries)) return false;
@@ -976,7 +976,7 @@ class EnemyGuestTargets {
     /// Trims only our verified unused tail after its pawns and helper references retire.
     void trim() {
         auto* mode = static_cast<AActor*>(expanded_mode_.Get());
-        auto* slots = Lease::party(mode);
+        auto* slots = stock_party_slots(mode);
         if (!mode || (slots && slots->Num() == StockPartySlots)) {
             expanded_mode_ = FWeakObjectPtr{};
             expanded_width_ = StockPartySlots;
@@ -991,7 +991,7 @@ class EnemyGuestTargets {
         std::array<UObject*, StockPartySlots> before{};
         std::copy_n(entries, StockPartySlots, before.begin());
         slots->Remove(StockPartySlots, expanded_width_ - StockPartySlots, sizeof(UObject*), alignof(UObject*));
-        if (const auto* trimmed = Lease::party(mode); trimmed && trimmed->Num() == StockPartySlots &&
+        if (const auto* trimmed = stock_party_slots(mode); trimmed && trimmed->Num() == StockPartySlots &&
             std::equal(before.begin(), before.end(), static_cast<UObject* const*>(trimmed->GetData()))) {
             expanded_mode_ = FWeakObjectPtr{};
             expanded_width_ = StockPartySlots;
@@ -1045,7 +1045,7 @@ public:
                    Lease::NewPlacementDistance;
         });
         const auto floor = map && guest_combat_world(host, world) ? stock_kill_z(world) : std::nullopt;
-        auto* mode = floor && !peers.empty() ? Lease::authority_mode(host, world) : nullptr;
+        auto* mode = floor && !peers.empty() ? stock_party_mode(host, world) : nullptr;
         auto* slots = owned_layout(mode);
         const auto* party = slots ? static_cast<UObject* const*>(slots->GetData()) : nullptr;
         const auto capacity = party && party[0] == host ? std::count_if(party + 1, party + slots->Num(),

@@ -4262,6 +4262,8 @@ private:
 #include "shared_loot_native.inc"
 #include "shared_loot_guest.inc"
 #include "shared_loot_animation.inc"
+#include "companion_capture.inc"
+#include "companion_visual.inc"
 
 /// Protects the callback code and native spawn detour for the process lifetime.
 bool pin_callbacks() {
@@ -4453,6 +4455,8 @@ struct GameBridge::Impl {
     ULONGLONG next_spawn{};
     ULONGLONG last_error{};
     std::unordered_map<PeerId, Proxy> proxies;
+    CompanionCapture companion_capture; // Only the local player's stock party can publish companions.
+    CompanionDisplay companion_display; // Remote companions are visual actors owned by this bridge.
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
 
     /// Publishes a stable, shared outfit snapshot rather than rebuilding it on each tick.
@@ -4819,6 +4823,8 @@ struct GameBridge::Impl {
             retire(proxy);
         }
         proxies.clear();
+        companion_capture.clear();
+        companion_display.clear();
         outfit.reset();
         next_outfit_sample = 0;
         locomotion_animation.reset();
@@ -5532,6 +5538,7 @@ struct GameBridge::Impl {
             return; // The stock retry still owns this pawn until its living health is available.
         }
         auto locomotion = local_locomotion_animation(actor, now); // Current stock locomotion loop.
+        auto companions = shared_menu_world ? companion_capture.sample(actor, now) : CompanionRoster{}; // Stock local party.
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
         std::vector<GuestSpawnRequest> spawn_requests;
@@ -5588,7 +5595,8 @@ struct GameBridge::Impl {
                 return;
             }
             local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
-                                std::move(effects), health, std::move(locomotion), sampled_vitals};
+                                std::move(effects), health, std::move(locomotion), sampled_vitals,
+                                std::move(companions)};
             if (retry_pawn || (death && (map != death->map || campaign != death->campaign))) {
                 host_loot_death.reset();
                 if (log) log("The host's gameplay pawn returned after the stock death sequence.");
@@ -5622,6 +5630,7 @@ struct GameBridge::Impl {
             name_roster = std::move(party_health);
         }
         present(actor, world, pose, remotes, now);
+        companion_display.show(world, map, remotes, now, log);
         enemy_mirror.show(world, map, enemies, corpse_view.get(), now, log);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
@@ -6424,6 +6433,7 @@ void GameBridge::stop() {
     } else if (thread) {
         impl_->cancel_loot_action();
         impl_->silkfang_trap.clear();
+        impl_->companion_display.clear();
     }
     for (auto& callback : impl_->callbacks) {
         if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(std::exchange(callback, Hook::ERROR_ID));

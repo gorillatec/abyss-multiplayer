@@ -39,6 +39,12 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 - Repeat with a stock companion in the host party. Verify that the companion remains in the party and that all four guests still fight and take damage independently.
 - With 16 Steam accounts, invite 15 guests. Move the whole group on the same map and check visibility on a guest that joined near the end. Spread out across several supported encounters and check that late arrivals can land hits and receive damage while earlier guests stay in combat. Check the host frame rate during that test.
 
+## Stock companions
+
+- Bring a stock companion on each copied save, then join on the same playable map and story mode. Check that both companions appear on each screen, show their stock appearance, and follow the player who brought them. Repeat with the same stock companion on both saves.
+- Have one player leave the map, come back, and disconnect. Only that player's companion should disappear with them and return on rejoin. Dismiss a companion while staying in the session and verify its remote copy disappears.
+- Verify that the other player's companion does not take a local party slot or a health bar, draw attacks on your machine, or interfere with stock interaction prompts. Confirm the companion in your own party still behaves normally.
+
 ## Two games on one PC
 
 Build the separate `tests/frame-pacing` CMake project with the SDK paths from the main build. In the test kit, put its `main.dll` in `Mods/AbyssTestFramePacing/dlls` and put an empty `enabled.txt` in `Mods/AbyssTestFramePacing`. Add `-AbyssTestFramePacing` to each copied-profile launch, alongside `-SaveToUserDir`.

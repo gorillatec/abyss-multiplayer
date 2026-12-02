@@ -140,6 +140,9 @@ private:
         std::shared_ptr<const ActionAnimation> action_animation{};
         std::shared_ptr<const CharacterEffects> effects{}; // Active cosmetic components for this map presence.
         std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
+        CompanionRoster companions{}; // Supported native slots for this exact player appearance.
+        std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
+        std::uint16_t companion_sequence{}; // Last moved batch across this player's current slots.
     };
 
     /// Keeps a small sliding window of unique detection requests per peer.
@@ -201,6 +204,14 @@ private:
 
     /// Sends a movement sample or a reliable final pose after movement stops.
     void send_local_pose(const Pose& pose, bool reliable);
+
+    /// Publishes changed stock slot descriptions and rate-limited owner poses.
+    void publish_local_companions(const CompanionRoster& samples);
+    /// Forwards one changed slot or one combined motion sample to viewers sharing map and campaign.
+    void forward_companions(PeerId subject, const Presence& presence, std::uint32_t appearance,
+                            std::optional<std::size_t> slot, bool reliable);
+    void send_companions(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, const Presence& presence,
+                         std::uint32_t appearance, std::optional<std::size_t> slot, bool reliable);
 
     /// Updates visibility when an authoritative host-side presence changes maps.
     void refresh_visibility(PeerId subject, MapId old_map, std::uint32_t old_appearance,
@@ -309,6 +320,8 @@ private:
     /// Timing is local to each sender. A reliable settlement repairs any dropped tail packet.
     std::uint64_t last_motion_ms_{};
     bool pending_settlement_{};
+    std::uint64_t companion_motion_ms_{}; // Last outgoing companion motion sample, independent of player movement.
+    bool companion_settlement_{}; // A final reliable pose is needed after optional movement.
     std::optional<PlayerVitals> reported_vitals_; // Guest's last queued native stats.
     std::uint64_t next_vitals_ms_{}; // Earliest next changed report.
     bool report_vitals_{true}; // A failed checkpoint restore preserves the host's saved gauges.

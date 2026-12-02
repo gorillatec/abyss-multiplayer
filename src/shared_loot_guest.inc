@@ -9,6 +9,8 @@ class SharedLootDisplay {
         EnemyDeathAppearance death;
         LootBodyTransform placement; // Last successfully applied stock visual transform.
         LootKind kind; // Keeps a stock fading mesh alive only through its authored tail.
+        bool fruit_sparkle{}; // The looping component belongs to this fruit replica.
+        ULONGLONG sparkle_attempt{}; // Retry sparingly if the stock tree class has not streamed in yet.
     };
 
     /// Measures range from the stock pickup anchor.
@@ -27,6 +29,65 @@ class SharedLootDisplay {
         FHitResult hit{};
         return actor->K2_SetActorLocationAndRotation({point[0], point[1], point[2]},
             {rotation[0], rotation[1], rotation[2]}, false, hit, true);
+    }
+
+    /// Attaches the exact stock fruit sparkle with the Blueprint's gold particle settings.
+    static bool spawn_fruit_sparkle(AActor* actor, std::uint32_t pickup_id) {
+        constexpr std::string_view Asset =
+            "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_PointGrass.PS_Collection_PointGrass";
+        auto* apple = find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C");
+        auto* stock = find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C:PS_CollectionPoint_GEN_VARIABLE");
+        auto* particle_type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystemComponent"));
+        if (!usable(apple) || !usable(stock) || !usable(particle_type) || stock->GetOuterPrivate() != apple ||
+            stock->GetClassPrivate() != particle_type) return false;
+        auto* asset = object_field(stock, L"Template");
+        if (!asset || item_name(asset->GetPathName()) != Asset) return false;
+
+        const auto size = particle_type->GetPropertiesSize();
+        auto* parameters = scalar(stock, L"InstanceParameters", L"ArrayProperty", sizeof(FScriptArray), size);
+        auto* inner = parameters ? static_cast<FArrayProperty*>(parameters)->GetInner() : nullptr;
+        auto* row = inner && inner->GetClass().GetFName().ToString() == L"StructProperty" ?
+            static_cast<FStructProperty*>(inner)->GetStruct().Get() : nullptr;
+        auto* draw_distance = scalar(stock, L"LDMaxDrawDistance", L"FloatProperty", sizeof(float), size);
+        auto* cull = function(L"/Script/Engine.PrimitiveComponent:SetCullDistance", 1, 8);
+        auto* distance = cull ? scalar(cull, L"NewCullDistance", L"FloatProperty", sizeof(float), cull->GetParmsSize()) : nullptr;
+        auto* activate = function(L"/Script/Engine.ActorComponent:Activate", 1, 8);
+        if (!usable(row) || row->GetPathName() != L"/Script/Engine.ParticleSysParam" ||
+            parameters->GetOwnerVariant().ToUObject() != particle_type || !draw_distance || !distance || !activate ||
+            !scalar(activate, L"bReset", L"BoolProperty", 1, activate->GetParmsSize()) ||
+            !stock->IsA(static_cast<UClass*>(cull->GetOuterPrivate())) ||
+            !stock->IsA(static_cast<UClass*>(activate->GetOuterPrivate()))) return false;
+        const auto* source = parameters->ContainerPtrToValuePtr<FScriptArray>(stock);
+        const auto max_distance = *draw_distance->ContainerPtrToValuePtr<float>(stock);
+        if (source->Num() <= 0 || source->Num() > 32 || source->Max() < source->Num() || !source->GetData() ||
+            !std::isfinite(max_distance) || max_distance <= 0.0f || max_distance > KeepRange) return false;
+
+        CharacterEffect effect;
+        effect.asset = Asset;
+        effect.instance = pickup_id;
+        effect.rotation[0] = -90.0f; // The replica is at AppleMesh, which is pitched +90 from the stock emitter's root.
+        RemoteEffectSlot sparkle;
+        if (!spawn_remote_effect(sparkle, actor, effect, false, false)) return false;
+        auto* component = owned_effect_component(sparkle);
+        if (!component || component->GetOuterPrivate() != actor || component->GetClassPrivate() != particle_type) {
+            stop_remote_effect(sparkle);
+            return false;
+        }
+        parameters->CopyCompleteValue(parameters->ContainerPtrToValuePtr<void>(component), source);
+        alignas(8) std::array<std::byte, 8> frame{};
+        *distance->ContainerPtrToValuePtr<float>(frame.data()) = max_distance;
+        component->ProcessEvent(cull, frame.data());
+        frame = {};
+        component->ProcessEvent(activate, frame.data()); // Stock AttachToTree also activates without resetting.
+        return true;
+    }
+
+    /// Keeps one stock sparkle on attached fruit and none on fallen apples.
+    static void show_fruit_sparkle(AActor* actor, Display& display, const LootVisual& item, ULONGLONG now) {
+        if (display.kind != LootKind::fruit || item.mesh != StockAppleMesh || display.fruit_sparkle ||
+            now < display.sparkle_attempt) return;
+        display.sparkle_attempt = now + 1000;
+        display.fruit_sparkle = spawn_fruit_sparkle(actor, item.id);
     }
 
 public:
@@ -49,12 +110,14 @@ public:
             auto* actor = static_cast<AActor*>(entry->second.actor.Get());
             const auto* item = find_item(entry->first);
             auto& death = entry->second.death;
-            const bool visible = item && distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item);
+            const bool visible = item && distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) &&
+                ((item->kind == LootKind::fruit) == (entry->second.kind == LootKind::fruit));
             const bool retained = death.fade_started() ? death.fading(now) || (visible && item->kind == LootKind::corpse) : visible;
             if (retained && usable(actor) && actor->GetWorld() == world) {
                 if (item) {
                     const auto placement = visual_pose(*item);
                     if (placement != entry->second.placement && place(actor, placement)) entry->second.placement = placement;
+                    show_fruit_sparkle(actor, entry->second, *item, now);
                 }
                 if (carve_loot(entry->second.kind)) {
                     const bool corpse = entry->second.kind == LootKind::corpse;
@@ -96,6 +159,7 @@ public:
             if (identity.Get() == actor) {
                 Display visual{identity, {}, visual_pose(*nearest_source), nearest_source->kind};
                 if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
+                show_fruit_sparkle(actor, visual, *nearest_source, now);
                 display_.emplace(nearest_source->id, std::move(visual));
                 return;
             }

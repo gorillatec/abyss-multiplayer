@@ -2332,7 +2332,8 @@ void detach_particle(UObject* component) {
 }
 
 /// Instantiates only a typed stock Cascade system through the native visual API.
-bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const CharacterEffect& effect, bool detached = false) {
+bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const CharacterEffect& effect,
+                         bool detached = false, bool activate = true) {
     auto* parent = effect_component(owner, effect.anchor);
     if (!parent) {
         return false;
@@ -2383,7 +2384,7 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     std::memcpy(rotation->ContainerPtrToValuePtr<void>(frame.data()), effect.rotation.data(), sizeof(effect.rotation));
     std::memcpy(scale->ContainerPtrToValuePtr<void>(frame.data()), effect.scale.data(), sizeof(effect.scale));
     static_cast<FBoolProperty*>(auto_destroy)->SetPropertyValueInContainer(frame.data(), true);
-    static_cast<FBoolProperty*>(active)->SetPropertyValueInContainer(frame.data(), !trail);
+    static_cast<FBoolProperty*>(active)->SetPropertyValueInContainer(frame.data(), activate && !trail);
     statics->ProcessEvent(spawn, frame.data());
     auto* component = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
     if (!usable(component) || !component->IsA(component_type) || object_field(component, L"AttachParent") != parent) {

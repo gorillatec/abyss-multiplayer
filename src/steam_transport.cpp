@@ -28,7 +28,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "47"; // Adds the reliable host healing command.
+constexpr char LobbyVersion[] = "48"; // Adds authenticated, reliable player checkpoint details.
 constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned by the active host.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 constexpr int KickedReason = k_ESteamNetConnectionEnd_App_Min + 10; // Disconnected by the current host.
@@ -37,6 +37,7 @@ constexpr int BannedReason = k_ESteamNetConnectionEnd_App_Min + 11; // Rejected 
 /// Limit session fan-out and work per game update.
 constexpr std::size_t MaxPayload = MaxSessionPayload;
 static_assert(MaxHostLootPayload <= k_cbMaxSteamNetworkingSocketsMessageSizeSend);
+static_assert(MaxPlayerCheckpointPacket <= k_cbMaxSteamNetworkingSocketsMessageSizeSend);
 constexpr int ReceiveBatch = 16;
 constexpr std::size_t MaxEvents = MaxGuests * ReceiveBatch + MaxPlayers; // All sockets plus one set of control events.
 constexpr std::size_t CallbackCapacity = 128;
@@ -595,7 +596,9 @@ struct SteamTransport::Impl {
                     const bool reliable = (message->m_nFlags & k_nSteamNetworkingSend_Reliable) != 0;
                     /// A guest's only ready connection is the verified Steam lobby host.
                     const bool host_loot = role_ == TransportRole::guest && reliable && bytes[0] == LootRosterOpcode;
-                    if (static_cast<std::size_t>(size) <= (host_loot ? MaxHostLootPayload : MaxPayload)) {
+                    const bool checkpoint = reliable && large_player_checkpoint_packet(bytes[0], role_ == TransportRole::guest);
+                    if (static_cast<std::size_t>(size) <= (host_loot ? MaxHostLootPayload :
+                                                         checkpoint ? MaxPlayerCheckpointPacket : MaxPayload)) {
                         events_.push_back({TransportEventKind::message, entry.second.peer,
                                            {bytes, bytes + size}, reliable});
                     }
@@ -713,7 +716,8 @@ struct SteamTransport::Impl {
             return false;
         }
         const bool host_loot = role_ == TransportRole::host && reliable && data[0] == LootRosterOpcode;
-        if (size > (host_loot ? MaxHostLootPayload : MaxPayload)) {
+        const bool checkpoint = reliable && large_player_checkpoint_packet(data[0], role_ == TransportRole::host);
+        if (size > (host_loot ? MaxHostLootPayload : checkpoint ? MaxPlayerCheckpointPacket : MaxPayload)) {
             return false;
         }
         const auto entry = find_peer(peer);

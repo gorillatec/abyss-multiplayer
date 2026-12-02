@@ -88,7 +88,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.87");
+        ModVersion = STR("0.1.88");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -456,6 +456,7 @@ private:
             write_log("Hosting a private Steam lobby.");
             if (const auto checkpoint = positions_->load(transport_.local_id());
                 checkpoint && checkpoint->campaign == campaign_) {
+                protected_checkpoints_.insert(transport_.local_id());
                 begin_restore(*checkpoint);
             }
         }
@@ -499,7 +500,7 @@ private:
                     const auto& prev = saved->second;
                     if (prev.map == point.map && prev.level == point.level && prev.pose.x == point.pose.x &&
                         prev.pose.y == point.pose.y && prev.pose.z == point.pose.z && prev.pose.yaw == point.pose.yaw &&
-                        prev.vitals == point.vitals) {
+                        prev.vitals == point.vitals && prev.live == point.live && same_stock_checkpoint(prev.stock, point.stock)) {
                         continue;
                     }
                 }

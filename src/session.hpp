@@ -301,6 +301,8 @@ private:
 
     /// Sends changed native stats without adding data to movement or other peers' HUD.
     void publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t now_ms);
+    /// Sends only changed checkpoint sections to the host, outside the fast movement path.
+    void publish_checkpoint_details(const LocalPlayer& player, std::uint64_t now_ms);
 
     /// Sends the whole reliable roster or only the indicated motion rows.
     void send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster, std::uint32_t motion_rows = 0);
@@ -391,6 +393,11 @@ private:
     std::uint64_t companion_motion_ms_{}; // Last outgoing companion motion sample, independent of player movement.
     bool companion_settlement_{}; // A final reliable pose is needed after optional movement.
     std::optional<PlayerVitals> reported_vitals_; // Guest's last queued native stats.
+    std::shared_ptr<const PlayerStockCheckpoint> reported_stock_; // Last inventory and profile sent to the host.
+    std::optional<PlayerLiveCheckpoint> reported_live_; // Last reported condition and movement flags.
+    std::uint32_t details_epoch_{}; // A fresh map always reports its own conditions.
+    std::uint64_t next_details_ms_{}; // Sparse reliable updates, even when conditions have active timers.
+    bool report_checkpoint_details_{true}; // Keep a rich saved record if initial application fails.
     std::uint64_t next_vitals_ms_{}; // Earliest next changed report.
     bool report_vitals_{true}; // A failed checkpoint restore preserves the host's saved gauges.
 

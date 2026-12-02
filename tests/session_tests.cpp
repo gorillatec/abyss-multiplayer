@@ -774,6 +774,89 @@ void restores_guest_vitals() {
             "a failed restore does not overwrite saved vitals with the initial gauges");
 }
 
+// Rich checkpoints cross the reliable channel once and stay private to their owner and host.
+void persists_player_checkpoint_details() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    net.flush();
+    auto player = sample(First, 20);
+    player.level = 1;
+    player.campaign = Campaign::deep;
+    guest.update(player, 50);
+    net.flush();
+
+    auto stock = std::make_shared<PlayerStockCheckpoint>();
+    stock->money = 1725;
+    stock->backpack_id = 4820;
+    stock->selected_item = 4396;
+    stock->bags[0] = {{4396, 1, 23}, {3801, 4, 0}};
+    stock->bags[1].resize(450, PlayerSavedItem{4400, 1, 17}); // Exceeds the ordinary 4 KiB motion envelope.
+    stock->bags[2] = {{3222, 1, 0}};
+    stock->companions = {7, 0, -1};
+    stock->equipped_items = {4396, 0};
+    stock->costume = {100, 102};
+    player.stock = stock;
+    player.live = PlayerLiveCheckpoint{PlayerLiveCheckpoint::Climbing, 8, {0, 0, 0, 120.0f, 0, 0}};
+    guest.update(player, 100);
+    const auto details = take(guest);
+    require(details.reliable && details.bytes.size() > MaxSessionPayload &&
+            details.bytes.front() == PlayerDetailsOpcode, "inventory has its own bounded reliable envelope");
+    auto malformed = details;
+    malformed.bytes.pop_back();
+    deliver(host, A, malformed);
+    malformed = details;
+    malformed.reliable = false;
+    deliver(host, A, malformed);
+    deliver(host, C, details);
+    require(!host.checkpoints().front().second.stock, "truncated, unreliable and unknown-peer inventory is ignored");
+    deliver(host, A, details);
+    auto stored = host.checkpoints().front().second;
+    require(same_stock_checkpoint(stored.stock, player.stock) && stored.live == player.live &&
+            !host.next_packet(), "the host saves the correct player's data without forwarding it");
+
+    player.live->timers[3] = 117;
+    guest.update(player, 1200);
+    const auto live = take(guest);
+    require(live.bytes.front() == PlayerDetailsOpcode && live.bytes.size() < 64,
+            "changing a condition timer does not resend inventory");
+    host.update(std::nullopt, 1200);
+    deliver(host, A, live);
+    stored = host.checkpoints().front().second;
+    require(same_stock_checkpoint(stored.stock, player.stock) && stored.live == player.live,
+            "condition updates leave the stock snapshot intact");
+    guest.update(player, 2500);
+    require(!guest.next_packet(), "identical persistent state is not sent again");
+
+    require(host.restore_peer(A, stored), "the host can request a full named-slot restore");
+    const auto restore = take(host);
+    require(restore.reliable && restore.bytes.front() == PlayerRestoreOpcode &&
+            restore.bytes.size() > MaxSessionPayload && restore.bytes.size() <= MaxPlayerCheckpointPacket,
+            "full restores use only the authenticated host's extended opcode");
+    deliver(guest, B, restore);
+    require(!guest.take_peer_restore(), "another guest cannot restore a player's inventory");
+    deliver(guest, Host, restore);
+    const auto request = guest.take_peer_restore();
+    require(request && same_stock_checkpoint(request->checkpoint.stock, player.stock) &&
+            request->checkpoint.live == player.live, "named slots restore the full stock and live data");
+
+    host.on_peer_left(A);
+    guest.on_peer_left(Host);
+    net.flush();
+    guest.on_peer_joined(Host);
+    host.on_peer_joined(A, stored);
+    const auto join = take(host);
+    deliver(guest, Host, join);
+    const auto reconnect = guest.take_restore();
+    require(reconnect && same_stock_checkpoint(reconnect->stock, player.stock) && reconnect->live == player.live,
+            "rejoin restores the saved inventory and conditions to the owning player");
+    guest.complete_restore(false);
+    guest.update(player, 3700);
+    net.flush();
+    require(!host.checkpoints().front().second.stock && !host.checkpoints().front().second.live,
+            "failed admission does not send replacement stock or conditions over the saved record");
+}
+
 // Stock outfit paths follow one reliable presence and survive unreliable pose updates.
 void replicates_outfit_once() {
     Network net{A, B};
@@ -3894,6 +3977,7 @@ int main() {
     routes_party_teleports_and_slot_restores();
     routes_host_heals();
     restores_guest_vitals();
+    persists_player_checkpoint_details();
     replicates_outfit_once();
     replicates_held_items_and_actions();
     replicates_cosmetic_effects();

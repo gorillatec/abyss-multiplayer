@@ -641,6 +641,65 @@ void routes_party_teleports_and_slot_restores() {
     require(!first.take_peer_restore(), "travel and return reject an unsent command from the old visit");
 }
 
+// Exercises one-shot host healing without the Steam client or game SDK.
+void routes_host_heals() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& other = net.sessions[B];
+    net.flush();
+    require(!host.heal_peer(A) && !host.heal_peer(Host) && !guest.heal_peer(B),
+            "heals require the host and a connected playable guest");
+
+    auto wounded = sample(First);
+    wounded.health = PlayerHealth{20, 90};
+    host.update(sample(First), 30);
+    guest.update(wounded, 30);
+    other.update(sample(Second), 30);
+    net.flush();
+
+    require(host.heal_peer(A), "host can heal one selected guest already in gameplay");
+    const auto targeted = take(host);
+    require(targeted.reliable && targeted.peer == A && targeted.bytes.size() == 9 && !host.next_packet(),
+            "heal uses one small reliable command to the selected guest");
+    auto invalid = targeted;
+    invalid.reliable = false;
+    deliver(guest, Host, invalid);
+    invalid.reliable = true;
+    invalid.bytes.push_back(0);
+    deliver(guest, Host, invalid);
+    deliver(guest, B, targeted);
+    deliver(host, A, targeted);
+    require(!guest.take_heal() && !host.take_heal(), "reject malformed, unreliable, and non-host heals");
+
+    deliver(guest, Host, targeted);
+    require(guest.take_heal() == First && !other.take_heal(), "only the selected guest receives the heal");
+    deliver(guest, Host, targeted);
+    require(!guest.take_heal(), "replayed heal is ignored");
+
+    require(host.heal_peer(B), "hosts can heal authenticated guests on another map");
+    net.flush();
+    require(other.take_heal() == Second, "heal belongs to the target's current map");
+
+    require(host.heal_peer(A), "a new command can be queued for the same visit");
+    const auto old_visit = take(host);
+    guest.update(sample(Second), 60);
+    guest.update(wounded, 90);
+    net.flush();
+    deliver(guest, Host, old_visit);
+    require(!guest.take_heal(), "returning to the same map invalidates the old visit's heal");
+
+    require(host.heal_peer(A), "can issue a heal on the new map visit");
+    net.flush();
+    guest.update(std::nullopt, 120);
+    require(!guest.take_heal(), "a queued heal retires when the player leaves the map");
+
+    wounded.health = PlayerHealth{0, 90};
+    guest.update(wounded, 150);
+    net.flush();
+    require(!host.heal_peer(A), "heal cannot target a player reported dead");
+}
+
 // Persists valid guest stats at low cadence and privately sends them back on rejoin.
 void restores_guest_vitals() {
     Network net{A, B};
@@ -3833,6 +3892,7 @@ int main() {
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();
     routes_party_teleports_and_slot_restores();
+    routes_host_heals();
     restores_guest_vitals();
     replicates_outfit_once();
     replicates_held_items_and_actions();

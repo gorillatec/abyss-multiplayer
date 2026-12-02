@@ -3,6 +3,7 @@
 #include "types.hpp"
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -68,5 +69,27 @@ private:
 
 /// Finds this host account's default checkpoint directory for one campaign.
 std::filesystem::path position_store_root(PeerId host, Campaign campaign) noexcept;
+
+/// Local, host-owned moderation records indexed by stable Steam ID.
+class BanStore {
+public:
+    /// Accepts the per-host directory used for all campaigns and lobbies.
+    explicit BanStore(std::filesystem::path directory = {});
+
+    /// Returns an empty list for a fresh host, or no value on storage failure.
+    std::optional<std::map<PeerId, std::wstring>> load() const noexcept;
+
+    /// Persists the ban with the last known Steam display name, if available.
+    bool add(PeerId player, std::wstring_view name) const noexcept;
+
+    /// Removes a player's ban record so this host can admit them again.
+    bool remove(PeerId player) const noexcept;
+
+private:
+    std::filesystem::path directory_; ///< Each Steam identity has an independent atomic record.
+};
+
+/// Resolves the default moderation directory for the current Steam host.
+std::filesystem::path ban_store_root(PeerId host) noexcept;
 
 } // namespace abyss

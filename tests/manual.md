@@ -52,3 +52,9 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 Build the separate `tests/frame-pacing` CMake project with the SDK paths from the main build. In the test kit, put its `main.dll` in `Mods/AbyssTestFramePacing/dlls` and put an empty `enabled.txt` in `Mods/AbyssTestFramePacing`. Add `-AbyssTestFramePacing` to each copied-profile launch, alongside `-SaveToUserDir`.
 
 Load a playable map on each client. This helper applies a 60 FPS cap through the game's settings. `Mods/AbyssTestFramePacing/frame-pacing.log` reports the gameplay tick rate, p95 and longest tick gaps, and the number of gaps of at least 50 ms while the window is focused or unfocused. To check rendered FPS, switch focus while both windows are visible and watch the FPS counter.
+
+## Stock coverage
+
+- On v0.1.75 and the candidate build, use the same copied profiles, PCControls settings, map location, and 60 FPS test cap. Run the [discovery probe](stock-discovery/README.md) with **Ctrl+F11** while entering Netherworld Gate and again after nearby objects stream in. Repeat by the explorer backpack and Hammerbeak spawners in Map 11. Compare registry and census memberships, motion packet rates, and frame gaps.
+- On fresh sources, collect Ouba Leaf, pick up inactive Light Balls 3001 and 3009, and gather the Map 11 explorer backpack. Have two guests contest the same pickup, then stream out and rejoin. Check for one award, consistent removal, and consistent placed state. Active Light Balls, luminous bullet 3105, and the scripted Map 26 glass barrier at index 91 should follow their existing stock paths.
+- Watch both players' stock companions move, attack, and take hits. Verify enemy hit cues and blood, and the stock Hammerbeak landing and corpse pose. Repeat the **Shift** and **A**/**D** sprint comparison. Record which client saw each action and any remaining visual mismatch.

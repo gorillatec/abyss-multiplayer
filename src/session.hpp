@@ -263,12 +263,14 @@ private:
     void send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster, std::uint32_t motion_rows = 0);
     /// Sends one enemy's animation, with an absent action clearing the previous one.
     void send_enemy_action(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy);
+    /// Sends one enemy's SDK-authored cosmetic assets independently of its motion and animation.
+    void send_enemy_presentation(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy);
     /// Clears the old map's enemy authority and notifies guests that received it.
     void clear_enemies();
     /// Validates a host-only roster or motion batch before updating the guest view.
     void receive_enemies(const std::uint8_t* bytes, std::size_t size, bool reliable);
-    /// Applies an animation only to the matching current host roster.
-    void receive_enemy_action(const std::uint8_t* bytes, std::size_t size, bool reliable);
+    /// Applies reliable animation or stock assets to a matching authenticated host roster row.
+    void receive_enemy_detail(const std::uint8_t* bytes, std::size_t size, bool reliable);
     /// Checks one guest request against host state before selecting damage locally.
     void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
     /// Accepts only a reliable request from a current guest with a fresh validated position.

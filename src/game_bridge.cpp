@@ -11,6 +11,7 @@
 #include <Unreal/FString.hpp>
 #include <Unreal/FText.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/Property/FArrayProperty.hpp>
 #include <Unreal/Property/FBoolProperty.hpp>
@@ -3401,6 +3402,20 @@ public:
 
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
+    /// Asks the stock class resolver once when an enemy gets a new host identity.
+    static std::int32_t authored_enemy_id(AActor* actor) {
+        auto* call = function(L"/Script/MadeInAbyss.MIAEnemyBase:SubclassToEnemyID", 2, 16, true);
+        auto* defaults = find(L"/Script/MadeInAbyss.Default__MIAEnemyBase");
+        if (!call || !usable(defaults) || call->GetOuterPrivate() != defaults->GetClassPrivate()) return 0;
+        auto* input = scalar(call, L"SubClass", L"ClassProperty", sizeof(UClass*), call->GetParmsSize());
+        auto* output = scalar(call, L"ReturnValue", L"IntProperty", sizeof(std::int32_t), call->GetParmsSize());
+        if (!input || !output) return 0;
+        alignas(16) std::array<std::byte, 16> frame{}; // Only the native class and integer result.
+        *input->ContainerPtrToValuePtr<UClass*>(frame.data()) = actor->GetClassPrivate();
+        defaults->ProcessEvent(call, frame.data());
+        return *output->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+    }
+
     /// Keeps the host clip identity and uses the stock montage playhead only when a transition changes.
     struct AnimationSource {
         EffectIdentity montage; // Null identifies an ordinary locomotion loop.
@@ -3417,6 +3432,8 @@ class EnemyMirror {
         std::uint32_t id{}; // Host identity survives roster and pose changes.
         AnimationSource animation; // Stock visual state for this native enemy.
         ULONGLONG death_until{}; // Keeps the verified death pose in the roster after native cleanup.
+        std::shared_ptr<const EnemyPresentation> presentation; // Cached stock cues and terminal animation.
+        ULONGLONG next_presentation{}; // Rechecks authored assets on a slow census interval.
     };
     /// One sound cue already considered for the current enemy sequence.
     struct SoundMark {
@@ -3435,7 +3452,7 @@ class EnemyMirror {
         MontagePlayback montage{}; // Paused native slot for visual crossfades.
         ActionPlayback playback{}; // Local phase clock and notify-free sequence fallback.
         VineAimDisplay vine_aim; // Authored plant aim layer on the inert mesh only.
-        std::string sound_bank{}; // Locally derived from the approved stock mesh.
+        std::shared_ptr<const EnemyPresentation> presentation; // Received once per native asset change.
         std::array<SoundMark, 12> sound_marks{}; // The current sequence's authored one-shots.
         std::size_t sound_count{};
         float sound_phase{-1.0f}; // Last phase considered for audio.
@@ -3543,15 +3560,23 @@ public:
                 }
                 sources_.push_back({EffectIdentity(candidate.actor), identity, next_id_, {}});
                 report_encounter(log, "Host published", candidate.mesh, next_id_, moth);
+                if (log && object_field(candidate.actor, L"OwnerSpawner")) {
+                    const auto enemy_id = authored_enemy_id(candidate.actor);
+                    if (enemy_id > 0) log(("Host catalogued native spawner enemy " + std::to_string(enemy_id) + ".").c_str());
+                }
                 source = std::prev(sources_.end());
             }
             if (source->death_until > now) continue;
             source->death_until = 0;
+            if (now >= source->next_presentation) {
+                source->next_presentation = now + 1000;
+                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, *source);
+            }
             sample_animation(candidate.actor, candidate.mesh_asset, candidate.mesh, source->animation);
             const auto aim = stock_vine_stopper_mesh(candidate.mesh) ?
                 capture_vine_aim(object_field(candidate.actor, L"Mesh")) : std::array<std::int8_t, 2>{};
             view.enemies.push_back({source->id, std::move(candidate.mesh), candidate.pose,
-                                    candidate.health, source->animation.descriptor, aim, moth});
+                                    candidate.health, source->animation.descriptor, aim, moth, source->presentation});
         }
         std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         captured_ = view;
@@ -3799,6 +3824,13 @@ public:
                 continue;
             }
             auto& replica = found->second;
+            if (enemy.presentation != replica.presentation) {
+                replica.presentation = enemy.presentation;
+                if (replica.corpse_checked && replica.presentation && !replica.presentation->death.empty()) {
+                    replica.corpse_checked = false; // A late detail can replace the stock fallback pose.
+                    replica.corpse_animation.reset();
+                }
+            }
             if (replica.death_appearance.fade_started()) continue;
             const bool defeated = enemy.health.current <= 0.0f && replica.health.current > 0.0f;
             if (!(replica.health == enemy.health)) {
@@ -3871,6 +3903,31 @@ public:
     }
 
 private:
+    /// Reads the configured cues and terminal pose from the actual native actor, independent of its mesh name.
+    static void sample_presentation(AActor* actor, UObject* mesh, std::string_view mesh_path, Source& source) {
+        EnemyPresentation assets;
+        assets.sound_bank = enemy_cosmetic_asset(actor, L"EnemySoundAsset", L"/Script/Engine.SoundCue", EnemySoundRoot);
+        for (std::uint8_t cue = 1; cue <= EnemyImpactFields.size(); ++cue) assets.impacts[cue - 1] = stock_contact_asset(actor, cue);
+        assets.blood = stock_enemy_blood_asset(actor);
+        if (auto* montage = animation_object(actor, L"/Script/MadeInAbyss.MIAEnemyBase:GetDeadMontage")) {
+            const auto length = animation_field<float>({montage->GetClassPrivate(), montage}, L"SequenceLength", L"FloatProperty");
+            if (length && std::isfinite(*length) && *length > 0.0f && *length <= 600.0f) {
+                const auto terminal = sample_montage(montage, std::max(0.0f, *length - 0.015f), 1.0f);
+                if (terminal && object_field(mesh, L"Skeleton") == object_field(terminal->sequence, L"Skeleton")) {
+                    auto path = item_name(terminal->sequence->GetPathName());
+                    if (stock_enemy_animation(mesh_path, path)) {
+                        assets.death = std::move(path);
+                        assets.death_position = terminal->position;
+                    }
+                }
+            }
+        }
+        if (assets == EnemyPresentation{}) source.presentation.reset();
+        else if (!source.presentation || !(*source.presentation == assets)) {
+            source.presentation = std::make_shared<const EnemyPresentation>(std::move(assets));
+        }
+    }
+
     /// Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
     void present_corpse(AActor* actor, Replica& replica, const LootVisual& corpse,
                         float blend, ULONGLONG now, GameBridge::Log log) {
@@ -3878,14 +3935,20 @@ private:
         if (!replica.corpse_checked) {
             replica.corpse_checked = true;
             auto* mesh = object_field(object_field(actor, L"SkeletalMeshComponent"), L"SkeletalMesh");
-            if (auto* clip = stock_corpse_sequence(mesh, replica.mesh); clip) {
+            const auto& assets = replica.presentation;
+            auto* clip = assets && stock_enemy_animation(replica.mesh, assets->death) ?
+                load_typed_asset(assets->death, L"/Script/Engine.AnimSequence", L"AnimSequence") : nullptr;
+            const bool authored = clip && object_field(clip, L"Skeleton") == object_field(mesh, L"Skeleton");
+            if (!authored) clip = stock_corpse_sequence(mesh, replica.mesh);
+            if (clip) {
                 const auto asset = item_name(clip->GetPathName());
                 const auto length = action_length(clip);
                 if (length && (!replica.animation || replica.animation->asset != asset || replica.animation->looping)) {
                     const auto instance = replica.animation && replica.animation->instance != UINT32_MAX ?
                         replica.animation->instance + 1 : 1; // Distinct from any active loop of the same clip.
                     replica.corpse_animation = std::make_shared<ActionAnimation>(ActionAnimation{asset, instance,
-                        std::max(0.0f, *length - 0.015f), 0.0f, 0.0f, *length, 0.0f, false});
+                        authored ? std::clamp(assets->death_position, 0.0f, *length) : std::max(0.0f, *length - 0.015f),
+                        0.0f, 0.0f, *length, 0.0f, false});
                 }
             }
         }
@@ -3911,22 +3974,8 @@ private:
         }
     }
 
-    /// Stock creature CDOs generally name their cue bank after the cooked mesh family.
-    static std::string enemy_sound_bank(std::string_view mesh) {
-        constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
-        const auto family = stock_enemy_animation_family(mesh);
-        if (!family.starts_with(Root) || family.size() <= Root.size()) return {};
-        auto name = family.substr(Root.size());
-        if (name == "1160Onituchibashi") name = "1160Onitsuchibashi"; // Shared Hammerbeak bank spelling.
-        if (name == "1651Ozen") name = "1650Ozen"; // Both authored variants use the first bank.
-        const auto object = "A_" + std::string(name) + (name == "1370HoudaiShokubutsu" ? "" : "_Cue");
-        return "/Game/MadeInAbyss/Sounds/Cue/" + object + "." + object;
-    }
-
     /// Copies the stock sound markers without invoking the original notify objects.
     static void read_enemy_sounds(Replica& replica, UObject* clip, const ActionAnimation& action) {
-        if (replica.sound_bank.empty()) replica.sound_bank = enemy_sound_bank(replica.mesh);
-        if (replica.sound_bank.empty()) return;
         const auto end = action_clip_end(action, replica.playback.length);
         const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
         auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAN_PlayEnemySe"));
@@ -3982,7 +4031,8 @@ private:
 
     /// Plays newly crossed markers, including each loop, without replaying missed audio.
     void present_enemy_sounds(AActor* actor, Replica& replica, float phase, GameBridge::Log log) {
-        if (!replica.sound_count) return;
+        if (!replica.sound_count || !replica.presentation || replica.presentation->sound_bank.empty()) return;
+        const auto& sound_bank = replica.presentation->sound_bank;
         const bool wrapped = replica.animation->looping && phase + 0.01f < replica.sound_phase;
         const float previous = wrapped ? -1.0f : replica.sound_phase;
         if (phase < previous) return;
@@ -3990,9 +4040,9 @@ private:
         for (std::size_t index = 0; index < replica.sound_count; ++index) {
             const auto& mark = replica.sound_marks[index];
             if (mark.at > previous && mark.at <= phase && phase - mark.at <= 0.18f &&
-                play_enemy_sound(actor, replica.sound_bank, mark) && log && !reported_sound_) {
+                play_enemy_sound(actor, sound_bank, mark) && log && !reported_sound_) {
                 reported_sound_ = true;
-                log(("Host enemy stock sound presented: " + replica.sound_bank).c_str());
+                log(("Host enemy stock sound presented: " + sound_bank).c_str());
             }
         }
     }
@@ -4164,6 +4214,10 @@ private:
                         read_enemy_sounds(replica, clip, *incoming);
                         if (incoming->asset == "/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Shot.A_1070_Shot") {
                             read_action_particles(replica.playback, clip, *incoming, true);
+                        } else {
+                            read_action_particles(replica.playback, clip, *incoming, false, [](std::string_view path) {
+                                return stock_enemy_cosmetic_path(path, "/Game/MadeInAbyss/Effects/Enemy/");
+                            });
                         }
                     }
                 }
@@ -4304,6 +4358,7 @@ private:
         if (body && bind_mesh(body, mesh) && bind_moth_variant(body, enemy) && renew(actor)) {
             Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose, enemy.health, enemy.moth_variant};
             replica.actor = actor;
+            replica.presentation = enemy.presentation;
             if (replica.actor.Get() == actor) {
                 const bool plant = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
                 if (!plant && !enemy.animation) bind_idle(body, mesh, enemy.mesh);
@@ -5772,15 +5827,21 @@ struct GameBridge::Impl {
                                   remote_projectiles, now, log);
         update_shared_loot(actor, world, pose, remotes, now, hosting);
         if (shared_world) {
+            const auto presentation = [&](std::uint32_t id) -> const EnemyPresentation* {
+                const auto row = std::ranges::find(enemies.enemies, id, &EnemyVisual::id);
+                return row == enemies.enemies.end() ? nullptr : row->presentation.get();
+            };
             for (const auto& effect : remote_hits) {
                 if (effect.map != map) continue;
-                play_stock_impact(actor, effect);
+                const auto* assets = presentation(effect.enemy);
+                play_stock_impact(actor, effect, assets ? std::string_view(assets->blood) : std::string_view{});
                 auto* enemy = enemy_mirror.visual_enemy(effect.enemy, world);
-                if (enemy) play_stock_contact(enemy, effect.cue);
+                if (enemy) play_stock_contact(enemy, enemy_stock_impact(assets, effect.cue));
             }
             for (const auto& impact : hit_confirmations) {
                 auto* enemy = enemy_mirror.visual_enemy(impact.hit.enemy, world);
-                if (play_stock_contact(enemy ? enemy : actor, impact.cue) && log) {
+                const auto* assets = presentation(impact.hit.enemy);
+                if (play_stock_contact(enemy ? enemy : actor, enemy_stock_impact(assets, impact.cue)) && log) {
                     log("Guest played a stock melee impact after confirmed enemy HP loss.");
                 }
                 const auto contact = std::find_if(melee_contacts.begin(), melee_contacts.end(), [&](const auto& guess) {
@@ -5788,7 +5849,7 @@ struct GameBridge::Impl {
                 });
                 if (contact != melee_contacts.end()) {
                     const SharedHitEffect effect{map, impact.hit.enemy, contact->point, contact->blood_rotation, 0, impact.blood, 1};
-                    if (play_stock_impact(actor, effect) && log) {
+                    if (play_stock_impact(actor, effect, assets ? std::string_view(assets->blood) : std::string_view{}) && log) {
                         log("Guest played stock melee impact particles at confirmed contact.");
                     }
                     contact->expires = 0;
@@ -6100,16 +6161,19 @@ struct GameBridge::Impl {
                 !reachable_enemy(host, companion, enemy, origin)) {
                 if (log) log("Host guest strike did not pass live reach and visibility.");
             } else {
-                const auto cue = stock_contact_cue(enemy, hit.machete);
-                const auto blood = stock_enemy_blood(enemy); // Read before a lethal hit can retire the actor.
+                const auto cue = static_cast<std::uint8_t>(hit.machete ? 2 : 1);
+                const auto cue_asset = stock_contact_asset(enemy, cue);
+                const auto blood_asset = stock_enemy_blood_asset(enemy); // Read before a lethal hit can retire the actor.
+                const auto blood = static_cast<std::uint8_t>(!blood_asset.empty());
+                const auto confirmed_cue = cue_asset.empty() ? std::uint8_t{} : cue;
                 StockHitPoint contact;
                 if (apply_enemy_hit(enemy, companion, hit, contact)) {
                     next_enemy_capture = 0;
-                    const SharedHitEffect effect{map, hit.hit.enemy, contact.point, stock_blood_rotation(contact.normal), cue, blood, 1};
-                    play_stock_impact(host, effect); // The host applied damage directly, outside the stock weapon effect.
-                    play_stock_contact(usable(enemy) ? enemy : host, cue);
+                    const SharedHitEffect effect{map, hit.hit.enemy, contact.point, stock_blood_rotation(contact.normal), confirmed_cue, blood, 1};
+                    play_stock_impact(host, effect, blood_asset); // The host applied damage directly, outside the stock weapon effect.
+                    play_stock_contact(usable(enemy) ? enemy : host, cue_asset);
                     const std::lock_guard<std::mutex> lock(mailbox);
-                    if (host_hit_confirmations.size() < MaxPendingPartyHits) host_hit_confirmations.push_back({hit, cue, blood});
+                    if (host_hit_confirmations.size() < MaxPendingPartyHits) host_hit_confirmations.push_back({hit, confirmed_cue, blood});
                     if (witnessed_hits.size() < MaxPendingPartyHits) witnessed_hits.push_back({effect, hit.peer});
                     if (log) log(companion ? "Host applied a guest melee hit through its combat proxy." :
                                              "Host applied a guest melee hit to a Man-toyer without a combat proxy.");

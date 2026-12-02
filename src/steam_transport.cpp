@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "39"; // Shares sparse authenticated stock companion action and effect state.
+constexpr char LobbyVersion[] = "40"; // Uses stock enemy presentation records and companion database identities.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.

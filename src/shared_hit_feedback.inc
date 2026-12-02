@@ -1,47 +1,50 @@
-/// Retail melee impact cues referenced by the enemy damage sound fields. Zero means no verified cue.
-constexpr std::array<std::string_view, 8> StockContactCues{
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMeatPickel_Cue.A_DamageMeatPickel_Cue",
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMeatMachete_Cue.A_DamageMeatMachete_Cue",
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageCarapacePickel_Cue.A_DamageCarapacePickel_Cue",
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageCarapaceMachete_Cue.A_DamageCarapaceMachete_Cue",
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageSoftbodyPickel_Cue.A_DamageSoftbodyPickel_Cue",
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageSoftbodyMachete_Cue.A_DamageSoftbodyMachete_Cue",
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMetalPickel_Cue.A_DamageMetalPickel_Cue",
-    "/Game/MadeInAbyss/Sounds/CueDamage/A_DamageMetalMachete_Cue.A_DamageMetalMachete_Cue",
-};
-static_assert(StockContactCues.size() == MaxEnemyContactCue);
+/// SDK MIAEnemyBase impact fields in wire selector order. Zero is no cue.
+constexpr std::array<const wchar_t*, MaxEnemyContactCue> EnemyImpactFields{
+    L"DamageFromPickel", L"DamageFromMachete", L"DamageFromGun", L"DamageFromBow", L"DamageFromReg"};
+constexpr std::string_view StockHumanHitBlood = "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood.PS_Hit_Blood";
+
+/// Reads a typed, canonical stock sound or particle from the live enemy.
+std::string enemy_cosmetic_asset(AActor* enemy, const wchar_t* field, const wchar_t* type_path, std::string_view root) {
+    auto* asset = object_field(enemy, field);
+    auto* type = static_cast<UClass*>(find(type_path));
+    if (!asset || !usable(type) || !asset->IsA(type)) return {};
+    auto path = item_name(asset->GetPathName());
+    return stock_enemy_cosmetic_path(path, root) ? std::move(path) : std::string{};
+}
+
+/// Looks up one authored SDK impact sound field by selector.
+std::string stock_contact_asset(AActor* enemy, std::uint8_t cue) {
+    return cue && cue <= EnemyImpactFields.size() ? enemy_cosmetic_asset(enemy, EnemyImpactFields[cue - 1],
+        L"/Script/Engine.SoundCue", EnemySoundRoot) : std::string{};
+}
+
+/// Reads the configured blood particle before a lethal hit can retire the actor.
+std::string stock_enemy_blood_asset(AActor* enemy) {
+    return enemy_cosmetic_asset(enemy, L"BloodyEffectParticle", L"/Script/Engine.ParticleSystem", EnemyParticleRoot);
+}
 
 /// Selects the live native enemy's stock impact material for the authenticated weapon family.
 std::uint8_t stock_contact_cue(AActor* enemy, bool machete) {
-    auto* sound = object_field(enemy, machete ? L"DamageFromMachete" : L"DamageFromPickel");
-    auto* type = static_cast<UClass*>(find(L"/Script/Engine.SoundCue"));
-    if (!sound || !usable(type) || !sound->IsA(type)) return 0;
-    const auto path = item_name(sound->GetPathName()); // Compare the full object path, including the package leaf.
-    const auto cue = std::find(StockContactCues.begin(), StockContactCues.end(), path);
-    return cue == StockContactCues.end() ? 0 : static_cast<std::uint8_t>(cue - StockContactCues.begin() + 1);
+    const auto cue = static_cast<std::uint8_t>(machete ? 2 : 1);
+    return stock_contact_asset(enemy, cue).empty() ? 0 : cue;
 }
 
 /// Plays an authenticated confirmed contact locally without calling its weapon or damage Blueprint.
-bool play_stock_contact(AActor* actor, std::uint8_t cue) {
-    if (!usable(actor) || !cue || cue > StockContactCues.size()) return false;
+bool play_stock_contact(AActor* actor, std::string_view cue) {
+    if (!usable(actor) || !stock_enemy_cosmetic_path(cue, EnemySoundRoot)) return false;
     ActionSound sound; // Uses the existing spatial stock SoundCue playback, at normal gain and pitch.
-    sound.asset = StockContactCues[cue - 1];
+    sound.asset = cue;
     return play_action_sound(actor, sound);
 }
 
-/// The stock weapon hit Blueprint uses these enemy-authored ParticleSystem references.
-constexpr std::array<std::string_view, MaxEnemyContactBlood> StockContactBlood{
-    "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood.PS_Hit_Blood",
-    "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood_Insect.PS_Hit_Blood_Insect",
-};
-
 /// Selects the verified stock blood particle configured on a native enemy.
 std::uint8_t stock_enemy_blood(AActor* enemy) {
-    auto* particle = object_field(enemy, L"BloodyEffectParticle");
-    if (!particle || particle->GetClassPrivate()->GetPathName() != L"/Script/Engine.ParticleSystem") return 0;
-    const auto path = item_name(particle->GetPathName());
-    const auto variant = std::find(StockContactBlood.begin(), StockContactBlood.end(), path);
-    return variant == StockContactBlood.end() ? 0 : static_cast<std::uint8_t>(variant - StockContactBlood.begin() + 1);
+    return !stock_enemy_blood_asset(enemy).empty();
+}
+
+/// Selects one optional cue from the already checked host asset record.
+std::string_view enemy_stock_impact(const EnemyPresentation* presentation, std::uint8_t cue) {
+    return presentation && cue && cue <= presentation->impacts.size() ? presentation->impacts[cue - 1] : std::string_view{};
 }
 
 /// Stores the guest's contact point until the host confirms the same swing and enemy.
@@ -151,7 +154,7 @@ UObject* spawn_stock_particle(AActor* context, std::string_view path, const std:
 }
 
 /// Plays the stock contact flash and the enemy's configured blood once at the witnessed hit.
-bool play_stock_impact(AActor* player, const SharedHitEffect& contact) {
+bool play_stock_impact(AActor* player, const SharedHitEffect& contact, std::string_view blood) {
     constexpr std::array<std::string_view, 3> Sparks{
         "/Game/MadeInAbyss/Effects/Item/Stick/PS_Stick01Hit01.PS_Stick01Hit01",
         "/Game/MadeInAbyss/Effects/Item/Stick/PS_CriticalHit.PS_CriticalHit",
@@ -160,8 +163,7 @@ bool play_stock_impact(AActor* player, const SharedHitEffect& contact) {
     const auto variant = contact.spark;
     const bool spark = variant && variant <= Sparks.size() &&
         spawn_stock_particle(player, Sparks[variant - 1], contact.point, {});
-    const auto blood = contact.blood;
-    const bool spray = blood && blood <= StockContactBlood.size() &&
-        spawn_stock_particle(player, StockContactBlood[blood - 1], contact.point, contact.rotation);
+    const bool spray = contact.blood && stock_enemy_cosmetic_path(blood, EnemyParticleRoot) &&
+        spawn_stock_particle(player, blood, contact.point, contact.rotation);
     return spark || spray;
 }

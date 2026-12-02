@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(AbyssStockDiscoveryProbe LANGUAGES CXX)
+
+# Match the mod's pinned UE4SS ABI without adding this probe to the product build.
+add_subdirectory(../.. product EXCLUDE_FROM_ALL)
+get_target_property(runtime_includes AbyssMultiplayer INCLUDE_DIRECTORIES)
+get_target_property(runtime_definitions AbyssMultiplayer COMPILE_DEFINITIONS)
+get_target_property(runtime_options AbyssMultiplayer COMPILE_OPTIONS)
+get_target_property(runtime_features AbyssMultiplayer COMPILE_FEATURES)
+add_library(stock_discovery_probe SHARED probe.cpp)
+target_compile_features(stock_discovery_probe PRIVATE ${runtime_features})
+target_compile_options(stock_discovery_probe PRIVATE ${runtime_options})
+target_compile_definitions(stock_discovery_probe PRIVATE ${runtime_definitions})
+target_include_directories(stock_discovery_probe PRIVATE ${runtime_includes})
+target_link_libraries(stock_discovery_probe PRIVATE "${UE4SS_LIBRARY}" shell32 user32)
+set_target_properties(stock_discovery_probe PROPERTIES OUTPUT_NAME main MSVC_RUNTIME_LIBRARY MultiThreadedDLL)

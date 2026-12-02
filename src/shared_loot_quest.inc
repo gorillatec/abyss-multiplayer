@@ -30,18 +30,20 @@
     /// Accepts a verified floor pickup loaded from a stock placed map package.
     static std::optional<QuestPickup> quest_pickup(AActor* actor, UWorld* world, bool require_available = true) {
         if (!usable(actor) || !usable(world) || pickup_world(actor) != world ||
-            !physical_pickup_class(actor->GetClassPrivate()->GetPathName()) || !actor->HasAnyFlags(RF_WasLoaded) ||
-            !actor->GetPathName().starts_with(MapDirectory) || !enemy_flag(actor, L"bInAdvance").value_or(false) ||
-            !available_light_ball_pickup(actor)) {
+            !actor->HasAnyFlags(RF_WasLoaded) || !actor->GetPathName().starts_with(MapDirectory) ||
+            !enemy_flag(actor, L"bInAdvance").value_or(false)) {
             return std::nullopt;
         }
+        const auto family = floor_family(actor->GetClassPrivate());
+        if (family == FloorFamily::none || (family == FloorFamily::timed && !available_timed_pickup(actor))) return std::nullopt;
         auto* instance = object_field(world, L"OwningGameInstance");
         auto* state = object_field(instance, L"GimmickState");
         const auto map = stock_number(instance, L"PlayMapNo");
         const auto index = stock_number(actor, L"GimmickIndex");
         const auto item = stock_number(actor, L"ItemId");
         // Retail GetPlacedItemState and SetPlacedItemState both reject index zero.
-        if (!state || !map || *map <= 0 || !index || *index <= 0 || !item || *item <= 0) return std::nullopt;
+        if (!state || !map || *map <= 0 || !index || *index <= 0 || !item || *item <= 0 ||
+            (family == FloorFamily::food && !registered_food_pickup(actor, world, *item))) return std::nullopt;
         const QuestPickup pickup{state, *map, *index, *item};
         const auto picked = placed_pickup_flag(pickup);
         return picked && (!require_available || !*picked) ? std::optional{pickup} : std::nullopt;
@@ -98,30 +100,6 @@ public:
 private:
     static constexpr std::wstring_view MarkingPickupClass =
         L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MarkingItem.BP_GM_MarkingItem_C";
-
-    /// Matches stock floor classes whose pickup and persistence paths were checked.
-    static bool physical_pickup_class(std::wstring_view path) {
-        if (path == GroundClass || path == FecalClass || path == MarkingPickupClass) return true;
-        constexpr std::wstring_view root = L"/Game/MadeInAbyss/Placeables/Gimmicks/";
-        if (!path.starts_with(root)) return false;
-        const auto relative = path.substr(root.size());
-        const auto dot = relative.find(L'.');
-        if (dot == std::wstring_view::npos) return false;
-        const auto package = relative.substr(0, dot);
-        const auto slash = package.find_last_of(L'/');
-        const auto leaf = slash == std::wstring_view::npos ? package : package.substr(slash + 1);
-        const auto object = relative.substr(dot + 1);
-        if (!object.starts_with(leaf) || object.substr(leaf.size()) != L"_C") return false;
-        constexpr std::wstring_view allowed[] = {
-            L"BP_GM_LureItemBase", L"BP_GM_BeastMeat", L"BP_GM_ChickenMeat", L"BP_GM_FishGut", L"BP_GM_FishMeat",
-            L"BP_GM_HardMeat", L"BP_GM_InsectBody", L"BP_GM_LobsterMeat", L"BP_GM_SoftMeat", L"BP_GM_TailMeat",
-            L"LightBall/BP_GM_3001LightBall", L"LightBall/BP_GM_3005LightBall", L"LightBall/BP_GM_3007LightBall",
-            L"LightBall/BP_GM_3008LightBall", L"LightBall/BP_GM_3009LightBall",
-            L"SmokeCandleTorch/BP_GM_4362SmokeCandle", L"SmokeCandleTorch/BP_GM_4363SmokeCandle",
-            L"SmokeCandleTorch/BP_GM_4364Torch", L"SmokeCandleTorch/BP_GM_4365Torch",
-        };
-        return std::find(std::begin(allowed), std::end(allowed), package) != std::end(allowed);
-    }
 
     /// Stock markers omit the parent destruction callback that normally removes a dropped record.
     static std::optional<bool> consume_marking_drop(AActor* actor, const Drop& drop) {

@@ -113,20 +113,34 @@ UFunction* click_method() {
     return function(L"/Script/UMG.Widget:InvalidateLayoutAndVolatility", 0, 0);
 }
 
-/// Binds a click only on buttons this menu created, without changing stock Blueprint delegates.
-bool bind_click(UObject* button) {
-    auto* click = click_method();
-    auto* field = button->GetPropertyByNameInChain(L"OnClicked");
-    if (!click || !field || field->GetClass().GetFName().ToString() != L"MulticastInlineDelegateProperty" ||
+/// Forwards a parameterless native button event from a control this menu owns.
+bool bind_button_signal(UObject* button, const wchar_t* name, UFunction* event) {
+    auto* field = button->GetPropertyByNameInChain(name);
+    if (!event || !field || field->GetClass().GetFName().ToString() != L"MulticastInlineDelegateProperty" ||
         field->GetArrayDim() != 1 || field->GetElementSize() != sizeof(FMulticastScriptDelegate)) return false;
     const auto offset = field->GetOffset_Internal();
     if (offset < 0 || offset + field->GetElementSize() > button->GetClassPrivate()->GetPropertiesSize()) return false;
     auto* delegates = field->ContainerPtrToValuePtr<FMulticastScriptDelegate>(button);
     FScriptDelegate callback;
-    callback.BindUFunction(button, click->GetFName());
+    callback.BindUFunction(button, event->GetFName());
     if (callback.GetUObject() != button) return false;
     if (!delegates->Contains(callback)) delegates->InvocationList.Add(callback);
     return true;
+}
+
+/// Supplies a lightweight no-argument callback for Slate hover and press transitions.
+UFunction* highlight_method() {
+    return function(L"/Script/UMG.Widget:ResetCursor", 0, 0);
+}
+
+/// Reads native hover or press state after Slate chooses the matching button brush.
+bool button_state(UObject* button, const wchar_t* path) {
+    auto* call = function(path, 1, 8);
+    auto* result = call ? scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
+    if (!result) return false;
+    alignas(8) std::array<std::byte, 8> frame{};
+    button->ProcessEvent(call, frame.data());
+    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
 } // namespace menu_ui
@@ -150,6 +164,7 @@ class MultiplayerMenu {
     static constexpr ULONGLONG PvpFadeMs = 180; ///< Stock gray to green transition duration.
     static constexpr std::array<float, 4> PaperInk{0.075f, 0.043f, 0.021f, 1.0f};
     static constexpr std::array<float, 4> ButtonInk{0.95f, 0.88f, 0.69f, 1.0f};
+    static constexpr std::array<float, 4> HighlightInk{0.0f, 0.0f, 0.0f, 1.0f};
 
     /// Keeps each click mapped to either a session action or a local row selection.
     enum class Control { pick_slot, pick_empty, pick_player, invite, leave, save, new_slot, load, duplicate, delete_slot,
@@ -179,6 +194,8 @@ class MultiplayerMenu {
         std::wstring label;
         std::wstring displayed;
         bool enabled{true};
+        bool contrast_on_highlight{}; ///< This control uses the stock yellow hover and press brush.
+        bool highlighted{}; ///< Last label color applied to the widget.
     };
 
 public:
@@ -232,11 +249,16 @@ public:
         if (pvp_fade_started_) animate_pvp(game_time_ms());
     }
 
-    /// Handles only this menu's bindings after the native click reaches its own button.
-    void clicked(UObject* object, UFunction* method) {
+    /// Handles only this menu's native button bindings.
+    void button_event(UObject* object, UFunction* method) {
         if (!shell_.Get() || buttons_.empty()) return;
         const auto found = buttons_.find(object);
-        if (found == buttons_.end() || !found->second.enabled || method != menu_ui::click_method()) return;
+        if (found == buttons_.end()) return;
+        if (found->second.contrast_on_highlight && method == menu_ui::highlight_method()) {
+            update_button_ink(object, found->second);
+            return;
+        }
+        if (!found->second.enabled || method != menu_ui::click_method()) return;
         const auto control = found->second.control;
         if (pending_ && control != Control::cancel && control != Control::confirm) return;
         switch (control) {
@@ -289,6 +311,16 @@ public:
     bool visible() const { return shell_.Get() != nullptr && controller_.Get() != nullptr; }
 
 private:
+    /// Switches to black only while the yellow stock artwork is active.
+    void update_button_ink(UObject* widget, Button& item) {
+        if (!item.contrast_on_highlight) return;
+        const bool highlight = item.enabled &&
+            (menu_ui::button_state(widget, L"/Script/UMG.Widget:IsHovered") ||
+             menu_ui::button_state(widget, L"/Script/UMG.Button:IsPressed"));
+        if (item.highlighted != highlight &&
+            menu_ui::ink(item.text, highlight ? HighlightInk : ButtonInk)) item.highlighted = highlight;
+    }
+
     /// Creates a native UMG child inside the stock shell's widget tree.
     UObject* create(const wchar_t* type) {
         return menu_ui::make_widget(tree_, type);
@@ -328,7 +360,8 @@ private:
         menu_ui::set_button_padding(slot, padding);
         menu_ui::set(slot, L"/Script/UMG.ButtonSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                      L"ByteProperty", std::uint8_t{0});
-        if (art == Art::action) menu_ui::set_button_style(widget);
+        bool stock_action = false;
+        if (art == Art::action) stock_action = menu_ui::set_button_style(widget);
         else menu_ui::set_slot_style(widget, stock_row && interactive);
         if (tinted) {
             const std::array<float, 4> tint = art == Art::orange ?
@@ -336,8 +369,15 @@ private:
             menu_ui::set(widget, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty", tint);
         }
         if (interactive) {
-            if (!menu_ui::bind_click(widget)) return nullptr;
-            buttons_.emplace(widget, Button{control, id, text, caption, caption});
+            if (!menu_ui::bind_button_signal(widget, L"OnClicked", menu_ui::click_method())) return nullptr;
+            bool contrast = stock_action && control != Control::pvp && !caption.empty();
+            if (contrast) {
+                auto* event = menu_ui::highlight_method();
+                for (const auto* signal : {L"OnHovered", L"OnUnhovered", L"OnPressed", L"OnReleased"}) {
+                    contrast = contrast && menu_ui::bind_button_signal(widget, signal, event);
+                }
+            }
+            buttons_.emplace(widget, Button{control, id, text, caption, caption, true, contrast});
         } else {
             menu_ui::enable(widget, false);
         }
@@ -710,6 +750,7 @@ private:
             if (item.enabled != enabled) {
                 item.enabled = enabled;
                 menu_ui::enable(widget, enabled);
+                update_button_ink(widget, item);
             }
             if (caption != item.displayed) {
                 menu_ui::set_text(item.text, L"/Script/UMG.TextBlock:SetText", L"InText", caption);

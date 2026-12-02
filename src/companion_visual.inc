@@ -14,15 +14,20 @@ class CompanionDisplay {
 
     /// A slot owns only transient render actors and an interpolator for this one instance.
     struct Replica {
-        FWeakObjectPtr body;
+        FWeakObjectPtr actor;
+        FWeakObjectPtr held_actor{}; // Body-only effects never acquire a held-item actor.
         std::array<FWeakObjectPtr, static_cast<std::size_t>(MeshSlot::count)> parts;
         std::shared_ptr<const CharacterAppearance> assets;
+        std::shared_ptr<const ActionAnimation> action;
+        ActionPlayback playback; // Owns local sampling and the consumed native notify cue list.
+        std::array<RemoteEffectSlot, 4> effects;
         PoseBuffer buffer;
         Pose pose{};
         std::uint32_t instance{};
         std::uint16_t stock_id{};
         std::uint8_t blend_percent{}; // Last native speed input. Idle companions incur no animation calls per frame.
         bool moving_blend{}; // Some stock models only author a neutral sample.
+        bool restore_blend{}; // A one-shot action temporarily owns the single-node component.
         ULONGLONG renew_at{};
         ULONGLONG retry_at{};
     };
@@ -52,8 +57,9 @@ class CompanionDisplay {
     }
 
     static void retire(Replica& replica) {
+        for (auto& effect : replica.effects) if (effect.instance) stop_remote_effect(effect);
         for (auto& part : replica.parts) destroy(part);
-        destroy(replica.body);
+        destroy(replica.actor);
         replica = Replica{};
     }
 
@@ -82,24 +88,123 @@ class CompanionDisplay {
         return true;
     }
 
+    /// Loads only an identity's cooked idle/walk/run blend from the stock asset table.
+    static UObject* stock_blend(std::uint16_t stock_id) {
+        const auto profile = std::ranges::find(Profiles, stock_id, &Profile::id);
+        return profile == std::end(Profiles) ? nullptr :
+            load_typed_asset(blend_path(profile->motion), L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
+    }
+
+    /// Uses the buffered movement speed for the companion's native idle/walk/run blend.
+    static std::uint8_t movement_percent(const Replica& replica, const Pose& pose) {
+        if (!replica.moving_blend) return 0;
+        constexpr float StockSpeed = 420.0f; // DefaultWalkSpeed on the cooked stock AI supporter base.
+        const auto speed = std::hypot(pose.velocity.x, pose.velocity.y);
+        return static_cast<std::uint8_t>(std::lround(100.0f * std::clamp(speed / StockSpeed, 0.0f, 1.0f)));
+    }
+
+    /// Reads Reg's exact stock swing SFX selectors without dispatching the animation notify.
+    static void read_reg_sounds(Replica& replica, UObject* clip, const ActionAnimation& action) {
+        constexpr std::string_view RegActions = "/Game/MadeInAbyss/Characters/0025Reg/Animations/";
+        constexpr std::uint8_t RegSound = 7; // EActionSeKind::ACTION_REG.
+        if (replica.stock_id != 2 || !action.asset.starts_with(RegActions)) return;
+        const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
+        const auto end = action_clip_end(action, replica.playback.length);
+        for (std::int32_t index = 0; index < rows.count; ++index) {
+            const auto event = rows.row(index);
+            auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
+            if (!usable(notify) || notify->GetClassPrivate()->GetPathName() != L"/Script/MadeInAbyss.MIAAN_SeekerActionSe") continue;
+            const AnimRow data{notify->GetClassPrivate(), notify};
+            const auto kind = animation_field<std::uint8_t>(data, L"Kind", L"EnumProperty")
+                .value_or(animation_field<std::uint8_t>(data, L"Kind", L"ByteProperty").value_or(255));
+            const auto id = animation_field<std::int32_t>(data, L"ID", L"IntProperty");
+            const auto time = action_notify_time(event, action.clip_start, end);
+            if (kind != RegSound || !id || *id < 0 || *id > 3 || !time) continue;
+            const auto cue = std::ranges::find_if(replica.playback.sounds, [](const ActionSound& sound) {
+                return sound.kind < 0 && sound.asset.empty();
+            });
+            if (cue == replica.playback.sounds.end()) break;
+            cue->at = *time;
+            cue->kind = RegSound;
+            cue->id = *id;
+        }
+    }
+
+    /// Replays local stock clip samples without firing any gameplay animation notifies on a replica.
+    static bool show_action(Replica& replica, AActor* actor, const std::shared_ptr<const ActionAnimation>& action, ULONGLONG now) {
+        const auto phase = [&] {
+            return action_pose_time(presentation_timing(replica.playback, *replica.action), replica.playback.length,
+                                    now - replica.playback.started_at);
+        };
+        if (action != replica.action) {
+            const auto& old = replica.action;
+            if (action && old && replica.playback.length > 0.0f && action->instance == old->instance &&
+                action->asset == old->asset && action->clip_start == old->clip_start && action->clip_end == old->clip_end) {
+                replica.playback.start_position = phase();
+                replica.playback.started_at = now;
+            } else {
+                replica.playback = {};
+                if (action && stock_action_path(action->asset)) {
+                    auto* body = object_field(actor, L"SkeletalMeshComponent");
+                    auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
+                    auto* clip = load_typed_asset(action->asset, L"/Script/Engine.AnimSequence", L"AnimSequence");
+                    const auto length = action_length(clip);
+                    if (body && skeleton && length && object_field(clip, L"Skeleton") == skeleton &&
+                        action->clip_start < action_clip_end(*action, *length)) {
+                        replica.playback = prepare_action(body, clip, *length, now);
+                        if (replica.playback.length > 0.0f) {
+                            replica.restore_blend = true;
+                            replica.playback.start_position = action_pose_time(*action, *length, 0);
+                            read_action_sounds(replica.playback, clip, *action, nullptr, false);
+                            for (auto& cue : replica.playback.sounds) {
+                                // The shared player helper maps generic voice notifies to the custom Seeker bank.
+                                if (cue.asset.find("/1000_PCM/") != std::string::npos ||
+                                    cue.asset.find("/1001_PCF/") != std::string::npos) cue = {};
+                            }
+                            read_reg_sounds(replica, clip, *action);
+                            read_action_particles(replica.playback, clip, *action, false, stock_companion_action_particle);
+                        }
+                    }
+                }
+            }
+            replica.action = action;
+        }
+        if (!replica.action || replica.playback.length <= 0.0f) return false;
+        const auto shown = phase();
+        if (!seek_sequence(replica.playback, shown)) {
+            replica.playback = {};
+            return false;
+        }
+        for (auto& cue : replica.playback.sounds) {
+            if (shown < cue.at || (cue.kind < 0 && cue.asset.empty())) continue;
+            if (shown - cue.at <= 0.18f) play_action_sound(actor, cue);
+            cue = {};
+        }
+        for (auto& cue : replica.playback.particles) play_action_particle(cue, actor, shown, replica.action->play_rate);
+        return true;
+    }
+
     /// Joins the received stock body to its exact stock identity's compatible locomotion blend.
     static bool spawn(UWorld* world, Replica& replica, const CompanionSample& sample, ULONGLONG now) {
-        const auto profile = std::ranges::find(Profiles, sample.stock_id, &Profile::id);
-        if (profile == std::end(Profiles)) return false;
+        for (auto& effect : replica.effects) if (effect.instance) stop_remote_effect(effect);
+        for (auto& part : replica.parts) destroy(std::exchange(part, FWeakObjectPtr{}));
+        replica.action.reset();
+        replica.playback = {};
+        replica.restore_blend = false;
         const auto look = peer_appearance({}, *sample.assets);
         if (!usable(look.asset) || mesh_slot(look.asset) != MeshSlot::body) return false;
         auto* skeleton = object_field(look.asset, L"Skeleton");
-        auto* blend = load_typed_asset(blend_path(profile->motion), L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
+        auto* blend = stock_blend(sample.stock_id);
         const auto samples = skeleton ? stance_samples(blend, skeleton) : std::nullopt;
         if (!samples || samples->front().first != 0.0f || !samples->front().second) return false;
         auto* type = static_cast<UClass*>(find(MeshActorClass));
         auto* actor = usable(type) ? mesh_actor(world, type, sample.pose, look.asset) : nullptr;
         if (!actor) return false;
         auto* body = object_field(actor, L"SkeletalMeshComponent");
-        replica.body = actor;
-        if (!body || replica.body.Get() != actor || !play(body, blend) || !set_blend_input(body, 0)) {
+        replica.actor = actor;
+        if (!body || replica.actor.Get() != actor || !play(body, blend) || !set_blend_input(body, 0)) {
             actor->K2_DestroyActor();
-            replica.body = FWeakObjectPtr{};
+            replica.actor = FWeakObjectPtr{};
             return false;
         }
         for (std::size_t index = 1; index < look.parts.size(); ++index) {
@@ -124,7 +229,7 @@ class CompanionDisplay {
 
     /// Updates owned stock blend input only when the buffered motion changes.
     static void update(UWorld* world, Replica& replica, const CompanionSample& sample, ULONGLONG now) {
-        auto* actor = static_cast<AActor*>(replica.body.Get());
+        auto* actor = static_cast<AActor*>(replica.actor.Get());
         if (!usable(actor) || actor->GetWorld() != world) return;
         if (now >= replica.renew_at) {
             renew(actor);
@@ -140,14 +245,17 @@ class CompanionDisplay {
         const auto dz = pose.z - replica.pose.z;
         const auto yaw = std::remainder(pose.yaw - replica.pose.yaw, 360.0f);
         if ((dx * dx + dy * dy + dz * dz >= 0.05f || std::abs(yaw) >= 0.02f) && set_pose(actor, pose)) replica.pose = pose;
-        if (!replica.moving_blend || now < replica.retry_at) return;
-        constexpr float StockSpeed = 420.0f; // DefaultWalkSpeed on the cooked stock AI supporter base.
-        const auto speed = std::hypot(pose.velocity.x, pose.velocity.y);
-        const auto percent = static_cast<std::uint8_t>(std::lround(100.0f * std::clamp(speed / StockSpeed, 0.0f, 1.0f)));
-        if (percent == replica.blend_percent) return;
+        const bool playing_action = show_action(replica, actor, sample.action_animation, now);
+        sync_remote_effects(replica, sample.effects, now, true);
+        if (playing_action || now < replica.retry_at) return;
+        const auto percent = movement_percent(replica, pose);
+        if (!replica.restore_blend && percent == replica.blend_percent) return;
         auto* mesh = object_field(actor, L"SkeletalMeshComponent");
-        if (set_blend_input(mesh, percent)) replica.blend_percent = percent;
-        else replica.retry_at = now + 1000;
+        auto* blend = replica.restore_blend ? stock_blend(replica.stock_id) : nullptr;
+        if (mesh && (!replica.restore_blend || (blend && play(mesh, blend))) && set_blend_input(mesh, percent)) {
+            replica.restore_blend = false;
+            replica.blend_percent = percent;
+        } else replica.retry_at = now + 1000;
     }
 
 public:
@@ -191,7 +299,7 @@ public:
                     replica.assets = row.assets;
                 }
                 if (!row.stock_id || !row.instance || !row.assets || !finite(row.pose)) continue;
-                if (usable(replica.body.Get())) update(world, replica, row, now);
+                if (usable(replica.actor.Get())) update(world, replica, row, now);
                 else if (now >= next_spawn_ && now >= replica.retry_at) {
                     next_spawn_ = now + 150;
                     replica.retry_at = now + 1500;

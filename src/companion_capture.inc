@@ -1,3 +1,20 @@
+/// Stock visual bursts owned by the authored companion action or damage-react animation.
+bool stock_companion_action_particle(std::string_view path) {
+    constexpr std::string_view Paths[] = {
+        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk1_01.PS_Reg_Atk1_01",
+        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk2_01.PS_Reg_Atk2_01",
+        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk3_01.PS_Reg_Atk3_01",
+        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk4_01.PS_Reg_Atk4_01",
+        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk5_01.PS_Reg_Atk5_01",
+        "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Chaarge_Atk1_01.PS_Reg_Chaarge_Atk1_01",
+        "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Evade_Trail1.PS_Chr0001_Evade_Trail1",
+        "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_S.PS_Blood_S",
+        "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_M.PS_Blood_M",
+        "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_L.PS_Blood_L",
+    };
+    return std::ranges::find(Paths, path) != std::end(Paths);
+}
+
 /// Samples visible stock supporters without taking ownership of their actors.
 class CompanionCapture {
     static constexpr auto SupporterBase = L"/Script/MadeInAbyss.MIAAISupporterBase";
@@ -18,11 +35,23 @@ class CompanionCapture {
         {150, 150, L"0150Shiggy"}, {490, 490, L"0490Kanoa"}, {530, 530, L"0530SolitaryCaveRaider"}
     };
 
-    /// Retains only the weak identity and outfit refresh time for each exact Party slot.
+    /// Keeps one local contact long enough for a reliable cosmetic update to observe it.
+    struct BloodContact {
+        std::shared_ptr<const CharacterEffect> effect;
+        ULONGLONG expires{};
+    };
+
+    /// Retains the weak identity and independently sampled presentation of each exact Party slot.
     struct Slot {
         FWeakObjectPtr actor{};
         FWeakObjectPtr body{}; // The live component selected for the packet's body mesh.
         ULONGLONG next_outfit{};
+        EffectIdentity montage{}, sequence{}; // The actual stock action segment on this companion.
+        float action_segment{}, action_elapsed{};
+        std::uint32_t action_instance{}; // Reliable action identity, independent of movement updates.
+        EffectCapture observed{}; // Live emitters attached to the local native body.
+        std::array<BloodContact, 2> contacts{};
+        ULONGLONG next_effect{};
     };
 
     CompanionRoster roster_{};
@@ -102,7 +131,124 @@ class CompanionCapture {
         return outfit;
     }
 
+    /// Publishes a fresh descriptor only when the stock montage segment restarts or its timing changes.
+    static void sample_action(AActor* actor, Slot& slot, CompanionSample& row) {
+        const auto current = capture_action(actor);
+        if (!current) {
+            row.action_animation.reset();
+            return;
+        }
+        const auto& previous = row.action_animation;
+        const bool restarted = !previous || !slot.montage.matches(current->montage) || !slot.sequence.matches(current->sequence) ||
+            slot.action_segment != current->segment_start || slot.action_elapsed - current->segment_elapsed > 0.04f ||
+            previous->clip_start != current->clip_start || previous->clip_end != current->clip_end;
+        const bool changed = restarted || std::abs(previous->play_rate - current->rate) > 0.05f || previous->looping != current->looping;
+        slot.action_segment = current->segment_start;
+        slot.action_elapsed = current->segment_elapsed;
+        if (!changed) return;
+        auto path = action_path(current->sequence);
+        if (path.empty() || current->rate > 16.0f) {
+            row.action_animation.reset();
+            return;
+        }
+        if (restarted && ++slot.action_instance == 0) ++slot.action_instance;
+        slot.montage = EffectIdentity(current->montage);
+        slot.sequence = EffectIdentity(current->sequence);
+        auto action = std::make_shared<ActionAnimation>();
+        action->asset = std::move(path);
+        action->instance = slot.action_instance;
+        action->position = current->position;
+        action->play_rate = current->rate;
+        action->clip_start = current->clip_start;
+        action->clip_end = current->clip_end;
+        action->blend_out = montage_blend_out(current->montage);
+        action->looping = current->looping;
+        row.action_animation = std::move(action);
+    }
+
+    /// Observes only this companion's stock body attachments and confirmed native hit contacts.
+    static void sample_effects(AActor* actor, Slot& slot, CompanionSample& row, ULONGLONG now) {
+        if (now < slot.next_effect) return;
+        slot.next_effect = now + (row.action_animation ? SampleInterval : 100);
+        auto* body = object_field(actor, L"Mesh");
+        auto* anchor = slot.body.Get();
+        if (!usable(anchor)) anchor = body;
+        EffectCapture current;
+        current.serial = slot.observed.serial;
+        for (auto& contact : slot.contacts) {
+            if (now >= contact.expires) contact = {};
+            if (!contact.effect) continue;
+            current.active[current.count++].details = contact.effect;
+        }
+        collect_effects(body, anchor, nullptr, EffectAnchor::body, slot.observed, current);
+        std::sort(current.active.begin(), current.active.begin() + current.count, [](const auto& a, const auto& b) {
+            return a.details->instance < b.details->instance;
+        });
+        const bool same = current.count == slot.observed.count &&
+            std::equal(current.active.begin(), current.active.begin() + current.count, slot.observed.active.begin(),
+                [](const auto& a, const auto& b) { return a.details == b.details; });
+        slot.observed = std::move(current);
+        if (same) return;
+        row.effects.reset();
+        if (slot.observed.count) {
+            auto effects = std::make_shared<CharacterEffects>();
+            for (std::size_t index = 0; index < slot.observed.count; ++index) {
+                const auto& detail = *slot.observed.active[index].details;
+                // The verified damage event owns contact blood. Other attached injury emitters remain independent.
+                if (!stock_companion_action_particle(detail.asset) &&
+                    (detail.asset != StockContactBlood[0] || !slot.observed.active[index].component.address)) {
+                    effects->active.push_back(detail);
+                }
+            }
+            if (!effects->active.empty()) row.effects = std::move(effects);
+        }
+    }
+
+    /// Requires the current native slot occupant, not just a cached actor from the previous sample.
+    std::optional<std::size_t> owned_slot(const UObject* actor) const {
+        if (!actor) return std::nullopt;
+        auto* mode = static_cast<AActor*>(mode_.Get());
+        const auto* party = stock_party_slots(mode);
+        const auto* entries = party ? static_cast<UObject* const*>(party->GetData()) : nullptr;
+        if (!entries || entries[0] != owner_) return std::nullopt;
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            if (slots_[index].actor.Get() == actor && entries[index + 1] == actor) return index;
+        }
+        return std::nullopt;
+    }
+
 public:
+    /// Matches a previously discovered genuine native local supporter still in its assigned Party slot.
+    bool owns(const UObject* actor) const { return owned_slot(actor).has_value(); }
+
+    /// Retains a verified stock hit at the actual contact, expressed relative to the local mesh origin.
+    void observe_damage(AActor* victim, const std::array<float, 3>& point, const std::array<float, 3>& normal,
+                        ULONGLONG now) {
+        const auto index = owned_slot(victim);
+        if (!index || !std::ranges::all_of(point, [](float value) { return std::isfinite(value); }) ||
+            !std::ranges::all_of(normal, [](float value) { return std::isfinite(value); })) return;
+        const auto magnitude = std::hypot(normal[0], normal[1], normal[2]);
+        if (magnitude < 0.5f || magnitude > 1.5f) return; // No stock surface normal means no localized burst.
+        auto& slot = slots_[*index];
+        const auto pose = mesh_pose(victim, slot.body.Get());
+        if (!pose) return;
+        const auto dx = point[0] - pose->x;
+        const auto dy = point[1] - pose->y;
+        const auto dz = point[2] - pose->z;
+        if (std::hypot(dx, dy, dz) > 240.0f) return;
+        const auto angle = pose->yaw * DegreesToRadians;
+        CharacterEffect effect;
+        effect.asset = StockContactBlood[0];
+        effect.location = {dx * std::cos(angle) + dy * std::sin(angle), dy * std::cos(angle) - dx * std::sin(angle), dz};
+        effect.rotation = stock_blood_rotation(normal);
+        effect.rotation[1] = std::remainder(effect.rotation[1] - pose->yaw, 360.0f);
+        effect.instance = slot.observed.next();
+        if (!valid_remote_effect(effect)) return;
+        auto& contact = *std::ranges::min_element(slot.contacts, {}, &BloodContact::expires);
+        contact = {std::make_shared<const CharacterEffect>(std::move(effect)), now + 300};
+        slot.next_effect = 0;
+    }
+
     /// Returns one companion row per stock slot of the currently possessed local player.
     CompanionRoster sample(AActor* pawn, ULONGLONG now) {
         auto* world = usable(pawn) ? pawn->GetWorld() : nullptr;
@@ -172,6 +318,8 @@ public:
                 continue;
             }
             row.pose = *pose;
+            sample_action(actor, slot, row);
+            sample_effects(actor, slot, row, now);
         }
         return roster_;
     }

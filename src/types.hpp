@@ -677,6 +677,8 @@ struct CompanionSample {
     Pose pose{}; ///< World position, yaw and velocity of the stock actor.
     std::uint16_t sequence{}; ///< Latest accepted motion within this slot appearance.
     std::shared_ptr<const CharacterAppearance> assets{}; ///< Reliable stock model and clothing paths.
+    std::shared_ptr<const ActionAnimation> action_animation{}; ///< Active stock action, separate from pose traffic.
+    std::shared_ptr<const CharacterEffects> effects{}; ///< Active stock cosmetic components.
 };
 
 /// Index zero corresponds to native Party slot one.

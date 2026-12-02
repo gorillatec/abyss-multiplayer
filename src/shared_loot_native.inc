@@ -29,6 +29,8 @@ class SharedLootNative {
         ULONGLONG fade_until{}; // Set only after the native enemy's exact fade timeline starts.
         bool fade_only{}; // The native enemy had no published stock loot actor.
         std::int32_t fruit_slot{-1}; // An attached apple always belongs to one native tree socket.
+        EffectIdentity sparkle_component{}, sparkle_asset{}; // Keep the authored transform stable until activation changes.
+        ULONGLONG next_sparkle_attempt{}; // Let a newly loaded component finish its stock initialization.
     };
 
     /// Saved visibility and collision state for a carcass source mesh.
@@ -943,6 +945,9 @@ public:
             }
             auto& cached = source->second;
             if (cached.consumed) continue;
+            if (entry.kind == SourceKind::gather && cached.visual.kind != LootKind::gather_marker) {
+                refresh_gather_sparkle(entry.actor, cached, now);
+            }
             if (!cached.visual.enemy) cached.visual.enemy = entry.enemy; // A later identity can complete the handoff.
             const auto& old_pose = cached.visual.pose;
             const bool moved = entry.kind == SourceKind::drop && (old_pose.x != entry.pose.x || old_pose.y != entry.pose.y ||

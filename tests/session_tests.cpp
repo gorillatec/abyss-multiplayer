@@ -2622,6 +2622,91 @@ void replicates_collected_plants() {
             "a native reset removes the old spent appearance on both viewers");
 }
 
+// Publishes the stock gathering emitter only with an authenticated mesh description.
+void replicates_stock_gather_sparkles() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& viewer = net.sessions[A];
+    auto& late = net.sessions[B];
+    const auto here = sample(First);
+    host.update(here, 0);
+    viewer.update(here, 0);
+    late.update(sample(Second), 0);
+    net.flush();
+
+    const GatherSparkle sparkle{56, {12.5f, -10.0f, 8.0f}, {0.0f, 45.0f, -10.0f}, {1.2f, 0.8f, 1.0f}};
+    const LootVisual ouba{9, LootKind::gather_pluck, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056_Ooba01.S_Gm056_Ooba01", here.pose, {}, 0, TestPickupReach, sparkle};
+    const LootVisual bait{10, LootKind::gather_marker, 0, std::string(StockBaitMarker), here.pose, LootBodyTransform{}, 0, TestPickupReach};
+    auto marker_with_duplicate = bait;
+    marker_with_duplicate.id = 11;
+    marker_with_duplicate.sparkle = sparkle;
+    auto ground_with_sparkle = ouba;
+    ground_with_sparkle.id = 12;
+    ground_with_sparkle.kind = LootKind::ground;
+    ground_with_sparkle.mesh = "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat";
+    auto invalid = ouba;
+    invalid.id = 13;
+    invalid.sparkle->blueprint = 0;
+    require(valid_gather_sparkle(sparkle) && !valid_gather_sparkle(*invalid.sparkle), "only a bounded nonzero stock Blueprint can carry a sparkle");
+
+    LootView view{First, {ouba, bait, marker_with_duplicate, ground_with_sparkle, invalid}};
+    host.update_loot(view);
+    const auto baseline = take(host);
+    require(baseline.peer == A && baseline.reliable && !host.next_packet(), "the gathering baseline reaches only the viewer of its map");
+    deliver(viewer, B, baseline);
+    auto unreliable = baseline;
+    unreliable.reliable = false;
+    deliver(viewer, Host, unreliable);
+    require(viewer.visible_loot().items.empty(), "an unreliable or guest-authored roster cannot create stock emitters");
+    deliver(viewer, Host, baseline);
+    require(viewer.visible_loot().items == std::vector<LootVisual>({ouba, bait}),
+            "the mesh sparkle round-trips and marker-only, loose item and malformed extras are filtered");
+    host.update_loot(view);
+    require(!host.next_packet(), "a stable gathering sparkle is silent");
+
+    view.items[0].sparkle->location[2] = 10.75f;
+    host.update_loot(view);
+    const auto changed = take(host);
+    constexpr std::size_t DescriptionPrefix = 53; // Header, row ID and flag, kind, link, mesh length and reach.
+    const auto blueprint = DescriptionPrefix + ouba.mesh.size();
+    require(changed.reliable && changed.bytes.size() > blueprint + 37 &&
+            changed.bytes[blueprint] == sparkle.blueprint && changed.bytes[blueprint + 1] == 0 && !host.next_packet(),
+            "a sparkle-only change sends one reliable stock description");
+    const auto rejected = [&](const auto& mutate) {
+        auto malformed = changed;
+        mutate(malformed.bytes);
+        deliver(viewer, Host, malformed);
+        require(viewer.visible_loot().items.front() == ouba, "bad sparkle metadata leaves the trusted stock description intact");
+    };
+    rejected([blueprint](auto& bytes) { bytes[blueprint] = 0xe8; bytes[blueprint + 1] = 0x03; }); // Blueprint 1000.
+    rejected([blueprint](auto& bytes) { // NaN location component.
+        constexpr std::array<std::uint8_t, 4> Nan{0, 0, 0xc0, 0x7f};
+        std::copy(Nan.begin(), Nan.end(), bytes.begin() + blueprint + 2);
+    });
+    rejected([blueprint](auto& bytes) { std::fill_n(bytes.begin() + blueprint + 2 + 6 * sizeof(float), 4, std::uint8_t{0}); });
+    deliver(viewer, Host, changed);
+    deliver(viewer, Host, baseline);
+    require(viewer.visible_loot().items.front() == view.items[0], "a stale baseline cannot undo an accepted emitter change");
+
+    view.items[0].pose.x += 10.0f;
+    host.update_loot(view);
+    const auto move = take(host);
+    require(move.bytes.size() == 49 && !host.next_packet(), "a gathered pose-only delta carries no emitter information");
+    deliver(viewer, Host, move);
+    require(viewer.visible_loot().items.front() == view.items[0], "the pose delta preserves its existing stock emitter");
+
+    late.update(here, 100);
+    net.flush();
+    require(late.visible_loot().items.front() == view.items[0], "a late viewer gets the current stock emitter and transform");
+    view.items[0].sparkle.reset();
+    host.update_loot(view);
+    net.flush();
+    deliver(viewer, Host, changed);
+    require(!viewer.visible_loot().items.front().sparkle && !late.visible_loot().items.front().sparkle,
+            "a clear is reliable and replay cannot restore a retired emitter");
+}
+
 // Replays the host's actual gray body for a missing guest plant, without claiming or awarding a second item.
 void replicates_harvested_plant_fallbacks() {
     Network net{A, B};
@@ -3583,6 +3668,7 @@ int main() {
     each_guest_gets_nearby_loot();
     replicates_loot_deltas();
     replicates_collected_plants();
+    replicates_stock_gather_sparkles();
     replicates_harvested_plant_fallbacks();
     replicates_stock_harvest_fade_timing();
     harvested_fallbacks_keep_nearest_rows();

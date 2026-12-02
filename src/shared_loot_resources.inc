@@ -222,6 +222,7 @@
         L"/Game/MadeInAbyss/Core/Gimmicks/BP_GM_ItemCollectingBaitBase.BP_GM_ItemCollectingBaitBase_C";
     static constexpr auto GatherMarkerComponent = L"/Script/Engine.ParticleSystemComponent";
 
+public:
     /// Matches the regular stock gathering Blueprints and their audited bait-only subclass.
     static bool gathering_class(UClass* type) {
         if (!type) return false;
@@ -250,6 +251,87 @@
             suffix.substr(3 + ClassPrefix.size(), 3) != suffix.substr(0, 3) || !suffix.ends_with(L"_C")) return false;
         const auto number = suffix.substr(0, 3);
         return regular || number == L"047" || number == L"067" || number == L"068" || number == L"069";
+    }
+
+    /// Uses the most-derived authored collection marker, with the base template inherited when absent.
+    static UObject* gather_sparkle_template(UClass* type) {
+        auto* component_type = find(GatherMarkerComponent);
+        if (!usable(component_type) || !gathering_class(type)) return nullptr;
+        for (int depth = 0; depth < 3 && usable(type); ++depth, type = type->GetSuperClass()) {
+            const auto path = type->GetPathName();
+            auto* marker = find((path + L":PS_CollectionPoint_GEN_VARIABLE").c_str());
+            if (marker) {
+                return usable(marker) && marker->GetOuterPrivate() == type && marker->GetClassPrivate() == component_type
+                    ? marker : nullptr;
+            }
+            if (path == GatheringClass) break;
+        }
+        return nullptr;
+    }
+
+private:
+    /// Accepts a live marker only when its class template reproduces its real stock Cascade parameters.
+    static bool stock_gather_sparkle_parameters(AActor* actor, UObject* marker, UObject* asset) {
+        auto* type = marker->GetClassPrivate();
+        if (asset->GetClassPrivate() != find(L"/Script/Engine.ParticleSystem")) return false;
+        const auto path = item_name(asset->GetPathName());
+        constexpr std::string_view Directory = "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/";
+        if (!path.starts_with(Directory)) return false;
+        const auto leaf = std::string_view(path).substr(Directory.size());
+        if (leaf != "PS_Collection_Point.PS_Collection_Point" && leaf != "PS_Collection_PointGrass.PS_Collection_PointGrass" &&
+            path != StockBaitMarker) return false;
+        auto* stock = gather_sparkle_template(actor->GetClassPrivate());
+        if (!stock || object_field(stock, L"Template") != asset) return false;
+        auto* parameters = scalar(marker, L"InstanceParameters", L"ArrayProperty", sizeof(FScriptArray), type->GetPropertiesSize());
+        auto* inner = parameters ? static_cast<FArrayProperty*>(parameters)->GetInner() : nullptr;
+        auto* row = inner && inner->GetClass().GetFName().ToString() == L"StructProperty" ?
+            static_cast<FStructProperty*>(inner)->GetStruct().Get() : nullptr;
+        if (!usable(row) || row->GetPathName() != L"/Script/Engine.ParticleSysParam" ||
+            parameters->GetOwnerVariant().ToUObject() != type) return false;
+        auto* cull = scalar(marker, L"LDMaxDrawDistance", L"FloatProperty", sizeof(float), type->GetPropertiesSize());
+        if (!cull || !FProperty::VTableLayoutMap.contains(L"Identical") ||
+            !cull->Identical_InContainer(marker, stock)) return false;
+        const auto* values = parameters->ContainerPtrToValuePtr<FScriptArray>(marker);
+        return values->Num() > 0 && values->Num() <= 32 && values->Max() >= values->Num() && values->GetData() &&
+            parameters->Identical_InContainer(marker, stock);
+    }
+
+    /// Captures one stable marker attachment relative to the unit-scale stock mesh replica.
+    static void refresh_gather_sparkle(AActor* actor, Source& source, ULONGLONG now) {
+        auto* marker = gather_part(actor, 2);
+        auto* asset = object_field(marker, L"Template");
+        if (!marker || !asset || enemy_flag(actor, L"bHidden") != false || !visible_part(marker) ||
+            gather_timeline_flag(marker, L"/Script/Engine.ActorComponent:IsActive") != true) {
+            source.visual.sparkle.reset();
+            source.sparkle_component = {};
+            source.sparkle_asset = {};
+            source.next_sparkle_attempt = 0;
+            return;
+        }
+        if (source.sparkle_component.matches(marker) && source.sparkle_asset.matches(asset) &&
+            (source.visual.sparkle || now < source.next_sparkle_attempt)) return;
+        source.sparkle_component = EffectIdentity(marker);
+        source.sparkle_asset = EffectIdentity(asset);
+        source.visual.sparkle.reset();
+        source.next_sparkle_attempt = now + 1000;
+        if (!stock_gather_sparkle_parameters(actor, marker, asset)) return;
+
+        auto* mesh = gather_part(actor, 0);
+        if (!mesh || !object_field(mesh, L"StaticMesh")) return; // Particle-only bait keeps its own roster kind.
+        const auto name = actor->GetClassPrivate()->GetNamePrivate().ToString();
+        constexpr std::wstring_view Stem = L"BP_GM_ItemCollecting";
+        GatherSparkle sparkle;
+        for (const auto digit : std::wstring_view(name).substr(Stem.size(), 3)) {
+            sparkle.blueprint = static_cast<std::uint16_t>(sparkle.blueprint * 10 + (digit - L'0'));
+        }
+        std::array<float, 3> mesh_scale{};
+        if (!component_offset(marker, mesh, FName{}, sparkle) ||
+            !components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentScale", mesh_scale)) return;
+        for (std::size_t axis = 0; axis < mesh_scale.size(); ++axis) {
+            sparkle.location[axis] *= mesh_scale[axis];
+            sparkle.scale[axis] *= mesh_scale[axis];
+        }
+        if (valid_gather_sparkle(sparkle)) source.visual.sparkle = sparkle;
     }
 
     /// Some stock bait nodes are visible only through their authored collection-point emitter.

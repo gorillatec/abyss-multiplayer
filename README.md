@@ -1,3 +1,4 @@
+
 # Abyss Multiplayer
 
 Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Steam. A lobby holds up to 16 players, including the host. The mod is still in testing, so back up your saves before playing.
@@ -28,3 +29,5 @@ The host saves each guest’s location, health, hunger, and stamina. Rejoin the 
 ## Contributing
 
 Bug fixes, documentation, and test reports are welcome. Fork the repo and open a pull request against `main`. A maintainer reviews and approves contributions before merging. [Build and contribution guide](CONTRIBUTING.md)
+
+Note: AI has been used to help develop this project.

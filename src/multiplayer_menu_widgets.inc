@@ -188,7 +188,7 @@ bool set_parchment(UObject* image) {
 
 /// Assigns an authored atlas sprite to each requested state of a native button.
 bool set_button_art(UObject* button, std::string_view normal, std::string_view focus,
-                    std::array<float, 4> margins, bool slot, bool keep_color_when_disabled = false) {
+                    std::array<float, 4> margins, bool slot) {
     if (!is_a(button, L"/Script/UMG.Button")) {
         return false;
     }
@@ -210,7 +210,7 @@ bool set_button_art(UObject* button, std::string_view normal, std::string_view f
             return false;
         }
         target.field->CopyCompleteValue(target.data, blank.data);
-        if (state == L"Disabled" && !slot && !keep_color_when_disabled) {
+        if (state == L"Disabled" && !slot) {
             auto* draw = scalar(target.type, L"DrawAs", L"ByteProperty", sizeof(std::uint8_t), target.type->GetStructureSize());
             if (!draw) {
                 return false;
@@ -226,12 +226,20 @@ bool set_button_art(UObject* button, std::string_view normal, std::string_view f
     return true;
 }
 
+/// The regular stock option tab is shared by action buttons and the PvP effect.
+constexpr std::string_view OptionTab = "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateNml.SPR_OptionTabPlateNml";
+constexpr std::array<float, 4> OptionTabMargins{.16f, .18f, .16f, .18f};
+
+/// Uses the exact same tab artwork on both visual layers of the PvP control.
+bool set_option_tab_image(UObject* image) {
+    return stock_brush(image_brush(image), OptionTab, OptionTabMargins);
+}
+
 /// Preserves the game's option-tab artwork for the action buttons.
-bool set_button_style(UObject* button, bool keep_color_when_disabled = false) {
-    return set_button_art(button,
-        "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateNml.SPR_OptionTabPlateNml",
+bool set_button_style(UObject* button) {
+    return set_button_art(button, OptionTab,
         "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateFocus.SPR_OptionTabPlateFocus",
-        {.16f, .18f, .16f, .18f}, false, keep_color_when_disabled);
+        OptionTabMargins, false);
 }
 
 /// Uses the rectangular save-menu artwork for both lists, including empty rows.

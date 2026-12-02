@@ -236,6 +236,25 @@ fs::path slot_path(const fs::path& root, std::uint64_t id) {
     return root / L"slots" / (std::to_wstring(id) + L".slot");
 }
 
+/// Reserves retired IDs so old menu selections can never refer to a replacement snapshot.
+std::uint64_t next_slot_id(const fs::path& folder) {
+    std::uint64_t latest{};
+    for (const auto& file : fs::directory_iterator(folder)) {
+        const auto& path = file.path();
+        const auto id = path.extension() == L".deleted" ? file_id(path, L".deleted") : file_id(path, L".slot");
+        latest = std::max(latest, id);
+    }
+    return latest == std::numeric_limits<std::uint64_t>::max() ? 0 : latest + 1;
+}
+
+/// Adds a copy suffix within the original UTF-8 limit without splitting a character.
+std::string duplicate_name(std::string_view original) {
+    constexpr std::string_view suffix = " (Copy)";
+    auto prefix = original.substr(0, MaxNameBytes - suffix.size());
+    while (!prefix.empty() && !valid_name(prefix)) prefix.remove_suffix(1);
+    return std::string(trimmed_name(prefix)).append(suffix);
+}
+
 /// Reads the slot metadata without parsing every player's location.
 std::optional<CheckpointSlot> read_slot_header(std::istream& file, std::uint64_t id,
                                                PeerId& host, std::uint64_t& count) {
@@ -251,6 +270,43 @@ std::optional<CheckpointSlot> read_slot_header(std::istream& file, std::uint64_t
     count = read_id(header);
     if (!count || !(header >> std::ws).eof()) return std::nullopt;
     return slot;
+}
+
+/// Loads the complete slot from the same file handle that supplied its validated header.
+std::optional<CheckpointRecords> read_slot_records(std::istream& file, PeerId host, std::uint32_t level,
+                                                   std::uint64_t count) {
+    CheckpointRecords players;
+    auto campaign = Campaign::unknown;
+    bool found_host{};
+    std::vector<char> buffer(MaxSlotLineBytes + 1);
+    while (file.peek() != std::char_traits<char>::eof()) {
+        std::istringstream input(read_line(file, buffer.data(), buffer.size()));
+        input.imbue(std::locale::classic());
+        const auto peer = read_id(input);
+        const auto checkpoint = read_checkpoint(input);
+        if (players.size() >= count || !peer || !checkpoint || (!players.empty() && players.back().first >= peer) ||
+            (campaign != Campaign::unknown && campaign != checkpoint->campaign)) return std::nullopt;
+        campaign = checkpoint->campaign;
+        if (peer == host) found_host = checkpoint->level == level;
+        players.emplace_back(peer, *checkpoint);
+    }
+    if (!found_host || players.size() != count || !file.eof() || file.bad()) return std::nullopt;
+    return players;
+}
+
+/// Writes either an updated or a new slot using the normal versioned checkpoint encoding.
+template<typename Records>
+bool write_slot(const fs::path& path, std::string_view label, PeerId host, std::uint32_t level,
+                const Records& snapshot, bool replace) {
+    std::ostringstream record;
+    record.imbue(std::locale::classic());
+    record << SlotSignature << " 1 " << std::quoted(label) << ' ' << host << ' ' << level << ' '
+           << snapshot.size() << '\n';
+    for (const auto& [peer, checkpoint] : snapshot) {
+        record << peer << ' ';
+        if (!write_checkpoint(record, checkpoint, ' ')) return false;
+    }
+    return record && commit(path, record.str(), replace);
 }
 
 } // namespace
@@ -371,9 +427,8 @@ std::optional<std::uint64_t> PositionStore::save_slot(std::uint64_t id, std::str
         const auto folder = root_ / L"slots";
         if (create) {
             fs::create_directories(folder);
-            for (const auto& file : fs::directory_iterator(folder)) id = std::max(id, file_id(file.path(), L".slot"));
-            if (id == std::numeric_limits<std::uint64_t>::max()) return std::nullopt;
-            ++id;
+            id = next_slot_id(folder);
+            if (!id) return std::nullopt;
             if (label.empty()) label = "Slot " + std::to_string(id);
         } else {
             std::ifstream saved(slot_path(root_, id), std::ios::binary);
@@ -384,15 +439,7 @@ std::optional<std::uint64_t> PositionStore::save_slot(std::uint64_t id, std::str
             if (label.empty()) label = slot->name;
         }
         if (!valid_name(label)) return std::nullopt;
-        std::ostringstream record;
-        record.imbue(std::locale::classic());
-        record << SlotSignature << " 1 " << std::quoted(label) << ' ' << host << ' ' << own->second.level << ' '
-               << snapshot.size() << '\n';
-        for (const auto& [peer, checkpoint] : snapshot) {
-            record << peer << ' ';
-            if (!write_checkpoint(record, checkpoint, ' ')) return std::nullopt;
-        }
-        if (record && commit(slot_path(root_, id), record.str(), !create)) return id;
+        if (write_slot(slot_path(root_, id), label, host, own->second.level, snapshot, !create)) return id;
     } catch (...) {
         // Atomic replacement preserves the previous snapshot when saving fails.
     }
@@ -406,27 +453,49 @@ std::optional<CheckpointRecords> PositionStore::load_slot(std::uint64_t id) cons
         PeerId host{};
         std::uint64_t count{};
         const auto slot = read_slot_header(file, id, host, count);
-        if (!slot) return std::nullopt;
-        CheckpointRecords players;
-        auto campaign = Campaign::unknown;
-        bool found_host{};
-        std::vector<char> buffer(MaxSlotLineBytes + 1);
-        while (file.peek() != std::char_traits<char>::eof()) {
-            std::istringstream input(read_line(file, buffer.data(), buffer.size()));
-            input.imbue(std::locale::classic());
-            const auto peer = read_id(input);
-            const auto checkpoint = read_checkpoint(input);
-            if (players.size() >= count || !peer || !checkpoint || (!players.empty() && players.back().first >= peer) ||
-                (campaign != Campaign::unknown && campaign != checkpoint->campaign)) return std::nullopt;
-            campaign = checkpoint->campaign;
-            if (peer == host) found_host = checkpoint->level == slot->level;
-            players.emplace_back(peer, *checkpoint);
-        }
-        if (found_host && players.size() == count && file.eof() && !file.bad()) return players;
+        if (slot) return read_slot_records(file, host, slot->level, count);
     } catch (...) {
         // The caller can keep its active profile if a slot cannot be loaded.
     }
     return std::nullopt;
+}
+
+std::optional<std::uint64_t> PositionStore::duplicate_slot(std::uint64_t id, PeerId host) const noexcept {
+    if (root_.empty() || !id || !host) return std::nullopt;
+    try {
+        std::ifstream file(slot_path(root_, id), std::ios::binary);
+        PeerId owner{};
+        std::uint64_t count{};
+        const auto slot = read_slot_header(file, id, owner, count);
+        if (!slot || owner != host) return std::nullopt;
+        const auto players = read_slot_records(file, owner, slot->level, count);
+        if (!players) return std::nullopt;
+        const auto copy = next_slot_id(root_ / L"slots");
+        if (copy && write_slot(slot_path(root_, copy), duplicate_name(slot->name), host, slot->level, *players, false)) {
+            return copy;
+        }
+    } catch (...) {
+        // A failed duplicate leaves the source and any existing destination intact.
+    }
+    return std::nullopt;
+}
+
+bool PositionStore::delete_slot(std::uint64_t id, PeerId host) const noexcept {
+    if (root_.empty() || !id || !host) return false;
+    try {
+        const auto source = slot_path(root_, id);
+        {
+            std::ifstream file(source, std::ios::binary);
+            PeerId owner{};
+            std::uint64_t count{};
+            if (!read_slot_header(file, id, owner, count) || owner != host) return false;
+        }
+        auto retired = source;
+        retired.replace_extension(L".deleted");
+        return MoveFileExW(source.c_str(), retired.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::optional<PositionStore> PositionStore::activate_profile(std::string_view name,

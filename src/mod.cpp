@@ -88,7 +88,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.89");
+        ModVersion = STR("0.1.90");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -415,6 +415,22 @@ private:
             write_log("Restoring party checkpoints.");
             break;
         }
+        case MenuAction::duplicate_slot:
+            if (positions_->duplicate_slot(command.selection, id)) {
+                refresh_slots();
+                write_log("Copied a named checkpoint.");
+            } else {
+                write_log("Could not copy the selected checkpoint.");
+            }
+            break;
+        case MenuAction::delete_slot:
+            if (positions_->delete_slot(command.selection, id)) {
+                refresh_slots();
+                write_log("Removed a named checkpoint from the save list.");
+            } else {
+                write_log("Could not remove the selected checkpoint.");
+            }
+            break;
         case MenuAction::teleport:
         case MenuAction::teleport_all: {
             const auto target = command.action == MenuAction::teleport ? std::optional<PeerId>(command.selection) : std::nullopt;
@@ -429,7 +445,11 @@ private:
             break;
         }
         case MenuAction::heal:
-            write_log(session_.heal_peer(command.selection) ? "Guest healing requested." : "The guest could not be healed.");
+            if (command.selection == id) {
+                game_.request_heal(local->map, true);
+            } else {
+                write_log(session_.heal_peer(command.selection) ? "Guest healing requested." : "The guest could not be healed.");
+            }
             break;
         case MenuAction::pvp: {
             const bool enabled = !session_.pvp_enabled();

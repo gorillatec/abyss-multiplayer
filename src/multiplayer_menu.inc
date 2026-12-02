@@ -137,9 +137,11 @@ class MultiplayerMenu {
     static constexpr std::size_t VisiblePlayerRows = 4; ///< Default roster height.
     static constexpr std::size_t VisibleBanRows = 5; ///< Independent ban popup height.
     static constexpr float RowHeight = 46.0f; ///< Row artwork height in menu units.
+    static constexpr float SaveRowHeight = 63.0f; ///< Three rows fill roughly the same area as four player rows.
     static constexpr float RowGap = 7.0f; ///< Spacing between adjacent list rows.
     static constexpr float RowPitch = RowHeight + RowGap;
-    static constexpr float PlayersTop = 210.0f; ///< Canvas position used to anchor the player dropdown.
+    static constexpr float SaveRowPitch = SaveRowHeight + RowGap;
+    static constexpr float ListsTop = 210.0f; ///< Canvas position used to anchor row dropdowns.
     static constexpr float DropdownWidth = 272.0f;
     static constexpr float DropdownButtonHeight = 52.0f;
     static constexpr float DropdownInset = 13.0f;
@@ -149,12 +151,24 @@ class MultiplayerMenu {
     static constexpr std::array<float, 4> ButtonInk{0.95f, 0.88f, 0.69f, 1.0f};
 
     /// Keeps each click mapped to either a session action or a local row selection.
-    enum class Control { pick_slot, pick_empty, pick_player, invite, leave, save, new_slot, load,
-                         new_server, teleport, teleport_all, heal, kick, ban, dismiss_player,
+    enum class Control { pick_slot, pick_empty, pick_player, invite, leave, save, new_slot, load, duplicate, delete_slot,
+                         new_server, teleport, teleport_all, heal, kick, ban, dismiss_actions,
                          banned_list, close_bans, unban, pvp_off, pvp_on, confirm, cancel, close };
 
     /// Chooses the stock brush and text alignment for a control.
     enum class Art { action, slot, orange, red };
+
+    /// Each row dropdown has the same parchment layout and owns four actions.
+    enum class Dropdown { none, player, save };
+    struct ActionStyle {
+        Control control;
+        const wchar_t* caption;
+        Art art;
+    };
+    struct DropdownCard {
+        UObject* panel{};
+        std::array<UObject*, 4> options{};
+    };
 
     /// Stores one command and whether the current view allows activating it.
     struct Button {
@@ -177,8 +191,9 @@ public:
         previous_.reset();
         pending_.reset();
         return_focus_ = FWeakObjectPtr{};
-        player_focus_ = FWeakObjectPtr{};
-        selected_player_ = 0;
+        dropdown_focus_ = FWeakObjectPtr{};
+        dropdown_ = Dropdown::none;
+        action_target_ = 0;
         bans_open_ = false;
         commands_.clear();
         menu_ui::no_args(shell, L"/Script/UMG.Widget:RemoveFromParent");
@@ -196,7 +211,7 @@ public:
             if (escape && !toggle && !close_requested) {
                 if (pending_) { dismiss_dialog(); return; }
                 if (bans_open_) { show_bans(false); return; }
-                if (selected_player_) { dismiss_player_actions(); return; }
+                if (dropdown_ != Dropdown::none) { dismiss_actions(); return; }
             }
             close();
             return;
@@ -222,8 +237,8 @@ public:
         const auto control = found->second.control;
         if (pending_ && control != Control::cancel && control != Control::confirm) return;
         switch (control) {
-        case Control::pick_slot: selected_slot_ = found->second.id; selected_empty_ = false; update_controls(); return;
-        case Control::pick_empty: selected_empty_ = true; selected_slot_ = 0; update_controls(); return;
+        case Control::pick_slot:
+        case Control::pick_empty: open_slot_actions(object, found->second.id); return;
         case Control::pick_player: open_player_actions(object, found->second.id); return;
         case Control::close: close(); return;
         case Control::cancel: dismiss_dialog(); return;
@@ -234,26 +249,28 @@ public:
         case Control::invite: send(MenuAction::invite); return;
         case Control::leave: confirm(object, MenuAction::leave); return;
         case Control::save:
-            if (selected_slot_) confirm(object, MenuAction::save, selected_slot_);
-            else if (selected_empty_) send(MenuAction::save, 0, name());
+            if (action_target_) confirm_row_action(MenuAction::save);
+            else {
+                send(MenuAction::save, 0, name());
+                dismiss_actions();
+            }
             return;
         case Control::new_slot: send(MenuAction::save, 0, name()); return;
-        case Control::load: confirm(object, MenuAction::load, selected_slot_); return;
+        case Control::load: confirm_row_action(MenuAction::load); return;
+        case Control::delete_slot: confirm_row_action(MenuAction::delete_slot); return;
+        case Control::duplicate:
+            send(MenuAction::duplicate_slot, action_target_);
+            dismiss_actions();
+            return;
         case Control::new_server: confirm(object, MenuAction::new_server, 0, name()); return;
         case Control::teleport:
         case Control::heal:
-            send(control == Control::teleport ? MenuAction::teleport : MenuAction::heal, selected_player_);
-            dismiss_player_actions();
+            send(control == Control::teleport ? MenuAction::teleport : MenuAction::heal, action_target_);
+            dismiss_actions();
             return;
         case Control::kick:
-        case Control::ban: {
-            const auto peer = selected_player_;
-            auto* focus = player_focus_.Get();
-            dismiss_player_actions(false);
-            confirm(focus, control == Control::kick ? MenuAction::kick : MenuAction::ban, peer);
-            return;
-        }
-        case Control::dismiss_player: dismiss_player_actions(); return;
+        case Control::ban: confirm_row_action(control == Control::kick ? MenuAction::kick : MenuAction::ban); return;
+        case Control::dismiss_actions: dismiss_actions(); return;
         case Control::banned_list: show_bans(true); return;
         case Control::close_bans: show_bans(false); return;
         case Control::unban: send(MenuAction::unban, found->second.id); return;
@@ -334,7 +351,8 @@ private:
         auto* size = create(L"/Script/UMG.SizeBox");
         auto* item = button(control, caption, id, Art::slot, interactive);
         if (!menu_ui::add(size, item) ||
-            !menu_ui::set(size, L"/Script/UMG.SizeBox:SetHeightOverride", L"InHeightOverride", L"FloatProperty", RowHeight)) return;
+            !menu_ui::set(size, L"/Script/UMG.SizeBox:SetHeightOverride", L"InHeightOverride",
+                          L"FloatProperty", list == saves_ ? SaveRowHeight : RowHeight)) return;
         menu_ui::set(menu_ui::add(list, size), L"/Script/UMG.ScrollBoxSlot:SetPadding", L"InPadding",
                      L"StructProperty", std::array<float, 4>{0, 0, 9, RowGap});
     }
@@ -367,33 +385,42 @@ private:
                place(cancel_button_, 410, 376, 152, 48, dialog_) && place(accept, 578, 376, 164, 48, dialog_);
     }
 
-    /// Adds a compact action dropdown above the clicked roster row.
-    bool build_player_actions() {
-        player_actions_ = overlay(5, false);
-        player_card_ = create(L"/Script/UMG.CanvasPanel");
+    /// Builds one parchment action card inside the common dropdown layer.
+    bool build_action_card(DropdownCard& card, const std::array<ActionStyle, 4>& styles) {
+        card.panel = create(L"/Script/UMG.CanvasPanel");
         auto* paper = create(L"/Script/UMG.Image");
-        auto* outside = button(Control::dismiss_player, L"");
-        teleport_button_ = button(Control::teleport, L"Teleport to me", 0, Art::slot);
+        if (!menu_ui::show(card.panel, false) || !paper || !menu_ui::set_parchment(paper) ||
+            !place(card.panel, 0, 0, DropdownWidth, DropdownHeight, actions_layer_) ||
+            !place(paper, 0, 0, DropdownWidth, DropdownHeight, card.panel)) return false;
+        for (std::size_t index = 0; index < styles.size(); ++index) {
+            const auto& style = styles[index];
+            card.options[index] = button(style.control, style.caption, 0, style.art);
+            const float y = DropdownInset + static_cast<float>(index) * (DropdownButtonHeight + DropdownGap);
+            if (!place(card.options[index], DropdownInset, y, DropdownWidth - 2 * DropdownInset,
+                       DropdownButtonHeight, card.panel)) return false;
+        }
+        return true;
+    }
+
+    /// Both action cards share the same outside-click surface and layering.
+    bool build_actions() {
+        actions_layer_ = overlay(5, false);
+        if (!actions_layer_) return false;
+        auto* outside = button(Control::dismiss_actions, L"");
         if (usable(outside)) {
             auto* focus = scalar(outside, L"IsFocusable", L"BoolProperty", 1,
                                  outside->GetClassPrivate()->GetPropertiesSize());
             if (focus) static_cast<FBoolProperty*>(focus)->SetPropertyValueInContainer(outside, false);
         }
-        const auto add_action = [&](UObject* action, unsigned index) {
-            const float y = DropdownInset + static_cast<float>(index) * (DropdownButtonHeight + DropdownGap);
-            return place(action, DropdownInset, y, DropdownWidth - 2 * DropdownInset,
-                         DropdownButtonHeight, player_card_);
-        };
-        return player_actions_ && paper && menu_ui::set_parchment(paper) &&
-               menu_ui::set(outside, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty",
+        return menu_ui::set(outside, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty",
                             std::array<float, 4>{0, 0, 0, 0}) &&
-               place(outside, 0, 0, 1020, 640, player_actions_) &&
-               place(player_card_, 0, 0, DropdownWidth, DropdownHeight, player_actions_) &&
-               place(paper, 0, 0, DropdownWidth, DropdownHeight, player_card_) &&
-               add_action(teleport_button_, 0) &&
-               add_action(button(Control::heal, L"Heal", 0, Art::slot), 1) &&
-               add_action(button(Control::kick, L"Kick", 0, Art::orange), 2) &&
-               add_action(button(Control::ban, L"Ban", 0, Art::red), 3);
+               place(outside, 0, 0, 1020, 640, actions_layer_) &&
+               build_action_card(player_actions_, {{{Control::teleport, L"Teleport to me", Art::slot},
+                   {Control::heal, L"Heal", Art::slot}, {Control::kick, L"Kick", Art::orange},
+                   {Control::ban, L"Ban", Art::red}}}) &&
+               build_action_card(slot_actions_, {{{Control::save, L"Save Game", Art::slot},
+                   {Control::load, L"Load Game", Art::slot}, {Control::duplicate, L"Duplicate", Art::slot},
+                   {Control::delete_slot, L"Delete", Art::red}}});
     }
 
     /// Uses a scrollable stock-paper popup for the host's persisted bans.
@@ -421,8 +448,8 @@ private:
         entry_ = create(L"/Script/UMG.EditableTextBox");
         server_ = label(L"", 14);
         if (!place(server_, 65, 128, 720, 30) || !place(players_title_, 526, 165, 228, 35) ||
-            !place(saves_, 64, 210, 426, VisibleSaveRows * RowPitch) ||
-            !place(players_, 526, PlayersTop, 430, VisiblePlayerRows * RowPitch) ||
+            !place(saves_, 64, ListsTop, 426, VisibleSaveRows * SaveRowPitch) ||
+            !place(players_, 526, ListsTop, 430, VisiblePlayerRows * RowPitch) ||
             !place(entry_, 64, 495, 426, 45)) return false;
         if (!menu_ui::set_font(entry_, 14) ||
             !menu_ui::set_text(entry_, L"/Script/UMG.EditableTextBox:SetHintText", L"InText", L"Slot or server name (optional)")) return false;
@@ -432,13 +459,11 @@ private:
         return place(button(Control::close, L"Close"), 824, 83, 132, 46) &&
                place(button(Control::invite, L"Invite Friends"), 764, 159, 192, 46) &&
                place(button(Control::new_slot, L"New save"), 64, 432, 148, 48) &&
-               place(button(Control::save, L"Save"), 222, 432, 118, 48) &&
-               place(button(Control::load, L"Load"), 350, 432, 140, 48) &&
                place(button(Control::teleport_all, L"Teleport everyone"), 526, 432, 430, 48) &&
                place(pvp_off_, 526, 495, 184, 45) && place(pvp_on_, 526, 495, 184, 45) &&
                place(button(Control::new_server, L"New server"), 723, 495, 233, 45) &&
                place(button(Control::leave, L"Leave"), 64, 553, 130, 46) &&
-               place(ban_toggle_, 211, 555, 150, 42) && build_player_actions() && build_bans() && build_dialog();
+               place(ban_toggle_, 211, 555, 150, 42) && build_actions() && build_bans() && build_dialog();
     }
 
     /// Opens a stock controller-owned shell and takes focus only after construction succeeds.
@@ -469,6 +494,7 @@ private:
     /// Rebuilds only a list that actually changed, so unrelated updates preserve scrolling.
     void refresh(const MenuView& view) {
         if (!previous_ || previous_->slots != view.slots) {
+            if (dropdown_ == Dropdown::save) dismiss_actions(false);
             std::erase_if(buttons_, [](const auto& item) {
                 return item.second.control == Control::pick_slot || item.second.control == Control::pick_empty;
             });
@@ -482,19 +508,15 @@ private:
                 add_row(saves_, Control::pick_empty, L"Empty save slot", 0, index == view.slots.size());
             }
             menu_ui::set_list_scrolling(saves_, view.slots.size() > VisibleSaveRows);
-            selected_empty_ = false;
-            if (std::ranges::none_of(view.slots, [&](const MenuSlot& row) { return row.id == selected_slot_; })) {
-                selected_slot_ = 0;
-            }
         }
         if (!previous_ || previous_->players != view.players) {
-            if (selected_player_) dismiss_player_actions(false);
+            if (dropdown_ == Dropdown::player) dismiss_actions(false);
             std::erase_if(buttons_, [](const auto& item) { return item.second.control == Control::pick_player; });
             menu_ui::no_args(players_, L"/Script/UMG.PanelWidget:ClearChildren");
             for (const auto& player : view.players) {
                 auto caption = player.name + (player.host ? L"  ·  Host" : L"");
                 if (player.local && player.name != L"You") caption += L"  ·  You";
-                add_row(players_, Control::pick_player, caption, player.id, player.manageable);
+                add_row(players_, Control::pick_player, caption, player.id, can_open_player(player));
             }
             for (auto index = view.players.size(); index < VisiblePlayerRows; ++index) {
                 add_row(players_, Control::pick_player, L"Empty player slot", 0, false);
@@ -515,35 +537,70 @@ private:
         update_controls();
     }
 
-    /// Anchors the native dropdown below the chosen filled row inside the scaled menu.
+    /// Gives the host a self-heal option alongside authenticated remote player actions.
+    static bool can_open_player(const MenuPlayer& player) {
+        return player.manageable || (player.local && player.host);
+    }
+
+    /// Resolves the selected player in the current Steam roster before opening its card.
     void open_player_actions(UObject* source, PeerId peer) {
         if (!previous_) return;
         const auto& roster = previous_->players;
         const auto row = std::ranges::find(roster, peer, &MenuPlayer::id);
-        if (row == roster.end() || !row->manageable) return;
+        if (row == roster.end() || !can_open_player(*row)) return;
         const auto index = static_cast<float>(row - roster.begin());
-        const auto row_top = std::clamp(PlayersTop + index * RowPitch - menu_ui::list_scroll_offset(players_),
-                                        PlayersTop, PlayersTop + VisiblePlayerRows * RowPitch - RowHeight);
-        const auto below = row_top + RowPitch;
-        constexpr float Bottom = 610.0f;
-        const auto y = below + DropdownHeight <= Bottom ? below : std::max(30.0f, row_top - RowGap - DropdownHeight);
-        if (!menu_ui::set(object_field(player_card_, L"Slot"), L"/Script/UMG.CanvasPanelSlot:SetPosition", L"InPosition",
-                          L"StructProperty", std::array<float, 2>{956.0f - DropdownWidth, y}) ||
-            !menu_ui::show(player_actions_, true)) return;
-        selected_player_ = peer;
-        player_focus_ = source;
-        update_controls();
-        menu_ui::no_args(teleport_button_, L"/Script/UMG.Widget:SetKeyboardFocus");
+        open_actions(source, Dropdown::player, peer, 956.0f, players_, index, RowPitch, RowHeight,
+                     VisiblePlayerRows, row->local ? 1 : 0);
     }
 
-    /// Releases dropdown focus without retaining a pointer to a rebuilt player row.
-    void dismiss_player_actions(bool focus = true) {
-        auto* source = player_focus_.Get();
-        player_focus_ = FWeakObjectPtr{};
-        selected_player_ = 0;
-        menu_ui::show(player_actions_, false);
+    /// Slot zero represents the next empty save row.
+    void open_slot_actions(UObject* source, std::uint64_t slot) {
+        if (!previous_ || !previous_->host_world_ready) return;
+        const auto& slots = previous_->slots;
+        const auto row = std::ranges::find(slots, slot, &MenuSlot::id);
+        if (slot && row == slots.end()) return;
+        open_actions(source, Dropdown::save, slot, 490.0f, saves_, static_cast<float>(row - slots.begin()),
+                     SaveRowPitch, SaveRowHeight, VisibleSaveRows, 0);
+    }
+
+    /// Anchors either stock dropdown to the clicked row and focuses its first available action.
+    void open_actions(UObject* source, Dropdown target, std::uint64_t id, float right, UObject* list, float index,
+                      float pitch, float height, std::size_t visible, std::size_t focus) {
+        auto& card = target == Dropdown::player ? player_actions_ : slot_actions_;
+        const auto row_top = std::clamp(ListsTop + index * pitch - menu_ui::list_scroll_offset(list),
+                                        ListsTop, ListsTop + visible * pitch - height);
+        const auto below = row_top + pitch;
+        constexpr float Bottom = 610.0f;
+        const auto y = below + DropdownHeight <= Bottom ? below : std::max(30.0f, row_top - RowGap - DropdownHeight);
+        if (!menu_ui::set(object_field(card.panel, L"Slot"), L"/Script/UMG.CanvasPanelSlot:SetPosition", L"InPosition",
+                          L"StructProperty", std::array<float, 2>{right - DropdownWidth, y}) ||
+            !menu_ui::show(actions_layer_, true) || !menu_ui::show(card.panel, true)) return;
+        dropdown_ = target;
+        action_target_ = id;
+        dropdown_focus_ = source;
+        update_controls();
+        menu_ui::no_args(card.options[focus], L"/Script/UMG.Widget:SetKeyboardFocus");
+    }
+
+    /// Releases dropdown focus without retaining a pointer to a rebuilt row.
+    void dismiss_actions(bool focus = true) {
+        auto* source = dropdown_focus_.Get();
+        dropdown_focus_ = FWeakObjectPtr{};
+        dropdown_ = Dropdown::none;
+        action_target_ = 0;
+        menu_ui::show(player_actions_.panel, false);
+        menu_ui::show(slot_actions_.panel, false);
+        menu_ui::show(actions_layer_, false);
         update_controls();
         if (focus) menu_ui::no_args(source, L"/Script/UMG.Widget:SetKeyboardFocus");
+    }
+
+    /// Uses the same confirmation overlay for save and player actions.
+    void confirm_row_action(MenuAction action) {
+        const auto target = action_target_;
+        auto* source = dropdown_focus_.Get();
+        dismiss_actions(false);
+        confirm(source, action, target);
     }
 
     /// Shows each persisted Steam name with its own right-aligned unban control.
@@ -585,7 +642,11 @@ private:
         const auto& view = *previous_;
         const bool host = view.host_world_ready;
         const bool guests = std::ranges::any_of(view.players, &MenuPlayer::manageable);
-        const bool base = !pending_ && !selected_player_ && !bans_open_;
+        const bool base = !pending_ && dropdown_ == Dropdown::none && !bans_open_;
+        const bool saves = !pending_ && host && dropdown_ == Dropdown::save;
+        const auto target = dropdown_ == Dropdown::player ?
+            std::ranges::find(view.players, action_target_, &MenuPlayer::id) : view.players.end();
+        const bool player = !pending_ && host && target != view.players.end();
         for (auto& [widget, item] : buttons_) {
             auto caption = item.label;
             bool enabled = base;
@@ -594,29 +655,31 @@ private:
             case Control::leave: enabled &= view.connected; break;
             case Control::new_server: enabled &= view.can_create; break;
             case Control::new_slot: enabled &= host; break;
-            case Control::save: enabled &= host && (selected_slot_ || selected_empty_); break;
-            case Control::load: enabled &= host && selected_slot_; break;
+            case Control::save: enabled = saves; break;
+            case Control::load:
+            case Control::duplicate:
+            case Control::delete_slot: enabled = saves && action_target_; break;
             case Control::teleport_all: enabled &= host && guests; break;
             case Control::teleport:
-            case Control::heal:
             case Control::kick:
-            case Control::ban: enabled = !pending_ && host && selected_player_; break;
-            case Control::dismiss_player: enabled = !pending_ && selected_player_; break;
+            case Control::ban: enabled = player && target->manageable; break;
+            case Control::heal: enabled = player && can_open_player(*target); break;
+            case Control::dismiss_actions: enabled = !pending_ && dropdown_ != Dropdown::none; break;
             case Control::banned_list: enabled &= view.can_manage_bans; break;
             case Control::unban:
             case Control::close_bans: enabled = !pending_ && bans_open_ && view.can_manage_bans; break;
             case Control::pvp_off: enabled &= host && !view.pvp_enabled; break;
             case Control::pvp_on: enabled &= host && view.pvp_enabled; break;
-            case Control::pick_slot: if (item.id == selected_slot_) caption = L"> " + caption; break;
+            case Control::pick_slot:
             case Control::pick_empty:
                 enabled &= host;
-                if (selected_empty_) caption = L"> " + caption;
+                if (dropdown_ == Dropdown::save && item.id == action_target_) caption = L"> " + caption;
                 break;
             case Control::pick_player:
                 enabled &= host && std::ranges::any_of(view.players, [&](const MenuPlayer& row) {
-                    return row.id == item.id && row.manageable;
+                    return row.id == item.id && can_open_player(row);
                 });
-                if (item.id == selected_player_) caption = L"> " + caption;
+                if (dropdown_ == Dropdown::player && item.id == action_target_) caption = L"> " + caption;
                 break;
             case Control::confirm:
             case Control::cancel: enabled = pending_.has_value(); break;
@@ -651,8 +714,17 @@ private:
             break;
         case MenuAction::load:
             title = L"Load this save?";
-            description = L"Restore the party's saved positions and vitals.";
+            description = L"Restore the party's saved checkpoints.";
             break;
+        case MenuAction::delete_slot: {
+            if (!previous_) return;
+            const auto& slots = previous_->slots;
+            const auto slot = std::ranges::find(slots, selection, &MenuSlot::id);
+            if (slot == slots.end()) return;
+            title = L"Delete save?";
+            description = L"Remove " + slot->name + L" from this lobby's save list.";
+            break;
+        }
         case MenuAction::new_server:
             title = L"Start a new server?";
             description = L"The current party will disconnect. Your save slots will stay available.";
@@ -713,9 +785,9 @@ private:
     UObject* server_{}; ///< Active lobby name.
     UObject* pvp_off_{}; ///< Neutral stock backing when PvP is off.
     UObject* pvp_on_{}; ///< Green stock backing when PvP is on.
-    UObject* player_actions_{}; ///< Outside-click surface and per-player dropdown.
-    UObject* player_card_{}; ///< Positioned beneath the selected roster row.
-    UObject* teleport_button_{}; ///< Initial keyboard focus in the dropdown.
+    UObject* actions_layer_{}; ///< Outside-click surface shared by both row dropdowns.
+    DropdownCard player_actions_; ///< Positioned by the selected player row.
+    DropdownCard slot_actions_; ///< Positioned by the selected save row.
     UObject* ban_dialog_{}; ///< Host's banned list popup.
     UObject* ban_list_{}; ///< Scrollable names and unban controls.
     UObject* ban_toggle_{}; ///< Small button that opens the banned list.
@@ -725,10 +797,9 @@ private:
     UObject* dialog_text_{}; ///< Short description contained by the popup.
     UObject* cancel_button_{}; ///< The safe default focus while confirming.
     FWeakObjectPtr return_focus_; ///< The button that opened the current popup.
-    FWeakObjectPtr player_focus_; ///< The selected row, which may be rebuilt when the lobby changes.
-    PeerId selected_player_{}; ///< Selected remote Steam identity.
-    std::uint64_t selected_slot_{}; ///< Selected local checkpoint slot.
-    bool selected_empty_{}; ///< The next empty slot is selected for a new save.
+    FWeakObjectPtr dropdown_focus_; ///< The selected row, which may be rebuilt.
+    Dropdown dropdown_{}; ///< Identifies the open row dropdown.
+    std::uint64_t action_target_{}; ///< The selected Steam account or named checkpoint.
     bool bans_open_{}; ///< The banned list owns input when visible.
     std::unordered_map<UObject*, Button> buttons_; ///< Contains only current native buttons.
     std::optional<MenuView> previous_; ///< Last snapshot rendered in the game.

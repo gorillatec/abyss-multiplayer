@@ -663,6 +663,25 @@ inline bool stock_airborne_enemy_death(const EnemyVisual& enemy) {
            enemy.animation->asset == (enemy.animation->looping ? FallLoop : FallStart);
 }
 
+inline constexpr std::size_t MaxStockCompanions = 4; ///< Native Party slots other than the locally possessed player.
+
+/// Recognizes stock supporter rows and the audited named story-only Party actors.
+inline bool stock_companion_id(std::uint16_t id) {
+    return (id >= 1 && id <= 3) || (id >= 5 && id <= 11) || id == 150 || id == 490 || id == 530;
+}
+
+/// One stock Party slot's presentation, owned by the enclosing authenticated player.
+struct CompanionSample {
+    std::uint16_t stock_id{}; ///< Native SupporterID, or the audited CharaID for a named story-only supporter. Zero is vacant.
+    std::uint32_t instance{}; ///< Changes if the local stock actor occupying this slot is replaced.
+    Pose pose{}; ///< World position, yaw and velocity of the stock actor.
+    std::uint16_t sequence{}; ///< Latest accepted motion within this slot appearance.
+    std::shared_ptr<const CharacterAppearance> assets{}; ///< Reliable stock model and clothing paths.
+};
+
+/// Index zero corresponds to native Party slot one.
+using CompanionRoster = std::array<CompanionSample, MaxStockCompanions>;
+
 /// Snapshot of the local controlled pawn.
 struct LocalPlayer {
     MapId map{}; ///< Current playable map.
@@ -676,6 +695,7 @@ struct LocalPlayer {
     std::optional<PlayerHealth> health{}; ///< Unknown until the game provides a valid sample.
     std::shared_ptr<const std::string> locomotion_animation{}; ///< Stock clip selected for the current gait.
     std::optional<PlayerVitals> vitals{}; ///< Current native stats when all three are available.
+    CompanionRoster companions{}; ///< Stock supporters owned by this player's current map visit.
 };
 
 /// Durable player location and optional native stats. Resuming clears velocity.
@@ -700,6 +720,7 @@ struct RemotePlayer {
     std::shared_ptr<const CharacterEffects> effects{};
     std::shared_ptr<const std::string> locomotion_animation{}; ///< Peer-selected stock locomotion clip path.
     bool combat_alive{true}; ///< Derived from authenticated health already sent for this peer.
+    CompanionRoster companions{}; ///< Stock supporters from this exact authenticated appearance.
 };
 
 } // namespace abyss

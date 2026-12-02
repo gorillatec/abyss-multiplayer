@@ -164,6 +164,148 @@ void visibility_and_movement() {
     require(!visible(net.sessions[C], A), "unloaded gameplay retires the previous appearance");
 }
 
+// Adds one synthetic stock supporter in the same layout used by the local game capture.
+CompanionSample companion(std::uint16_t id, std::uint32_t instance, float x) {
+    auto assets = std::make_shared<CharacterAppearance>();
+    assets->meshes[0] = "/Game/MadeInAbyss/Characters/Test/SK_Supporter.SK_Supporter";
+    return {id, instance, sample(First, x).pose, 0, std::move(assets)};
+}
+
+// Verifies reliable admission, campaign routing, replacement and retirement of stock Party slots.
+void shares_stock_companions() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& observer = net.sessions[B];
+    auto& other = net.sessions[C];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    auto host_player = here;
+    host_player.companions[1] = companion(2, 1, 70);
+    auto joined = here;
+    joined.companions[0] = companion(1, 1, 120);
+    joined.companions[3] = companion(150, 2, 130); // An audited named-only stock actor.
+    auto another_campaign = here;
+    another_campaign.campaign = Campaign::hello;
+    host.update(host_player, 0);
+    owner.update(joined, 0);
+    require(!owner.next_packet(), "a stationary supporter can be captured before guest admission");
+    observer.update(here, 0);
+    other.update(another_campaign, 0);
+    net.flush();
+
+    const auto remote = visible(observer, A);
+    require(remote && remote->companions[0].stock_id == 1 && remote->companions[3].stock_id == 150 &&
+            remote->companions[0].pose.x == 120 && remote->companions[0].assets &&
+            *remote->companions[0].assets == *joined.companions[0].assets && visible(host, A)->companions[3].stock_id == 150,
+            "admission publishes the stationary stock occupants and their exact appearance");
+    require(visible(owner, Host)->companions[1].stock_id == 2 && !visible(owner, A) &&
+            visible(other, A)->companions[0].stock_id == 0 && visible(other, Host)->companions[1].stock_id == 0,
+            "the host owns its supporters and relays without echo or cross-campaign publication");
+
+    joined.companions[0] = companion(1, 3, 150);
+    owner.update(joined, 25);
+    const auto replacement = take(owner);
+    require(replacement.reliable && !owner.next_packet(), "a slot replacement is one reliable descriptor");
+    auto malformed = replacement;
+    malformed.bytes[10] = 4; // This supporter ID is absent from the stock table.
+    deliver(host, A, malformed);
+    malformed = replacement;
+    malformed.reliable = false;
+    deliver(host, A, malformed);
+    require(visible(host, A)->companions[0].instance == 1 && !host.next_packet(), "host rejects unsupported or unreliable descriptors");
+    deliver(host, A, replacement);
+    const auto forwarded = take(host);
+    require(forwarded.peer == B && forwarded.reliable && !host.next_packet(), "the owner's roster update only targets its viewer");
+    deliver(observer, C, forwarded);
+    require(visible(observer, A)->companions[0].instance == 1, "a different guest cannot spoof the host's roster");
+    deliver(observer, Host, forwarded);
+    require(visible(observer, A)->companions[0].instance == 3, "the same stock supporter can occupy a new lifetime in the same slot");
+
+    joined.companions[3] = {};
+    owner.update(joined, 26);
+    net.flush();
+    require(!visible(observer, A)->companions[3].stock_id, "a reliable slot clear retires the old actor");
+    joined.campaign = Campaign::hello;
+    owner.update(joined, 30);
+    net.flush();
+    require(!visible(observer, A)->companions[0].stock_id && visible(other, A)->companions[0].instance == 3 &&
+            !visible(host, A)->companions[0].stock_id, "campaign-only travel clears old viewers and baselines new viewers");
+    deliver(observer, Host, forwarded);
+    require(!visible(observer, A)->companions[0].stock_id, "a retired player's appearance cannot bring back old slots");
+
+    joined.map = Second;
+    owner.update(joined, 40);
+    net.flush();
+    require(!visible(other, A), "owner travel retires the entire companion roster");
+    joined.map = First;
+    joined.campaign = Campaign::deep;
+    owner.update(joined, 50);
+    net.flush();
+    require(visible(observer, A)->companions[0].instance == 3, "same-map reentry sends stationary slots again");
+    owner.on_peer_left(Host);
+    host.on_peer_left(A);
+    net.flush();
+    require(!visible(observer, A), "owner disconnect removes its companion visuals with its player");
+    owner.on_peer_joined(Host);
+    host.on_peer_joined(A);
+    net.flush();
+    require(visible(observer, A)->companions[0].instance == 3, "same-map reconnect reestablishes the owner's complete baseline");
+}
+
+// Verifies independent 20 Hz companion poses, unreliable replay filtering and reliable settling.
+void streams_stock_companion_motion() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& observer = net.sessions[B];
+    auto player = sample(First);
+    player.companions[0] = companion(1, 1, 120);
+    host.update(sample(First), 0);
+    owner.update(player, 0);
+    observer.update(sample(First), 0);
+    net.flush();
+
+    auto& follower = player.companions[0];
+    follower.pose.x = 155;
+    follower.pose.velocity.x = 180;
+    owner.update(player, 49);
+    require(!owner.next_packet(), "companion movement has its own 20 Hz budget");
+    player.pose.x = 10;
+    owner.update(player, 50);
+    const auto dropped = take(owner);
+    const auto player_pose = take(owner);
+    require(!dropped.reliable && dropped.bytes.size() == 40 && !player_pose.reliable && player_pose.bytes.size() == 35,
+            "stock supporter poses carry no outfit data and queue independently from player motion");
+    deliver(host, A, player_pose);
+    net.flush();
+    require(visible(observer, A)->pose.x == 10 && visible(observer, A)->companions[0].pose.x == 120,
+            "player movement does not disturb the separate supporter baseline");
+
+    follower.pose.x = 179;
+    owner.update(player, 100);
+    net.flush();
+    deliver(host, A, dropped);
+    require(visible(host, A)->companions[0].pose.x == 179 && !host.next_packet() &&
+            visible(observer, A)->companions[0].pose.velocity.x == 180 && visible(observer, A)->companions[0].sequence == 2,
+            "the next best-effort pose repairs loss and a replay cannot move the supporter backwards");
+
+    follower.pose.x = 180;
+    follower.pose.velocity = {};
+    owner.update(player, 150);
+    const auto settled = take(owner);
+    require(settled.reliable && settled.bytes.size() == 40, "the last exact supporter pose settles reliably");
+    net.flush(); // A possible separate player position settlement is independent.
+    deliver(host, A, settled);
+    net.flush();
+    require(visible(observer, A)->companions[0].pose.x == 180 && !visible(observer, A)->companions[0].pose.velocity.x,
+            "reliable settlement preserves the final pose and ends prediction");
+    owner.update(player, 400);
+    net.flush();
+    owner.update(player, 450);
+    require(!owner.next_packet(), "stationary supporters send no per-frame traffic");
+}
+
 // A stop takes the next send slot even if its final position has changed.
 void sends_a_prompt_stop() {
     Network net{A, B};
@@ -2845,6 +2987,8 @@ void retains_shared_loot_during_host_death() {
 // Runs the focused multiplayer protocol and routing checks.
 int main() {
     visibility_and_movement();
+    shares_stock_companions();
+    streams_stock_companion_motion();
     sends_a_prompt_stop();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();

@@ -1,0 +1,203 @@
+/// Draws remote stock Party companions as inert, independently owned mesh actors.
+class CompanionDisplay {
+    /// Cooked DT_ModularCharaInfo idle/walk/run asset for one stock identity.
+    struct Profile {
+        std::uint16_t id;
+        std::string_view motion;
+    };
+    static constexpr Profile Profiles[] = {
+        {1, "Seeker_F"}, {2, "0020Reg"}, {3, "0140Jiruo"}, {5, "0160Nat"}, {6, "0180Marulk"},
+        {7, "0190Simred"}, {8, "0210Yelme"}, {9, "0380Tiare"}, {10, "0390Dorothea"}, {11, "0400Raoul"},
+        {150, "0150Shiggy"}, {490, "Seeker_M"}, {530, "0210Yelme"},
+    };
+    static constexpr std::string_view CharacterRoot = "/Game/MadeInAbyss/Characters/";
+
+    /// A slot owns only transient render actors and an interpolator for this one instance.
+    struct Replica {
+        FWeakObjectPtr body;
+        std::array<FWeakObjectPtr, static_cast<std::size_t>(MeshSlot::count)> parts;
+        std::shared_ptr<const CharacterAppearance> assets;
+        PoseBuffer buffer;
+        Pose pose{};
+        std::uint32_t instance{};
+        std::uint16_t stock_id{};
+        std::uint8_t blend_percent{}; // Last native speed input. Idle companions incur no animation calls per frame.
+        bool moving_blend{}; // Some stock models only author a neutral sample.
+        ULONGLONG renew_at{};
+        ULONGLONG retry_at{};
+    };
+
+    /// Native slot numbers are distinct only within the authenticated owner's map visit.
+    struct Owner {
+        std::uint32_t appearance{};
+        std::array<Replica, MaxStockCompanions> slots;
+    };
+    std::unordered_map<PeerId, Owner> owners_;
+    MapId map_{};
+    ULONGLONG next_spawn_{}; // Spreads new body and outfit construction across frames.
+
+    static std::string blend_path(std::string_view stem) {
+        const bool seeker = stem.starts_with("Seeker_");
+        const auto leaf = "BS_" + std::string(seeker ? stem : stem.substr(0, 4)) + "_IdleWalkRun";
+        return std::string(CharacterRoot) + (seeker ? "Seeker/BlendSpaces/Default/" : std::string(stem) + "/BlendSpaces/") +
+            leaf + "." + leaf;
+    }
+
+    /// Hides and destroys only an actor created by this renderer.
+    static void destroy(FWeakObjectPtr identity) {
+        if (auto* actor = static_cast<AActor*>(identity.Get()); usable(actor)) {
+            actor->SetActorHiddenInGame(true);
+            actor->K2_DestroyActor();
+        }
+    }
+
+    static void retire(Replica& replica) {
+        for (auto& part : replica.parts) destroy(part);
+        destroy(replica.body);
+        replica = Replica{};
+    }
+
+    /// Reuses the same stock mesh and attachment helpers as the remote seeker model.
+    static AActor* mesh_actor(UWorld* world, UClass* type, Pose pose, UObject* asset) {
+        auto* actor = spawn_actor(world, type, pose, true);
+        if (!usable(actor)) return nullptr;
+        actor->SetActorTickEnabled(false);
+        auto* mesh = object_field(actor, L"SkeletalMeshComponent");
+        if (mesh && bind_mesh(mesh, asset) && renew(actor)) return actor;
+        actor->K2_DestroyActor();
+        return nullptr;
+    }
+
+    /// Supplies normalized motion to the owned stock single-node animation instance.
+    static bool set_blend_input(UObject* mesh, std::uint8_t percent) {
+        auto* animation = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        auto* call = function(L"/Script/Engine.AnimSingleNodeInstance:SetBlendSpaceInput", 1, 16);
+        using Vector = std::array<float, 3>;
+        auto* input = call ? scalar(call, L"InBlendInput", L"StructProperty", sizeof(Vector), call->GetParmsSize()) : nullptr;
+        if (!animation || !input || animation->GetClassPrivate() != call->GetOuterPrivate() ||
+            static_cast<FStructProperty*>(input)->GetStruct().Get() != find(L"/Script/CoreUObject.Vector")) return false;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *input->ContainerPtrToValuePtr<Vector>(frame.data()) = {percent * 0.01f, 0.0f, 0.0f};
+        animation->ProcessEvent(call, frame.data());
+        return true;
+    }
+
+    /// Joins the received stock body to its exact stock identity's compatible locomotion blend.
+    static bool spawn(UWorld* world, Replica& replica, const CompanionSample& sample, ULONGLONG now) {
+        const auto profile = std::ranges::find(Profiles, sample.stock_id, &Profile::id);
+        if (profile == std::end(Profiles)) return false;
+        const auto look = peer_appearance({}, *sample.assets);
+        if (!usable(look.asset) || mesh_slot(look.asset) != MeshSlot::body) return false;
+        auto* skeleton = object_field(look.asset, L"Skeleton");
+        auto* blend = load_typed_asset(blend_path(profile->motion), L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
+        const auto samples = skeleton ? stance_samples(blend, skeleton) : std::nullopt;
+        if (!samples || samples->front().first != 0.0f || !samples->front().second) return false;
+        auto* type = static_cast<UClass*>(find(MeshActorClass));
+        auto* actor = usable(type) ? mesh_actor(world, type, sample.pose, look.asset) : nullptr;
+        if (!actor) return false;
+        auto* body = object_field(actor, L"SkeletalMeshComponent");
+        replica.body = actor;
+        if (!body || replica.body.Get() != actor || !play(body, blend) || !set_blend_input(body, 0)) {
+            actor->K2_DestroyActor();
+            replica.body = FWeakObjectPtr{};
+            return false;
+        }
+        for (std::size_t index = 1; index < look.parts.size(); ++index) {
+            const auto& part = look.parts[index];
+            auto* child = part.asset ? mesh_actor(world, type, sample.pose, part.asset) : nullptr;
+            if (!child) continue;
+            auto* mesh = object_field(child, L"SkeletalMeshComponent");
+            if (mesh && attach_part(mesh, body, part.socket) && (!part.follow_pose || use_body_pose(mesh, body))) {
+                replica.parts[index] = child;
+                if (replica.parts[index].Get() == child) continue;
+            }
+            child->K2_DestroyActor();
+        }
+        replica.pose = sample.pose;
+        replica.buffer.reset(RemotePlayer{0, 0, sample.pose, sample.instance, sample.sequence}, now);
+        replica.renew_at = now + 3000;
+        replica.retry_at = 0;
+        replica.blend_percent = 0;
+        replica.moving_blend = (*samples)[1].second != nullptr;
+        return true;
+    }
+
+    /// Updates owned stock blend input only when the buffered motion changes.
+    static void update(UWorld* world, Replica& replica, const CompanionSample& sample, ULONGLONG now) {
+        auto* actor = static_cast<AActor*>(replica.body.Get());
+        if (!usable(actor) || actor->GetWorld() != world) return;
+        if (now >= replica.renew_at) {
+            renew(actor);
+            for (const auto& identity : replica.parts) {
+                if (auto* part = static_cast<AActor*>(identity.Get()); usable(part)) renew(part);
+            }
+            replica.renew_at = now + 3000;
+        }
+        replica.buffer.push(RemotePlayer{0, 0, sample.pose, sample.instance, sample.sequence}, now);
+        const auto pose = replica.buffer.sample(now);
+        const auto dx = pose.x - replica.pose.x;
+        const auto dy = pose.y - replica.pose.y;
+        const auto dz = pose.z - replica.pose.z;
+        const auto yaw = std::remainder(pose.yaw - replica.pose.yaw, 360.0f);
+        if ((dx * dx + dy * dy + dz * dz >= 0.05f || std::abs(yaw) >= 0.02f) && set_pose(actor, pose)) replica.pose = pose;
+        if (!replica.moving_blend || now < replica.retry_at) return;
+        constexpr float StockSpeed = 420.0f; // DefaultWalkSpeed on the cooked stock AI supporter base.
+        const auto speed = std::hypot(pose.velocity.x, pose.velocity.y);
+        const auto percent = static_cast<std::uint8_t>(std::lround(100.0f * std::clamp(speed / StockSpeed, 0.0f, 1.0f)));
+        if (percent == replica.blend_percent) return;
+        auto* mesh = object_field(actor, L"SkeletalMeshComponent");
+        if (set_blend_input(mesh, percent)) replica.blend_percent = percent;
+        else replica.retry_at = now + 1000;
+    }
+
+public:
+    /// Removes replicas on disconnect, travel, and UE4SS teardown.
+    void clear() {
+        for (auto& [peer, owner] : owners_) for (auto& replica : owner.slots) retire(replica);
+        owners_.clear();
+        map_ = 0;
+        next_spawn_ = 0;
+    }
+
+    /// Presents same-map stock companions independently of their player owner's render actor.
+    void show(UWorld* world, MapId map, const std::vector<RemotePlayer>& players, ULONGLONG now, GameBridge::Log log) {
+        if (map_ != map || !map || !usable(world)) clear();
+        if (!map || !usable(world)) return;
+        map_ = map;
+        for (auto it = owners_.begin(); it != owners_.end();) {
+            const bool current = std::ranges::any_of(players, [&](const RemotePlayer& peer) {
+                return peer.peer == it->first && peer.map == map && peer.appearance == it->second.appearance;
+            });
+            if (current) ++it;
+            else {
+                for (auto& replica : it->second.slots) retire(replica);
+                it = owners_.erase(it);
+            }
+        }
+        for (const auto& peer : players) {
+            if (!peer.peer || !peer.appearance || peer.map != map) continue;
+            if (!owners_.contains(peer.peer) && std::ranges::none_of(peer.companions, [](const CompanionSample& row) {
+                return row.stock_id && row.instance && row.assets;
+            })) continue;
+            auto& owner = owners_[peer.peer];
+            owner.appearance = peer.appearance;
+            for (std::size_t index = 0; index < owner.slots.size(); ++index) {
+                const auto& row = peer.companions[index];
+                auto& replica = owner.slots[index];
+                if (row.instance != replica.instance || row.stock_id != replica.stock_id || row.assets != replica.assets) {
+                    retire(replica);
+                    replica.instance = row.instance;
+                    replica.stock_id = row.stock_id;
+                    replica.assets = row.assets;
+                }
+                if (!row.stock_id || !row.instance || !row.assets || !finite(row.pose)) continue;
+                if (usable(replica.body.Get())) update(world, replica, row, now);
+                else if (now >= next_spawn_ && now >= replica.retry_at) {
+                    next_spawn_ = now + 150;
+                    replica.retry_at = now + 1500;
+                    if (spawn(world, replica, row, now) && log) log("Remote stock companion visual created.");
+                }
+            }
+        }
+    }
+};

@@ -133,3 +133,93 @@ bool restore_player_live(AActor* actor, const PlayerLiveCheckpoint& saved) {
     }
     return true;
 }
+
+/// Ends only active stock curse abilities belonging to the local avatar.
+bool cancel_player_curse(AActor* actor) {
+    auto* asc = object_field(actor, L"AbilitySystemComponent");
+    auto* query = function(L"/Script/MadeInAbyss.MIAAbilitySystemComponent:FindCurrentAbility", 2, 16);
+    auto* kind = query ? scalar(query, L"abilityClass", L"ClassProperty", sizeof(UClass*), query->GetParmsSize()) : nullptr;
+    auto* result = query ? scalar(query, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), query->GetParmsSize()) : nullptr;
+    auto* avatar = function(L"/Script/GameplayAbilities.GameplayAbility:GetAvatarActorFromActorInfo", 1, 8);
+    auto* owner = avatar ? scalar(avatar, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), avatar->GetParmsSize()) : nullptr;
+    auto* cancel = function(L"/Script/GameplayAbilities.GameplayAbility:K2_CancelAbility", 0, 0);
+    if (!asc || !kind || !result || !owner || !cancel || !asc->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return false;
+
+    // The retail assets use distinct abilities for the warning, base curse, and each floor's reaction.
+    constexpr const wchar_t* CurseAbilities[] = {
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_AbyssCurseWarning.GA_Player_AbyssCurseWarning_C",
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_AbyssCursing.GA_Player_AbyssCursing_C",
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_Abysscursing_Nausea.GA_Player_Abysscursing_Nausea_C",
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_Abysscursing_Vomit.GA_Player_Abysscursing_Vomit_C",
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_AbyssCursing_LostBalance.GA_Player_AbyssCursing_LostBalance_C",
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_AbyssCursing_Hallucinations.GA_Player_AbyssCursing_Hallucinations_C",
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_AbyssCursing_Bleeding.GA_Player_AbyssCursing_Bleeding_C",
+        L"/Game/MadeInAbyss/Core/Abilities/GA_Player_AbyssCursing_Anesthesia.GA_Player_AbyssCursing_Anesthesia_C",
+        L"/Game/MadeInAbyss/Core/Characters/Player/Reg/Abilities/GA_RegRope_AbyssCursing_Vomit.GA_RegRope_AbyssCursing_Vomit_C",
+    };
+    bool all_canceled = true;
+    auto* ability_base = static_cast<UClass*>(cancel->GetOuterPrivate());
+    for (const auto* path : CurseAbilities) {
+        auto* ability_class = find(path);
+        if (!usable(ability_class) || !ability_class->IsA<UClass>()) continue; // An unloaded class has no active instance.
+        alignas(16) std::array<std::byte, 16> search_frame{};
+        *kind->ContainerPtrToValuePtr<UClass*>(search_frame.data()) = static_cast<UClass*>(ability_class);
+        asc->ProcessEvent(query, search_frame.data());
+        auto* ability = *result->ContainerPtrToValuePtr<UObject*>(search_frame.data());
+        if (!usable(ability)) continue;
+        if (!ability->IsA(ability_base) || !ability->IsA(static_cast<UClass*>(ability_class)) ||
+            ability->HasAnyFlags(RF_ClassDefaultObject)) {
+            all_canceled = false;
+            continue;
+        }
+        auto* flag = static_cast<FBoolProperty*>(scalar(ability, L"bIsActive", L"BoolProperty", 1,
+                                                       ability->GetClassPrivate()->GetPropertiesSize()));
+        if (!flag) {
+            all_canceled = false;
+            continue;
+        }
+        if (!flag->GetPropertyValueInContainer(ability)) continue;
+        alignas(16) std::array<std::byte, 8> owner_frame{};
+        ability->ProcessEvent(avatar, owner_frame.data());
+        if (*owner->ContainerPtrToValuePtr<UObject*>(owner_frame.data()) != actor) {
+            all_canceled = false;
+            continue;
+        }
+        ability->ProcessEvent(cancel, nullptr);
+        if (usable(ability) && flag->GetPropertyValueInContainer(ability)) all_canceled = false;
+    }
+    return all_canceled;
+}
+
+/// Uses the retail full-recovery function to fill the three gauges and clear status ailments.
+void heal_living_player(AActor* actor, void (*log)(const char*)) {
+    constexpr auto Health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
+    constexpr auto MaxHealth = L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth";
+    const auto current = native_float(actor, Health);
+    auto* status = status_manager(actor);
+    auto* recover = function(L"/Script/MadeInAbyss.MIACharacterStatus:ForcedRecoveryStatus", 0, 0);
+    if (!current || *current <= 0.0f || !status || !recover ||
+        !status->IsA(static_cast<UClass*>(recover->GetOuterPrivate()))) return;
+    const bool canceled = cancel_player_curse(actor);
+    status->ProcessEvent(recover, nullptr);
+    // The native timer reset also clears any stock ascent warning still on screen.
+    if (auto* reset = function(L"/Script/MadeInAbyss.MIACharacterStatus:ResetRisingLoadTimer", 0, 0)) {
+        status->ProcessEvent(reset, nullptr);
+    }
+    const auto applied = native_float(actor, Health);
+    const auto maximum = native_float(actor, MaxHealth);
+    if (applied) refresh_player_health_gauge(actor, *applied);
+    const auto satiety = read_gauge(status, SubGauge::satiety);
+    const auto stamina = read_gauge(status, SubGauge::stamina);
+    const auto conditions = checkpoint_conditions(checkpoint_abnormal_manager(actor));
+    if (!log) return;
+    if (applied && maximum && std::abs(*applied - *maximum) < 0.05f && satiety && *satiety >= 99.95f &&
+        stamina && *stamina >= 99.95f && conditions && !conditions->conditions) {
+        log("Restored health, hunger and stamina and cleared stock conditions.");
+    } else {
+        log("Stock full recovery ran, but some gauges or conditions could not be verified.");
+    }
+    if (!canceled || checkpoint_player_tag(actor, L"State.AbyssCursing").value_or(false)) {
+        log("Could not verify that every active curse ended.");
+    }
+}

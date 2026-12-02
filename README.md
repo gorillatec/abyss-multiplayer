@@ -24,8 +24,8 @@ The host saves player checkpoints by Steam account. They include location, facin
 
 The menu shows three save rows and four player rows. Filled rows beyond those counts are available by scrolling.
 
-- **New save** captures the party's checkpoints. You can also select the first empty slot and choose **Save**. Enter an optional name first. Select an existing slot to update it with **Save** or restore it with **Load**.
-- Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Heal restores a living guest's health.
+- **New save** captures the party's checkpoints. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.
+- Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Click your own player row to heal yourself. Heal refills a living character's health, stamina, and hunger and clears stock harmful conditions.
 - Use **Teleport everyone** to bring over all eligible guests. Use **Banned list** near **Leave** to review bans and unban players. Bans follow Steam accounts across the host's lobbies and game restarts.
 - **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The menu shows **PvP on** in green.
 - **New server** creates a fresh lobby and disconnects the current party. Named save slots stay available.

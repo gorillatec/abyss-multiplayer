@@ -203,6 +203,7 @@ int main() {
         require(static_cast<bool>(file << header << '\n' << only_host << '\n'), "could not truncate slot fixture");
     }
     require(!loaded->load_slot(35), "accepted a truncated snapshot after a complete host record");
+    require(!loaded->duplicate_slot(35, FirstPlayer), "duplicated a truncated snapshot");
 
     // Exercise a large expanded record independently of the older save fixtures.
     const auto expanded_dir = scratch.path / L"detailed" / L"deep" / L"players";
@@ -255,6 +256,38 @@ int main() {
     moved.stock = stock;
     saved = expanded.load(FirstPlayer);
     require(saved && matches(*saved, moved), "cross-map save lost stock details or retained obsolete live flags");
+
+    require(!expanded.duplicate_slot(*detailed_slot, SecondPlayer) &&
+            !expanded.delete_slot(*detailed_slot, SecondPlayer), "a different account changed the host's slot");
+    const auto duplicate = expanded.duplicate_slot(*detailed_slot, FirstPlayer);
+    require(duplicate && *duplicate > *detailed_slot, "duplicate did not allocate a new slot");
+    const auto duplicate_snapshot = expanded.load_slot(*duplicate);
+    require(duplicate_snapshot && duplicate_snapshot->size() == 2 &&
+            matches(duplicate_snapshot->at(0).second, expected) &&
+            matches(duplicate_snapshot->at(1).second, details_only),
+            "duplicate used live autosave or lost player data from the source");
+    const auto expanded_slots = expanded.slots();
+    require(expanded_slots.size() == 2 && expanded_slots[0].name == "Detailed checkpoint" &&
+            expanded_slots[1].id == *duplicate && expanded_slots[1].name == "Detailed checkpoint (Copy)",
+            "duplicate renamed its source or lost the copy suffix");
+
+    std::string utf8_name;
+    for (unsigned index = 0; index < 60; ++index) utf8_name += "\xc3\xa9";
+    const auto utf8_slot = expanded.save_slot(0, utf8_name, FirstPlayer, {{FirstPlayer, moved}});
+    require(utf8_slot.has_value(), "could not create a UTF-8 name at the slot limit");
+    const auto utf8_copy = expanded.duplicate_slot(*utf8_slot, FirstPlayer);
+    require(utf8_copy && expanded.slots().back().name == utf8_name.substr(0, 112) + " (Copy)",
+            "copy suffix cut a UTF-8 character");
+    const auto removed = expanded_dir.parent_path() / L"slots" / (std::to_wstring(*utf8_copy) + L".deleted");
+    require(expanded.delete_slot(*utf8_copy, FirstPlayer) && fs::is_regular_file(removed) &&
+            !expanded.load_slot(*utf8_copy) && !expanded.delete_slot(*utf8_copy, FirstPlayer),
+            "delete did not retire only the requested slot");
+    require(expanded.slots().size() == 3 && expanded.load_slot(*detailed_slot) && expanded.load_slot(*duplicate),
+            "deleting a slot changed other snapshots");
+    const auto after_delete = expanded.save_slot(0, {}, FirstPlayer, {{FirstPlayer, moved}});
+    require(after_delete && *after_delete > *utf8_copy, "a retired ID was reused");
+    saved = expanded.load(FirstPlayer);
+    require(saved && matches(*saved, moved), "slot duplication or deletion changed the active autosave");
 
     auto over_limit = detailed;
     auto overstock = std::make_shared<PlayerStockCheckpoint>(*stock);

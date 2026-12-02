@@ -9,7 +9,9 @@
 namespace abyss {
 
 /// A user action transferred from the Unreal UI to the session owner.
-enum class MenuAction { invite, leave, save, load, new_server, teleport, teleport_all, pvp, heal, kick, ban, unban };
+enum class MenuAction {
+    invite, leave, save, load, new_server, teleport, teleport_all, pvp, heal, kick, ban, unban, duplicate_slot, delete_slot
+};
 
 /// One click, with a selected player or slot and an optional display name.
 struct MenuCommand {

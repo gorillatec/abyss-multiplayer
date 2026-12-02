@@ -51,6 +51,12 @@ public:
     /// Validates the complete snapshot before returning the records for a restore.
     std::optional<CheckpointRecords> load_slot(std::uint64_t id) const noexcept;
 
+    /// Copies the selected snapshot to a new slot without sampling the current session.
+    std::optional<std::uint64_t> duplicate_slot(std::uint64_t id, PeerId host) const noexcept;
+
+    /// Removes the selected snapshot from the list by retiring it to a recoverable file.
+    bool delete_slot(std::uint64_t id, PeerId host) const noexcept;
+
     /// Switches autosave only after the new profile has all of its starting records.
     std::optional<PositionStore> activate_profile(std::string_view name,
                                                   const CheckpointRecords& records = {}) const noexcept;

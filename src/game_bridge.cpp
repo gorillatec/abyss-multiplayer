@@ -3212,19 +3212,6 @@ bool recover_life(UObject* status, float delta) {
     return true;
 }
 
-/// Heals a living pawn to its native maximum without changing other gauges.
-bool heal_living_player(AActor* actor) {
-    constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
-    const auto current = native_float(actor, health);
-    const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
-    if (!current || !maximum || *current <= 0.0f || *current >= *maximum ||
-        !recover_life(status_manager(actor), *maximum - *current)) return false;
-    const auto applied = native_float(actor, health);
-    if (!applied || *applied <= *current) return false;
-    refresh_player_health_gauge(actor, *applied);
-    return true;
-}
-
 /// Applies signed deltas through the stock status functions on the restored local pawn.
 bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, PlayerVitals saved, float maximum) {
     auto* gauge = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoverySubGauge", 2, 16);
@@ -4594,7 +4581,7 @@ struct GameBridge::Impl {
     /// Snapshot data shared with the network update thread.
     mutable std::mutex mailbox;
     std::optional<LocalPlayer> local;
-    std::atomic<MapId> heal_map_{}; // One host heal latched while the local guest is playable.
+    std::atomic<MapId> heal_map_{}; // One host-authorized heal latched for the playable local pawn.
     std::vector<RemotePlayer> desired;
     std::vector<PeerHealth> desired_health; // The connected party, including peers on other maps.
     std::shared_ptr<const MenuView> menu_view; // Immutable UI snapshot from the session thread.
@@ -5933,9 +5920,9 @@ struct GameBridge::Impl {
             guest_enemy_view.clear();
             return;
         }
-        if (heal_map_.load() && heal_map_.exchange(0) == map && session_running.load() && heal_living_player(actor)) {
-            next_health_sample = 0;
-            if (log) log("Applied host heal through the stock life gauge.");
+        if (heal_map_.load() && heal_map_.exchange(0) == map && session_running.load()) {
+            heal_living_player(actor, log);
+            next_health_sample = next_live_sample = 0;
         }
         Pose pose = actor_pose(actor);
         std::array<float, 3> velocity{};
@@ -6984,9 +6971,10 @@ void GameBridge::request_restore(PlayerCheckpoint checkpoint, bool same_map_only
                                                   ++impl_->restore_generation, false, same_map_only};
 }
 
-void GameBridge::request_heal(MapId map) {
+void GameBridge::request_heal(MapId map, bool self) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (map && impl_->active.load() && impl_->spawn_role == Impl::SpawnRole::guest && !impl_->restore_request &&
+    const auto role = self ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
+    if (map && impl_->active.load() && impl_->spawn_role == role && !impl_->restore_request &&
         impl_->local && impl_->local->map == map) impl_->heal_map_.store(map);
 }
 
@@ -7081,8 +7069,9 @@ std::shared_ptr<const EnemyView> GameBridge::local_enemies() const {
 void GameBridge::set_spawn_role(bool hosting, bool guest) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (!impl_->active.load()) return;
-    impl_->spawn_role = hosting == guest ? Impl::SpawnRole::idle :
-        hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
+    const auto role = hosting == guest ? Impl::SpawnRole::idle : hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
+    if (impl_->spawn_role != role) impl_->heal_map_.store(0);
+    impl_->spawn_role = role;
     if (impl_->spawn_role != Impl::SpawnRole::host) impl_->host_loot_death.reset();
     impl_->apply_spawn_role_locked();
 }

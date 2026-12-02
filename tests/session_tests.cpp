@@ -2525,7 +2525,7 @@ void replicates_loot_deltas() {
     host.update_loot(view);
     const auto move = take(host);
     const auto mines = take(host);
-    require(move.reliable && move.bytes.size() == 46 && mines.reliable && mines.bytes.size() == 30 && !host.next_packet(),
+    require(move.reliable && move.bytes.size() == 48 && mines.reliable && mines.bytes.size() == 32 && !host.next_packet(),
             "a changed pose sends only its ID and pose, and mining sends no loot rows");
     deliver(first, Host, mines);
     require(first.visible_loot().items[0].pose.x == 0 && first.visible_loot().depleted_mines.size() == 1,
@@ -2593,10 +2593,10 @@ void replicates_collected_plants() {
     view.depleted_gathers = {ouba, 0, old_plant, ouba};
     host.update_loot(view);
     const auto harvested = take(host);
-    require(harvested.reliable && harvested.bytes.size() == 38 && !host.next_packet(),
+    require(harvested.reliable && harvested.bytes.size() == 40 && !host.next_packet(),
             "a harvest removes one loot source and sends only the newly spent placement");
     auto malformed = harvested;
-    std::fill(malformed.bytes.end() - sizeof(ouba), malformed.bytes.end(), std::uint8_t{});
+    std::fill(malformed.bytes.end() - 2 - sizeof(ouba), malformed.bytes.end() - 2, std::uint8_t{});
     deliver(active, Host, malformed);
     deliver(active, B, harvested);
     require(active.visible_loot().items.size() == 1 && active.visible_loot().depleted_gathers.size() == 1,
@@ -2620,6 +2620,117 @@ void replicates_collected_plants() {
     require(active.visible_loot().depleted_gathers == view.depleted_gathers &&
             newcomer.visible_loot().depleted_gathers == view.depleted_gathers,
             "a native reset removes the old spent appearance on both viewers");
+}
+
+// Replays the host's actual gray body for a missing guest plant, without claiming or awarding a second item.
+void replicates_harvested_plant_fallbacks() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& newcomer = net.sessions[B];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    auto another_campaign = here;
+    another_campaign.campaign = Campaign::hello;
+    host.update(here, 0);
+    guest.update(here, 0);
+    newcomer.update(another_campaign, 0);
+    net.flush();
+    const auto eternal = gather_placement_key(8, 4207);
+    const auto ouba = gather_placement_key(21, 4205);
+    const auto wrong_material = gather_placement_key(31, 4207);
+    const HarvestedPlant gray{eternal, "/Game/MadeInAbyss/Maps/Gimmicks/058/S_Gm057_Tokoshie02.S_Gm057_Tokoshie02",
+        "/Game/MadeInAbyss/Maps/Gimmicks/058/MI_Gm058After.MI_Gm058After", {{12, 22, 32}, {12, -45, 67}}};
+    const HarvestedPlant plain{ouba, "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056_Ooba02.S_Gm056_Ooba02", {}, {}};
+    auto invalid = gray;
+    invalid.placement = wrong_material;
+    invalid.material = "/Game/MadeInAbyss/Maps/Gimmicks/056/MI_Gm056_OobaAfter.MI_Gm056_OobaAfter";
+    auto unconfirmed = gray;
+    unconfirmed.placement = gather_placement_key(91, 4207);
+    LootView view{First, {}, {}, {eternal, ouba, wrong_material}, {plain, gray, invalid, unconfirmed}};
+    host.update_loot(view);
+    const auto baseline = take(host);
+    require(baseline.peer == A && baseline.reliable && !host.next_packet(), "fallback baselines go only to the authorized campaign");
+    deliver(guest, B, baseline);
+    auto unreliable = baseline;
+    unreliable.reliable = false;
+    deliver(guest, Host, unreliable);
+    require(guest.visible_loot().harvested_plants.empty(), "non-host or unreliable packets cannot place harvested props");
+    deliver(guest, Host, baseline);
+    require(guest.visible_loot().harvested_plants == std::vector<HarvestedPlant>({gray, plain}) &&
+            guest.visible_loot().items.empty() && !guest.submit_loot_claim(8) && guest.take_loot_grants().empty(),
+            "exact stock after-poses are display only and malformed or unspent rows are filtered");
+    host.update_loot(view);
+    require(!host.next_packet(), "unchanged harvested plants send no messages");
+
+    view.harvested_plants[1].body.rotation[2] += 5;
+    host.update_loot(view);
+    const auto delta = take(host);
+    require(delta.bytes.size() == 61 + gray.mesh.size() + gray.material.size() && !host.next_packet(),
+            "one changed gray pose sends only its own row");
+    auto malformed = delta;
+    const auto material = std::search(malformed.bytes.begin(), malformed.bytes.end(), gray.material.begin(), gray.material.end());
+    require(material != malformed.bytes.end(), "find the new row's cooked material path");
+    material[std::string_view("/Game/MadeInAbyss/Maps/Gimmicks/").size()] = '9';
+    deliver(guest, Host, malformed);
+    require(guest.visible_loot().harvested_plants.front() == gray, "a cross-directory material cannot mutate the existing reliable view");
+    deliver(guest, Host, delta);
+    deliver(guest, Host, baseline);
+    require(guest.visible_loot().harvested_plants.front() == view.harvested_plants[1], "a stale baseline cannot overwrite a confirmed gray prop");
+    newcomer.update(here, 100);
+    net.flush();
+    require(newcomer.visible_loot().harvested_plants == guest.visible_loot().harvested_plants,
+            "a later authorized viewer gets the settled fallback without any pickup receipt");
+
+    view.depleted_gathers.erase(view.depleted_gathers.begin());
+    host.update_loot(view);
+    net.flush();
+    require(guest.visible_loot().harvested_plants == std::vector<HarvestedPlant>({plain}) &&
+            newcomer.visible_loot().harvested_plants == guest.visible_loot().harvested_plants,
+            "removing a spent key retires the corresponding gray prop even if the native mesh is still cached");
+    newcomer.update(sample(Second), 150);
+    net.flush();
+    require(newcomer.visible_loot().harvested_plants.empty(), "map travel retires every old plant fallback");
+}
+
+// Gives distant viewers independent fallback bounds without taking an active pickup's slot.
+void harvested_fallbacks_keep_nearest_rows() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& distant = net.sessions[B];
+    const auto here = sample(First);
+    constexpr std::uint32_t Rows = static_cast<std::uint32_t>(MaxHarvestedPlants) + 12;
+    host.update(here, 0);
+    first.update(here, 0);
+    distant.update(sample(First, static_cast<float>(Rows) * 100.0f), 0);
+    net.flush();
+    LootView view{First, {}};
+    for (std::uint32_t id = 1; id <= MaxSharedLoot; ++id) {
+        view.items.push_back({id, LootKind::ground, 0, "/Game/MadeInAbyss/Items/I/S_I.S_I", here.pose, {}, 0, TestPickupReach});
+    }
+    for (std::uint32_t id = 1; id <= Rows; ++id) {
+        const auto key = gather_placement_key(static_cast<std::int32_t>(id), 4207);
+        view.depleted_gathers.push_back(key);
+        view.harvested_plants.push_back({key, "/Game/MadeInAbyss/Maps/Gimmicks/058/S_Gm057_Tokoshie02.S_Gm057_Tokoshie02", {},
+                                       {{static_cast<float>(id) * 100.0f, 12.0f, -47.0f}, {}}});
+    }
+    host.update_loot(view);
+    net.flush();
+    require(first.visible_loot().items.size() == MaxSharedLoot && distant.visible_loot().items.size() == MaxSharedLoot &&
+            first.visible_loot().harvested_plants.size() == MaxHarvestedPlants &&
+            distant.visible_loot().harvested_plants.size() == MaxHarvestedPlants,
+            "both capped fallback windows leave the active pickup quota intact");
+    require(first.visible_loot().harvested_plants.front() == view.harvested_plants.front() &&
+            distant.visible_loot().harvested_plants.back() == view.harvested_plants.back() &&
+            distant.visible_loot().harvested_plants.front() == view.harvested_plants[Rows - MaxHarvestedPlants],
+            "each viewer receives its own nearest stock gray poses");
+    first.update(sample(First, static_cast<float>(Rows) * 100.0f), 100);
+    net.flush();
+    host.update_loot(view);
+    net.flush();
+    require(first.visible_loot().harvested_plants == distant.visible_loot().harvested_plants,
+            "moving into a different area replaces only the no-longer-visible fallback rows");
 }
 
 // Exercises the reliable loot view, claims racing for one source, and a single idempotent grant.
@@ -3395,6 +3506,8 @@ int main() {
     each_guest_gets_nearby_loot();
     replicates_loot_deltas();
     replicates_collected_plants();
+    replicates_harvested_plant_fallbacks();
+    harvested_fallbacks_keep_nearest_rows();
     shares_stock_pickup_assets();
     shares_explorer_backpack_rewards();
     pickup_reach_matches_host();

@@ -100,10 +100,17 @@ class SharedLootNative {
 
     std::unordered_map<AActor*, Source> sources_; // Checked weak identities prevent reuse of a recycled actor slot.
     std::set<std::uint16_t> spent_mines_; // Retains observed stock states when their sublevels stream out.
-    std::set<std::uint64_t> spent_gathers_; // Native collecting state survives temporary actor unloads.
+    /// Keeps the native state and optional exact stock appearance of one harvested placement.
+    struct SpentGather {
+        std::uint64_t placement{};
+        std::optional<HarvestedPlant> appearance;
+    };
+    std::unordered_map<std::int32_t, SpentGather> spent_gathers_; // Retains state through a sublevel unload.
     std::unordered_map<std::uint16_t, FWeakObjectPtr> host_mines_; // Verified live host mining placements.
     std::unordered_map<std::uint16_t, FWeakObjectPtr> guest_unspent_mines_; // A local transition requires this exact prior witness.
     std::vector<std::uint64_t> guest_spent_gathers_; // Latest host view used by guest discovery and stream-in.
+    std::vector<std::uint64_t> guest_harvested_keys_; // Settled host visuals may enter range without a new harvest.
+    std::set<std::uint64_t> animated_gathers_; // Native fades temporarily stand in for the host's settled visuals.
     std::vector<MiningCompletion> completed_mines_; // Newly finished stock excavations for the network pump.
     SharedGlassRocks glass_rocks_; // Tracks only audited stock breakable barriers.
     std::vector<VisibilityLease> hidden_;
@@ -579,6 +586,8 @@ private:
         glass_rocks_.clear();
         guest_unspent_mines_.clear();
         guest_spent_gathers_.clear();
+        guest_harvested_keys_.clear();
+        animated_gathers_.clear();
         completed_mines_.clear();
         for (const auto& prior : hidden_) restore(prior);
         hidden_.clear();
@@ -648,7 +657,7 @@ private:
     }
 
     /// Uses the local actor's original meshes and materials without changing its stock save record.
-    void show_gather_lease(AActor* actor, GatherLease& lease, const LootView* view) const {
+    void show_gather_lease(AActor* actor, GatherLease& lease, const LootView* view) {
         const bool spent = lease.placement && std::binary_search(guest_spent_gathers_.begin(), guest_spent_gathers_.end(),
                                                                  lease.placement);
         if (!spent) {
@@ -674,7 +683,11 @@ private:
             }
         }
         const bool fading = lease.fade && lease.fade->running;
-        const bool shown = display_gather_parts(actor, lease.parts, spent, fading);
+        if (fading) animated_gathers_.insert(lease.placement);
+        else if (lease.placement) animated_gathers_.erase(lease.placement);
+        const bool shared_finish = spent && std::binary_search(guest_harvested_keys_.begin(), guest_harvested_keys_.end(),
+                                                               lease.placement);
+        const bool shown = display_gather_parts(actor, lease.parts, spent && (fading || !shared_finish), fading);
         if (enemy_flag(actor, L"bHidden") == shown) actor->SetActorHiddenInGame(!shown);
     }
 
@@ -872,15 +885,32 @@ public:
         for (const auto& observed : gather_observations) {
             const auto owner = collecting_slots.find(observed.slot);
             const bool unique = owner != collecting_slots.end() && owner->second == observed.actor;
-            if (!unique || !observed.depleted) spent_gathers_.erase(observed.placement);
-            else if (spent_gathers_.size() < MaxDepletedGathers) spent_gathers_.insert(observed.placement);
+            if (!unique || !observed.depleted) {
+                spent_gathers_.erase(observed.slot);
+                continue;
+            }
+            auto found = spent_gathers_.find(observed.slot);
+            if (found == spent_gathers_.end()) {
+                if (spent_gathers_.size() >= MaxDepletedGathers) continue;
+                found = spent_gathers_.try_emplace(observed.slot).first;
+            }
+            auto& state = found->second;
+            if (state.placement != observed.placement) state = SpentGather{observed.placement};
+            if (!state.appearance) state.appearance = capture_harvested_plant(observed.actor, state.placement);
         }
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
             return left.distance < right.distance;
         });
         LootView view{map, {}};
         view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
-        view.depleted_gathers.assign(spent_gathers_.begin(), spent_gathers_.end());
+        view.depleted_gathers.reserve(spent_gathers_.size());
+        for (const auto& entry : spent_gathers_) {
+            const auto& state = entry.second;
+            view.depleted_gathers.push_back(state.placement);
+            if (state.appearance) view.harvested_plants.push_back(*state.appearance);
+        }
+        std::sort(view.depleted_gathers.begin(), view.depleted_gathers.end());
+        std::ranges::sort(view.harvested_plants, {}, &HarvestedPlant::placement);
         for (const auto& entry : sources_) {
             const auto& source = entry.second;
             if (source.fade_until <= now || view.items.size() >= MaxHostLootSources) continue;
@@ -1063,10 +1093,16 @@ public:
             guest_spent_gathers_ = view->depleted_gathers;
             next_guest_sample_ = 0;
         }
+        if (!std::ranges::equal(guest_harvested_keys_, view->harvested_plants, {}, std::identity{}, &HarvestedPlant::placement)) {
+            guest_harvested_keys_.clear();
+            for (const auto& plant : view->harvested_plants) guest_harvested_keys_.push_back(plant.placement);
+            next_guest_sample_ = 0;
+        }
         if (now < next_guest_sample_) return;
         next_guest_sample_ = now + SampleInterval;
-        std::erase_if(hidden_, [](const VisibilityLease& prior) {
+        std::erase_if(hidden_, [this](const VisibilityLease& prior) {
             if (usable(prior.actor.Get())) return false;
+            if (prior.gathering) animated_gathers_.erase(prior.gathering->placement);
             restore(prior);
             return true;
         });
@@ -1097,6 +1133,9 @@ public:
             }
         }, pickup_world);
     }
+
+    /// Lets the stock local fade finish before adding the host's settled plant display.
+    bool gathering_animation(std::uint64_t placement) const { return animated_gathers_.contains(placement); }
 
     /// Identifies a still-selected suppressed local pickup without claiming unrelated stock actions.
     bool suppressed_loot(UObject* actor) const {

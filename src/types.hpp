@@ -398,7 +398,7 @@ struct GuestSpawnRequest {
 /// Shared loot uses a compact reliable roster separate from movement.
 inline constexpr std::size_t MaxSharedLoot = 128; // Maximum loot sources in one guest's view.
 inline constexpr std::size_t MaxHostLootSources = MaxPlayers * MaxSharedLoot; // Leaves room for players in different areas.
-inline constexpr std::size_t MaxHostLootPayload = 32 * 1024; // Only reliable host loot snapshots and deltas.
+inline constexpr std::size_t MaxHostLootPayload = 64 * 1024; // Only reliable host loot snapshots and deltas.
 inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display window does not enlarge claim queues.
 inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session codec and transport size check.
 inline constexpr std::size_t MaxLootStacks = 8;
@@ -406,7 +406,8 @@ inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
 inline constexpr std::uint16_t MaxFishFadeMs = 467; ///< Remaining stock fillet clip after contact.
 inline constexpr std::size_t MaxDepletedMines = 240; ///< Fits large stock maps and the one-byte reliable roster count.
-inline constexpr std::size_t MaxDepletedGathers = 224; ///< Bounded stock plant states within the 32 KiB loot envelope.
+inline constexpr std::size_t MaxDepletedGathers = 224; ///< Bounded stock plant states within the loot envelope.
+inline constexpr std::size_t MaxHarvestedPlants = 64; ///< Nearby stock after-mesh fallbacks per viewer.
 inline constexpr std::uint16_t GlassRockIndexBit = 0x8000; ///< Keeps glass obstructions separate from mining indices.
 inline constexpr std::size_t MaxPendingMining = MaxGuests * 2; ///< Bounds one-shot native mining reports.
 /// Stock presentation and interaction family.
@@ -526,6 +527,33 @@ inline bool valid_gather_placement_key(std::uint64_t key) {
     return index && index <= 0x7fffffffu && item && item <= 0x7fffffffu;
 }
 
+/// An inert copy of the real stock mesh shown after the host harvests one plant.
+struct HarvestedPlant {
+    std::uint64_t placement{}; ///< Same stock key as the authoritative depleted gather record.
+    std::string mesh; ///< The host plant's actual cooked MeshAfter asset.
+    std::string material; ///< Optional authored slot-zero material in the same stock directory.
+    LootBodyTransform body{}; ///< Host component placement, separate from collectible loot.
+    bool operator==(const HarvestedPlant& other) const {
+        return placement == other.placement && mesh == other.mesh && material == other.material && body == other.body;
+    }
+};
+
+/// Bounds the two stock after-mesh assets to one canonical cooked gimmick directory.
+inline bool valid_harvested_plant_assets(std::string_view mesh, std::string_view material) {
+    const auto stock_asset = [](std::string_view path) {
+        constexpr std::string_view Root = "/Game/MadeInAbyss/Maps/Gimmicks/";
+        const auto slash = path.rfind('/');
+        const auto dot = path.rfind('.');
+        return path.size() <= MaxLootMeshPath && path.substr(0, Root.size()) == Root &&
+               path.find("..") == std::string_view::npos && path.find("//") == std::string_view::npos &&
+               path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") == std::string_view::npos &&
+               dot != std::string_view::npos && dot > slash + 1 &&
+               path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+    };
+    return stock_asset(mesh) && (material.empty() || (stock_asset(material) &&
+           mesh.substr(0, mesh.rfind('/')) == material.substr(0, material.rfind('/'))));
+}
+
 /// Snapshot of shared loot and depleted stock gathering and mining points for one map.
 struct LootView {
     MapId map{};
@@ -533,6 +561,7 @@ struct LootView {
 
     std::vector<std::uint16_t> depleted_mines{}; ///< Stock rock indices whose host interaction is finished.
     std::vector<std::uint64_t> depleted_gathers{}; ///< Authored plant placements with a collected stock appearance.
+    std::vector<HarvestedPlant> harvested_plants{}; ///< Display-only gray meshes for guests missing the native after component.
 };
 
 /// Mining completions retain a separate bound around the authored rock.

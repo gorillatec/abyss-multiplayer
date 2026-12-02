@@ -69,8 +69,10 @@ static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float))
               "A complete enemy roster must fit in one Steam message.");
 static_assert(MaxSharedLoot <= std::numeric_limits<std::uint8_t>::max());
 static_assert(MaxDepletedGathers <= std::numeric_limits<std::uint8_t>::max());
-static_assert(27 + MaxDepletedMines * sizeof(std::uint16_t) + MaxDepletedGathers * sizeof(std::uint64_t) +
-              MaxSharedLoot * (14 + sizeof(std::uint32_t) + MaxLootMeshPath + 15 * sizeof(float)) <= MaxHostLootPayload,
+static_assert(MaxHarvestedPlants <= std::numeric_limits<std::uint8_t>::max());
+static_assert(29 + MaxDepletedMines * sizeof(std::uint16_t) + MaxDepletedGathers * sizeof(std::uint64_t) +
+              MaxSharedLoot * (14 + sizeof(std::uint32_t) + MaxLootMeshPath + 15 * sizeof(float)) +
+              MaxHarvestedPlants * (2 + 2 * sizeof(std::uint64_t) + 2 * MaxLootMeshPath + 6 * sizeof(float)) <= MaxHostLootPayload,
               "A complete loot delta with replacements must fit in one Steam message.");
 
 /// Verifies a scalar before it participates in later game or interpolation math.
@@ -104,6 +106,13 @@ bool valid_stock_path(std::string_view path) {
            path.find("..") == std::string_view::npos && path.find('.') != std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==
                std::string_view::npos;
+}
+
+/// Keeps harvested plant visuals in the exact stock mesh directory, separate from pickup authority.
+bool valid_harvested_plant(const HarvestedPlant& plant) {
+    return valid_gather_placement_key(plant.placement) && valid_harvested_plant_assets(plant.mesh, plant.material) &&
+           std::all_of(plant.body.position.begin(), plant.body.position.end(), [](float value) { return valid_scalar(value, CoordinateLimit); }) &&
+           std::all_of(plant.body.rotation.begin(), plant.body.rotation.end(), [](float value) { return valid_scalar(value, 360.0f); });
 }
 
 /// Limits network visuals to canonical stock item and corpse packages.
@@ -156,6 +165,13 @@ const LootVisual* find_loot_source(const std::vector<LootVisual>& items, std::ui
     const auto found = std::lower_bound(items.begin(), items.end(), id,
         [](const LootVisual& row, std::uint32_t key) { return row.id < key; });
     return found != items.end() && found->id == id ? &*found : nullptr;
+}
+
+/// Looks up a harvested-plant baseline by its stable authored key.
+const HarvestedPlant* find_harvested_plant(const std::vector<HarvestedPlant>& plants, std::uint64_t placement) {
+    const auto found = std::lower_bound(plants.begin(), plants.end(), placement,
+        [](const HarvestedPlant& plant, std::uint64_t key) { return plant.placement < key; });
+    return found != plants.end() && found->placement == placement ? &*found : nullptr;
 }
 
 /// Keeps reflected native IDs, quantities and optional work values within their stock representation.
@@ -2414,6 +2430,17 @@ void Session::update_loot(const LootView& view) {
     };
     copy_depleted(next.depleted_mines, view.depleted_mines, MaxDepletedMines, [](std::uint16_t mine) { return mine != 0; });
     copy_depleted(next.depleted_gathers, view.depleted_gathers, MaxDepletedGathers, valid_gather_placement_key);
+    const auto harvested_end = view.harvested_plants.begin() + std::min(view.harvested_plants.size(), MaxDepletedGathers);
+    std::copy_if(view.harvested_plants.begin(), harvested_end, std::back_inserter(next.harvested_plants),
+        [&](const HarvestedPlant& plant) {
+            return std::binary_search(next.depleted_gathers.begin(), next.depleted_gathers.end(), plant.placement) &&
+                   valid_harvested_plant(plant);
+        });
+    std::stable_sort(next.harvested_plants.begin(), next.harvested_plants.end(), [](const auto& first, const auto& second) {
+        return first.placement < second.placement;
+    });
+    next.harvested_plants.erase(std::unique(next.harvested_plants.begin(), next.harvested_plants.end(),
+        [](const auto& first, const auto& second) { return first.placement == second.placement; }), next.harvested_plants.end());
     if (next.map == loot_.map) {
         for (auto& item : next.items) {
             const auto* prior = find_loot_source(loot_.items, item.id);
@@ -2440,9 +2467,28 @@ void Session::send_loot(PeerId peer, Guest& guest) {
         visible.resize(MaxSharedLoot);
         std::sort(visible.begin(), visible.end(), [](const auto* first, const auto* second) { return first->id < second->id; });
     }
+    std::vector<const HarvestedPlant*> harvested; // Spent plants never take an active pickup's roster slot.
+    harvested.reserve(loot_.harvested_plants.size());
+    for (const auto& plant : loot_.harvested_plants) harvested.push_back(&plant);
+    if (harvested.size() > MaxHarvestedPlants) {
+        const auto distance = [&](const HarvestedPlant& plant) {
+            const auto& p = plant.body.position;
+            return loot_distance_squared(guest.presence.pose, {p[0], p[1], p[2]});
+        };
+        std::partial_sort(harvested.begin(), harvested.begin() + MaxHarvestedPlants, harvested.end(), [&](const auto* first, const auto* second) {
+            const auto a = distance(*first), b = distance(*second);
+            return a == b ? first->placement < second->placement : a < b;
+        });
+        harvested.resize(MaxHarvestedPlants);
+        std::sort(harvested.begin(), harvested.end(), [](const auto* first, const auto* second) {
+            return first->placement < second->placement;
+        });
+    }
     auto& previous = guest.sent_loot;
     const bool delta = loot_.map && previous.map == loot_.map && guest.loot_revision;
     if (delta && previous.depleted_mines == loot_.depleted_mines && previous.depleted_gathers == loot_.depleted_gathers &&
+        std::equal(harvested.begin(), harvested.end(), previous.harvested_plants.begin(), previous.harvested_plants.end(),
+            [](const auto* plant, const auto& prior) { return *plant == prior; }) &&
         std::equal(visible.begin(), visible.end(), previous.items.begin(), previous.items.end(),
             [](const auto* item, const LootVisual& prior) {
                 return same_loot_description(*item, prior) && same_loot_body_state(*item, prior) && !changed(item->pose, prior.pose);
@@ -2524,12 +2570,38 @@ void Session::send_loot(PeerId peer, Guest& guest) {
     } else {
         append_depleted(gathered, prior_gathered);
     }
+    const auto harvested_rows = bytes.size(); // Send only changed stock after-mesh rows and removed keys.
+    append(bytes, std::uint8_t{0});
+    for (const auto* plant : harvested) {
+        const auto* old = delta ? find_harvested_plant(previous.harvested_plants, plant->placement) : nullptr;
+        if (old && *old == *plant) continue;
+        ++bytes[harvested_rows];
+        append(bytes, plant->placement);
+        append_text(bytes, plant->mesh);
+        append_text(bytes, plant->material);
+        for (const auto axis : plant->body.position) append_scalar(bytes, axis);
+        for (const auto angle : plant->body.rotation) append_scalar(bytes, angle);
+    }
+    const auto harvest_removals = bytes.size();
+    append(bytes, std::uint8_t{0});
+    if (delta) {
+        for (const auto& old : previous.harvested_plants) {
+            const auto current = std::lower_bound(harvested.begin(), harvested.end(), old.placement,
+                [](const auto* plant, std::uint64_t key) { return plant->placement < key; });
+            if (current != harvested.end() && (*current)->placement == old.placement) continue;
+            ++bytes[harvest_removals];
+            append(bytes, old.placement);
+        }
+    }
     /// Deltas depend on the preceding queued revision and must be delivered in order.
     enqueue(peer, true, std::move(bytes));
     if (overflowed_) return;
     previous.map = loot_.map;
     previous.depleted_mines = loot_.depleted_mines;
     previous.depleted_gathers = loot_.depleted_gathers;
+    previous.harvested_plants.clear();
+    previous.harvested_plants.reserve(harvested.size());
+    for (const auto* plant : harvested) previous.harvested_plants.push_back(*plant);
     previous.items = std::move(sent);
     guest.loot_revision = loot_.map ? revision : 0;
 }
@@ -2644,7 +2716,40 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
     };
     if (next.items.size() > MaxSharedLoot ||
         !read_depleted(next.depleted_mines, MaxDepletedMines, [](std::uint16_t mine) { return mine != 0; }, false) ||
-        !read_depleted(next.depleted_gathers, MaxDepletedGathers, valid_gather_placement_key, true) || !reader.empty()) return;
+        !read_depleted(next.depleted_gathers, MaxDepletedGathers, valid_gather_placement_key, true)) return;
+    std::uint8_t harvested_rows{}, harvest_removals{};
+    std::array<std::uint64_t, MaxHarvestedPlants> harvested_keys{};
+    auto& harvested = next.harvested_plants;
+    if (!reader.read(harvested_rows) || harvested_rows > MaxHarvestedPlants || (!map && harvested_rows)) return;
+    for (unsigned index = 0; index < harvested_rows; ++index) {
+        HarvestedPlant plant;
+        if (!reader.read(plant.placement) || (index && plant.placement <= harvested_keys[index - 1]) ||
+            !reader.text(plant.mesh, MaxLootMeshPath) || !reader.text(plant.material, MaxLootMeshPath)) return;
+        for (auto& axis : plant.body.position) if (!reader.scalar(axis, CoordinateLimit)) return;
+        for (auto& angle : plant.body.rotation) if (!reader.scalar(angle, 360.0f)) return;
+        if (!valid_harvested_plant(plant)) return;
+        harvested_keys[index] = plant.placement;
+        const auto position = std::lower_bound(harvested.begin(), harvested.end(), plant.placement,
+            [](const auto& row, std::uint64_t key) { return row.placement < key; });
+        if (position != harvested.end() && position->placement == plant.placement) *position = std::move(plant);
+        else harvested.insert(position, std::move(plant));
+    }
+    if (!reader.read(harvest_removals) || harvest_removals > MaxHarvestedPlants || (!base && harvest_removals)) return;
+    std::uint64_t previous_key{}; // A key cannot appear in both parts of the same delta.
+    for (unsigned index = 0; index < harvest_removals; ++index) {
+        std::uint64_t key{};
+        if (!reader.read(key) || key <= previous_key ||
+            std::binary_search(harvested_keys.begin(), harvested_keys.begin() + harvested_rows, key)) return;
+        const auto position = std::lower_bound(harvested.begin(), harvested.end(), key,
+            [](const auto& row, std::uint64_t placement) { return row.placement < placement; });
+        if (position == harvested.end() || position->placement != key) return;
+        harvested.erase(position);
+        previous_key = key;
+    }
+    if (!reader.empty() || harvested.size() > MaxHarvestedPlants ||
+        std::any_of(harvested.begin(), harvested.end(), [&](const auto& plant) {
+            return !std::binary_search(next.depleted_gathers.begin(), next.depleted_gathers.end(), plant.placement);
+        })) return;
     if (!next.map) {
         loot_requests_.clear();
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {

@@ -13,6 +13,12 @@ class SharedLootDisplay {
         ULONGLONG sparkle_attempt{}; // Retry sparingly if the stock tree class has not streamed in yet.
     };
 
+    /// A settled plant copies the host's cooked mesh and material independently of the guest's save.
+    struct HarvestedDisplay {
+        FWeakObjectPtr actor;
+        HarvestedPlant stock;
+    };
+
     /// Measures range from the stock pickup anchor.
     static float distance_from(const LootVisual& item, Pose player) {
         return loot_distance_squared(player, item.pose);
@@ -139,6 +145,9 @@ public:
             for (const auto& [id, entry] : display_) {
                 if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) renew(actor);
             }
+            for (const auto& [placement, entry] : harvested_) {
+                if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) renew(actor);
+            }
         }
         if (now < spawn_at_) return;
         spawn_at_ = now + 100; // Avoid searching or loading all the meshes on every frame.
@@ -168,6 +177,55 @@ public:
         unavailable_.push_back(nearest_source->id); // A failed stock asset must not block nearby replicas.
     }
 
+    /// Presents the host's exact collected look even if this save has no native plant at that spot.
+    void show_harvested(UWorld* world, Pose player, const std::vector<HarvestedPlant>& plants,
+                        const SharedLootNative& native, ULONGLONG now) {
+        const auto find_plant = [&](std::uint64_t placement) -> const HarvestedPlant* {
+            const auto found = std::ranges::lower_bound(plants, placement, {}, &HarvestedPlant::placement);
+            return found != plants.end() && found->placement == placement ? &*found : nullptr;
+        };
+        const auto distance = [&](const HarvestedPlant& plant) {
+            const auto& point = plant.body.position;
+            return loot_distance_squared(player, {point[0], point[1], point[2]});
+        };
+        for (auto entry = harvested_.begin(); entry != harvested_.end();) {
+            auto* actor = static_cast<AActor*>(entry->second.actor.Get());
+            const auto* plant = find_plant(entry->first);
+            if (plant && *plant == entry->second.stock && usable(actor) && actor->GetWorld() == world &&
+                distance(*plant) < KeepRange * KeepRange && !native.gathering_animation(entry->first)) {
+                ++entry;
+            } else {
+                retire_harvest(actor);
+                entry = harvested_.erase(entry);
+            }
+        }
+        std::erase_if(harvest_retry_, [&](const auto& retry) { return !find_plant(retry.first); });
+        if (now < harvest_spawn_at_) return;
+        const HarvestedPlant* nearest{};
+        float nearest_distance = SpawnRange * SpawnRange;
+        for (const auto& plant : plants) {
+            const auto range = distance(plant);
+            if (range >= nearest_distance || harvested_.contains(plant.placement) ||
+                native.gathering_animation(plant.placement)) continue;
+            const auto retry = harvest_retry_.find(plant.placement);
+            if (retry != harvest_retry_.end() && now < retry->second) continue;
+            nearest = &plant;
+            nearest_distance = range;
+        }
+        if (!nearest) return;
+        harvest_spawn_at_ = now + 40; // A late join can reveal many plants without loading them all in one frame.
+        if (auto* actor = spawn_harvest(world, *nearest)) {
+            const auto identity = enemy_identity(actor);
+            if (identity.Get() == actor) {
+                harvested_.emplace(nearest->placement, HarvestedDisplay{identity, *nearest});
+                harvest_retry_.erase(nearest->placement);
+                return;
+            }
+            retire_harvest(actor);
+        }
+        harvest_retry_.insert_or_assign(nearest->placement, now + 1500);
+    }
+
     /// Retires only display actors created by this module.
     /// Hides only the prompt currently borrowed by this module.
     void clear() {
@@ -176,10 +234,51 @@ public:
         }
         display_.clear();
         unavailable_.clear();
-        renew_at_ = spawn_at_ = 0;
+        for (const auto& [placement, entry] : harvested_) retire_harvest(static_cast<AActor*>(entry.actor.Get()));
+        harvested_.clear();
+        harvest_retry_.clear();
+        renew_at_ = spawn_at_ = harvest_spawn_at_ = 0;
     }
 
 private:
+    /// Removes the collisionless stock display together with its owned mesh component.
+    static void retire_harvest(AActor* actor) {
+        if (!usable(actor)) return;
+        actor->SetActorHiddenInGame(true);
+        actor->K2_DestroyActor();
+    }
+
+    /// Creates an inert plant using the host's settled material instead of a guest fade instance.
+    static AActor* spawn_harvest(UWorld* world, const HarvestedPlant& plant) {
+        if (!valid_harvested_plant_assets(plant.mesh, plant.material)) return nullptr;
+        auto* mesh = load_typed_asset(plant.mesh, L"/Script/Engine.StaticMesh", L"StaticMesh");
+        auto* material = plant.material.empty() ? nullptr : load_typed_asset(plant.material,
+            L"/Script/Engine.MaterialInstanceConstant", L"MaterialInstanceConstant");
+        auto* type = static_cast<UClass*>(find(L"/Script/Engine.StaticMeshActor"));
+        if (!mesh || !usable(type) || (!plant.material.empty() && !material)) return nullptr;
+        const auto& [point, rotation] = plant.body;
+        auto* actor = spawn_actor(world, type, {point[0], point[1], point[2], rotation[1]}, true);
+        if (!usable(actor)) return nullptr;
+        actor->SetActorTickEnabled(false);
+        auto* component = object_field(actor, L"StaticMeshComponent");
+        if (component && bind_item_static_mesh(component, mesh) && place(actor, plant.body) &&
+            (!material || apply_harvest_material(component, material)) && renew(actor)) return actor;
+        retire_harvest(actor);
+        return nullptr;
+    }
+
+    /// Applies only the authored first material slot of the collected stock mesh.
+    static bool apply_harvest_material(UObject* component, UObject* material) {
+        auto* call = function(L"/Script/Engine.PrimitiveComponent:SetMaterial", 2, 16);
+        auto* slot = call ? scalar(call, L"ElementIndex", L"IntProperty", sizeof(std::int32_t), call->GetParmsSize()) : nullptr;
+        auto* value = call ? scalar(call, L"Material", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize()) : nullptr;
+        if (!slot || !value || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+        alignas(16) std::array<std::byte, 16> frame{}; // Authored slot 0.
+        *value->ContainerPtrToValuePtr<UObject*>(frame.data()) = material;
+        component->ProcessEvent(call, frame.data());
+        return true;
+    }
+
     /// Uses a stock mesh or a stock collection marker on an inert actor.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
         const bool marker = item.kind == LootKind::gather_marker;
@@ -227,8 +326,11 @@ private:
 
     std::unordered_map<std::uint32_t, Display> display_; // Only host roster entries may create displays.
     std::vector<std::uint32_t> unavailable_; // Failed stock assets are not reloaded every frame.
+    std::unordered_map<std::uint64_t, HarvestedDisplay> harvested_;
+    std::unordered_map<std::uint64_t, ULONGLONG> harvest_retry_; // Bounded retries while stock packages stream in.
     ULONGLONG renew_at_{};
     ULONGLONG spawn_at_{};
+    ULONGLONG harvest_spawn_at_{};
 };
 
 /// Borrows the local player's shipped action prompt only while stock has no action selected.

@@ -6023,6 +6023,7 @@ struct GameBridge::Impl {
                 log("Guest received claimable stock pickups from the host.");
             }
             loot_display.show(world, map, pose, *view, enemy_mirror, now, log);
+            loot_display.show_harvested(world, pose, view->harvested_plants, loot_native, now);
             if (std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
                 return loot_host && peer.peer == loot_host && peer.map == map;
             })) {
@@ -6953,7 +6954,8 @@ void GameBridge::publish_loot(const LootView& view) {
     if (!view.map) impl_->desired_loot.reset();
     else if (!impl_->desired_loot || impl_->desired_loot->map != view.map || impl_->desired_loot->items != view.items ||
              impl_->desired_loot->depleted_mines != view.depleted_mines ||
-             impl_->desired_loot->depleted_gathers != view.depleted_gathers) {
+             impl_->desired_loot->depleted_gathers != view.depleted_gathers ||
+             impl_->desired_loot->harvested_plants != view.harvested_plants) {
         impl_->desired_loot = std::make_shared<LootView>(view);
     }
 }

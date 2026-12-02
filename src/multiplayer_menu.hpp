@@ -38,7 +38,6 @@ struct MenuPlayer {
 /// Supplies labels and permissions without exposing Steam or disk I/O to Unreal.
 struct MenuView {
     std::wstring server_name;
-    std::wstring status;
     std::vector<MenuSlot> slots;
     std::vector<MenuPlayer> players;
     bool connected{};

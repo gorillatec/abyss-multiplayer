@@ -67,6 +67,9 @@ Load a playable map on each client. This helper applies a 60 FPS cap through the
 
 Use copied saves with PCControls enabled. Enter gameplay and press F6. Check that the stock parchment, font, and button art render. Scroll the save and player lists separately. Close the menu with Escape and confirm movement and the pointer return to their prior state.
 
+- Open the menu with an empty save list and check that both columns show rectangular slots. Select an empty save slot, give it a name, and choose **Save**. Check that its row now shows the saved name.
+- Check the menu in the desktop and 800×450 guest windows. Use a long slot name and check that its text stays inside its row. Choose **Teleport everyone** and check that a separate confirmation popup blocks the menu behind it. Start with Cancel or Escape, then repeat with Confirm. Check that **PvP on** is green on both clients and that the menu has no status footer.
+
 - Use **Invite Friends** to open Steam's overlay and join as a guest. Verify the guest appears in both menus. While the menu is open, confirm the other player can still move.
 - Create a named slot, move the host and guest, then load it. Confirm that both return to their saved checkpoints. Repeat from different maps in the same campaign and after reconnecting. Disconnect a guest during a load, then rejoin and check the saved location again.
 - Teleport one guest and then the party. Try a guest on another map in the same campaign. Check that teleporting preserves health, hunger, and stamina.

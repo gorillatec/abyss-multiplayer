@@ -671,6 +671,102 @@ std::shared_ptr<CharacterEffects> sample_effects() {
     return effects;
 }
 
+// Exercises reliable, owner-scoped combat detail without changing the motion rate.
+void shares_companion_combat_details() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto& other = net.sessions[C];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    auto other_campaign = here;
+    other_campaign.campaign = Campaign::hello;
+    auto controlled = here;
+    controlled.companions[0] = companion(1, 1, 100);
+    host.update(here, 0);
+    owner.update(controlled, 0);
+    viewer.update(here, 0);
+    other.update(other_campaign, 0);
+    net.flush();
+
+    auto swing = std::make_shared<ActionAnimation>();
+    swing->asset = "/Game/MadeInAbyss/Characters/Test/Animations/A_Attack.A_Attack";
+    swing->instance = 1;
+    swing->clip_end = 1.0f;
+    const auto effects = sample_effects();
+    controlled.companions[0].action_animation = swing;
+    controlled.companions[0].effects = effects;
+    owner.update(controlled, 17);
+    const auto action_packet = take(owner);
+    const auto effects_packet = take(owner);
+    require(action_packet.reliable && effects_packet.reliable && !owner.next_packet(),
+            "stationary companion publishes just one reliable action and effect change");
+    auto invalid = action_packet;
+    invalid.bytes[5] = 0xff; // Slots are limited to four native Party entries.
+    deliver(host, A, invalid);
+    invalid = effects_packet;
+    invalid.reliable = false;
+    deliver(host, A, invalid);
+    invalid = effects_packet;
+    invalid.bytes.pop_back();
+    deliver(host, A, invalid);
+    require(!host.next_packet(), "invalid slots, unreliable or incomplete companion details never relay");
+    deliver(host, A, action_packet);
+    deliver(host, A, effects_packet);
+    const auto relayed_action = take(host);
+    const auto relayed_effects = take(host);
+    require(relayed_action.reliable && relayed_effects.reliable && relayed_action.peer == B &&
+            relayed_effects.peer == B && !host.next_packet(), "details only reach the same-campaign viewer and do not echo");
+    deliver(viewer, C, relayed_action);
+    require(!visible(viewer, A)->companions[0].action_animation, "another guest cannot impersonate the host");
+    deliver(viewer, Host, relayed_action);
+    deliver(viewer, Host, relayed_effects);
+    const auto shown = visible(viewer, A)->companions[0];
+    require(shown.action_animation && *shown.action_animation == *swing && shown.effects && *shown.effects == *effects,
+            "same-map companion receives its stock action and cosmetics");
+
+    auto later = std::make_shared<ActionAnimation>(*swing);
+    later->position = 0.25f;
+    controlled.companions[0].action_animation = later;
+    owner.update(controlled, 18);
+    require(!owner.next_packet(), "a newer playback phase alone uses no packet");
+    other.update(here, 19);
+    net.flush();
+    const auto late_view = visible(other, A)->companions[0];
+    require(late_view.action_animation && late_view.effects, "same-map reentry receives active details after the slot baseline");
+    other.update(other_campaign, 20);
+    net.flush();
+
+    controlled.pose.x = 25;
+    owner.update(controlled, 34);
+    net.flush();
+    require(visible(viewer, A)->companions[0].action_animation && visible(viewer, A)->companions[0].effects,
+            "owner motion leaves the companion action and effects active");
+    controlled.companions[0].action_animation.reset();
+    controlled.companions[0].effects = std::make_shared<CharacterEffects>();
+    owner.update(controlled, 35);
+    net.flush();
+    deliver(host, A, action_packet);
+    deliver(host, A, effects_packet);
+    deliver(viewer, Host, relayed_action);
+    deliver(viewer, Host, relayed_effects);
+    require(!host.next_packet() && !visible(viewer, A)->companions[0].action_animation &&
+            !visible(viewer, A)->companions[0].effects, "explicit clears are reliable and repeated data cannot revive them");
+
+    controlled.companions[0] = companion(1, 2, 120);
+    owner.update(controlled, 36);
+    net.flush();
+    deliver(viewer, Host, relayed_action);
+    require(visible(viewer, A)->companions[0].instance == 2 && !visible(viewer, A)->companions[0].action_animation,
+            "a replacement baseline rejects details from the former occupant");
+    controlled.map = Second;
+    owner.update(controlled, 51);
+    net.flush();
+    deliver(viewer, Host, relayed_effects);
+    require(!visible(viewer, A), "world travel retires companion details and blocks late delivery");
+}
+
 // The action channel owns the bursts that otherwise replay after the swing ends.
 void routes_authored_swing_bursts_only_through_actions() {
     require(authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash"),
@@ -2997,6 +3093,7 @@ int main() {
     replicates_held_items_and_actions();
     replicates_cosmetic_effects();
     routes_authored_swing_bursts_only_through_actions();
+    shares_companion_combat_details();
     replicates_stock_root_socket();
     coalesces_cosmetic_backlog();
     replicates_session_health();

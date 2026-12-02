@@ -15,7 +15,7 @@ enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
     enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect, silkfang_trap, mining_complete,
-    companion_roster, companion_motion
+    companion_roster, companion_motion, companion_action, companion_effects
 };
 
 constexpr std::size_t HostOutboxLimit = 2304; // Allows one full-party visibility and enemy-state burst.
@@ -203,8 +203,8 @@ bool valid_action(const ActionAnimation& action) {
 }
 
 /// Compare playback controls independently of the continuously changing sequence position.
-bool same_enemy_action(const std::shared_ptr<const ActionAnimation>& first,
-                       const std::shared_ptr<const ActionAnimation>& second) {
+bool same_action_playback(const std::shared_ptr<const ActionAnimation>& first,
+                          const std::shared_ptr<const ActionAnimation>& second) {
     return first == second || (first && second && first->asset == second->asset &&
            first->instance == second->instance && first->play_rate == second->play_rate &&
            first->clip_start == second->clip_start && first->clip_end == second->clip_end &&
@@ -461,8 +461,13 @@ bool loot_packet(Kind kind) {
 }
 
 /// Identifies stock companion state for one authenticated player's appearance.
+bool companion_detail_packet(Kind kind) {
+    return kind == Kind::companion_action || kind == Kind::companion_effects;
+}
+
+/// Identifies packets tied to a player's companion slots for travel and queue cleanup.
 bool companion_packet(Kind kind) {
-    return kind == Kind::companion_roster || kind == Kind::companion_motion;
+    return kind == Kind::companion_roster || kind == Kind::companion_motion || companion_detail_packet(kind);
 }
 
 /// Recognizes reliable state that can be superseded before the message is sent.
@@ -724,6 +729,29 @@ bool read_companion_slot(Reader& reader, CompanionRoster& companions,
     if (!reader.empty()) return false;
     companions[slot] = std::move(sample);
     revisions[slot] = revision;
+    return true;
+}
+
+/// Applies only complete, newer details for the exact occupant baseline.
+bool read_companion_detail(Reader& reader, bool action, CompanionRoster& companions,
+                           const std::array<std::uint32_t, MaxStockCompanions>& revisions,
+                           std::array<std::array<std::uint32_t, 2>, MaxStockCompanions>& details, std::uint8_t& slot) {
+    std::uint32_t baseline{}, revision{};
+    const auto channel = action ? 0u : 1u;
+    if (!reader.read(slot) || slot >= companions.size() || !companions[slot].stock_id ||
+        !reader.read(baseline) || baseline != revisions[slot] ||
+        !reader.read(revision) || !newer_epoch(revision, details[slot][channel])) return false;
+    auto& sample = companions[slot];
+    if (action) {
+        std::shared_ptr<const ActionAnimation> next;
+        if (!reader.empty() && (!read_action(reader, next) || !valid_locomotion_animation(next->asset))) return false;
+        sample.action_animation = std::move(next);
+    } else {
+        std::shared_ptr<const CharacterEffects> next;
+        if (!reader.empty() && !read_effects(reader, next)) return false;
+        sample.effects = std::move(next);
+    }
+    details[slot][channel] = revision;
     return true;
 }
 
@@ -1025,6 +1053,7 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     local_.locomotion_animation.reset();
     local_.companions = {};
     local_.companion_revisions = {};
+    local_.companion_detail_revisions = {};
     local_.companion_sequence = 0;
     companion_motion_ms_ = now_ms_;
     companion_settlement_ = false;
@@ -1122,7 +1151,18 @@ void Session::send_companions(PeerId viewer, std::uint32_t viewer_epoch, PeerId 
             append_pose(bytes, presence.companions[index].pose);
         }
     }
+    if (slot) {
+        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [&](const Pending& pending) {
+            return pending.packet.peer == viewer && pending.subject == subject && pending.enemy == *slot &&
+                   companion_detail_packet(static_cast<Kind>(pending.packet.bytes.front()));
+        }), outbox_.end());
+    }
     enqueue(viewer, reliable, std::move(bytes), subject, static_cast<std::uint32_t>(slot.value_or(0)));
+    if (slot) {
+        const auto& sample = presence.companions[*slot];
+        if (sample.action_animation) send_companion_detail(viewer, viewer_epoch, subject, presence, appearance, *slot, true);
+        if (sample.effects) send_companion_detail(viewer, viewer_epoch, subject, presence, appearance, *slot, false);
+    }
 }
 
 void Session::forward_companions(PeerId subject, const Presence& presence, std::uint32_t appearance,
@@ -1130,6 +1170,38 @@ void Session::forward_companions(PeerId subject, const Presence& presence, std::
     for (const auto& [viewer, guest] : guests_) {
         if (viewer != subject && guest.presence.map == presence.map && guest.presence.campaign == presence.campaign) {
             send_companions(viewer, guest.presence.epoch, subject, presence, appearance, slot, reliable);
+        }
+    }
+}
+
+void Session::send_companion_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, const Presence& presence,
+                                    std::uint32_t appearance, std::size_t slot, bool action) {
+    // The largest detail has four bounded particle rows (each 4 lengths, 4 scalar fields and 9 float components).
+    static_assert(27 + MaxEffects * (4 + MaxAssetPath + 3 * MaxSocketName + 4 + 1 + 1 + 4 + 36) <= MaxPacket);
+    auto bytes = packet(action ? Kind::companion_action : Kind::companion_effects);
+    append(bytes, viewer_epoch);
+    if (role_ == SessionRole::host) {
+        append(bytes, subject);
+        append(bytes, appearance);
+    }
+    append(bytes, static_cast<std::uint8_t>(slot));
+    append(bytes, presence.companion_revisions[slot]);
+    append(bytes, presence.companion_detail_revisions[slot][action ? 0 : 1]);
+    const auto& sample = presence.companions[slot];
+    if (action) append_action(bytes, sample.action_animation);
+    else append_effects(bytes, sample.effects);
+    enqueue(viewer, true, std::move(bytes), subject, static_cast<std::uint32_t>(slot));
+}
+
+void Session::forward_companion_detail(PeerId subject, const Presence& presence, std::uint32_t appearance,
+                                       std::size_t slot, bool action) {
+    if (role_ == SessionRole::guest) {
+        if (host_peer_ && admitted_) send_companion_detail(host_peer_, local_.epoch, subject, presence, 0, slot, action);
+        return;
+    }
+    for (const auto& [viewer, guest] : guests_) {
+        if (viewer != subject && guest.presence.map == presence.map && guest.presence.campaign == presence.campaign) {
+            send_companion_detail(viewer, guest.presence.epoch, subject, presence, appearance, slot, action);
         }
     }
 }
@@ -1150,22 +1222,40 @@ void Session::publish_local_companions(const CompanionRoster& samples) {
         auto pose = valid_sample(raw.pose);
         const bool valid = stock_companion_id(raw.stock_id) && raw.instance && pose &&
                            ((same_assets && current.stock_id) || valid_companion_assets(raw.assets));
+        const bool same_slot = valid && current.stock_id == raw.stock_id && current.instance == raw.instance && same_assets;
+        auto& detail_revisions = local_.companion_detail_revisions[slot];
+        if (!same_slot) detail_revisions = {};
         if (!valid) {
             if (!current.stock_id) continue;
             current = {};
-        } else if (current.stock_id == raw.stock_id && current.instance == raw.instance && same_assets) {
+        } else {
             poses[slot] = *pose;
             const bool active = has_velocity(*pose);
             moving = moving || active;
-            changed_pose = changed_pose || changed(current.pose, *pose) || active != has_velocity(current.pose);
-            stopped = stopped || (!active && has_velocity(current.pose));
-            continue;
-        } else {
-            current = {raw.stock_id, raw.instance, *pose, local_.companion_sequence, raw.assets};
-            poses[slot] = *pose;
-            moving = moving || has_velocity(*pose);
-            companion_settlement_ = companion_settlement_ || has_velocity(*pose);
+            if (same_slot) {
+                changed_pose = changed_pose || changed(current.pose, *pose) || active != has_velocity(current.pose);
+                stopped = stopped || (!active && has_velocity(current.pose));
+            } else {
+                current = {raw.stock_id, raw.instance, *pose, local_.companion_sequence, raw.assets};
+                companion_settlement_ = companion_settlement_ || active;
+            }
+            const auto& action = raw.action_animation;
+            const bool action_changed = !same_action_playback(current.action_animation, action);
+            if (!action || (valid_action(*action) && valid_locomotion_animation(action->asset))) {
+                current.action_animation = action; // Keep the latest local phase for a newly admitted viewer.
+                if (action_changed) {
+                    advance(detail_revisions[0]);
+                    if (same_slot) forward_companion_detail(local_id_, local_, local_appearance_, slot, true);
+                }
+            }
+            const auto effects = raw.effects && !raw.effects->active.empty() ? raw.effects : nullptr;
+            if (changed_detail(current.effects, effects) && (!effects || valid_effects(*effects))) {
+                current.effects = effects;
+                advance(detail_revisions[1]);
+                if (same_slot) forward_companion_detail(local_id_, local_, local_appearance_, slot, false);
+            }
         }
+        if (same_slot) continue;
         advance(local_.companion_revisions[slot]);
         publish(slot, true);
     }
@@ -1450,7 +1540,7 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                 return old.id == enemy.id && old.mesh == enemy.mesh && old.moth_variant == enemy.moth_variant;
             });
             changed_action[index] = previous == enemies_.enemies.end() ? static_cast<bool>(enemy.animation) :
-                !same_enemy_action(previous->animation, enemy.animation);
+                !same_action_playback(previous->animation, enemy.animation);
         }
     }
     const auto& next = reuse_roster ? view : checked;
@@ -2735,11 +2825,19 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         if (kind == Kind::companion_roster && reliable) {
             std::uint8_t slot{};
             if (read_companion_slot(reader, presence.companions, presence.companion_revisions, slot)) {
+                presence.companion_detail_revisions[slot] = {};
                 forward_companions(peer, presence, guest.appearance, slot, true);
             }
         } else if (kind == Kind::companion_motion &&
                    read_companion_motion(reader, presence.companions, presence.companion_revisions, presence.companion_sequence)) {
             forward_companions(peer, presence, guest.appearance, std::nullopt, reliable);
+        } else if (reliable && companion_detail_packet(kind)) {
+            std::uint8_t slot{};
+            const bool action = kind == Kind::companion_action;
+            if (read_companion_detail(reader, action, presence.companions, presence.companion_revisions,
+                                      presence.companion_detail_revisions, slot)) {
+                forward_companion_detail(peer, presence, guest.appearance, slot, action);
+            }
         }
     } else if (kind == Kind::assets && reliable && guest.presence.map && epoch == guest.presence.epoch) {
         if (auto assets = read_assets(reader); assets && changed_detail(guest.presence.appearance_assets, assets)) {
@@ -2935,9 +3033,15 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         auto& presence = found->second;
         if (kind == Kind::companion_roster && reliable) {
             std::uint8_t slot{};
-            read_companion_slot(reader, presence.companions, presence.companion_revisions, slot);
+            if (read_companion_slot(reader, presence.companions, presence.companion_revisions, slot)) {
+                presence.companion_detail_revisions[slot] = {};
+            }
         } else if (kind == Kind::companion_motion) {
             read_companion_motion(reader, presence.companions, presence.companion_revisions, presence.companion_sequence);
+        } else if (reliable && companion_detail_packet(kind)) {
+            std::uint8_t slot{};
+            read_companion_detail(reader, kind == Kind::companion_action, presence.companions, presence.companion_revisions,
+                                  presence.companion_detail_revisions, slot);
         }
         return;
     }
@@ -2981,6 +3085,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         next.locomotion_animation = found->second.locomotion_animation;
         next.companions = std::move(found->second.companions);
         next.companion_revisions = found->second.companion_revisions;
+        next.companion_detail_revisions = found->second.companion_detail_revisions;
         next.companion_sequence = found->second.companion_sequence;
         found->second = std::move(next);
     }

@@ -44,6 +44,8 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 - Bring a stock companion on each copied save, then join on the same playable map and story mode. Check that both companions appear on each screen, show their stock appearance, and follow the player who brought them. Repeat with the same stock companion on both saves.
 - Have one player leave the map, come back, and disconnect. Only that player's companion should disappear with them and return on rejoin. Dismiss a companion while staying in the session and verify its remote copy disappears.
 - Verify that the other player's companion does not take a local party slot or a health bar, draw attacks on your machine, or interfere with stock interaction prompts. Confirm the companion in your own party still behaves normally.
+- Let a real stock companion attack a shared enemy and take damage while the other player watches. Verify the stock swing, hit reaction, and effects appear after contact, repeat on the same action, and clear when the companion leaves the map. Repeat with Reg and a weapon-using supporter.
+- Have Lily hold Shift and rapidly alternate A and D on level ground, then on a slope. Compare the walk-to-sprint transitions and feet on both screens. Repeat after jumping, climbing, and crouching to check that those poses keep their normal height.
 
 ## Two games on one PC
 

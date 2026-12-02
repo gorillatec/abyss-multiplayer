@@ -58,6 +58,26 @@ std::array<float, 3> stock_blood_rotation(const std::array<float, 3>& normal) {
             std::atan2(normal[1], -normal[2]) / DegreesToRadians, 0};
 }
 
+/// Reads a stock damage event's impact. Overlap-only attacks use the struck actor's center.
+std::optional<StockHitPoint> companion_hit_point(UFunction* event, void* frame, UScriptStruct* type, AActor* victim) {
+    auto* hit = enemy_hit_result(event, L"HitInfo", type);
+    const auto extent = static_cast<std::size_t>(type->GetStructureSize());
+    auto* point = scalar(type, L"ImpactPoint", L"StructProperty", sizeof(StockHitPoint::point), extent);
+    auto* normal = scalar(type, L"ImpactNormal", L"StructProperty", sizeof(StockHitPoint::normal), extent);
+    if (!hit || !point || !normal) return std::nullopt;
+    auto* result = hit->ContainerPtrToValuePtr<void>(frame);
+    using Vector = std::array<float, 3>;
+    const auto pose = actor_pose(victim);
+    if (!finite(pose)) return std::nullopt;
+    StockHitPoint sample{*point->ContainerPtrToValuePtr<Vector>(result), *normal->ContainerPtrToValuePtr<Vector>(result)};
+    const auto dx = sample.point[0] - pose.x, dy = sample.point[1] - pose.y, dz = sample.point[2] - pose.z;
+    const auto n = std::hypot(sample.normal[0], sample.normal[1], sample.normal[2]);
+    if (!(dx * dx + dy * dy + dz * dz <= 600.0f * 600.0f && n > 0.5f && n < 1.5f)) {
+        sample = {{pose.x, pose.y, pose.z}, {0, 0, 1}};
+    }
+    return sample;
+}
+
 /// Copies one stock hit without retaining the native event frame or running the attack.
 std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFunction* call, void* frame,
                                                        AActor* target, MapId map, std::uint32_t enemy) {

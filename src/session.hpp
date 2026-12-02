@@ -142,6 +142,7 @@ private:
         std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
+        std::array<std::array<std::uint32_t, 2>, MaxStockCompanions> companion_detail_revisions{}; // Action and effect revisions per slot.
         std::uint16_t companion_sequence{}; // Last moved batch across this player's current slots.
     };
 
@@ -212,6 +213,12 @@ private:
                             std::optional<std::size_t> slot, bool reliable);
     void send_companions(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, const Presence& presence,
                          std::uint32_t appearance, std::optional<std::size_t> slot, bool reliable);
+    /// Sends one slot's reliable cosmetic state to an authenticated same-world viewer.
+    void send_companion_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, const Presence& presence,
+                               std::uint32_t appearance, std::size_t slot, bool action);
+    /// Routes only the changed cosmetic state, without resending the slot baseline.
+    void forward_companion_detail(PeerId subject, const Presence& presence, std::uint32_t appearance,
+                                  std::size_t slot, bool action);
 
     /// Updates visibility when an authoritative host-side presence changes maps.
     void refresh_visibility(PeerId subject, MapId old_map, std::uint32_t old_appearance,

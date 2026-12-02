@@ -124,10 +124,24 @@ private:
     }
 
 public:
+    /// Measures the stock companion's actual capsule relative to its replicated mesh origin.
+    static std::optional<CompanionCapsule> measure(AActor* actor, Pose mesh) {
+        auto* shape = usable(actor) ? capsule(actor, L"CapsuleComponent") : nullptr;
+        const auto size = dimensions(shape);
+        if (!size || !finite(mesh)) return std::nullopt;
+        const auto center = actor_pose(actor);
+        const auto dx = center.x - mesh.x, dy = center.y - mesh.y;
+        const auto angle = mesh.yaw * DegreesToRadians;
+        const CompanionCapsule observed{size->radius, size->half_height,
+            {dx * std::cos(angle) + dy * std::sin(angle), dy * std::cos(angle) - dx * std::sin(angle), center.z - mesh.z}};
+        return valid_companion_capsule(observed) ? std::optional{observed} : std::nullopt;
+    }
+
     /// Spawns an inert blocker with the local retail player's dimensions and movement channel.
-    bool start(UWorld* world, AActor* local, Pose remote) {
+    bool start(UWorld* world, AActor* local, Pose remote, const CompanionCapsule* source = nullptr) {
         clear();
-        if (!usable(world) || !usable(local) || local->GetWorld() != world || !finite(remote)) return false;
+        if (!usable(world) || !usable(local) || local->GetWorld() != world || !finite(remote) ||
+            (source && !valid_companion_capsule(*source))) return false;
         auto* movement_shape = capsule(local, L"CapsuleComponent");
         if (!movement_shape || get_enum(movement_shape, L"/Script/Engine.PrimitiveComponent:GetCollisionObjectType") != PawnPlayer ||
             player_response(movement_shape) != Block) return false;
@@ -141,7 +155,7 @@ public:
         blocker->SetActorTickEnabled(false);
         blocker->SetActorHiddenInGame(true);
         auto* shape = capsule(blocker, L"CollisionComponent");
-        size_ = standing.value_or(*current);
+        size_ = source ? Size{source->radius, source->half_height} : standing.value_or(*current);
         local_size_ = *current;
         pose_ = remote;
         if (shape && make_movable(shape) && configure(shape, size_) && renew(blocker)) {
@@ -152,6 +166,9 @@ public:
         blocker->K2_DestroyActor();
         return false;
     }
+
+    /// Checks whether the exact owned blocker is still alive.
+    bool ready() const { return usable(actor_.Get()); }
 
     /// Follows the buffered pose unswept and never repositions the authoritative local pawn.
     void update(Pose remote, Pose local, bool alive) {

@@ -126,6 +126,9 @@ class CompanionCapture {
         FWeakObjectPtr actor{};
         FWeakObjectPtr body{}; // The live component selected for the packet's body mesh.
         ULONGLONG next_outfit{};
+        FWeakObjectPtr held_mesh{}; // Exact visible stock mesh behind the published tool.
+        std::optional<HeldItemAppearance> pending_grip; // Offsets settle before another descriptor is sent.
+        ULONGLONG next_held{};
         EffectIdentity montage{}, sequence{}; // The actual stock action segment on this companion.
         float action_segment{}, action_elapsed{};
         std::uint32_t action_instance{}; // Reliable action identity, independent of movement updates.
@@ -208,7 +211,7 @@ class CompanionCapture {
     }
 
     /// Uses the existing stock outfit capture, adding named parts that have different slot names.
-    static CharacterAppearance companion_outfit(AActor* actor, FWeakObjectPtr& body) {
+    static CharacterAppearance companion_outfit(AActor* actor, FWeakObjectPtr& body, bool reg) {
         const auto look = appearance(actor, actor_pose(actor));
         CharacterAppearance outfit{};
         body = FWeakObjectPtr{};
@@ -226,15 +229,47 @@ class CompanionCapture {
         if (!skeleton || !usable(type) || (body.Get() && !hair.empty() && !hat.empty())) return outfit;
         const auto parts = actor->K2_GetComponentsByClass(type);
         if (parts.Num() < 0 || parts.Num() > 32) return outfit;
+        UObject* reg_helmet{}; // Named stock hat uses its own skeleton on the head socket.
         for (auto* component : parts) {
             auto* mesh = usable(component) && component->GetOuterPrivate() == actor ? object_field(component, L"SkeletalMesh") : nullptr;
-            if (!mesh || object_field(mesh, L"Skeleton") != skeleton || !visible_part(component)) continue;
+            if (!mesh || !visible_part(component)) continue;
+            if (reg && hat.empty() && mesh->GetPathName() ==
+                L"/Game/MadeInAbyss/Characters/0020Reg/Meshes/SK_0020_Helmet.SK_0020_Helmet") reg_helmet = component;
+            if (object_field(mesh, L"Skeleton") != skeleton) continue;
             if (!body.Get() && mesh == look.asset) body = component;
             const auto name = mesh->GetName();
             if (hair.empty() && name == L"SK_0010_HairBkpk") hair = mesh_path(mesh);
-            if (hat.empty() && name == L"SK_0020_Helmet") hat = mesh_path(mesh);
+        }
+        if (reg_helmet && body.Get() && object_field(reg_helmet, L"AttachParent") == body.Get()) {
+            const auto socket = animation_field<FName>({reg_helmet->GetClassPrivate(), reg_helmet}, L"AttachSocketName", L"NameProperty");
+            if (socket && socket->ToString() == L"base-Head") hat = mesh_path(object_field(reg_helmet, L"SkeletalMesh"));
         }
         return outfit;
+    }
+
+    /// Samples held equipment independently of movement and reuses its description while the grip is stable.
+    static void sample_tool(AActor* actor, Slot& slot, CompanionSample& row, ULONGLONG now) {
+        if (now < slot.next_held) return;
+        slot.next_held = now + (row.action_animation ? 67 : 100);
+        auto* body = slot.body.Get();
+        if (!usable(body)) body = object_field(actor, L"Mesh");
+        UObject* mesh{};
+        auto current = usable(body) ? capture_held_item(actor, &mesh, body) : std::nullopt;
+        slot.held_mesh = mesh;
+        if (!current) {
+            row.held_item.reset();
+            slot.pending_grip.reset();
+        } else if (!row.held_item || !same_held_binding(*row.held_item, *current)) {
+            row.held_item = std::make_shared<const HeldItemAppearance>(std::move(*current));
+            slot.pending_grip.reset();
+        } else if (same_held_visual(*row.held_item, *current)) {
+            slot.pending_grip.reset();
+        } else if (slot.pending_grip && same_held_visual(*slot.pending_grip, *current)) {
+            row.held_item = std::make_shared<const HeldItemAppearance>(std::move(*current));
+            slot.pending_grip.reset();
+        } else {
+            slot.pending_grip = std::move(current);
+        }
     }
 
     /// Publishes a fresh descriptor only when the stock montage segment restarts or its timing changes.
@@ -288,6 +323,11 @@ class CompanionCapture {
         auto* body = object_field(actor, L"Mesh");
         auto* anchor = slot.body.Get();
         if (!usable(anchor)) anchor = body;
+        auto* tool = row.held_item ? slot.held_mesh.Get() : nullptr;
+        if (tool && !visible_part(tool)) tool = nullptr;
+        auto* item = usable(tool) ? tool->GetOuterPrivate() : nullptr;
+        auto* root = item ? object_field(item, L"RootComponent") : nullptr;
+        if (!root || root->GetOuterPrivate() != item) root = tool;
         EffectCapture current;
         current.serial = slot.observed.serial;
         for (auto& contact : slot.contacts) {
@@ -295,7 +335,9 @@ class CompanionCapture {
             if (!contact.effect) continue;
             current.active[current.count++].details = contact.effect;
         }
-        collect_effects(body, anchor, nullptr, EffectAnchor::body, slot.observed, current);
+        if (row.action_animation) collect_trails(body, tool, active_trails(body), slot.observed, current);
+        collect_effects(body, anchor, root, EffectAnchor::body, slot.observed, current);
+        if (tool) collect_effects(root, tool, nullptr, EffectAnchor::held_item, slot.observed, current);
         std::sort(current.active.begin(), current.active.begin() + current.count, [](const auto& a, const auto& b) {
             return a.details->instance < b.details->instance;
         });
@@ -430,7 +472,7 @@ public:
             }
             if (now >= slot.next_outfit) {
                 slot.next_outfit = now + OutfitInterval;
-                auto outfit = companion_outfit(actor, slot.body);
+                auto outfit = companion_outfit(actor, slot.body, row.stock_id == 2);
                 if (!outfit.meshes[0].empty() && (!row.assets || !(*row.assets == outfit))) {
                     row.assets = std::make_shared<const CharacterAppearance>(std::move(outfit));
                 }
@@ -442,7 +484,10 @@ public:
                 continue;
             }
             row.pose = *pose;
+            if (!actor->GetActorEnableCollision()) row.capsule.reset();
+            else if (!row.capsule) row.capsule = RemotePlayerCollision::measure(actor, row.pose);
             sample_action(actor, slot, row, now);
+            sample_tool(actor, slot, row, now);
             sample_effects(actor, slot, row, now);
         }
         return roster_;

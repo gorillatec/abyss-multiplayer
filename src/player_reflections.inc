@@ -160,9 +160,7 @@ public:
                     add_mesh(proxy.held_actor, proxy.held_item && proxy.held_item->skeletal ?
                              L"SkeletalMeshComponent" : L"StaticMeshComponent");
                 }
-                companions.visit_mesh_actors([&](const FWeakObjectPtr& actor) {
-                    add_mesh(actor, L"SkeletalMeshComponent");
-                });
+                companions.visit_mesh_actors(add_mesh);
             }
             reconcile(capture, *list, *wanted);
         }

@@ -195,4 +195,30 @@ int main() {
         require(static_cast<bool>(file << header << '\n' << only_host << '\n'), "could not truncate slot fixture");
     }
     require(!loaded->load_slot(35), "accepted a truncated snapshot after a complete host record");
+
+    const auto bans_folder = scratch.path / L"host" / L"bans";
+    const BanStore bans(bans_folder);
+    const auto no_bans = bans.load();
+    require(no_bans && no_bans->empty(), "a fresh host did not have an empty ban list");
+    constexpr auto name = L"Explorer \"\u00c9lan\"";
+    require(bans.add(SecondPlayer, name) && bans.add(FirstPlayer, {}), "failed to persist bans");
+    const auto persisted = BanStore(bans_folder).load();
+    require(persisted && persisted->size() == 2 && persisted->at(SecondPlayer) == name &&
+            persisted->at(FirstPlayer).empty(), "ban names or Steam IDs changed after restart");
+    const auto separate_host = BanStore(scratch.path / L"other-host" / L"bans").load();
+    require(separate_host && separate_host->empty(), "a ban leaked to a different host");
+
+    // A damaged name still blocks the Steam ID in the file name.
+    const auto damaged = bans_folder / (std::to_wstring(SecondPlayer) + L".ban");
+    {
+        std::ofstream file(damaged, std::ios::binary | std::ios::trunc);
+        require(static_cast<bool>(file << "\xff\n"), "could not write a damaged moderation fixture");
+    }
+    const auto recovered = bans.load();
+    require(recovered && recovered->size() == 2 && recovered->at(SecondPlayer).empty(),
+            "an unreadable display name removed the corresponding ban");
+    require(bans.remove(SecondPlayer), "could not persist unban");
+    const auto after_unban = BanStore(bans_folder).load();
+    require(after_unban && after_unban->size() == 1 && after_unban->count(FirstPlayer) == 1,
+            "unban did not clear only the selected account");
 }

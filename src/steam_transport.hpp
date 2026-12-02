@@ -25,6 +25,12 @@ struct TransportEvent {
     bool reliable{};
 };
 
+/// A locally stored moderation entry, identified by account and labeled with the last known persona.
+struct BannedPlayer {
+    PeerId peer{};
+    std::wstring display_name;
+};
+
 /// Owns the private Steam lobby and its star of peer connections.
 /// The caller uses this object on one thread. Steam callbacks only post to an inbox.
 class SteamTransport {
@@ -47,6 +53,8 @@ public:
     bool lobby_pending() const;
     /// Lists up to sixteen accounts from the current Steam lobby.
     std::vector<PeerId> lobby_members() const;
+    /// Checks native capacity, including members whose socket has just been closed.
+    bool lobby_full() const;
     /// Returns the displayed server name published by Steam's lobby owner.
     std::string lobby_name() const;
 
@@ -55,6 +63,16 @@ public:
 
     /// Ends one guest connection, or leaves the session if the host is lost.
     void disconnect(PeerId peer);
+    /// Indicates whether a remote account has an authenticated gameplay socket.
+    bool peer_connected(PeerId peer) const;
+    /// Removes one connected guest from play and permits a later reinvite.
+    bool kick(PeerId peer);
+    /// Persists the authenticated guest's ban before removing them from play.
+    bool ban(PeerId peer);
+    /// Allows an account through admission again.
+    bool unban(PeerId peer);
+    /// Lists the local Steam account's bans for the host's moderation menu.
+    std::vector<BannedPlayer> banned_players() const;
 
     /// Returns the client's established lobby role.
     TransportRole role() const;

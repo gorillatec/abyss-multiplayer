@@ -33,6 +33,7 @@ constexpr unsigned Version = 2; // Supports the optional native stats trailer.
 constexpr unsigned PositionOnlyVersion = 1; // The original position-only format.
 constexpr std::size_t MaxRecordBytes = 256; // Bounds parsing even if a file is damaged.
 constexpr std::size_t MaxNameBytes = 120; // Bounds UTF-8 names supplied by the menu.
+constexpr std::size_t MaxPersonaBytes = 128; // Steam's maximum UTF-8 display name length.
 constexpr std::size_t MaxSlotLineBytes = MaxRecordBytes + 64; // Allows escaping every byte of a slot label.
 constexpr auto MaxLevel = 1000u; // Rejects invalid native map identifiers.
 constexpr float CoordinateLimit = 10'000'000.0f; // Matches the session's world bounds.
@@ -413,11 +414,9 @@ bool PositionStore::save_pvp(bool enabled) const noexcept {
     }
 }
 
-std::filesystem::path position_store_root(PeerId host, Campaign campaign) noexcept {
-    const auto* name = campaign_folder(campaign);
-    if (!host || !name) {
-        return {};
-    }
+/// Resolves a Steam account's common folder for checkpoints and moderation.
+static std::filesystem::path host_data_root(PeerId host) noexcept {
+    if (!host) return {};
     try {
         const auto required = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
         if (!required) {
@@ -430,9 +429,94 @@ std::filesystem::path position_store_root(PeerId host, Campaign campaign) noexce
         }
         value.resize(length);
         return std::filesystem::path(value) / L"AbyssMultiplayer" / L"worlds" /
-               std::to_wstring(host) / name / L"players";
+               std::to_wstring(host);
     } catch (...) {
         return {};
+    }
+}
+
+std::filesystem::path position_store_root(PeerId host, Campaign campaign) noexcept {
+    try {
+        const auto* name = campaign_folder(campaign);
+        const auto root = host_data_root(host);
+        return !name || root.empty() ? std::filesystem::path{} : root / name / L"players";
+    } catch (...) {
+        return {};
+    }
+}
+
+std::filesystem::path ban_store_root(PeerId host) noexcept {
+    try {
+        const auto root = host_data_root(host);
+        return root.empty() ? root : root / L"bans";
+    } catch (...) {
+        return {};
+    }
+}
+
+BanStore::BanStore(std::filesystem::path directory) : directory_(std::move(directory)) {}
+
+std::optional<std::map<PeerId, std::wstring>> BanStore::load() const noexcept {
+    if (directory_.empty()) return std::nullopt;
+    try {
+        std::map<PeerId, std::wstring> bans;
+        std::error_code error;
+        auto entry = fs::directory_iterator(directory_, error);
+        if (error == std::errc::no_such_file_or_directory) return bans;
+        for (; !error && entry != fs::directory_iterator{}; entry.increment(error)) {
+            const auto peer = file_id(entry->path(), L".ban");
+            if (!peer) continue;
+            std::wstring name;
+            if (fs::is_regular_file(entry->symlink_status())) {
+                std::ifstream file(entry->path(), std::ios::binary);
+                const auto line = read_line(file);
+                if (!line.empty() && line.size() <= MaxPersonaBytes &&
+                    std::none_of(line.begin(), line.end(), [](unsigned char ch) { return ch < 32 || ch == 127; })) {
+                    std::array<wchar_t, MaxPersonaBytes> buffer{};
+                    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(),
+                                                           static_cast<int>(line.size()), buffer.data(),
+                                                           static_cast<int>(buffer.size()));
+                    if (size > 0) name.assign(buffer.data(), static_cast<std::size_t>(size));
+                }
+            }
+            // The numeric filename preserves the ban even when its display name is unreadable.
+            bans.emplace(peer, std::move(name));
+        }
+        if (!error) return bans;
+    } catch (...) {
+        // The host must never replace an unreadable list with an empty one.
+    }
+    return std::nullopt;
+}
+
+bool BanStore::add(PeerId player, std::wstring_view name) const noexcept {
+    if (directory_.empty() || !player) return false;
+    try {
+        std::string record;
+        if (!name.empty() && name.size() <= MaxPersonaBytes &&
+            std::none_of(name.begin(), name.end(), [](wchar_t ch) { return ch < 32 || ch == 127; })) {
+            std::array<char, MaxPersonaBytes> buffer{};
+            const auto size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(),
+                                                   static_cast<int>(name.size()), buffer.data(),
+                                                   static_cast<int>(buffer.size()), nullptr, nullptr);
+            if (size > 0) record.assign(buffer.data(), static_cast<std::size_t>(size));
+        }
+        record += '\n';
+        fs::create_directories(directory_);
+        return commit(directory_ / (std::to_wstring(player) + L".ban"), record);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool BanStore::remove(PeerId player) const noexcept {
+    if (directory_.empty() || !player) return false;
+    try {
+        if (DeleteFileW((directory_ / (std::to_wstring(player) + L".ban")).c_str())) return true;
+        const auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    } catch (...) {
+        return false;
     }
 }
 

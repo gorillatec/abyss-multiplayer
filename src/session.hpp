@@ -135,6 +135,10 @@ public:
     std::size_t teleport_to_host(std::optional<PeerId> target = std::nullopt);
     /// Sends one connected guest their checkpoint from a slot selected by the host.
     bool restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint);
+    /// Requests full native health for one authenticated guest's current map visit.
+    bool heal_peer(PeerId peer);
+    /// Consumes one authenticated host heal for the local guest's current visit.
+    std::optional<MapId> take_heal();
     /// Hands the game thread the latest valid menu command for the local guest.
     std::optional<PeerRestore> take_peer_restore();
     /// Acknowledges a consumed named-slot restore after native completion.
@@ -358,6 +362,8 @@ private:
     bool received_join_{}; // A second join message cannot replace an in-flight checkpoint.
     std::optional<PlayerCheckpoint> restore_{};
     std::optional<PeerRestore> peer_restore_{}; // Latest menu command for the current guest map visit.
+    std::optional<MapId> heal_map_{}; // A single full heal is enough for this local visit.
+    std::uint32_t heal_serial_{}; // Commands advance on the host and reject replays on the guest.
     bool queued_named_restore_{}; // Cross-map party teleports do not acknowledge a saved slot.
     std::uint32_t peer_restore_serial_{}; // Commands advance on the host and reject replays on a guest.
     std::uint32_t active_peer_restore_{}; // Guest command currently applying natively.

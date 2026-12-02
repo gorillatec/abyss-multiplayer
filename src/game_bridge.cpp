@@ -3200,22 +3200,42 @@ void refresh_player_health_gauge(AActor* actor, float current) {
     hud->ProcessEvent(event, frame.data());
 }
 
+/// Updates just the stock life gauge through the SDK's native status method.
+bool recover_life(UObject* status, float delta) {
+    auto* call = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoveryLife", 1, 8);
+    auto* amount = call ? scalar(call, L"deltaLife", L"FloatProperty", sizeof(float), call->GetParmsSize()) : nullptr;
+    if (!status || !amount) return false;
+    alignas(16) std::array<std::byte, 8> frame{};
+    *amount->ContainerPtrToValuePtr<float>(frame.data()) = delta;
+    status->ProcessEvent(call, frame.data());
+    return true;
+}
+
+/// Heals a living pawn to its native maximum without changing other gauges.
+bool heal_living_player(AActor* actor) {
+    constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
+    const auto current = native_float(actor, health);
+    const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+    if (!current || !maximum || *current <= 0.0f || *current >= *maximum ||
+        !recover_life(status_manager(actor), *maximum - *current)) return false;
+    const auto applied = native_float(actor, health);
+    if (!applied || *applied <= *current) return false;
+    refresh_player_health_gauge(actor, *applied);
+    return true;
+}
+
 /// Applies signed deltas through the stock status functions on the restored local pawn.
 bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, PlayerVitals saved, float maximum) {
-    auto* life = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoveryLife", 1, 8);
     auto* gauge = function(L"/Script/MadeInAbyss.MIACharacterStatus:RecoverySubGauge", 2, 16);
-    auto* life_delta = life ? scalar(life, L"deltaLife", L"FloatProperty", sizeof(float), life->GetParmsSize()) : nullptr;
     auto* selector = gauge_kind(gauge);
     auto* delta = gauge ? scalar(gauge, L"Value", L"FloatProperty", sizeof(float), gauge->GetParmsSize()) : nullptr;
-    if (!valid_player_vitals(saved) || !life_delta || !selector || !delta) {
+    if (!valid_player_vitals(saved) || !selector || !delta) {
         return false;
     }
     saved.health = std::min(saved.health, maximum);
     saved.satiety = std::min(saved.satiety, 100.0f); // The stock status gauges clamp to 100.
     saved.stamina = std::min(saved.stamina, 100.0f);
-    alignas(16) std::array<std::byte, 8> life_frame{};
-    *life_delta->ContainerPtrToValuePtr<float>(life_frame.data()) = saved.health - current.health;
-    status->ProcessEvent(life, life_frame.data());
+    if (!recover_life(status, saved.health - current.health)) return false;
     const auto apply_gauge = [&](SubGauge kind, float change) {
         alignas(16) std::array<std::byte, 16> frame{};
         *selector->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = static_cast<std::uint8_t>(kind);
@@ -4571,6 +4591,7 @@ struct GameBridge::Impl {
     /// Snapshot data shared with the network update thread.
     mutable std::mutex mailbox;
     std::optional<LocalPlayer> local;
+    std::atomic<MapId> heal_map_{}; // One host heal latched while the local guest is playable.
     std::vector<RemotePlayer> desired;
     std::vector<PeerHealth> desired_health; // The connected party, including peers on other maps.
     std::shared_ptr<const MenuView> menu_view; // Immutable UI snapshot from the session thread.
@@ -5070,6 +5091,7 @@ struct GameBridge::Impl {
         next_pawn_check = 0;
         std::lock_guard<std::mutex> lock(mailbox);
         local.reset();
+        heal_map_.store(0);
         local_enemy_view = {};
         local_spawn_notices.clear();
         pending_spawn_requests.clear();
@@ -5864,6 +5886,10 @@ struct GameBridge::Impl {
             cancel_loot_action();
             guest_enemy_view.clear();
             return;
+        }
+        if (heal_map_.load() && heal_map_.exchange(0) == map && session_running.load() && heal_living_player(actor)) {
+            next_health_sample = 0;
+            if (log) log("Applied host heal through the stock life gauge.");
         }
         Pose pose = actor_pose(actor);
         std::array<float, 3> velocity{};
@@ -6843,6 +6869,7 @@ void GameBridge::stop() {
     }
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->spawn_role = Impl::SpawnRole::idle;
+    impl_->heal_map_.store(0);
     impl_->apply_spawn_role_locked();
     impl_->desired.clear();
     impl_->desired_health.clear();
@@ -6896,6 +6923,7 @@ std::optional<LocalPlayer> GameBridge::local_player(bool* retain_host_loot) cons
 
 void GameBridge::request_restore(PlayerCheckpoint checkpoint, bool same_map_only) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    impl_->heal_map_.store(0);
     impl_->restore_request.reset();
     impl_->restore_result.reset();
     if (!impl_->active.load() || !checkpoint.map || !supported_level(checkpoint.level) ||
@@ -6906,6 +6934,12 @@ void GameBridge::request_restore(PlayerCheckpoint checkpoint, bool same_map_only
     impl_->local.reset();
     impl_->restore_request = Impl::RestoreRequest{checkpoint, game_time_ms() + RestoreTimeout,
                                                   ++impl_->restore_generation, false, same_map_only};
+}
+
+void GameBridge::request_heal(MapId map) {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (map && impl_->active.load() && impl_->spawn_role == Impl::SpawnRole::guest && !impl_->restore_request &&
+        impl_->local && impl_->local->map == map) impl_->heal_map_.store(map);
 }
 
 void GameBridge::request_menu(bool toggle, bool close, bool escape) {
@@ -6931,6 +6965,7 @@ std::vector<MenuCommand> GameBridge::take_menu_commands() {
 
 void GameBridge::cancel_restore() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    impl_->heal_map_.store(0);
     impl_->restore_request.reset();
     impl_->restore_result.reset();
 }

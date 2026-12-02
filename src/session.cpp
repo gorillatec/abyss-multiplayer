@@ -18,7 +18,7 @@ enum class Kind : std::uint8_t {
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
     enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect, silkfang_trap, mining_complete,
     companion_roster, companion_motion, companion_action, companion_effects, enemy_presentation, companion_held_item,
-    peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result
+    peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result, peer_heal
 };
 
 constexpr std::size_t HostOutboxLimit = 2304; // Allows one full-party visibility and enemy-state burst.
@@ -953,6 +953,8 @@ void Session::on_peer_left(PeerId peer) {
         host_peer_ = 0;
         restore_.reset();
         peer_restore_.reset();
+        heal_map_.reset();
+        heal_serial_ = 0;
         peer_restore_serial_ = 0;
         active_peer_restore_ = 0;
         received_join_ = admitted_ = false;
@@ -1019,6 +1021,26 @@ std::size_t Session::teleport_to_host(std::optional<PeerId> target) {
 
 bool Session::restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint) {
     return queue_peer_restore(peer, checkpoint, false);
+}
+
+bool Session::heal_peer(PeerId peer) {
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit) return false;
+    const auto found = guests_.find(peer);
+    if (found == guests_.end()) return false;
+    const auto& guest = found->second;
+    if (!guest.presence.map || !guest.presence.epoch || guest.pending_restore_serial) return false;
+    const auto reported = peer_health_.find(peer);
+    if (reported != peer_health_.end() && reported->second.current <= 0.0f) return false;
+
+    auto bytes = packet(Kind::peer_heal);
+    append(bytes, guest.presence.epoch);
+    append(bytes, advance(heal_serial_));
+    enqueue(peer, true, std::move(bytes));
+    return true;
+}
+
+std::optional<MapId> Session::take_heal() {
+    return std::exchange(heal_map_, std::nullopt);
 }
 
 std::optional<PeerRestore> Session::take_peer_restore() {
@@ -1192,6 +1214,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot) {
     const MapId prior_map = local_.map;
     peer_restore_.reset();
+    heal_map_.reset();
     pvp_strikes_.clear();
     clear_spawn_requests();
     clear_enemies();
@@ -3235,7 +3258,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     const auto kind = static_cast<Kind>(bytes[0]);
     if (enemy_packet(kind) || kind == Kind::enemy_damage || kind == Kind::shared_hit_effect ||
         kind == Kind::peer_teleport || kind == Kind::peer_restore || kind == Kind::pvp_rule || kind == Kind::pvp_damage ||
-        kind == Kind::silkfang_trap || projectile_packet(kind)) {
+        kind == Kind::peer_heal || kind == Kind::silkfang_trap || projectile_packet(kind)) {
         return;
     }
     if (kind == Kind::pvp_contact) {
@@ -3324,6 +3347,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
                    (pending.packet.peer == peer &&
                     (opcode == Kind::enemy_damage || opcode == Kind::shared_hit_effect || opcode == Kind::silkfang_trap ||
                      opcode == Kind::peer_teleport || opcode == Kind::peer_restore || opcode == Kind::pvp_damage ||
+                     opcode == Kind::peer_heal ||
                      loot_packet(opcode) || projectile_packet(opcode)));
         }), outbox_.end());
         guest.presence = next;
@@ -3454,6 +3478,15 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
     }
     if (kind == Kind::pvp_damage) {
         if (reliable) receive_pvp_damage(bytes, size);
+        return;
+    }
+    if (kind == Kind::peer_heal) {
+        std::uint32_t epoch{}, serial{};
+        if (reliable && local_.map && reader.read(epoch) && epoch == local_.epoch &&
+            reader.read(serial) && newer_epoch(serial, heal_serial_) && reader.empty()) {
+            heal_serial_ = serial;
+            heal_map_ = local_.map;
+        }
         return;
     }
     if (kind == Kind::peer_teleport || kind == Kind::peer_restore) {

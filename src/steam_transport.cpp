@@ -1,4 +1,5 @@
 #include "steam_transport.hpp"
+#include "position_store.hpp"
 
 #include <Windows.h>
 #include <steam/steam_api.h>
@@ -14,6 +15,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -26,9 +28,11 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "46"; // Adds reliable menu actions and PvP rules.
+constexpr char LobbyVersion[] = "47"; // Adds the reliable host healing command.
 constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned by the active host.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
+constexpr int KickedReason = k_ESteamNetConnectionEnd_App_Min + 10; // Disconnected by the current host.
+constexpr int BannedReason = k_ESteamNetConnectionEnd_App_Min + 11; // Rejected by the host's persistent ban list.
 
 /// Limit session fan-out and work per game update.
 constexpr std::size_t MaxPayload = MaxSessionPayload;
@@ -148,6 +152,8 @@ struct SteamTransport::Impl {
         }
         owns_steam_ = new_pipe;
         local_id_ = user->GetSteamID().ConvertToUint64();
+        bans_ = BanStore(ban_store_root(local_id_));
+        reload_bans();
         sockets_ = sockets;
         matchmaking_ = matchmaking;
         friends_ = friends;
@@ -216,6 +222,7 @@ struct SteamTransport::Impl {
             log("Leave the current Steam lobby before hosting.");
             return false;
         }
+        if (!reload_bans()) return false;
         listener_ = sockets_->CreateListenSocketP2P(VirtualPort, 0, nullptr);
         if (listener_ == k_HSteamListenSocket_Invalid) {
             log("Could not open the Steam P2P listener.");
@@ -278,9 +285,15 @@ struct SteamTransport::Impl {
         const auto count = std::min(matchmaking_->GetNumLobbyMembers(lobby_), static_cast<int>(MaxPlayers));
         for (int index = 0; index < count; ++index) {
             const auto id = matchmaking_->GetLobbyMemberByIndex(lobby_, index).ConvertToUint64();
-            if (id) members.push_back(id);
+            if (id && (role_ != TransportRole::host || moderation_reason(id) == 0)) members.push_back(id);
         }
         return members;
+    }
+
+    /// Uses Steam's native member count, since socket closure and lobby departure are asynchronous.
+    bool lobby_full() const {
+        return matchmaking_ && lobby_.IsValid() &&
+               matchmaking_->GetNumLobbyMembers(lobby_) >= static_cast<int>(MaxPlayers);
     }
 
     /// Returns a bounded label set by the lobby owner.
@@ -362,6 +375,76 @@ struct SteamTransport::Impl {
                             [peer](const auto& entry) { return entry.second.peer == peer; });
     }
 
+    /// Checks whether the remote identity completed the Steam socket handshake.
+    bool peer_connected(PeerId peer) const {
+        return std::any_of(connections_.begin(), connections_.end(), [peer](const auto& entry) {
+            return entry.second.peer == peer && entry.second.phase == ConnectionPhase::ready;
+        });
+    }
+
+    /// Reloads before opening a new lobby so a stored ban survives disconnects and restarts.
+    bool reload_bans() {
+        auto records = bans_.load();
+        if (!records) {
+            log("Could not read this Steam host's moderation list.");
+            return false;
+        }
+        banned_ = std::move(*records);
+        return true;
+    }
+
+    /// Uses the connection's Steam-supplied account rather than any gameplay payload or display name.
+    int moderation_reason(PeerId peer) const {
+        if (banned_.find(peer) != banned_.end()) return BannedReason;
+        return kicked_.find(peer) != kicked_.end() ? KickedReason : 0;
+    }
+
+    /// Removes this guest until they have left the lobby, allowing a later reinvite.
+    bool kick(PeerId peer) {
+        if (role_ != TransportRole::host || !peer || peer == local_id_) return false;
+        const auto connection = find_peer(peer);
+        if (connection == connections_.end() || connection->second.phase != ConnectionPhase::ready) return false;
+        kicked_.insert(peer);
+        close_peer(connection, KickedReason, "Removed by the host.");
+        return true;
+    }
+
+    /// Writes the ban first so a storage error leaves the connected guest alone.
+    bool ban(PeerId peer) {
+        if (role_ != TransportRole::host || !peer || peer == local_id_) return false;
+        const auto connection = find_peer(peer);
+        if (connection == connections_.end() || connection->second.phase != ConnectionPhase::ready) return false;
+        const auto persona = display_name(peer);
+        auto [entry, inserted] = banned_.try_emplace(peer, persona ? *persona : std::wstring{});
+        if (!inserted) return false;
+        if (!bans_.add(peer, entry->second)) {
+            banned_.erase(entry);
+            return false;
+        }
+        close_peer(connection, BannedReason, "Banned by the host.");
+        return true;
+    }
+
+    /// Updates only this host account's existing record.
+    bool unban(PeerId peer) {
+        if (role_ == TransportRole::guest || !peer || peer == local_id_) return false;
+        const auto entry = banned_.find(peer);
+        if (entry == banned_.end() || !bans_.remove(peer)) return false;
+        banned_.erase(entry);
+        return true;
+    }
+
+    /// Reports the last known Steam persona even when the account is offline.
+    std::vector<BannedPlayer> banned_players() const {
+        std::vector<BannedPlayer> players;
+        if (role_ == TransportRole::guest) return players;
+        players.reserve(banned_.size());
+        for (const auto& [peer, saved] : banned_) {
+            players.push_back({peer, saved.empty() ? std::to_wstring(peer) : saved});
+        }
+        return players;
+    }
+
     /// Resolves members through the lobby, including guests without a direct socket here.
     bool lobby_has_member(CSteamID account, int member_count) const {
         for (int index = 0; index < member_count; ++index) {
@@ -414,6 +497,10 @@ struct SteamTransport::Impl {
             sockets_->CloseConnection(signal.connection, 0, nullptr, false);
             return;
         }
+        if (const auto reason = moderation_reason(signal.id)) {
+            sockets_->CloseConnection(signal.connection, reason, "Connection refused by the host.", false);
+            return;
+        }
         connections_.emplace(signal.connection, Connection{signal.id, ConnectionPhase::awaiting_membership,
                                                            Clock::now() + MembershipGrace});
     }
@@ -463,6 +550,7 @@ struct SteamTransport::Impl {
             if (signal.subject == local_id_) {
                 close_session();
             } else {
+                kicked_.erase(signal.subject);
                 personas_.erase(signal.subject);
                 disconnect(signal.subject);
             }
@@ -563,8 +651,9 @@ struct SteamTransport::Impl {
     }
 
     /// Closes one socket and reports departure only if it had established.
-    void close_peer(std::map<HSteamNetConnection, Connection>::iterator entry) {
-        sockets_->CloseConnection(entry->first, 0, nullptr, false);
+    void close_peer(std::map<HSteamNetConnection, Connection>::iterator entry, int reason = 0,
+                    const char* detail = nullptr) {
+        sockets_->CloseConnection(entry->first, reason, detail, false);
         personas_.erase(entry->second.peer);
         if (entry->second.phase == ConnectionPhase::ready) {
             const auto peer = entry->second.peer;
@@ -596,6 +685,7 @@ struct SteamTransport::Impl {
             sockets_->CloseConnection(entry.first, 0, nullptr, false);
         }
         connections_.clear();
+        kicked_.clear();
         personas_.clear();
         if (listener_ != k_HSteamListenSocket_Invalid) {
             sockets_->CloseListenSocket(listener_);
@@ -653,7 +743,10 @@ struct SteamTransport::Impl {
     bool invite_on_create_{}; // New Server can create an empty private lobby without opening the overlay.
     std::string name_on_create_; // Name retained across Steam's asynchronous creation callback.
     std::map<HSteamNetConnection, Connection> connections_;
-    std::map<PeerId, PersonaLabel> personas_; // Display text for at most seven lobby peers.
+    std::map<PeerId, PersonaLabel> personas_; // Display text for connected lobby peers.
+    BanStore bans_; // Local storage shared across this host's lobbies.
+    std::map<PeerId, std::wstring> banned_; // Applied before new Steam connections are admitted.
+    std::set<PeerId> kicked_; // Transient removals until the accounts leave this lobby.
     std::deque<TransportEvent> events_;
 
     /// Callback inbox may be written by Steam on another game thread.
@@ -677,11 +770,17 @@ bool SteamTransport::host_or_invite(bool show_invites, std::string_view name) {
 }
 
 std::vector<PeerId> SteamTransport::lobby_members() const { return impl_->lobby_members(); }
+bool SteamTransport::lobby_full() const { return impl_->lobby_full(); }
 bool SteamTransport::lobby_pending() const { return impl_->request_ != Request::none; }
 
 std::string SteamTransport::lobby_name() const { return impl_->lobby_name(); }
 void SteamTransport::leave() { impl_->leave(); }
 void SteamTransport::disconnect(PeerId peer) { impl_->disconnect(peer); }
+bool SteamTransport::peer_connected(PeerId peer) const { return impl_->peer_connected(peer); }
+bool SteamTransport::kick(PeerId peer) { return impl_->kick(peer); }
+bool SteamTransport::ban(PeerId peer) { return impl_->ban(peer); }
+bool SteamTransport::unban(PeerId peer) { return impl_->unban(peer); }
+std::vector<BannedPlayer> SteamTransport::banned_players() const { return impl_->banned_players(); }
 TransportRole SteamTransport::role() const { return impl_->role_; }
 PeerId SteamTransport::local_id() const { return impl_->local_id_; }
 

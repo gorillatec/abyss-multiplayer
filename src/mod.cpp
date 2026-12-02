@@ -88,7 +88,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.86");
+        ModVersion = STR("0.1.87");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -163,6 +163,7 @@ public:
         if (!restoring_) {
             if (const auto request = session_.take_peer_restore()) begin_restore(request->checkpoint, request->same_map_only);
         }
+        if (const auto map = session_.take_heal(); map && !restoring_) game_.request_heal(*map);
         for (const auto& result : session_.take_peer_restore_results()) {
             if (result.restored) protected_checkpoints_.erase(result.peer);
             else write_log("A guest could not apply their checkpoint. Their saved slot is still available.");
@@ -301,14 +302,19 @@ private:
         if (members.empty() && id) members.push_back(id);
         for (const auto member : members) {
             const auto name = transport_.display_name(member);
-            view.players.push_back({member, name ? *name : member == id ? L"You" : L"Steam player", member == host, member == id});
+            view.players.push_back({member, name ? *name : member == id ? L"You" : L"Steam player", member == host,
+                                    member == id, hosting && member != id && transport_.peer_connected(member)});
         }
         if (view.players.size() > 1) {
             std::stable_sort(view.players.begin(), view.players.end(), [](const auto& left, const auto& right) {
                 return left.host && !right.host;
             });
         }
-        view.can_invite = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && members.size() < MaxPlayers;
+        view.can_invite = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && !transport_.lobby_full();
+        view.can_manage_bans = steam_ready_ && role_ != SessionRole::guest;
+        if (view.can_manage_bans) {
+            for (auto& ban : transport_.banned_players()) view.bans.push_back({ban.peer, std::move(ban.display_name)});
+        }
         view.slots = menu_slots_;
         view.pvp_enabled = session_.pvp_enabled();
         game_.publish_menu(std::move(view));
@@ -336,10 +342,25 @@ private:
             return;
         }
         if (command.action == MenuAction::invite) {
-            if (steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
-                transport_.lobby_members().size() < MaxPlayers) {
+            if (steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && !transport_.lobby_full()) {
                 const auto name = local && role_ == SessionRole::idle ? active_profile(local->campaign).server_name() : std::string{};
                 transport_.host_or_invite(true, name);
+            }
+            return;
+        }
+        if (command.action == MenuAction::unban) {
+            if (steam_ready_ && role_ != SessionRole::guest) {
+                write_log(transport_.unban(command.selection) ? "Guest unbanned." : "Could not remove the ban.");
+            }
+            return;
+        }
+        if (command.action == MenuAction::kick || command.action == MenuAction::ban) {
+            if (role_ == SessionRole::host) {
+                if (command.action == MenuAction::kick) {
+                    write_log(transport_.kick(command.selection) ? "Guest kicked." : "Could not kick the guest.");
+                } else {
+                    write_log(transport_.ban(command.selection) ? "Guest banned." : "Could not ban the guest.");
+                }
             }
             return;
         }
@@ -407,6 +428,9 @@ private:
             }
             break;
         }
+        case MenuAction::heal:
+            write_log(session_.heal_peer(command.selection) ? "Guest healing requested." : "The guest could not be healed.");
+            break;
         case MenuAction::pvp: {
             const bool enabled = !session_.pvp_enabled();
             if (positions_->save_pvp(enabled)) {

@@ -257,6 +257,50 @@ bool set_button_padding(UObject* slot, const std::array<float, 4>& padding) {
     return true;
 }
 
+/// Lets native ScrollBoxes handle the wheel only when populated rows exceed the viewport.
+bool set_list_scrolling(UObject* list, bool allow) {
+    if (!is_a(list, L"/Script/UMG.ScrollBox")) {
+        return false;
+    }
+    const auto set_enum = [list](const wchar_t* path, const wchar_t* parameter, std::uint8_t value) {
+        auto* call = function(path, 1, sizeof(value));
+        auto* field = call ? scalar(call, parameter, L"EnumProperty", sizeof(value), call->GetParmsSize()) : nullptr;
+        if (!field) {
+            return false;
+        }
+        alignas(16) std::array<std::byte, sizeof(value)> frame{};
+        *field->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = value;
+        list->ProcessEvent(call, frame.data());
+        return true;
+    };
+    const auto wheel = set_enum(L"/Script/UMG.ScrollBox:SetConsumeMouseWheel", L"NewConsumeMouseWheel",
+                                allow ? 0 : 2); // WhenScrollingPossible or Never.
+    const auto bar = set_enum(L"/Script/UMG.ScrollBox:SetScrollBarVisibility", L"NewScrollBarVisibility",
+                              allow ? 0 : 1); // Visible or Collapsed.
+    if (!allow) {
+        if (auto* stop = function(L"/Script/UMG.ScrollBox:EndInertialScrolling", 0, 0)) {
+            list->ProcessEvent(stop, nullptr);
+        }
+        if (auto* start = function(L"/Script/UMG.ScrollBox:ScrollToStart", 0, 0)) {
+            list->ProcessEvent(start, nullptr);
+        }
+    }
+    return wheel && bar;
+}
+
+/// Returns the native offset in layout units for positioning menus beside scrolled rows.
+float list_scroll_offset(UObject* list) {
+    auto* call = function(L"/Script/UMG.ScrollBox:GetScrollOffset", 1, sizeof(float));
+    auto* result = call ? scalar(call, L"ReturnValue", L"FloatProperty", sizeof(float), call->GetParmsSize()) : nullptr;
+    if (!result || !is_a(list, L"/Script/UMG.ScrollBox")) {
+        return 0.0f;
+    }
+    alignas(16) std::array<std::byte, sizeof(float)> frame{};
+    list->ProcessEvent(call, frame.data());
+    const auto offset = *result->ContainerPtrToValuePtr<float>(frame.data());
+    return std::isfinite(offset) && offset > 0.0f ? offset : 0.0f;
+}
+
 /// Changes input only for the local owner, leaving game pause and network ticks alone.
 bool set_input_mode(UObject* controller, UObject* focus, bool ui_only) {
     auto* call = ui_only ? function(L"/Script/UMG.WidgetBlueprintLibrary:SetInputMode_UIOnlyEx", 3, 24, true)

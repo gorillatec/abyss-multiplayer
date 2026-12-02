@@ -133,12 +133,18 @@ bool bind_click(UObject* button) {
 
 /// Owns one native menu widget tree for the current local controller.
 class MultiplayerMenu {
-    static constexpr std::size_t VisibleRows = 5; ///< Rows that fit the 205-unit list height.
-    static constexpr float RowHeight = 36.0f; ///< Row artwork height in menu units.
-    static constexpr float RowGap = 5.0f; ///< Spacing between adjacent list rows.
+    static constexpr std::size_t VisibleSaveRows = 3; ///< Default save list height.
+    static constexpr std::size_t VisiblePlayerRows = 4; ///< Default roster height.
+    static constexpr std::size_t VisibleBanRows = 5; ///< Independent ban popup height.
+    static constexpr float RowHeight = 46.0f; ///< Row artwork height in menu units.
+    static constexpr float RowGap = 7.0f; ///< Spacing between adjacent list rows.
+    static constexpr float RowPitch = RowHeight + RowGap;
     static constexpr float PlayersTop = 210.0f; ///< Canvas position used to anchor the player dropdown.
-    static constexpr float DropdownWidth = 252.0f;
-    static constexpr float DropdownHeight = 164.0f;
+    static constexpr float DropdownWidth = 272.0f;
+    static constexpr float DropdownButtonHeight = 52.0f;
+    static constexpr float DropdownInset = 13.0f;
+    static constexpr float DropdownGap = 8.0f;
+    static constexpr float DropdownHeight = 4 * DropdownButtonHeight + 3 * DropdownGap + 2 * DropdownInset;
     static constexpr std::array<float, 4> PaperInk{0.075f, 0.043f, 0.021f, 1.0f};
     static constexpr std::array<float, 4> ButtonInk{0.95f, 0.88f, 0.69f, 1.0f};
 
@@ -293,17 +299,19 @@ private:
     UObject* button(Control control, const std::wstring& caption, std::uint64_t id = 0,
                     Art art = Art::action, bool interactive = true) {
         auto* widget = create(L"/Script/UMG.Button");
-        const bool row = art == Art::slot && control != Control::pvp_off;
+        const bool tinted = art == Art::orange || art == Art::red;
+        const bool stock_row = art == Art::slot && control != Control::pvp_off && control != Control::banned_list;
+        const bool row = stock_row || tinted;
         auto* text = label(caption, row ? 13 : 14, art == Art::action || art == Art::red, !row);
         auto* slot = menu_ui::add(widget, text);
-        const auto padding = row ? std::array<float, 4>{15, 8, 15, 2} : std::array<float, 4>{13, 7, 13, 7};
+        const auto padding = row ? std::array<float, 4>{20, 8, 20, 8} : std::array<float, 4>{17, 8, 17, 8};
         if (!slot) return nullptr;
         menu_ui::set_button_padding(slot, padding);
         menu_ui::set(slot, L"/Script/UMG.ButtonSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                      L"ByteProperty", std::uint8_t{0});
         if (art == Art::action) menu_ui::set_button_style(widget, control == Control::pvp_on);
-        else menu_ui::set_slot_style(widget, row && interactive);
-        if (art == Art::orange || art == Art::red) {
+        else menu_ui::set_slot_style(widget, stock_row && interactive);
+        if (tinted) {
             const std::array<float, 4> tint = art == Art::orange ?
                 std::array<float, 4>{1.0f, .46f, .13f, 1.0f} : std::array<float, 4>{.71f, .10f, .08f, 1.0f};
             menu_ui::set(widget, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty", tint);
@@ -356,7 +364,7 @@ private:
                paper && menu_ui::set_parchment(paper) && place(paper, 218, 170, 584, 300, dialog_) &&
                place(dialog_title_, 278, 240, 464, 42, dialog_) &&
                place(dialog_text_, 278, 290, 464, 74, dialog_) &&
-               place(cancel_button_, 410, 376, 152, 42, dialog_) && place(accept, 578, 376, 164, 42, dialog_);
+               place(cancel_button_, 410, 376, 152, 48, dialog_) && place(accept, 578, 376, 164, 48, dialog_);
     }
 
     /// Adds a compact action dropdown above the clicked roster row.
@@ -371,16 +379,21 @@ private:
                                  outside->GetClassPrivate()->GetPropertiesSize());
             if (focus) static_cast<FBoolProperty*>(focus)->SetPropertyValueInContainer(outside, false);
         }
+        const auto add_action = [&](UObject* action, unsigned index) {
+            const float y = DropdownInset + static_cast<float>(index) * (DropdownButtonHeight + DropdownGap);
+            return place(action, DropdownInset, y, DropdownWidth - 2 * DropdownInset,
+                         DropdownButtonHeight, player_card_);
+        };
         return player_actions_ && paper && menu_ui::set_parchment(paper) &&
                menu_ui::set(outside, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty",
                             std::array<float, 4>{0, 0, 0, 0}) &&
                place(outside, 0, 0, 1020, 640, player_actions_) &&
                place(player_card_, 0, 0, DropdownWidth, DropdownHeight, player_actions_) &&
                place(paper, 0, 0, DropdownWidth, DropdownHeight, player_card_) &&
-               place(teleport_button_, 12, 8, 228, 34, player_card_) &&
-               place(button(Control::heal, L"Heal", 0, Art::slot), 12, 46, 228, 34, player_card_) &&
-               place(button(Control::kick, L"Kick", 0, Art::orange), 12, 84, 228, 34, player_card_) &&
-               place(button(Control::ban, L"Ban", 0, Art::red), 12, 122, 228, 34, player_card_);
+               add_action(teleport_button_, 0) &&
+               add_action(button(Control::heal, L"Heal", 0, Art::slot), 1) &&
+               add_action(button(Control::kick, L"Kick", 0, Art::orange), 2) &&
+               add_action(button(Control::ban, L"Ban", 0, Art::red), 3);
     }
 
     /// Uses a scrollable stock-paper popup for the host's persisted bans.
@@ -392,8 +405,8 @@ private:
         return ban_dialog_ && paper && menu_ui::set_parchment(paper) &&
                place(paper, 200, 110, 620, 426, ban_dialog_) &&
                place(label(L"Banned players", 21), 259, 183, 330, 40, ban_dialog_) &&
-               place(close_bans_, 642, 183, 118, 39, ban_dialog_) &&
-               place(ban_list_, 259, 244, 501, 205, ban_dialog_);
+               place(close_bans_, 628, 180, 132, 45, ban_dialog_) &&
+               place(ban_list_, 259, 235, 501, VisibleBanRows * RowPitch, ban_dialog_);
     }
 
     /// Uses a stock scroll box per list. The design scales to the viewport through UMG.
@@ -408,23 +421,24 @@ private:
         entry_ = create(L"/Script/UMG.EditableTextBox");
         server_ = label(L"", 14);
         if (!place(server_, 65, 128, 720, 30) || !place(players_title_, 526, 165, 228, 35) ||
-            !place(saves_, 64, 210, 426, 205) || !place(players_, 526, PlayersTop, 430, 205) ||
-            !place(entry_, 64, 491, 426, 40)) return false;
+            !place(saves_, 64, 210, 426, VisibleSaveRows * RowPitch) ||
+            !place(players_, 526, PlayersTop, 430, VisiblePlayerRows * RowPitch) ||
+            !place(entry_, 64, 495, 426, 45)) return false;
         if (!menu_ui::set_font(entry_, 14) ||
             !menu_ui::set_text(entry_, L"/Script/UMG.EditableTextBox:SetHintText", L"InText", L"Slot or server name (optional)")) return false;
         pvp_off_ = button(Control::pvp_off, L"PvP off", 0, Art::slot);
         pvp_on_ = button(Control::pvp_on, L"PvP on");
         ban_toggle_ = button(Control::banned_list, L"Banned list", 0, Art::slot);
-        return place(button(Control::close, L"Close"), 834, 85, 122, 42) &&
-               place(button(Control::invite, L"Invite Friends"), 764, 161, 192, 43) &&
-               place(button(Control::new_slot, L"New save"), 64, 432, 130, 44) &&
-               place(button(Control::save, L"Save"), 205, 432, 135, 44) &&
-               place(button(Control::load, L"Load"), 351, 432, 139, 44) &&
-               place(button(Control::teleport_all, L"Teleport everyone"), 526, 432, 430, 44) &&
-               place(pvp_off_, 526, 491, 184, 42) && place(pvp_on_, 526, 491, 184, 42) &&
-               place(button(Control::new_server, L"New server"), 723, 491, 233, 42) &&
-               place(button(Control::leave, L"Leave"), 64, 553, 130, 42) &&
-               place(ban_toggle_, 211, 557, 132, 34) && build_player_actions() && build_bans() && build_dialog();
+        return place(button(Control::close, L"Close"), 824, 83, 132, 46) &&
+               place(button(Control::invite, L"Invite Friends"), 764, 159, 192, 46) &&
+               place(button(Control::new_slot, L"New save"), 64, 432, 148, 48) &&
+               place(button(Control::save, L"Save"), 222, 432, 118, 48) &&
+               place(button(Control::load, L"Load"), 350, 432, 140, 48) &&
+               place(button(Control::teleport_all, L"Teleport everyone"), 526, 432, 430, 48) &&
+               place(pvp_off_, 526, 495, 184, 45) && place(pvp_on_, 526, 495, 184, 45) &&
+               place(button(Control::new_server, L"New server"), 723, 495, 233, 45) &&
+               place(button(Control::leave, L"Leave"), 64, 553, 130, 46) &&
+               place(ban_toggle_, 211, 555, 150, 42) && build_player_actions() && build_bans() && build_dialog();
     }
 
     /// Opens a stock controller-owned shell and takes focus only after construction succeeds.
@@ -464,10 +478,10 @@ private:
                 if (slot.level) caption += L"  ·  Map " + std::to_wstring(slot.level);
                 add_row(saves_, Control::pick_slot, caption, slot.id);
             }
-            for (auto index = view.slots.size(); index < VisibleRows; ++index) {
+            for (auto index = view.slots.size(); index < VisibleSaveRows; ++index) {
                 add_row(saves_, Control::pick_empty, L"Empty save slot", 0, index == view.slots.size());
             }
-            menu_ui::set_list_scrolling(saves_, view.slots.size() > VisibleRows);
+            menu_ui::set_list_scrolling(saves_, view.slots.size() > VisibleSaveRows);
             selected_empty_ = false;
             if (std::ranges::none_of(view.slots, [&](const MenuSlot& row) { return row.id == selected_slot_; })) {
                 selected_slot_ = 0;
@@ -482,10 +496,10 @@ private:
                 if (player.local && player.name != L"You") caption += L"  ·  You";
                 add_row(players_, Control::pick_player, caption, player.id, player.manageable);
             }
-            for (auto index = view.players.size(); index < VisibleRows; ++index) {
+            for (auto index = view.players.size(); index < VisiblePlayerRows; ++index) {
                 add_row(players_, Control::pick_player, L"Empty player slot", 0, false);
             }
-            menu_ui::set_list_scrolling(players_, view.players.size() > VisibleRows);
+            menu_ui::set_list_scrolling(players_, view.players.size() > VisiblePlayerRows);
             menu_ui::set_text(players_title_, L"/Script/UMG.TextBlock:SetText", L"InText",
                               L"Players  " + std::to_wstring(view.players.size()) + L" / " + std::to_wstring(MaxPlayers));
         }
@@ -508,10 +522,14 @@ private:
         const auto row = std::ranges::find(roster, peer, &MenuPlayer::id);
         if (row == roster.end() || !row->manageable) return;
         const auto index = static_cast<float>(row - roster.begin());
-        const auto below = PlayersTop + (index + 1) * (RowHeight + RowGap) - menu_ui::list_scroll_offset(players_);
-        const auto y = std::clamp(below, PlayersTop, 610.0f - DropdownHeight);
+        const auto row_top = std::clamp(PlayersTop + index * RowPitch - menu_ui::list_scroll_offset(players_),
+                                        PlayersTop, PlayersTop + VisiblePlayerRows * RowPitch - RowHeight);
+        const auto below = row_top + RowPitch;
+        constexpr float Bottom = 610.0f;
+        const auto y = below + DropdownHeight <= Bottom ? below : std::max(30.0f, row_top - RowGap - DropdownHeight);
         if (!menu_ui::set(object_field(player_card_, L"Slot"), L"/Script/UMG.CanvasPanelSlot:SetPosition", L"InPosition",
-                          L"StructProperty", std::array<float, 2>{704.0f, y}) || !menu_ui::show(player_actions_, true)) return;
+                          L"StructProperty", std::array<float, 2>{956.0f - DropdownWidth, y}) ||
+            !menu_ui::show(player_actions_, true)) return;
         selected_player_ = peer;
         player_focus_ = source;
         update_controls();
@@ -540,7 +558,7 @@ private:
             auto* title = label(ban.name.empty() ? std::to_wstring(ban.id) : ban.name, 13);
             auto* action = button(Control::unban, L"Unban", ban.id);
             if (!place(background, 0, 0, 474, RowHeight, row) ||
-                !place(title, 15, 9, 311, 25, row) || !place(action, 341, 1, 120, 34, row) ||
+                !place(title, 20, 12, 300, 31, row) || !place(action, 331, 2, 130, 42, row) ||
                 !menu_ui::add(size, row) ||
                 !menu_ui::set(size, L"/Script/UMG.SizeBox:SetHeightOverride", L"InHeightOverride",
                               L"FloatProperty", RowHeight)) continue;
@@ -549,7 +567,7 @@ private:
             menu_ui::set(menu_ui::add(ban_list_, size), L"/Script/UMG.ScrollBoxSlot:SetPadding", L"InPadding",
                          L"StructProperty", std::array<float, 4>{0, 0, 9, RowGap});
         }
-        menu_ui::set_list_scrolling(ban_list_, bans.size() > VisibleRows);
+        menu_ui::set_list_scrolling(ban_list_, bans.size() > VisibleBanRows);
     }
 
     /// Opens the moderation popup and restores focus when it closes.

@@ -24,6 +24,10 @@ struct SessionPacket {
     std::vector<std::uint8_t> bytes;
 };
 
+/// Independent reliable visual state for an authenticated native Party slot.
+enum class CompanionDetail : std::size_t { action, effects, held_item, count };
+using CompanionDetailRevisions = std::array<std::array<std::uint32_t, static_cast<std::size_t>(CompanionDetail::count)>, MaxStockCompanions>;
+
 /// Routes presence and movement through the host. All methods run on the session pump.
 class Session {
 public:
@@ -142,7 +146,7 @@ private:
         std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
-        std::array<std::array<std::uint32_t, 2>, MaxStockCompanions> companion_detail_revisions{}; // Action and effect revisions per slot.
+        CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
         std::uint16_t companion_sequence{}; // Last moved batch across this player's current slots.
     };
 
@@ -215,10 +219,10 @@ private:
                          std::uint32_t appearance, std::optional<std::size_t> slot, bool reliable);
     /// Sends one slot's reliable cosmetic state to an authenticated same-world viewer.
     void send_companion_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, const Presence& presence,
-                               std::uint32_t appearance, std::size_t slot, bool action);
+                               std::uint32_t appearance, std::size_t slot, CompanionDetail detail);
     /// Routes only the changed cosmetic state, without resending the slot baseline.
     void forward_companion_detail(PeerId subject, const Presence& presence, std::uint32_t appearance,
-                                  std::size_t slot, bool action);
+                                  std::size_t slot, CompanionDetail detail);
 
     /// Updates visibility when an authoritative host-side presence changes maps.
     void refresh_visibility(PeerId subject, MapId old_map, std::uint32_t old_appearance,

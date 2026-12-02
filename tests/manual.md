@@ -43,6 +43,7 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 ## Stock companions
 
 - Bring a stock companion on each copied save, then join on the same playable map and story mode. Check that both companions appear on each screen, show their stock appearance, and follow the player who brought them. Repeat with the same stock companion on both saves.
+- Watch Jiruo draw, swing, and put away his stock pickaxe. Check the remote grip, trail, and reflected weapon when the companion is present in a scoped mirror. Check Reg’s helmet and wrists while idle, walking, and attacking. Walk into the other player’s standing companion and confirm it blocks movement, then leave or dismiss it and confirm the blocker clears.
 - Have one player leave the map, come back, and disconnect. Only that player's companion should disappear with them and return on rejoin. Dismiss a companion while staying in the session and verify its remote copy disappears.
 - Verify that the other player's companion does not take a local party slot or a health bar, draw attacks on your machine, or interfere with stock interaction prompts. Confirm the companion in your own party still behaves normally.
 - Let a real stock companion attack a shared enemy and take damage while the other player watches. Verify the stock swing, hit reaction, and effects appear after contact, repeat on the same action, and clear when the companion leaves the map. Repeat with Reg and a weapon-using supporter.

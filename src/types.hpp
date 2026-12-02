@@ -711,6 +711,23 @@ inline bool stock_companion_id(std::uint16_t id) {
     return id > 0 && id <= 999; // Game-thread SDK lookup confirms the actual retail row and actor.
 }
 
+/// Upright stock movement capsule, measured relative to the companion's displayed mesh.
+struct CompanionCapsule {
+    float radius{};
+    float half_height{};
+    std::array<float, 3> offset{}; ///< Center offset in centimeters, relative to the mesh's yaw.
+    bool operator==(const CompanionCapsule& other) const {
+        return radius == other.radius && half_height == other.half_height && offset == other.offset;
+    }
+};
+
+/// Accepts only finite stock-scale capsules and bounded center offsets.
+inline bool valid_companion_capsule(const CompanionCapsule& capsule) {
+    return capsule.radius >= 5.0f && capsule.radius <= 100.0f && capsule.half_height >= capsule.radius &&
+           capsule.half_height <= 200.0f &&
+           std::all_of(capsule.offset.begin(), capsule.offset.end(), [](float value) { return std::abs(value) <= 200.0f; });
+}
+
 /// One stock Party slot's presentation, owned by the enclosing authenticated player.
 struct CompanionSample {
     std::uint16_t stock_id{}; ///< Native SupporterID, or the audited CharaID for a named story-only supporter. Zero is vacant.
@@ -720,6 +737,8 @@ struct CompanionSample {
     std::shared_ptr<const CharacterAppearance> assets{}; ///< Reliable stock model and clothing paths.
     std::shared_ptr<const ActionAnimation> action_animation{}; ///< Active stock action, separate from pose traffic.
     std::shared_ptr<const CharacterEffects> effects{}; ///< Active stock cosmetic components.
+    std::shared_ptr<const HeldItemAppearance> held_item{}; ///< Stock held tool, changed independently of the pose.
+    std::optional<CompanionCapsule> capsule{}; ///< Stable stock collision dimensions, when witnessed by the owner.
 };
 
 /// Index zero corresponds to native Party slot one.

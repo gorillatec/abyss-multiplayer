@@ -1755,8 +1755,12 @@ bool component_offset(UObject* component, UObject* parent, FName socket, Visual&
     return true;
 }
 
-/// Captures the visible mesh of the current item from the stock holding manager.
-std::optional<HeldItemAppearance> capture_held_item(AActor* player) {
+bool has_item_socket(UObject* body, FName socket);
+
+/// Captures the stock visible hand attachment and optionally verifies a companion's exact rendered body.
+std::optional<HeldItemAppearance> capture_held_item(AActor* player, UObject** captured_mesh = nullptr,
+                                                  UObject* companion_body = nullptr) {
+    if (captured_mesh) *captured_mesh = nullptr;
     auto* manager = object_field(player, L"HoldingItemManagerComponent");
     auto* manager_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent"));
     if (!usable(manager_type)) {
@@ -1766,56 +1770,63 @@ std::optional<HeldItemAppearance> capture_held_item(AActor* player) {
         const auto components = player->K2_GetComponentsByClass(manager_type);
         manager = components.Num() == 1 && usable(components[0]) ? components[0] : nullptr;
     }
-    auto* item = object_field(manager, L"CurrentHoldingItem");
     auto* item_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItemBase"));
     auto* skeletal_type = static_cast<UClass*>(find(MeshComponentClass));
-    if (!item || !usable(item_type) || !item->IsA(item_type) || !usable(skeletal_type)) {
-        return std::nullopt;
-    }
+    if (!usable(item_type) || !usable(skeletal_type) ||
+        (companion_body && (!manager || manager->GetOuterPrivate() != player))) return std::nullopt;
     auto* hand_mesh = object_field(manager, L"TargetSkeletalMeshComp");
     if (!hand_mesh) {
         hand_mesh = object_field(player, L"Mesh");
     }
-    if (!hand_mesh || !hand_mesh->IsA(skeletal_type)) {
+    if (!hand_mesh || !hand_mesh->IsA(skeletal_type) ||
+        (companion_body && (hand_mesh != companion_body || hand_mesh->GetOuterPrivate() != player || !visible_part(hand_mesh)))) {
         return std::nullopt;
     }
-    if (auto* hidden = scalar(item, L"bHide", L"BoolProperty", 1, item->GetClassPrivate()->GetPropertiesSize());
-        hidden && static_cast<FBoolProperty*>(hidden)->GetPropertyValueInContainer(item)) {
-        return std::nullopt;
-    }
-    for (const bool skeletal : {true, false}) {
-        auto* mesh = object_field(item, skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
-        auto* asset = object_field(mesh, skeletal ? L"SkeletalMesh" : L"StaticMesh");
-        if (!asset || !visible_part(mesh)) {
-            continue;
+    const auto read_flag = [](UObject* object, const wchar_t* name) -> std::optional<bool> {
+        auto* field = scalar(object, name, L"BoolProperty", 1, object->GetClassPrivate()->GetPropertiesSize());
+        return field ? std::optional(static_cast<FBoolProperty*>(field)->GetPropertyValueInContainer(object)) : std::nullopt;
+    };
+    const auto read_item = [&](UObject* item) -> std::optional<HeldItemAppearance> {
+        if (!item || !item->IsA(item_type) || read_flag(item, L"bHide").value_or(companion_body != nullptr) ||
+            (companion_body && read_flag(item, L"bHidden").value_or(true))) return std::nullopt;
+        if (companion_body) {
+            auto* owner = object_field(item, L"Owner");
+            if (owner && owner != player) return std::nullopt;
         }
-        HeldItemAppearance held{};
-        held.mesh = item_name(asset->GetPathName());
-        held.skeletal = skeletal;
-        if (!stock_item_mesh(held.mesh)) {
-            continue;
-        }
-        /// An item can be attached through a small hierarchy of holder components.
-        auto* child = mesh;
-        for (unsigned hops = 0; child && hops < 6; ++hops) {
-            auto* parent = object_field(child, L"AttachParent");
-            if (!parent) {
-                break;
-            }
-            auto* field = scalar(child, L"AttachSocketName", L"NameProperty", sizeof(FName),
-                                 child->GetClassPrivate()->GetPropertiesSize());
-            if (parent == hand_mesh && field) {
-                const auto socket = *field->ContainerPtrToValuePtr<FName>(child);
-                if (socket != FName{}) {
+        for (const bool skeletal : {true, false}) {
+            auto* mesh = object_field(item, skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
+            auto* asset = object_field(mesh, skeletal ? L"SkeletalMesh" : L"StaticMesh");
+            if (!asset || !visible_part(mesh)) continue;
+            HeldItemAppearance held{};
+            held.mesh = item_name(asset->GetPathName());
+            held.skeletal = skeletal;
+            if (!stock_item_mesh(held.mesh)) continue;
+            auto* child = mesh; // Some stock items attach their mesh through an owned arrow component.
+            for (unsigned hops = 0; child && hops < 6; ++hops) {
+                if (companion_body && child->GetOuterPrivate() != item) break;
+                auto* parent = object_field(child, L"AttachParent");
+                if (!parent) break;
+                if (parent == hand_mesh) {
+                    auto* field = scalar(child, L"AttachSocketName", L"NameProperty", sizeof(FName),
+                                         child->GetClassPrivate()->GetPropertiesSize());
+                    const auto socket = field ? *field->ContainerPtrToValuePtr<FName>(child) : FName{};
+                    if (socket == FName{} || (companion_body && !has_item_socket(hand_mesh, socket))) break;
                     held.socket = item_name(socket.ToString());
-                    if (component_offset(mesh, parent, socket, held) && valid_held_item(held)) {
-                        held.stance = capture_held_stance(player);
-                        return held;
-                    }
+                    if (!component_offset(mesh, parent, socket, held) || !valid_held_item(held)) break;
+                    if (captured_mesh) *captured_mesh = mesh;
+                    if (!companion_body) held.stance = capture_held_stance(player);
+                    return held;
                 }
+                child = parent;
             }
-            child = parent;
         }
+        return std::nullopt;
+    };
+    auto* current = object_field(manager, L"CurrentHoldingItem");
+    if (auto held = read_item(current)) return held;
+    if (companion_body && read_flag(player, L"bWeaponEquipped") == true) {
+        auto* weapon = object_field(player, L"RefWeapon");
+        if (weapon != current) return read_item(weapon);
     }
     return std::nullopt;
 }
@@ -1896,7 +1907,7 @@ FWeakObjectPtr spawn_held_visual(UWorld* world, UObject* body, Pose pose, const 
     if (!mesh || !usable(actor_type)) {
         return {};
     }
-    auto* actor = spawn_actor(world, actor_type, pose);
+    auto* actor = spawn_actor(world, actor_type, pose, true);
     if (!actor) {
         return {};
     }
@@ -2128,7 +2139,8 @@ void sync_name_tag(Proxy& proxy, AActor* body, UWorld* world, Pose local, const 
 }
 
 /// Destroys only the inert actor owned by this replica.
-void retire_held_visual(Proxy& proxy) {
+template <typename Replica>
+void retire_held_visual(Replica& proxy) {
     if (auto* actor = static_cast<AActor*>(proxy.held_actor.Get()); usable(actor)) {
         actor->SetActorHiddenInGame(true);
         actor->K2_DestroyActor();
@@ -2142,7 +2154,8 @@ bool same_held_binding(const HeldItemAppearance& a, const HeldItemAppearance& b)
 }
 
 /// Applies equipment to the hand independently of body and animation updates.
-void sync_held_visual(Proxy& proxy, UWorld* world, AActor* body_actor,
+template <typename Replica>
+void sync_held_visual(Replica& proxy, UWorld* world, AActor* body_actor, Pose origin,
                       const std::shared_ptr<const HeldItemAppearance>& desired, ULONGLONG now) {
     if (proxy.held_item != desired && (!proxy.held_item || !desired || !(*proxy.held_item == *desired))) {
         /// A changed grip can reuse the same mesh actor and hand attachment.
@@ -2163,7 +2176,7 @@ void sync_held_visual(Proxy& proxy, UWorld* world, AActor* body_actor,
     }
     proxy.next_held_attempt = now + 1000;
     auto* body = object_field(body_actor, L"SkeletalMeshComponent");
-    proxy.held_actor = spawn_held_visual(world, body, aligned(proxy.pose, proxy.offset), *desired);
+    proxy.held_actor = spawn_held_visual(world, body, origin, *desired);
 }
 
 /// Returns the owned replica component selected by a cosmetic effect.
@@ -5467,7 +5480,7 @@ struct GameBridge::Impl {
             if (!usable(actor) || actor->GetWorld() != world) {
                 continue;
             }
-            sync_held_visual(proxy, world, actor, peer.held_item, now);
+            sync_held_visual(proxy, world, actor, aligned(proxy.pose, proxy.offset), peer.held_item, now);
             if (now - proxy.renewed >= 3000) {
                 renew(actor);
                 proxy.collision.refresh();
@@ -5814,7 +5827,7 @@ struct GameBridge::Impl {
             name_roster = std::move(party_health);
         }
         present(actor, world, pose, remotes, now);
-        companion_display.show(world, map, remotes, now, log);
+        companion_display.show(actor, world, map, pose, remotes, now, log);
         player_reflections.update(actor, world, proxies, companion_display, now);
         enemy_mirror.show(world, map, enemies, corpse_view.get(), now, log);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),

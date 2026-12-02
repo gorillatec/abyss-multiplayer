@@ -26,7 +26,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "41"; // Carries the host's collected stock plant states with loot.
+constexpr char LobbyVersion[] = "42"; // Shares stock companion held tools through reliable slot details.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.

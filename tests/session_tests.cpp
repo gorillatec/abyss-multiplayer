@@ -307,6 +307,150 @@ void streams_stock_companion_motion() {
     require(!owner.next_packet(), "stationary supporters send no per-frame traffic");
 }
 
+// Carries one stock held tool on its owner's authenticated slot without changing movement packets.
+void shares_stock_companion_tools() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto& outsider = net.sessions[C];
+    auto deep = sample(First);
+    deep.campaign = Campaign::deep;
+    auto hello = deep;
+    hello.campaign = Campaign::hello;
+    auto controlled = deep;
+    auto pick = std::make_shared<HeldItemAppearance>();
+    pick->mesh = "/Game/MadeInAbyss/Items/4396Pickel/S_4396Pickel.S_4396Pickel";
+    pick->socket = "Hand_R";
+    pick->location = {2.5f, 11.0f, -5.0f};
+    auto& follower = controlled.companions[0];
+    follower = companion(2, 1, 130);
+    follower.held_item = pick;
+    host.update(deep, 0);
+    owner.update(controlled, 0);
+    viewer.update(deep, 0);
+    outsider.update(hello, 0);
+    net.flush();
+    require(visible(host, A)->companions[0].held_item && visible(viewer, A)->companions[0].held_item &&
+            *visible(viewer, A)->companions[0].held_item == *pick && !visible(outsider, A)->companions[0].held_item,
+            "an equipped companion is visible on first admission only in the owner's campaign");
+
+    auto sword = std::make_shared<HeldItemAppearance>(*pick);
+    sword->mesh = "/Game/MadeInAbyss/Items/4403Machete/S_4403Machete.S_4403Machete";
+    sword->rotation = {0, 80, -10};
+    follower.held_item = sword;
+    owner.update(controlled, 20);
+    const auto changed = take(owner);
+    require(changed.reliable && !owner.next_packet(), "a tool change produces a single reliable detail");
+    auto malformed = changed;
+    malformed.bytes.push_back(123);
+    deliver(host, A, malformed);
+    auto unreliable = changed;
+    unreliable.reliable = false;
+    deliver(host, A, unreliable);
+    require(!host.next_packet() && *visible(host, A)->companions[0].held_item == *pick,
+            "bad or unreliable details cannot replace held tools");
+    deliver(host, A, changed);
+    const auto relayed = take(host);
+    require(relayed.peer == B && relayed.reliable && !host.next_packet(), "tool details relay only to matching viewers and never echo");
+    deliver(viewer, C, relayed);
+    require(*visible(viewer, A)->companions[0].held_item == *pick, "another guest cannot impersonate the host");
+    deliver(viewer, Host, relayed);
+    require(*visible(viewer, A)->companions[0].held_item == *sword, "the authenticated owner changes only its companion tool");
+
+    follower.held_item = std::make_shared<HeldItemAppearance>(*sword);
+    owner.update(controlled, 21);
+    require(!owner.next_packet(), "equivalent gear does not resend");
+    follower.pose.x += 8;
+    owner.update(controlled, 50);
+    const auto motion = take(owner);
+    require(!motion.reliable && motion.bytes.size() == 40 && !owner.next_packet(), "the active companion tool adds no pose bytes");
+    deliver(host, A, motion);
+    net.flush();
+    outsider.update(deep, 51);
+    net.flush();
+    require(visible(outsider, A)->companions[0].held_item && *visible(outsider, A)->companions[0].held_item == *sword,
+            "late viewers get the current tool without a new equipment change");
+
+    follower.held_item.reset();
+    owner.update(controlled, 52);
+    const auto clear = take(owner);
+    require(clear.reliable && clear.bytes.size() == 14 && !owner.next_packet(), "clearing the tool sends an empty reliable detail");
+    deliver(host, A, clear);
+    net.flush();
+    deliver(host, A, changed);
+    deliver(viewer, Host, relayed);
+    require(!host.next_packet() && !visible(viewer, A)->companions[0].held_item &&
+            !visible(outsider, A)->companions[0].held_item, "an older revision cannot revive a cleared tool");
+
+    ++follower.instance;
+    owner.update(controlled, 53);
+    net.flush();
+    deliver(host, A, changed);
+    deliver(viewer, Host, relayed);
+    require(!host.next_packet() && visible(viewer, A)->companions[0].instance == 2 &&
+            !visible(viewer, A)->companions[0].held_item, "an old occupant's tool cannot bind to a replacement in the same slot");
+}
+
+// Publishes each companion's measured stock collision with its reliable slot baseline only.
+void shares_stock_companion_capsules() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto player = sample(First);
+    auto& follower = player.companions[0];
+    follower = companion(2, 1, 130);
+    const CompanionCapsule stock{35.0f, 62.0f, {4.5f, -1.25f, 62.0f}};
+    follower.capsule = stock;
+    host.update(sample(First), 0);
+    owner.update(player, 0);
+    viewer.update(sample(Second), 0);
+    net.flush();
+    require(visible(host, A)->companions[0].capsule == stock && !visible(viewer, A),
+            "the host accepts measured dimensions and keeps them in the owner world");
+    viewer.update(sample(First), 1);
+    net.flush();
+    require(visible(viewer, A)->companions[0].capsule == stock, "a late viewer gets the exact stock center offset");
+
+    follower.capsule->half_height = 64.0f;
+    owner.update(player, 2);
+    const auto shape = take(owner);
+    require(shape.reliable && !owner.next_packet(), "a shape change sends one independent reliable baseline");
+    constexpr std::size_t ShapeFlag = 46; // After slot identity and initial pose in the guest descriptor.
+    auto malformed = shape;
+    malformed.bytes[ShapeFlag] = 2;
+    deliver(host, A, malformed);
+    malformed = shape;
+    std::fill_n(malformed.bytes.begin() + ShapeFlag + 1, 4, std::uint8_t{0}); // Invalid radius of zero.
+    deliver(host, A, malformed);
+    require(visible(host, A)->companions[0].capsule == stock && !host.next_packet(), "malformed geometry cannot change the active slot");
+    deliver(host, A, shape);
+    net.flush();
+    require(visible(viewer, A)->companions[0].capsule == follower.capsule, "valid refreshed dimensions reach the viewer");
+
+    follower.pose.x += 5;
+    owner.update(player, 50);
+    const auto move = take(owner);
+    require(!move.reliable && move.bytes.size() == 40, "movement carries no collision dimensions");
+    deliver(host, A, move);
+    net.flush();
+    require(visible(viewer, A)->companions[0].capsule == follower.capsule, "ordinary movement preserves the reliable shape");
+
+    follower.capsule->offset[0] = std::numeric_limits<float>::quiet_NaN();
+    owner.update(player, 51);
+    net.flush();
+    require(!visible(viewer, A)->companions[0].capsule && visible(viewer, A)->companions[0].instance == 1,
+            "invalid local measurements omit the blocker while preserving the companion visual");
+    follower = {};
+    owner.update(player, 52);
+    const auto removed = take(owner);
+    require(removed.reliable && removed.bytes.size() == 12, "slot removal keeps its short reliable format");
+    deliver(host, A, removed);
+    net.flush();
+    require(!visible(viewer, A)->companions[0].stock_id, "vacating a slot clears its geometry");
+}
+
 // A stop takes the next send slot even if its final position has changed.
 void sends_a_prompt_stop() {
     Network net{A, B};
@@ -3210,6 +3354,8 @@ int main() {
     visibility_and_movement();
     shares_stock_companions();
     streams_stock_companion_motion();
+    shares_stock_companion_tools();
+    shares_stock_companion_capsules();
     sends_a_prompt_stop();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();

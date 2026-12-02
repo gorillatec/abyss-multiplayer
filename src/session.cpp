@@ -2800,36 +2800,49 @@ void Session::update_loot(const LootView& view) {
     }
 }
 
+namespace {
+
+/// Selects a viewer's nearest rows and returns them in the stable order used by loot deltas.
+template <typename Row, typename Key, typename Distance>
+std::vector<const Row*> visible_loot_rows(const std::vector<Row>& rows, std::size_t limit,
+                                        Key Row::* key, Distance distance) {
+    std::vector<const Row*> selected;
+    selected.reserve(std::min(limit, rows.size()));
+    if (rows.size() <= limit) {
+        for (const auto& row : rows) selected.push_back(&row);
+        return selected;
+    }
+    struct RankedRow {
+        const Row* row;
+        float distance;
+    };
+    std::vector<RankedRow> ranked;
+    ranked.reserve(rows.size());
+    for (const auto& row : rows) ranked.push_back({&row, distance(row)});
+    const auto keep_end = ranked.begin() + static_cast<std::ptrdiff_t>(limit);
+    std::nth_element(ranked.begin(), keep_end, ranked.end(), [key](const auto& left, const auto& right) {
+        return left.distance == right.distance ? left.row->*key < right.row->*key : left.distance < right.distance;
+    });
+    for (auto it = ranked.begin(); it != keep_end; ++it) selected.push_back(it->row);
+    std::sort(selected.begin(), selected.end(), [key](const auto* left, const auto* right) {
+        return left->*key < right->*key;
+    });
+    return selected;
+}
+
+} // namespace
+
 void Session::send_loot(PeerId peer, Guest& guest) {
-    std::vector<const LootVisual*> visible;
-    visible.reserve(loot_.items.size());
-    for (const auto& item : loot_.items) visible.push_back(&item);
-    if (visible.size() > MaxSharedLoot) {
-        std::partial_sort(visible.begin(), visible.begin() + MaxSharedLoot, visible.end(), [&](const auto* first, const auto* second) {
-            const auto a = loot_distance_squared(guest.presence.pose, first->pose);
-            const auto b = loot_distance_squared(guest.presence.pose, second->pose);
-            return a == b ? first->id < second->id : a < b;
+    const auto& origin = guest.presence.pose;
+    const auto visible = visible_loot_rows(loot_.items, MaxSharedLoot, &LootVisual::id, [&](const LootVisual& item) {
+        return loot_distance_squared(origin, item.pose);
+    });
+    // Spent plants never take an active pickup's roster slot.
+    const auto harvested = visible_loot_rows(loot_.harvested_plants, MaxHarvestedPlants, &HarvestedPlant::placement,
+        [&](const HarvestedPlant& plant) {
+            const auto& position = plant.body.position;
+            return loot_distance_squared(origin, {position[0], position[1], position[2]});
         });
-        visible.resize(MaxSharedLoot);
-        std::sort(visible.begin(), visible.end(), [](const auto* first, const auto* second) { return first->id < second->id; });
-    }
-    std::vector<const HarvestedPlant*> harvested; // Spent plants never take an active pickup's roster slot.
-    harvested.reserve(loot_.harvested_plants.size());
-    for (const auto& plant : loot_.harvested_plants) harvested.push_back(&plant);
-    if (harvested.size() > MaxHarvestedPlants) {
-        const auto distance = [&](const HarvestedPlant& plant) {
-            const auto& p = plant.body.position;
-            return loot_distance_squared(guest.presence.pose, {p[0], p[1], p[2]});
-        };
-        std::partial_sort(harvested.begin(), harvested.begin() + MaxHarvestedPlants, harvested.end(), [&](const auto* first, const auto* second) {
-            const auto a = distance(*first), b = distance(*second);
-            return a == b ? first->placement < second->placement : a < b;
-        });
-        harvested.resize(MaxHarvestedPlants);
-        std::sort(harvested.begin(), harvested.end(), [](const auto* first, const auto* second) {
-            return first->placement < second->placement;
-        });
-    }
     auto& previous = guest.sent_loot;
     const bool delta = loot_.map && previous.map == loot_.map && guest.loot_revision;
     if (delta && previous.depleted_mines == loot_.depleted_mines && previous.depleted_gathers == loot_.depleted_gathers &&

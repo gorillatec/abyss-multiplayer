@@ -320,16 +320,23 @@
             event->GetNumParms() == 0 && event->GetParmsSize() == 0 ? event : nullptr;
     }
 
+    /// Resolves the same two visual-only stock calls for local presentation and host commits.
+    static std::array<UFunction*, 2> gather_fade_events(AActor* actor) {
+        auto* owner = find(GatheringClass);
+        return {
+            gather_visual_event(actor, owner,
+                L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C:MeshBeforeFadeOut"),
+            gather_visual_event(actor, owner,
+                L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C:MeshAfterFadeIn")
+        };
+    }
+
     /// Commits the host's native record before awarding the stock base quantity to the guest.
     static bool consume_gather(AActor* actor, const Gather& resource) {
         const auto current = usable(actor) ? gather(actor, pickup_world(actor)) : std::nullopt;
         if (!current || current->state != resource.state || current->map != resource.map ||
             current->index != resource.index || current->item != resource.item || current->survey != resource.survey) return false;
-        auto* owner = find(GatheringClass);
-        auto* fade_before = gather_visual_event(actor, owner,
-            L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C:MeshBeforeFadeOut");
-        auto* fade_after = gather_visual_event(actor, owner,
-            L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickCollecting.BP_GimmickCollecting_C:MeshAfterFadeIn");
+        const auto [fade_before, fade_after] = gather_fade_events(actor);
         auto* enabled = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
         if (!fade_before || !fade_after || !enabled || !gathering_state(resource, true) || gathering_state(resource) != 1) return false;
         static_cast<FBoolProperty*>(enabled)->SetPropertyValueInContainer(actor, false);
@@ -547,7 +554,7 @@ private:
     }
 
     /// Reads or restores the exact Alpha value used by the stock timeline.
-    static std::optional<float> mining_alpha(UObject* material, std::optional<float> restore = {}) {
+    static std::optional<float> stock_fade_alpha(UObject* material, std::optional<float> restore = {}) {
         auto* call = function(restore ? L"/Script/Engine.MaterialInstanceDynamic:SetScalarParameterValue" :
                                        L"/Script/Engine.MaterialInstanceDynamic:K2_GetScalarParameterValue", 2, 16);
         if (!usable(material) || !call || material->GetClassPrivate() != call->GetOuterPrivate()) return std::nullopt;
@@ -564,19 +571,129 @@ private:
     }
 
     /// Reads only the mesh's first material override, where the stock fade writes its MID.
-    static std::optional<UObject*> mining_override(UObject* rock) {
+    static std::optional<UObject*> first_material_override(UObject* mesh) {
         auto* owner = find(L"/Script/Engine.MeshComponent");
-        auto* field = scalar(rock, L"OverrideMaterials", L"ArrayProperty", sizeof(FScriptArray),
-                             rock->GetClassPrivate()->GetPropertiesSize());
+        auto* field = scalar(mesh, L"OverrideMaterials", L"ArrayProperty", sizeof(FScriptArray),
+                             mesh->GetClassPrivate()->GetPropertiesSize());
         auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
         if (!usable(owner) || !inner || field->GetOwnerVariant().ToUObject() != owner ||
             inner->GetClass().GetFName().ToString() != L"ObjectProperty" || inner->GetElementSize() != sizeof(UObject*)) {
             return std::nullopt;
         }
-        auto* materials = field->ContainerPtrToValuePtr<FScriptArray>(rock);
+        auto* materials = field->ContainerPtrToValuePtr<FScriptArray>(mesh);
         auto* entries = static_cast<UObject* const*>(materials->GetData());
         if (materials->Num() < 0 || materials->Max() < materials->Num() || (materials->Num() && !entries)) return std::nullopt;
         return materials->Num() ? entries[0] : nullptr;
+    }
+
+    /// Finds the two authored TimelineComponents on the verified stock plant.
+    static UObject* gather_timeline(AActor* actor, std::size_t index) {
+        auto* timeline = object_field(actor, index == 0 ? L"FadeOut" : L"Fade2In");
+        return timeline && timeline->GetOuterPrivate() == actor &&
+            timeline->GetClassPrivate() == find(L"/Script/Engine.TimelineComponent") ? timeline : nullptr;
+    }
+
+    /// Confirms the real stock MID is still the first material on the corresponding native mesh.
+    static UObject* gather_fade_material(AActor* actor, std::size_t index) {
+        auto* mesh = gather_part(actor, index);
+        auto* material = object_field(actor, index == 0 ? L"MaterialInstance0" : L"MaterialInstance1");
+        return mesh && material && material->GetOuterPrivate() == mesh && first_material_override(mesh) == material
+            ? material : nullptr;
+    }
+
+    /// Checks one native TimelineComponent or ActorComponent flag.
+    static std::optional<bool> gather_timeline_flag(UObject* timeline, const wchar_t* path) {
+        auto* call = function(path, 1, 8);
+        auto* output = call ? scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
+        if (!output || !timeline->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return std::nullopt;
+        alignas(8) std::array<std::byte, 8> frame{};
+        timeline->ProcessEvent(call, frame.data());
+        return static_cast<FBoolProperty*>(output)->GetPropertyValueInContainer(frame.data());
+    }
+
+    /// Validates or restores the idle stock place in a timeline without firing its notifies.
+    static bool gather_timeline_reset(UObject* timeline, const GatherFadeTrack& previous, bool restore) {
+        auto* stop = function(L"/Script/Engine.TimelineComponent:Stop", 0, 0);
+        auto* deactivate = function(L"/Script/Engine.ActorComponent:Deactivate", 0, 0);
+        auto* rate = function(L"/Script/Engine.TimelineComponent:SetPlayRate", 1, 8);
+        auto* seek = function(L"/Script/Engine.TimelineComponent:SetPlaybackPosition", 3, 8);
+        auto* rate_value = rate ? scalar(rate, L"NewRate", L"FloatProperty", 4, rate->GetParmsSize()) : nullptr;
+        auto* position = seek ? scalar(seek, L"NewPosition", L"FloatProperty", 4, seek->GetParmsSize()) : nullptr;
+        auto* type = timeline->GetClassPrivate();
+        if (!stop || !deactivate || !rate_value || !position || stop->GetOuterPrivate() != type ||
+            rate->GetOuterPrivate() != type || seek->GetOuterPrivate() != type ||
+            !timeline->IsA(static_cast<UClass*>(deactivate->GetOuterPrivate())) ||
+            !scalar(seek, L"bFireEvents", L"BoolProperty", 1, seek->GetParmsSize()) ||
+            !scalar(seek, L"bFireUpdate", L"BoolProperty", 1, seek->GetParmsSize())) return false;
+        if (!restore) return true;
+        timeline->ProcessEvent(stop, nullptr);
+        timeline->ProcessEvent(deactivate, nullptr);
+        alignas(8) std::array<std::byte, 8> frame{};
+        *rate_value->ContainerPtrToValuePtr<float>(frame.data()) = previous.rate;
+        timeline->ProcessEvent(rate, frame.data());
+        frame = {};
+        *position->ContainerPtrToValuePtr<float>(frame.data()) = previous.position;
+        timeline->ProcessEvent(seek, frame.data()); // bFireEvents and bFireUpdate stay false.
+        return true;
+    }
+
+    /// Starts the native opacity transition only after both original tracks can be restored.
+    static std::optional<GatherFade> start_gather_fade(AActor* actor) {
+        if (!stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return std::nullopt;
+        const auto [fade_before, fade_after] = gather_fade_events(actor);
+        auto* before = gather_part(actor, 0);
+        if (!fade_before || !fade_after || !before) return std::nullopt;
+        GatherFade fade;
+        for (std::size_t index = 0; index < fade.tracks.size(); ++index) {
+            auto* timeline = gather_timeline(actor, index);
+            auto* material = gather_fade_material(actor, index);
+            if (!timeline || !material || !object_field(gather_part(actor, index), L"StaticMesh") ||
+                native_float(timeline, L"/Script/Engine.TimelineComponent:GetTimelineLength") != 0.5f ||
+                gather_timeline_flag(timeline, L"/Script/Engine.TimelineComponent:IsPlaying") != false ||
+                gather_timeline_flag(timeline, L"/Script/Engine.TimelineComponent:IsReversing") != false ||
+                gather_timeline_flag(timeline, L"/Script/Engine.ActorComponent:IsActive") != false) return std::nullopt;
+            const auto rate = native_float(timeline, L"/Script/Engine.TimelineComponent:GetPlayRate");
+            const auto position = native_float(timeline, L"/Script/Engine.TimelineComponent:GetPlaybackPosition");
+            const auto alpha = stock_fade_alpha(material);
+            if (!rate || !std::isfinite(*rate) || *rate <= 0.0f || !position || !std::isfinite(*position) ||
+                *position < 0.0f || *position > 0.5f || !alpha) return std::nullopt;
+            auto& previous = fade.tracks[index];
+            previous = {EffectIdentity(timeline), EffectIdentity(material), *alpha, *rate, *position};
+            if (!gather_timeline_reset(timeline, previous, false)) return std::nullopt;
+        }
+        pickup_visibility(before, true, false);
+        actor->SetActorHiddenInGame(false);
+        actor->ProcessEvent(fade_before, nullptr);
+        actor->ProcessEvent(fade_after, nullptr);
+        return fade;
+    }
+
+    /// Keeps the stock callbacks in charge until both exact timelines have stopped.
+    static std::optional<bool> gather_fade_playing(AActor* actor, const GatherFade& fade) {
+        bool playing{};
+        for (std::size_t index = 0; index < fade.tracks.size(); ++index) {
+            auto* timeline = gather_timeline(actor, index);
+            auto* material = gather_fade_material(actor, index);
+            const auto& saved = fade.tracks[index];
+            if (!timeline || !material || !saved.timeline.matches(timeline) || !saved.material.matches(material)) {
+                return std::nullopt;
+            }
+            const auto running = gather_timeline_flag(timeline, L"/Script/Engine.TimelineComponent:IsPlaying");
+            if (!running) return std::nullopt;
+            playing |= *running;
+        }
+        return playing;
+    }
+
+    /// Stops only this lease's verified tracks and restores their own original opacity and position.
+    static void restore_gather_fade(AActor* actor, const GatherFade& fade) {
+        for (std::size_t index = 0; index < fade.tracks.size(); ++index) {
+            auto* timeline = gather_timeline(actor, index);
+            auto* material = gather_fade_material(actor, index);
+            const auto& saved = fade.tracks[index];
+            if (timeline && saved.timeline.matches(timeline)) gather_timeline_reset(timeline, saved, true);
+            if (material && saved.material.matches(material)) stock_fade_alpha(material, saved.alpha);
+        }
     }
 
     /// Validates the native setter used to restore the stock asset's own default slot.
@@ -601,12 +718,12 @@ private:
     static bool animate_mining_lease(AActor* actor, const MiningNode& node, MiningLease& lease) {
         auto* field = scalar(actor, L"RockMeshMaterial", L"ObjectProperty", sizeof(UObject*),
                              actor->GetClassPrivate()->GetPropertiesSize());
-        const auto original = mining_override(node.rock);
+        const auto original = first_material_override(node.rock);
         if (!field || !original) return false;
         auto* material = *field->ContainerPtrToValuePtr<UObject*>(actor);
         if (!material && !*original && mining_material_setter(node.rock) && start_legacy_mining_fade(actor)) {
             auto* created = object_field(actor, L"RockMeshMaterial");
-            if (created && created->GetOuterPrivate() == node.rock && mining_override(node.rock) == created) {
+            if (created && created->GetOuterPrivate() == node.rock && first_material_override(node.rock) == created) {
                 lease.fade_material = EffectIdentity(created);
                 lease.created_fade_material = true;
                 return true;
@@ -614,7 +731,7 @@ private:
             return false;
         }
         if (!usable(material) || *original != material || material->GetOuterPrivate() != node.rock) return false;
-        const auto alpha = mining_alpha(material);
+        const auto alpha = stock_fade_alpha(material);
         if (!alpha || !mining_fade_timeline(actor, true)) return false;
         lease.fade_material = EffectIdentity(material);
         lease.fade_alpha = alpha;
@@ -673,15 +790,15 @@ private:
         auto* material = object_field(actor, L"RockMeshMaterial");
         if (material && material->GetOuterPrivate() == node.rock && lease.fade_material.matches(material)) {
             mining_fade_timeline(actor, false);
-            if (lease.fade_alpha) mining_alpha(material, *lease.fade_alpha);
-            if (lease.created_fade_material && mining_override(node.rock) == material) {
+            if (lease.fade_alpha) stock_fade_alpha(material, *lease.fade_alpha);
+            if (lease.created_fade_material && first_material_override(node.rock) == material) {
                 auto* clear = mining_material_setter(node.rock);
                 auto* field = scalar(actor, L"RockMeshMaterial", L"ObjectProperty", sizeof(UObject*),
                                      actor->GetClassPrivate()->GetPropertiesSize());
                 if (clear && field) {
                     alignas(8) std::array<std::byte, 16> frame{}; // Slot zero, null override restores the mesh default.
                     node.rock->ProcessEvent(clear, frame.data());
-                    if (mining_override(node.rock) == nullptr) *field->ContainerPtrToValuePtr<UObject*>(actor) = nullptr;
+                    if (first_material_override(node.rock) == nullptr) *field->ContainerPtrToValuePtr<UObject*>(actor) = nullptr;
                 }
             }
         }

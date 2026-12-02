@@ -47,10 +47,26 @@ class SharedLootNative {
     };
     using GatherParts = std::array<std::optional<GatherPartLease>, GatherPartFields.size()>;
 
+    /// Restorable state of one exact stock opacity timeline and its mesh material.
+    struct GatherFadeTrack {
+        EffectIdentity timeline{}, material{};
+        float alpha{}, rate{}, position{};
+    };
+
+    /// A single pair of guest-owned visual playback leases for an observed harvest.
+    struct GatherFade {
+        std::array<GatherFadeTrack, 2> tracks{};
+        bool running{true};
+    };
+
     /// Keeps one local plant's original visibility and checked stock placement key.
     struct GatherLease {
+        enum class Phase { unseen, available, spent };
         GatherParts parts;
         std::uint64_t placement{};
+        std::optional<Pose> anchor{}; // Stationary stock actor origin, expressed in the same map as the host row.
+        Phase phase{Phase::unseen};
+        std::optional<GatherFade> fade{};
     };
 
     /// Native actor properties temporarily changed to prevent duplicate loot.
@@ -456,10 +472,11 @@ private:
     }
 
     /// Shows only the stock collected mesh once the host has committed this authored plant.
-    static bool display_gather_parts(AActor* actor, GatherParts& parts, bool spent) {
+    static bool display_gather_parts(AActor* actor, GatherParts& parts, bool spent, bool fading = false) {
         auto* after = spent ? gather_part(actor, 1) : nullptr;
         const bool collected_visible = after && object_field(after, L"StaticMesh");
         for (std::size_t index = 0; index < parts.size(); ++index) {
+            if (fading && index < 2) continue; // The stock timelines own visibility during the fade.
             auto* component = spent && index == 1 ? after : gather_part(actor, index);
             const auto visible = component ? enemy_flag(component, L"bVisible") : std::nullopt;
             if (!visible) continue;
@@ -487,7 +504,10 @@ private:
     static void restore(const VisibilityLease& prior) {
         auto* actor = static_cast<AActor*>(prior.actor.Get());
         if (usable(actor)) {
-            if (prior.gathering) restore_gather_parts(actor, prior.gathering->parts);
+            if (prior.gathering) {
+                if (prior.gathering->fade) restore_gather_fade(actor, *prior.gathering->fade);
+                restore_gather_parts(actor, prior.gathering->parts);
+            }
             auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
                                  actor->GetClassPrivate()->GetPropertiesSize());
             if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, prior.interactable);
@@ -567,7 +587,7 @@ private:
     }
 
     /// Holds one reversible visibility lease when the current guest world owns a duplicate.
-    void suppress_actor(AActor* actor) {
+    void suppress_actor(AActor* actor, const LootView* view = nullptr) {
         if (!usable(actor) || pickup_world(actor) != guest_world_) return;
         auto* dead = corpse_enemy(actor, guest_world_);
         const auto state = std::find_if(hidden_.begin(), hidden_.end(), [actor](const auto& prior) {
@@ -582,8 +602,13 @@ private:
             auto prior = hide(actor, !dead);
             if (!prior) return;
             if (gathering) {
-                prior->gathering.emplace().placement = spent_gather_placement(actor, *gathering);
-                show_gather_lease(actor, *prior->gathering);
+                auto& lease = prior->gathering.emplace();
+                lease.placement = spent_gather_placement(actor, *gathering);
+                if (lease.placement) {
+                    const auto pose = actor_pose(actor);
+                    if (finite(pose)) lease.anchor = pose;
+                }
+                show_gather_lease(actor, lease, view);
             }
             if (!dead || hide_body(dead, prior->body)) hidden_.push_back(std::move(*prior));
             else restore(*prior);
@@ -599,18 +624,57 @@ private:
             if (actor->GetActorEnableCollision() || enemy_flag(actor, L"bInteractable").value_or(false)) {
                 if (!hide(actor, true)) return;
             }
-            show_gather_lease(actor, *state->gathering);
+            show_gather_lease(actor, *state->gathering, view);
             return;
         }
         if (!enemy_flag(actor, L"bHidden").value_or(false) || actor->GetActorEnableCollision() ||
             enemy_flag(actor, L"bInteractable").value_or(false)) hide(actor, !dead);
     }
 
-    /// Uses the local actor's original after mesh and materials without changing its stock save record.
-    void show_gather_lease(AActor* actor, GatherLease& lease) const {
+    /// Identifies a previously displayed authoritative plant without relying on the guest's private pickup state.
+    static bool host_gather_visible(AActor* actor, const GatherLease& lease, const LootView& view) {
+        if (!lease.anchor) return false;
+        const auto nearby = [&](const LootVisual& item) {
+            return gather_loot(item.kind) && item.kind != LootKind::gather_marker && !item.fade_ms &&
+                loot_distance_squared(*lease.anchor, item.pose) <= 1.0f;
+        };
+        const auto first = std::find_if(view.items.begin(), view.items.end(), nearby);
+        if (first == view.items.end()) return false;
+        auto* before = gather_part(actor, 0);
+        const auto mesh = before ? mesh_path(before, L"StaticMesh") : std::string{};
+        return !mesh.empty() && std::count_if(first, view.items.end(), [&](const LootVisual& item) {
+            return nearby(item) && item.mesh == mesh;
+        }) == 1;
+    }
+
+    /// Uses the local actor's original meshes and materials without changing its stock save record.
+    void show_gather_lease(AActor* actor, GatherLease& lease, const LootView* view) const {
         const bool spent = lease.placement && std::binary_search(guest_spent_gathers_.begin(), guest_spent_gathers_.end(),
                                                                  lease.placement);
-        const bool shown = display_gather_parts(actor, lease.parts, spent);
+        if (!spent) {
+            if (lease.fade) {
+                restore_gather_fade(actor, *lease.fade);
+                lease.fade.reset();
+            }
+            if (lease.phase == GatherLease::Phase::spent) lease.phase = GatherLease::Phase::unseen;
+            if (view && lease.phase == GatherLease::Phase::unseen && host_gather_visible(actor, lease, *view)) {
+                lease.phase = GatherLease::Phase::available;
+            }
+        } else {
+            if (lease.phase == GatherLease::Phase::available) lease.fade = start_gather_fade(actor);
+            lease.phase = GatherLease::Phase::spent;
+        }
+        if (lease.fade && lease.fade->running) {
+            const auto playing = gather_fade_playing(actor, *lease.fade);
+            if (!playing) {
+                restore_gather_fade(actor, *lease.fade);
+                lease.fade.reset();
+            } else {
+                lease.fade->running = *playing;
+            }
+        }
+        const bool fading = lease.fade && lease.fade->running;
+        const bool shown = display_gather_parts(actor, lease.parts, spent, fading);
         if (enemy_flag(actor, L"bHidden") == shown) actor->SetActorHiddenInGame(!shown);
     }
 
@@ -1029,7 +1093,7 @@ public:
                 }
                 mirror_mining(actor, *mine, false);
             } else {
-                suppress_actor(actor);
+                suppress_actor(actor, view);
             }
         }, pickup_world);
     }

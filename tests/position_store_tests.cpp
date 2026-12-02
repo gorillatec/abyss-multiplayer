@@ -5,7 +5,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 
 #include <windows.h>
@@ -54,7 +56,8 @@ bool matches(const PlayerCheckpoint& left, const PlayerCheckpoint& right) {
     return left.map == right.map && left.level == right.level && left.campaign == right.campaign &&
            left.pose.x == right.pose.x && left.pose.y == right.pose.y && left.pose.z == right.pose.z &&
            left.pose.yaw == right.pose.yaw && !left.pose.velocity.x && !left.pose.velocity.y &&
-           !left.pose.velocity.z && left.vitals == right.vitals;
+           !left.pose.velocity.z && left.vitals == right.vitals &&
+           same_stock_checkpoint(left.stock, right.stock) && left.live == right.live;
 }
 
 // Writes one deliberately malformed record to the test file.
@@ -116,8 +119,13 @@ int main() {
     corrupt(scratch.path, "ABYSS_POSITION 1\n321 60 2\n-34 56 78 -179\n");
     saved = reopened.load(SecondPlayer);
     require(saved && matches(*saved, second), "legacy position-only checkpoints still load without vitals");
-    corrupt(scratch.path, "ABYSS_POSITION 3\n321 60 2\n-34 56 78 -179\n");
+    corrupt(scratch.path, "ABYSS_POSITION 4\n321 60 2\n-34 56 78 -179\n");
     require(!store.load(SecondPlayer), "accepted an unsupported version");
+    corrupt(scratch.path, "ABYSS_POSITION 2\n321 60 2\n-34 56 78 -179\n200 50 100\n");
+    auto with_legacy_gauges = second;
+    with_legacy_gauges.vitals = PlayerVitals{200, 50, 100};
+    saved = reopened.load(SecondPlayer);
+    require(saved && matches(*saved, with_legacy_gauges), "version-two gauges no longer load");
     corrupt(scratch.path, "ABYSS_POSITION 2\n321 60 2\n-34 56 78 -179\n200 50\n");
     require(!store.load(SecondPlayer), "accepted a truncated vitals trailer");
     corrupt(scratch.path, "ABYSS_POSITION 2\n321 60 2\n-34 56 78 -179\n200 50 10001\n");
@@ -195,6 +203,81 @@ int main() {
         require(static_cast<bool>(file << header << '\n' << only_host << '\n'), "could not truncate slot fixture");
     }
     require(!loaded->load_slot(35), "accepted a truncated snapshot after a complete host record");
+
+    // Exercise a large expanded record independently of the older save fixtures.
+    const auto expanded_dir = scratch.path / L"detailed" / L"deep" / L"players";
+    const PositionStore expanded(expanded_dir);
+    auto detailed = first;
+    auto stock = std::make_shared<PlayerStockCheckpoint>();
+    stock->money = 48250;
+    stock->backpack_id = 1;
+    stock->selected_item = 4396;
+    for (std::int32_t item_id = 4396; item_id < 4780; ++item_id) stock->bags[0].push_back({item_id, 1, 23});
+    stock->bags[1] = {{4123, 4, 0}};
+    stock->bags[2] = {{4179, 1, 0}};
+    stock->companions = {1, 2};
+    stock->equipped_items = {4396, 4397};
+    stock->costume = {21, 22};
+    detailed.stock = stock;
+    PlayerLiveCheckpoint live{};
+    live.flags = 3;
+    live.conditions = 9;
+    live.timers = {3.5f, 0.0f, 0.0f, 12.25f, 0.0f, 0.0f};
+    detailed.live = live;
+    auto details_only = detailed;
+    details_only.vitals.reset();
+    require(expanded.save(FirstPlayer, detailed) && expanded.save(SecondPlayer, details_only),
+            "expanded checkpoint was not written");
+    saved = expanded.load(FirstPlayer);
+    require(saved && matches(*saved, detailed), "version-three player state changed after reload");
+    saved = expanded.load(SecondPlayer);
+    require(saved && matches(*saved, details_only), "expanded checkpoint required gauges");
+
+    auto next_location = first;
+    next_location.pose.x += 10;
+    next_location.vitals.reset();
+    require(expanded.save(FirstPlayer, next_location), "position-only autosave failed");
+    auto expected = detailed;
+    expected.pose.x = next_location.pose.x;
+    saved = expanded.load(FirstPlayer);
+    require(saved && matches(*saved, expected), "position-only autosave discarded detailed state");
+    const auto detailed_slot = expanded.save_slot(0, "Detailed checkpoint", FirstPlayer, {{FirstPlayer, next_location}});
+    require(detailed_slot.has_value(), "expanded named slot was not written");
+    const auto detailed_snapshot = expanded.load_slot(*detailed_slot);
+    require(detailed_snapshot && detailed_snapshot->size() == 2 &&
+            matches(detailed_snapshot->at(0).second, expected) &&
+            matches(detailed_snapshot->at(1).second, details_only),
+            "expanded named slot lost details for an active or offline player");
+
+    require(expanded.save(FirstPlayer, second), "cross-map checkpoint was not written");
+    auto moved = second;
+    moved.vitals = detailed.vitals;
+    moved.stock = stock;
+    saved = expanded.load(FirstPlayer);
+    require(saved && matches(*saved, moved), "cross-map save lost stock details or retained obsolete live flags");
+
+    auto over_limit = detailed;
+    auto overstock = std::make_shared<PlayerStockCheckpoint>(*stock);
+    overstock->bags[0].resize(MaxSavedItemsPerBag + 1, {4396, 1, 23});
+    over_limit.stock = overstock;
+    require(!expanded.save(FirstPlayer, over_limit), "over-capacity stock data was written");
+    saved = expanded.load(FirstPlayer);
+    require(saved && matches(*saved, moved), "failed detail write damaged the prior checkpoint");
+
+    std::string complete;
+    {
+        std::ifstream file(record(expanded_dir, SecondPlayer), std::ios::binary);
+        complete.assign(std::istreambuf_iterator<char>(file), {});
+    }
+    require(complete.rfind("ABYSS_POSITION 3\n", 0) == 0 && complete.size() > 4096,
+            "expanded save did not use the new bounded format");
+    complete.resize(complete.size() - 2);
+    corrupt(expanded_dir, complete.c_str());
+    require(!expanded.load(SecondPlayer), "accepted truncated hex checkpoint");
+    const auto oversize = std::string("ABYSS_POSITION 3 321 60 2 -34 56 78 -179 0 ") +
+                          std::to_string(MaxPlayerDetailBytes + 1) + " 00\n";
+    corrupt(expanded_dir, oversize.c_str());
+    require(!expanded.load(SecondPlayer), "accepted an oversized declared trailer");
 
     const auto bans_folder = scratch.path / L"host" / L"bans";
     const BanStore bans(bans_folder);

@@ -835,6 +835,57 @@ struct CompanionSample {
 using CompanionRoster = std::array<CompanionSample, MaxStockCompanions>;
 
 /// Snapshot of the local controlled pawn.
+inline constexpr std::size_t MaxSavedItemsPerBag = 1024; ///< Bounds each native inventory snapshot independently.
+inline constexpr std::size_t MaxSavedEquipment = 64; ///< Bounds native costume and held-item slot arrays.
+inline constexpr std::size_t MaxSavedCompanions = 16; ///< Bounds the native saved supporter roster.
+inline constexpr std::size_t MaxPlayerDetailBytes = 48 * 1024; ///< Only reliable player checkpoint records use this limit.
+inline constexpr auto MaxPlayerCheckpointPacket = MaxPlayerDetailBytes + 64;
+inline constexpr std::uint8_t PlayerDetailsOpcode = 42;
+inline constexpr std::uint8_t PlayerJoinOpcode = 6;
+inline constexpr std::uint8_t PlayerRestoreOpcode = 36;
+
+/// One stock FMIAItem stack, including the native durability or work field.
+struct PlayerSavedItem {
+    std::int32_t id{}, count{}, work{};
+    bool operator==(const PlayerSavedItem& other) const {
+        return id == other.id && count == other.count && work == other.work;
+    }
+};
+
+/// Player-owned values from the native inventory and equipment schemas.
+struct PlayerStockCheckpoint {
+    std::int32_t money{}, backpack_id{}, selected_item{};
+    std::array<std::vector<PlayerSavedItem>, 3> bags; ///< Backpack, storage box, and important/quest items.
+    std::vector<std::int32_t> companions, equipped_items, costume;
+    bool operator==(const PlayerStockCheckpoint& other) const {
+        return money == other.money && backpack_id == other.backpack_id && selected_item == other.selected_item &&
+               bags == other.bags && companions == other.companions &&
+               equipped_items == other.equipped_items && costume == other.costume;
+    }
+};
+
+/// Stock condition state and observations of transient gameplay abilities.
+struct PlayerLiveCheckpoint {
+    static constexpr std::uint8_t Climbing = 1; ///< Last observed stock wall-climb state.
+    static constexpr std::uint8_t AbyssCurse = 2; ///< Last observed active Abyss Curse ability.
+    std::uint8_t flags{}, conditions{};
+    std::array<float, 6> timers{};
+    bool operator==(const PlayerLiveCheckpoint& other) const { return flags == other.flags && conditions == other.conditions && timers == other.timers; }
+    bool operator!=(const PlayerLiveCheckpoint& other) const { return !(*this == other); }
+};
+
+/// Compares cached engine snapshots by content so stationary checkpoints need no network or disk writes.
+inline bool same_stock_checkpoint(const std::shared_ptr<const PlayerStockCheckpoint>& left,
+                                  const std::shared_ptr<const PlayerStockCheckpoint>& right) {
+    return left == right || (left && right && *left == *right);
+}
+
+/// Only authenticated checkpoint messages use the larger reliable payload limit.
+inline constexpr bool large_player_checkpoint_packet(std::uint8_t opcode, bool from_host) {
+    return from_host ? opcode == PlayerJoinOpcode || opcode == PlayerRestoreOpcode : opcode == PlayerDetailsOpcode;
+}
+
+/// Snapshot of the local controlled pawn.
 struct LocalPlayer {
     MapId map{}; ///< Current playable map.
     Pose pose{}; ///< Local pawn transform to publish.
@@ -848,6 +899,8 @@ struct LocalPlayer {
     std::shared_ptr<const std::string> locomotion_animation{}; ///< Stock clip selected for the current gait.
     std::optional<PlayerVitals> vitals{}; ///< Current native stats when all three are available.
     CompanionRoster companions{}; ///< Stock supporters owned by this player's current map visit.
+    std::shared_ptr<const PlayerStockCheckpoint> stock{}; ///< Latest native persistent player data.
+    std::optional<PlayerLiveCheckpoint> live{}; ///< Live conditions and movement observations.
 };
 
 /// Durable player location and optional native stats. Resuming clears velocity.
@@ -857,6 +910,8 @@ struct PlayerCheckpoint {
     Campaign campaign{}; ///< Mode that must be active before applying the location.
     Pose pose{}; ///< Saved position and facing.
     std::optional<PlayerVitals> vitals{}; ///< Last valid living sample, when available.
+    std::shared_ptr<const PlayerStockCheckpoint> stock{}; ///< Latest native persistent player data.
+    std::optional<PlayerLiveCheckpoint> live{}; ///< Conditions from this map visit.
 };
 
 /// Last presentation pose of a peer authorized for this map.

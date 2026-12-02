@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "player_checkpoint_codec.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,8 +19,14 @@ enum class Kind : std::uint8_t {
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
     enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect, silkfang_trap, mining_complete,
     companion_roster, companion_motion, companion_action, companion_effects, enemy_presentation, companion_held_item,
-    peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result, peer_heal
+    peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result, peer_heal,
+    player_details = PlayerDetailsOpcode
 };
+
+static_assert(static_cast<std::uint8_t>(Kind::join) == PlayerJoinOpcode &&
+              static_cast<std::uint8_t>(Kind::peer_restore) == PlayerRestoreOpcode &&
+              static_cast<std::uint8_t>(Kind::peer_heal) + 1 == PlayerDetailsOpcode,
+              "Keep extended checkpoint framing aligned with the Steam transport.");
 
 constexpr std::size_t HostOutboxLimit = 2304; // Allows one full-party visibility and enemy-state burst.
 constexpr std::size_t GuestOutboxLimit = 256; // A guest sends only to the host.
@@ -52,6 +59,7 @@ constexpr std::uint64_t MotionRateHz = 60;
 constexpr std::uint64_t CompanionMotionHz = 20; // The stock supporters need less frequent samples than player movement.
 constexpr std::uint64_t SettleIntervalMs = 200;
 constexpr std::uint64_t VitalsIntervalMs = 500; // Native stat changes need no frame-by-frame reports.
+constexpr std::uint64_t DetailsIntervalMs = 1000; // Full inventory never rides a movement update.
 constexpr std::uint64_t EnemyHeartbeatMs = 200; // An unchanged roster needs only a header to remain fresh.
 constexpr std::uint8_t EnemySettleRepeats = 2; // Repair dropped final movement packets in the next two slots.
 constexpr std::uint16_t EnemyReorderWindow = 32; // Late partial batches can fill rows within this many slots.
@@ -425,7 +433,11 @@ void append_checkpoint(std::vector<std::uint8_t>& bytes, PlayerCheckpoint checkp
     append(bytes, static_cast<std::uint8_t>(checkpoint.campaign));
     checkpoint.pose.velocity = {};
     append_pose(bytes, checkpoint.pose);
-    if (checkpoint.vitals && valid_player_vitals(*checkpoint.vitals)) append_vitals(bytes, *checkpoint.vitals);
+    auto details = encode_player_details(checkpoint);
+    const bool vitals = checkpoint.vitals && valid_player_vitals(*checkpoint.vitals);
+    if (!details.empty()) bytes.push_back(vitals ? 1 : 0);
+    if (vitals) append_vitals(bytes, *checkpoint.vitals);
+    bytes.insert(bytes.end(), details.begin(), details.end());
 }
 
 /// All strings use a bounded one-byte length followed by ASCII bytes.
@@ -568,6 +580,10 @@ public:
     /// Rejects trailing data after a packet is decoded.
     bool empty() const { return size_ == 0; }
 
+    /// The checkpoint codec validates the entire unread section before committing it.
+    std::size_t remaining() const { return size_; }
+    const std::uint8_t* current() const { return bytes_; }
+
     /// Copies one bounded string before the caller validates its semantic type.
     bool text(std::string& path, std::size_t maximum = MaxAssetPath) {
         std::uint8_t length{};
@@ -614,9 +630,13 @@ bool read_health(Reader& reader, PlayerHealth& health) {
 }
 
 /// Decodes exactly three valid native stats before replacing a checkpoint's sample.
-bool read_vitals(Reader& reader, PlayerVitals& vitals) {
+bool read_vital_fields(Reader& reader, PlayerVitals& vitals) {
     return reader.scalar(vitals.health, PlayerVitalsLimit) && reader.scalar(vitals.satiety, PlayerVitalsLimit) &&
-           reader.scalar(vitals.stamina, PlayerVitalsLimit) && reader.empty() && valid_player_vitals(vitals);
+           reader.scalar(vitals.stamina, PlayerVitalsLimit) && valid_player_vitals(vitals);
+}
+
+bool read_vitals(Reader& reader, PlayerVitals& vitals) {
+    return read_vital_fields(reader, vitals) && reader.empty();
 }
 
 /// Reads a full checkpoint and rejects partial trailers and unsupported destinations.
@@ -628,11 +648,16 @@ std::optional<PlayerCheckpoint> read_checkpoint(Reader& reader) {
     checkpoint.campaign = static_cast<Campaign>(campaign);
     if (!valid_checkpoint(checkpoint)) return std::nullopt;
     checkpoint.pose.velocity = {};
-    if (!reader.empty()) {
+    if (reader.empty()) return checkpoint;
+    const bool legacy_vitals = reader.remaining() == 3 * sizeof(float);
+    std::uint8_t has_vitals{1};
+    if (!legacy_vitals && (!reader.read(has_vitals) || has_vitals > 1)) return std::nullopt;
+    if (has_vitals) {
         PlayerVitals vitals{};
-        if (!read_vitals(reader, vitals)) return std::nullopt;
+        if (!read_vital_fields(reader, vitals)) return std::nullopt;
         checkpoint.vitals = vitals;
     }
+    if (!legacy_vitals && !decode_player_details(reader.current(), reader.remaining(), checkpoint)) return std::nullopt;
     return checkpoint;
 }
 
@@ -977,6 +1002,7 @@ void Session::complete_restore(bool restored) {
     clear_loot();
     admitted_ = true;
     report_vitals_ = report_vitals_ || restored;
+    report_checkpoint_details_ = report_checkpoint_details_ || restored;
     if (local_health_) {
         send_health(host_peer_, local_id_, local_health_);
     }
@@ -984,7 +1010,8 @@ void Session::complete_restore(bool restored) {
 
 bool Session::queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint, bool teleport) {
     if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit ||
-        !valid_checkpoint(checkpoint) || (checkpoint.vitals && !valid_player_vitals(*checkpoint.vitals))) return false;
+        !valid_checkpoint(checkpoint) || !valid_player_details(checkpoint) ||
+        (checkpoint.vitals && !valid_player_vitals(*checkpoint.vitals))) return false;
     const auto found = guests_.find(peer); // The authenticated connection supplies the recipient's map visit.
     if (found == guests_.end()) return false;
     auto& guest = found->second;
@@ -1062,6 +1089,7 @@ void Session::complete_peer_restore(bool restored) {
         reported_vitals_.reset();
         next_vitals_ms_ = 0;
         report_vitals_ = true;
+        report_checkpoint_details_ = true;
     }
 }
 
@@ -1094,7 +1122,8 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
         return;
     }
     const bool host_loot = role_ == SessionRole::guest && peer == host_peer_ && reliable && bytes[0] == LootRosterOpcode;
-    if (size > (host_loot ? MaxHostLootPayload : MaxPacket)) {
+    const bool details = reliable && large_player_checkpoint_packet(bytes[0], role_ == SessionRole::guest);
+    if (size > (host_loot ? MaxHostLootPayload : details ? MaxPlayerCheckpointPacket : MaxPacket)) {
         return;
     }
     if (role_ == SessionRole::host) {
@@ -1172,6 +1201,12 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
             } else if (local_checkpoint_ && local_checkpoint_->campaign == point.campaign) {
                 point.vitals = local_checkpoint_->vitals;
             }
+            point.stock = player->stock;
+            point.live = player->live;
+            if (local_checkpoint_ && local_checkpoint_->campaign == point.campaign) {
+                if (!point.stock) point.stock = local_checkpoint_->stock;
+                if (!point.live && local_checkpoint_->map == point.map) point.live = local_checkpoint_->live;
+            }
             local_checkpoint_ = point;
         }
     }
@@ -1181,6 +1216,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         publish_local_details(*player);
         publish_local_companions(player->companions);
         publish_vitals(player->vitals, now_ms);
+        publish_checkpoint_details(*player, now_ms);
         last_motion_ms_ = now_ms;
         return;
     }
@@ -1188,6 +1224,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
     publish_local_details(*player);
     publish_local_companions(player->companions);
     publish_vitals(player->vitals, now_ms);
+    publish_checkpoint_details(*player, now_ms);
     /// Compare slots so rounding an interval to whole milliseconds cannot accumulate drift.
     const auto motion_slot = now_ms * MotionRateHz / 1000;
     const auto last_motion_slot = last_motion_ms_ * MotionRateHz / 1000;
@@ -1659,6 +1696,30 @@ void Session::publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t n
     enqueue(host_peer_, true, std::move(bytes), local_id_);
     reported_vitals_ = vitals;
     next_vitals_ms_ = now_ms + VitalsIntervalMs;
+}
+
+void Session::publish_checkpoint_details(const LocalPlayer& player, std::uint64_t now_ms) {
+    if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || active_peer_restore_ ||
+        !report_checkpoint_details_) return;
+    if (details_epoch_ != local_.epoch) {
+        details_epoch_ = local_.epoch;
+        reported_stock_.reset();
+        reported_live_.reset();
+        next_details_ms_ = 0;
+    }
+    if (now_ms < next_details_ms_) return;
+    PlayerCheckpoint changes;
+    if (!same_stock_checkpoint(player.stock, reported_stock_)) changes.stock = player.stock;
+    if (player.live != reported_live_) changes.live = player.live;
+    auto details = encode_player_details(changes);
+    if (details.empty()) return;
+    auto bytes = packet(Kind::player_details);
+    append(bytes, local_.epoch);
+    bytes.insert(bytes.end(), details.begin(), details.end());
+    enqueue(host_peer_, true, std::move(bytes), local_id_);
+    if (changes.stock) reported_stock_ = changes.stock;
+    if (changes.live) reported_live_ = changes.live;
+    next_details_ms_ = now_ms + DetailsIntervalMs;
 }
 
 void Session::send_health(PeerId viewer, PeerId subject, std::optional<PlayerHealth> health) {
@@ -3301,6 +3362,16 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         }
         return;
     }
+    if (kind == Kind::player_details) {
+        std::uint32_t epoch{};
+        if (!reliable || guest.checkpoint_blocked || !guest.checkpoint || !guest.presence.map ||
+            !reader.read(epoch) || epoch != guest.presence.epoch) return;
+        PlayerCheckpoint updates;
+        if (!decode_player_details(reader.current(), reader.remaining(), updates)) return;
+        if (updates.stock) guest.checkpoint->stock = std::move(updates.stock);
+        if (updates.live) guest.checkpoint->live = updates.live;
+        return;
+    }
     if (kind == Kind::health) {
         PlayerHealth health{};
         if (reliable && read_health(reader, health)) {
@@ -3365,6 +3436,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         PlayerCheckpoint point{next.map, next.level, next.campaign, next.pose, guest.vitals};
         if (!guest.checkpoint_blocked && valid_checkpoint(point)) {
             point.pose.velocity = {};
+            if (guest.checkpoint && guest.checkpoint->campaign == point.campaign) point.stock = guest.checkpoint->stock;
             guest.checkpoint = point;
         }
         refresh_visibility(peer, prior_map, prior_appearance, next, guest.appearance);
@@ -3429,10 +3501,12 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
 void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable) {
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
-    if (kind == Kind::stock_spawn_request || kind == Kind::pvp_contact || kind == Kind::peer_restore_result) return;
+    if (kind == Kind::stock_spawn_request || kind == Kind::pvp_contact || kind == Kind::peer_restore_result ||
+        kind == Kind::player_details) return;
     if (kind == Kind::join && reliable && !received_join_) {
         if (reader.empty()) {
             admitted_ = received_join_ = true;
+            report_checkpoint_details_ = true;
             send_map();
             if (local_health_) {
                 send_health(host_peer_, local_id_, local_health_);
@@ -3440,6 +3514,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         } else if (const auto checkpoint = read_checkpoint(reader)) {
             restore_ = checkpoint;
             report_vitals_ = !checkpoint->vitals;
+            report_checkpoint_details_ = !checkpoint->stock && !checkpoint->live;
             received_join_ = true;
         }
         return;
@@ -3496,7 +3571,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         const auto checkpoint = read_checkpoint(reader);
         const bool teleport = kind == Kind::peer_teleport;
         if (!checkpoint || checkpoint->campaign != local_.campaign ||
-            (teleport && (checkpoint->vitals || active_peer_restore_ ||
+            (teleport && (checkpoint->vitals || checkpoint->stock || checkpoint->live || active_peer_restore_ ||
                           (peer_restore_ && queued_named_restore_)))) return;
         peer_restore_serial_ = serial;
         queued_named_restore_ = !teleport;

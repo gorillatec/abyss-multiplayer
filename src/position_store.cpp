@@ -1,4 +1,5 @@
 #include "position_store.hpp"
+#include "player_checkpoint_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,12 +30,15 @@ namespace fs = std::filesystem;
 constexpr char Signature[] = "ABYSS_POSITION"; // Identifies this mod's position files.
 constexpr char SlotSignature[] = "ABYSS_SLOT"; // Identifies a named snapshot.
 constexpr char ProfileSignature[] = "ABYSS_PROFILE"; // Identifies an active autosave pointer.
-constexpr unsigned Version = 2; // Supports the optional native stats trailer.
+constexpr unsigned DetailVersion = 3; // Uses the shared binary detail codec.
+constexpr unsigned VitalsVersion = 2; // Supports the optional native gauges.
 constexpr unsigned PositionOnlyVersion = 1; // The original position-only format.
-constexpr std::size_t MaxRecordBytes = 256; // Bounds parsing even if a file is damaged.
+constexpr std::size_t MaxLegacyRecordBytes = 256;
+constexpr std::size_t MaxRecordBytes = MaxLegacyRecordBytes + 2 * MaxPlayerDetailBytes;
 constexpr std::size_t MaxNameBytes = 120; // Bounds UTF-8 names supplied by the menu.
 constexpr std::size_t MaxPersonaBytes = 128; // Steam's maximum UTF-8 display name length.
-constexpr std::size_t MaxSlotLineBytes = MaxRecordBytes + 64; // Allows escaping every byte of a slot label.
+constexpr std::size_t MaxHeaderBytes = MaxLegacyRecordBytes + 64; // Allows escaping every byte of a slot label.
+constexpr std::size_t MaxSlotLineBytes = MaxRecordBytes + 64; // Adds room for the player ID.
 constexpr auto MaxLevel = 1000u; // Rejects invalid native map identifiers.
 constexpr float CoordinateLimit = 10'000'000.0f; // Matches the session's world bounds.
 constexpr float YawLimit = 1'000'000.0f; // Matches the session's rotation bounds.
@@ -98,6 +102,38 @@ std::uint64_t read_id(std::istream& input) {
     return parsed.ec == std::errc{} && parsed.ptr == end ? id : 0;
 }
 
+/// Reads the three stock gauges when the record carries them.
+bool read_vitals(std::istream& input, PlayerCheckpoint& checkpoint) {
+    PlayerVitals vitals{};
+    if (!(input >> vitals.health >> vitals.satiety >> vitals.stamina)) return false;
+    checkpoint.vitals = vitals;
+    return true;
+}
+
+/// Returns the value of one hex digit, or -1 for damaged input.
+int hex_value(char digit) {
+    if (digit >= '0' && digit <= '9') return digit - '0';
+    if (digit >= 'a' && digit <= 'f') return 10 + digit - 'a';
+    if (digit >= 'A' && digit <= 'F') return 10 + digit - 'A';
+    return -1;
+}
+
+/// Decodes a complete version-three trailer through the shared validator.
+bool read_details(std::istream& input, PlayerCheckpoint& checkpoint) {
+    const auto count = read_id(input);
+    std::string encoded;
+    if (!count || count > MaxPlayerDetailBytes || !(input >> encoded) ||
+        encoded.size() != 2 * count) return false;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(count));
+    for (std::size_t index = 0; index < bytes.size(); ++index) {
+        const auto high = hex_value(encoded[2 * index]);
+        const auto low = hex_value(encoded[2 * index + 1]);
+        if (high < 0 || low < 0) return false;
+        bytes[index] = static_cast<std::uint8_t>(high * 16 + low);
+    }
+    return decode_player_details(bytes.data(), bytes.size(), checkpoint) && (checkpoint.stock || checkpoint.live);
+}
+
 /// Detects legacy and current single-player records, including records inside a slot.
 std::optional<PlayerCheckpoint> read_checkpoint(std::istream& input) {
     std::string signature;
@@ -106,34 +142,58 @@ std::optional<PlayerCheckpoint> read_checkpoint(std::istream& input) {
     PlayerCheckpoint checkpoint{};
     auto& pose = checkpoint.pose;
     if (!(input >> signature >> version) || signature != Signature ||
-        (version != Version && version != PositionOnlyVersion)) return std::nullopt;
+        (version != DetailVersion && version != VitalsVersion && version != PositionOnlyVersion)) return std::nullopt;
     checkpoint.map = read_id(input);
     if (!(input >> checkpoint.level >> campaign >> pose.x >> pose.y >> pose.z >> pose.yaw) ||
         (campaign != static_cast<unsigned>(Campaign::hello) &&
          campaign != static_cast<unsigned>(Campaign::deep))) return std::nullopt;
     checkpoint.campaign = static_cast<Campaign>(campaign);
-    input >> std::ws;
-    if (version == Version && !input.eof()) {
-        PlayerVitals vitals{};
-        if (!(input >> vitals.health >> vitals.satiety >> vitals.stamina)) return std::nullopt;
-        checkpoint.vitals = vitals;
+    if (version == DetailVersion) {
+        unsigned has_vitals{};
+        if (!(input >> has_vitals) || has_vitals > 1 ||
+            (has_vitals && !read_vitals(input, checkpoint)) || !read_details(input, checkpoint)) return std::nullopt;
+    } else {
         input >> std::ws;
+        if (version == VitalsVersion && !input.eof() && !read_vitals(input, checkpoint)) return std::nullopt;
     }
-    if (!input.eof() || !valid(checkpoint)) return std::nullopt;
+    if (!(input >> std::ws).eof() || !valid(checkpoint)) return std::nullopt;
     return checkpoint;
 }
 
-/// Writes one player in the same format used by the existing autosave loader.
-void write_checkpoint(std::ostream& record, const PlayerCheckpoint& checkpoint, char separator) {
+/// Writes one player with a version-three trailer only when extra details are present.
+bool write_checkpoint(std::ostream& record, const PlayerCheckpoint& checkpoint, char separator) {
+    const bool has_details = checkpoint.stock || checkpoint.live;
+    const auto details = has_details ? encode_player_details(checkpoint) : std::vector<std::uint8_t>{};
+    if (has_details && (details.empty() || details.size() > MaxPlayerDetailBytes)) return false;
     const auto& pose = checkpoint.pose;
-    record << Signature << ' ' << Version << separator << checkpoint.map << ' ' << checkpoint.level << ' '
+    record << Signature << ' ' << (has_details ? DetailVersion : VitalsVersion) << separator
+           << checkpoint.map << ' ' << checkpoint.level << ' '
            << static_cast<unsigned>(checkpoint.campaign) << separator
            << std::setprecision(std::numeric_limits<float>::max_digits10)
            << pose.x << ' ' << pose.y << ' ' << pose.z << ' ' << pose.yaw;
+    if (has_details) record << separator << static_cast<unsigned>(checkpoint.vitals.has_value());
     if (const auto& vitals = checkpoint.vitals) {
         record << separator << vitals->health << ' ' << vitals->satiety << ' ' << vitals->stamina;
     }
+    if (has_details) {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string encoded;
+        encoded.reserve(2 * details.size());
+        for (const auto byte : details) {
+            encoded.push_back(digits[byte >> 4]);
+            encoded.push_back(digits[byte & 15]);
+        }
+        record << separator << details.size() << ' ' << encoded;
+    }
     record << '\n';
+    return static_cast<bool>(record);
+}
+
+/// Keeps prior optional values when the latest capture could not read them.
+void retain_details(PlayerCheckpoint& next, const PlayerCheckpoint& previous) {
+    if (!next.vitals) next.vitals = previous.vitals;
+    if (!next.stock) next.stock = previous.stock;
+    if (!next.live && next.map == previous.map && next.level == previous.level) next.live = previous.live;
 }
 
 /// Accepts only the numeric names this mod creates, independent of Windows locale.
@@ -145,11 +205,16 @@ std::uint64_t file_id(const fs::path& file, const wchar_t* extension) {
 }
 
 /// Reads a bounded line even when a local checkpoint file is damaged.
-std::string read_line(std::istream& file) {
-    std::array<char, MaxSlotLineBytes + 1> buffer{};
-    if (!file.getline(buffer.data(), static_cast<std::streamsize>(buffer.size()))) return {};
+std::string read_line(std::istream& file, char* buffer, std::size_t capacity) {
+    if (!file.getline(buffer, static_cast<std::streamsize>(capacity))) return {};
     const auto size = static_cast<std::size_t>(file.gcount()) - (file.eof() ? 0 : 1);
-    return std::string(buffer.data(), size);
+    return std::string(buffer, size);
+}
+
+/// Uses a smaller buffer for metadata that cannot contain checkpoint data.
+std::string read_line(std::istream& file) {
+    std::array<char, MaxHeaderBytes + 1> buffer;
+    return read_line(file, buffer.data(), buffer.size());
 }
 
 /// Keeps names displayable as one line and checks that they are valid UTF-8.
@@ -196,12 +261,13 @@ PositionStore::PositionStore(fs::path directory)
 std::optional<PlayerCheckpoint> PositionStore::load(PeerId player) const noexcept {
     if (directory_.empty() || !player) return std::nullopt;
     try {
-        std::ifstream file(record_path(directory_, player), std::ios::binary);
-        std::array<char, MaxRecordBytes + 1> bytes{};
-        file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!file.eof() || file.bad() || file.gcount() <= 0 ||
-            file.gcount() > static_cast<std::streamsize>(MaxRecordBytes)) return std::nullopt;
-        std::istringstream input(std::string(bytes.data(), static_cast<std::size_t>(file.gcount())));
+        std::ifstream file(record_path(directory_, player), std::ios::binary | std::ios::ate);
+        const auto count = static_cast<std::streamoff>(file.tellg());
+        if (count <= 0 || count > static_cast<std::streamoff>(MaxRecordBytes)) return std::nullopt;
+        std::string bytes(static_cast<std::size_t>(count), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), static_cast<std::streamsize>(count)) ||
+            file.peek() != std::char_traits<char>::eof() || file.bad()) return std::nullopt;
+        std::istringstream input(std::move(bytes));
         input.imbue(std::locale::classic());
         return read_checkpoint(input);
     } catch (...) {
@@ -219,16 +285,15 @@ bool PositionStore::save(PeerId player, const PlayerCheckpoint& checkpoint) cons
         if (error) {
             return false;
         }
-        auto next = checkpoint; // An unavailable sample must not erase saved stats.
-        if (!next.vitals) {
+        auto next = checkpoint;
+        if (!next.vitals || !next.stock || !next.live) {
             if (const auto previous = load(player); previous && previous->campaign == checkpoint.campaign) {
-                next.vitals = previous->vitals;
+                retain_details(next, *previous);
             }
         }
         std::ostringstream record;
         record.imbue(std::locale::classic());
-        write_checkpoint(record, next, '\n');
-        return record && commit(record_path(directory_, player), record.str());
+        return write_checkpoint(record, next, '\n') && commit(record_path(directory_, player), record.str());
     } catch (...) {
         return false;
     }
@@ -296,10 +361,10 @@ std::optional<std::uint64_t> PositionStore::save_slot(std::uint64_t id, std::str
         if (error && error != std::errc::no_such_file_or_directory) return std::nullopt;
         for (const auto& [peer, checkpoint] : current) {
             if (!peer || !valid(checkpoint) || checkpoint.campaign != campaign) continue;
+            auto next = checkpoint;
             auto& saved = snapshot[peer];
-            const auto vitals = saved.vitals;
-            saved = checkpoint;
-            if (!saved.vitals) saved.vitals = vitals;
+            retain_details(next, saved);
+            saved = std::move(next);
         }
         const bool create = !id;
         std::string label(trimmed_name(name));
@@ -325,7 +390,7 @@ std::optional<std::uint64_t> PositionStore::save_slot(std::uint64_t id, std::str
                << snapshot.size() << '\n';
         for (const auto& [peer, checkpoint] : snapshot) {
             record << peer << ' ';
-            write_checkpoint(record, checkpoint, ' ');
+            if (!write_checkpoint(record, checkpoint, ' ')) return std::nullopt;
         }
         if (record && commit(slot_path(root_, id), record.str(), !create)) return id;
     } catch (...) {
@@ -345,8 +410,9 @@ std::optional<CheckpointRecords> PositionStore::load_slot(std::uint64_t id) cons
         CheckpointRecords players;
         auto campaign = Campaign::unknown;
         bool found_host{};
+        std::vector<char> buffer(MaxSlotLineBytes + 1);
         while (file.peek() != std::char_traits<char>::eof()) {
-            std::istringstream input(read_line(file));
+            std::istringstream input(read_line(file, buffer.data(), buffer.size()));
             input.imbue(std::locale::classic());
             const auto peer = read_id(input);
             const auto checkpoint = read_checkpoint(input);

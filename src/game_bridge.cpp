@@ -1,4 +1,5 @@
 #include "game_bridge.hpp"
+#include "player_checkpoint_codec.hpp"
 #include "action_timing.hpp"
 #include "pose_buffer.hpp"
 
@@ -4467,6 +4468,8 @@ private:
 #include "companion_capture.inc"
 #include "companion_visual.inc"
 #include "player_reflections.inc"
+#include "player_checkpoint_native.inc"
+#include "player_checkpoint_live.inc"
 
 /// Protects the callback code and native spawn detour for the process lifetime.
 bool pin_callbacks() {
@@ -4661,6 +4664,10 @@ struct GameBridge::Impl {
     std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
     std::optional<PlayerVitals> sampled_vitals; // Last complete checkpoint snapshot of the local gauges.
+    std::shared_ptr<const PlayerStockCheckpoint> sampled_stock; // Inventory data is reused by unchanged snapshots.
+    std::optional<PlayerLiveCheckpoint> sampled_live; // Map-local condition and action state.
+    ULONGLONG next_stock_sample{}; // Keeps inventory traversal off the movement cadence.
+    ULONGLONG next_live_sample{}; // Captures climbing and conditions independently of inventory.
     ULONGLONG next_health_sample{}; // Limits native reads to once per tenth of a second.
     ULONGLONG next_health_hud{}; // Coalesces UI work outside the movement update frequency.
     std::optional<HeldItemAppearance> pending_grip; // A grip-only change waiting for a second matching sample.
@@ -5047,6 +5054,9 @@ struct GameBridge::Impl {
         name_roster.clear();
         sampled_health.reset();
         sampled_vitals.reset();
+        sampled_stock.reset();
+        sampled_live.reset();
+        next_stock_sample = next_live_sample = 0;
         next_health_sample = next_health_hud = 0;
         player_reflections.clear();
         for (auto& [peer, proxy] : proxies) {
@@ -5167,8 +5177,9 @@ struct GameBridge::Impl {
             return true;
         }
         if (map == checkpoint.map && level == checkpoint.level) {
+            const bool saved_climbing = checkpoint.live && (checkpoint.live->flags & PlayerLiveCheckpoint::Climbing);
             const auto floor = stock_kill_z(world);
-            if (floor && checkpoint.pose.z <= *floor) {
+            if (!saved_climbing && floor && checkpoint.pose.z <= *floor) {
                 // Keep the stock landing point after an older checkpoint captured the guest mid-fall.
                 if (log) log("Saved position is below this map's death boundary. Keeping the stock spawn.");
                 finish_restore(request->generation, std::nullopt, now);
@@ -5192,8 +5203,10 @@ struct GameBridge::Impl {
                     return true;
                 }
             }
-            const bool moved = actor->K2_TeleportTo({checkpoint.pose.x, checkpoint.pose.y, checkpoint.pose.z},
-                                                    {0.0, checkpoint.pose.yaw, 0.0});
+            if (!saved_climbing && checkpoint_player_tag(actor, L"State.Climbing").value_or(false)) return true;
+            if (saved_climbing && log) log("Saved wall climb recorded. Keeping the stock landing position.");
+            const bool moved = saved_climbing || actor->K2_TeleportTo(
+                {checkpoint.pose.x, checkpoint.pose.y, checkpoint.pose.z}, {0.0, checkpoint.pose.yaw, 0.0});
             if (!moved) {
                 finish_restore(request->generation, std::nullopt, now);
                 return true;
@@ -5203,19 +5216,33 @@ struct GameBridge::Impl {
                 finish_restore(request->generation, std::nullopt, now);
                 return true;
             }
+            const bool stock_restored = !checkpoint.stock || restore_player_stock(actor, *checkpoint.stock);
+            const bool live_restored = !checkpoint.live || restore_player_live(actor, *checkpoint.live);
+            if (log && checkpoint.stock) {
+                log(stock_restored ? "Saved player inventory and profile restored." : "Could not apply the saved player inventory and profile.");
+            }
+            if (log && checkpoint.live && !live_restored) log("Could not apply every saved status effect.");
             bool gauges_restored = true;
             if (current) {
-                gauges_restored = restore_vitals(actor, status, *current, *checkpoint.vitals, maximum);
+                const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f);
+                maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth").value_or(0.0f);
+                current = read_vitals(status, health);
+                gauges_restored = current && maximum > 0.0f &&
+                                  restore_vitals(actor, status, *current, *checkpoint.vitals, maximum);
                 if (log) {
                     log(gauges_restored ? "Saved player vitals restored." : "Could not verify the saved player vitals.");
                 }
                 next_health_sample = 0;
             }
-            finish_restore(request->generation,
-                           LocalPlayer{map, pose, level, campaign, local_appearance(actor, pose, now),
-                                       local_held_item(actor, now), local_action_animation(actor, now),
-                                       local_effects(actor, now), local_health(actor, now),
-                                       local_locomotion_animation(actor, now), sampled_vitals}, now, gauges_restored);
+            next_outfit_sample = next_held_sample = next_stock_sample = next_live_sample = 0;
+            sample_checkpoint_details(actor, now);
+            LocalPlayer restored{map, pose, level, campaign, local_appearance(actor, pose, now),
+                                 local_held_item(actor, now), local_action_animation(actor, now),
+                                 local_effects(actor, now), local_health(actor, now),
+                                 local_locomotion_animation(actor, now), sampled_vitals};
+            restored.stock = sampled_stock;
+            restored.live = sampled_live;
+            finish_restore(request->generation, std::move(restored), now, gauges_restored && stock_restored && live_restored);
             return true;
         }
         if (level == checkpoint.level) {
@@ -5816,6 +5843,25 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Samples native checkpoint values off the movement path.
+    void sample_checkpoint_details(AActor* actor, ULONGLONG now) {
+        PlayerCheckpoint samples;
+        if (now >= next_stock_sample) {
+            next_stock_sample = now + 1250;
+            samples.stock = capture_player_stock(actor);
+            if (samples.stock && valid_player_details(samples) && !same_stock_checkpoint(samples.stock, sampled_stock)) {
+                if (!sampled_stock && log) log("Captured native player inventory and profile for checkpoints.");
+                sampled_stock = std::move(samples.stock);
+            }
+        }
+        if (now >= next_live_sample) {
+            next_live_sample = now + 200;
+            samples.stock.reset();
+            samples.live = capture_player_live(actor);
+            if (samples.live && valid_player_details(samples)) sampled_live = samples.live;
+        }
+    }
+
     /// Handles one proven local player tick. All gameplay calls stay on this thread.
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
@@ -5912,6 +5958,7 @@ struct GameBridge::Impl {
         }
         auto locomotion = local_locomotion_animation(actor, now); // Current stock locomotion loop.
         auto companions = shared_menu_world ? companion_capture.sample(actor, now) : CompanionRoster{}; // Stock local party.
+        if (shared_menu_world && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
         std::vector<GuestSpawnRequest> spawn_requests;
@@ -5969,7 +6016,7 @@ struct GameBridge::Impl {
             }
             local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
                                 std::move(effects), health, std::move(locomotion), sampled_vitals,
-                                std::move(companions)};
+                                std::move(companions), sampled_stock, sampled_live};
             if (retry_pawn || (death && (map != death->map || campaign != death->campaign))) {
                 host_loot_death.reset();
                 if (log) log("The host's gameplay pawn returned after the stock death sequence.");
@@ -6927,7 +6974,8 @@ void GameBridge::request_restore(PlayerCheckpoint checkpoint, bool same_map_only
     impl_->restore_request.reset();
     impl_->restore_result.reset();
     if (!impl_->active.load() || !checkpoint.map || !supported_level(checkpoint.level) ||
-        (checkpoint.campaign != Campaign::hello && checkpoint.campaign != Campaign::deep) || !finite(checkpoint.pose)) {
+        (checkpoint.campaign != Campaign::hello && checkpoint.campaign != Campaign::deep) ||
+        !finite(checkpoint.pose) || !valid_player_details(checkpoint)) {
         impl_->restore_result = false;
         return;
     }

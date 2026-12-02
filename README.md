@@ -18,15 +18,17 @@ Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Ste
 
 You can see companions that other players bring to the same map. Each companion stays with the player who brought them.
 
-The host saves each guest’s location, health, hunger, and stamina. Rejoin the same host in the same campaign to restore them.
+The host saves player checkpoints by Steam account. They include location, facing, health, hunger, stamina, money, backpack contents, storage and key items, item durability, equipment, the selected weapon or tool, and hired companions. Poison, numbness, and limb injuries include their remaining duration. Rejoin the same host in the same campaign to restore your checkpoint.
 
 ### Host controls
 
-- **New save** captures the party's checkpoints. You can also select the first empty slot and choose **Save**. Enter an optional name first. Select an existing slot to update it with **Save** or restore it with **Load**. Checkpoints cover maps, positions, facing, and available health, hunger, and stamina. The game's own saves still hold inventory and story progress.
+- **New save** captures the party's checkpoints. You can also select the first empty slot and choose **Save**. Enter an optional name first. Select an existing slot to update it with **Save** or restore it with **Load**.
 - Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Heal restores a living guest's health.
 - Use **Teleport everyone** to bring over all eligible guests. Use **Banned list** near **Leave** to review bans and unban players. Bans follow Steam accounts across the host's lobbies and game restarts.
 - **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The menu shows **PvP on** in green.
 - **New server** creates a fresh lobby and disconnects the current party. Named save slots stay available.
+
+Checkpoints record active Abyss Curse and wall-climb states. A saved climb resumes at a stock landing position. The game reassesses the curse during play and rebuilds hired companions during normal map loading. Story and quest progression remain in the stock campaign save.
 
 ## Troubleshooting
 

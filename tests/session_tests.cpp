@@ -2809,19 +2809,21 @@ void each_guest_gets_nearby_loot() {
 
     const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
     LootView world{First, {}};
-    for (std::uint32_t id = 1; id <= 2 * MaxSharedLoot; ++id) {
-        const auto& pose = id <= MaxSharedLoot ? here.pose : there.pose;
+    constexpr auto second_pickup = static_cast<std::uint32_t>(MaxSharedLoot + 2);
+    for (std::uint32_t id = 1; id < second_pickup + MaxSharedLoot + 1; ++id) {
+        const auto& pose = id < second_pickup ? here.pose : there.pose;
         world.items.push_back({id, LootKind::ground, 0, mesh, pose, {}, 0, TestPickupReach});
     }
     host.update_loot(world);
     net.flush();
     require(first.visible_loot().items.size() == MaxSharedLoot && first.visible_loot().items.front().id == 1 &&
-            second.visible_loot().items.size() == MaxSharedLoot && second.visible_loot().items.front().id == MaxSharedLoot + 1,
-            "a busy group cannot exclude another guest's nearby pickup");
+            first.visible_loot().items.back().id == MaxSharedLoot &&
+            second.visible_loot().items.size() == MaxSharedLoot && second.visible_loot().items.front().id == second_pickup &&
+            second.visible_loot().items.back().id == second_pickup + MaxSharedLoot - 1,
+            "each busy group keeps its nearest pickups and resolves ties by the smallest source ID");
     host.update_loot(world);
     require(!host.next_packet(), "unchanged guest windows send no loot packets");
 
-    const auto second_pickup = static_cast<std::uint32_t>(MaxSharedLoot + 1);
     require(second.submit_loot_claim(second_pickup), "a guest can claim a nearby source outside the first guest's window");
     net.flush();
     require(host.take_loot_claims().size() == 1 && host.send_loot_grant({B, First, second_pickup, {{3915, 1, -1}}}),

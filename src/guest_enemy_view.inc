@@ -1,4 +1,4 @@
-/// Requires the normal cooked enemy sublevel. Suffixed story/event sublevels remain native.
+/// Requires a verified ambient enemy sublevel, including Map 11's stock Deep supplement.
 bool ambient_spawner_placement(UObject* spawner) {
     constexpr auto template_flags = static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject);
     if (!spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(template_flags)) return false;
@@ -14,8 +14,11 @@ bool ambient_spawner_placement(UObject* spawner) {
         name.remove_prefix(prefix.size());
         return true;
     };
-    return consume(L"/Enemies/M") && consume(digits) && consume(L"_Enemies.M") && consume(digits) &&
-           consume(L"_Enemies:PersistentLevel.") && !name.empty() && name.find_first_of(L"./:") == std::wstring_view::npos;
+    if (!consume(L"/Enemies/M") || !consume(digits) || !consume(L"_Enemies")) return false;
+    // DeepEvent11 loads the _D supplement alongside ordinary enemies. Encounter suffixes stay separate.
+    const std::wstring_view suffix = digits == L"11" && name.starts_with(L"_D.") ? L"_D" : L"";
+    return consume(suffix) && consume(L".M") && consume(digits) && consume(L"_Enemies") && consume(suffix) &&
+           consume(L":PersistentLevel.") && !name.empty() && name.find_first_of(L"./:") == std::wstring_view::npos;
 }
 
 /// A stock raid uses the native raid class, independent of the animal or map that places it.
@@ -50,6 +53,25 @@ bool map08_vine_stopper_spawner(UObject* spawner) {
            usable(entries[0]) && entries[0]->GetPathName() == Enemy;
 }
 
+/// The stock table Blueprint has an unconditional eligibility event. Its story subclasses do not.
+bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view path) {
+    constexpr auto Blueprint = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnFromTable.BP_SpawnFromTable_C";
+    constexpr auto ChouTable = L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawn.DT_ChouSpawn";
+    if (path != Blueprint || !usable(native) || native != find(L"/Script/MadeInAbyss.MIASpawnFromTable")) {
+        return false;
+    }
+    auto* field = scalar(spawner, L"DataTable", L"ObjectProperty", sizeof(UObject*),
+                         spawner->GetClassPrivate()->GetPropertiesSize());
+    if (!field || field->GetOwnerVariant().ToUObject() != native) return false;
+    auto* source = *field->ContainerPtrToValuePtr<UObject*>(spawner);
+    auto* table_class = static_cast<UClass*>(find(L"/Script/Engine.DataTable"));
+    if (!usable(source) || !usable(table_class) || !source->IsA(table_class) || source->GetPathName() != ChouTable) {
+        return false;
+    }
+    auto* rows = static_cast<UDataTable*>(source)->GetRowStruct().Get();
+    return usable(rows) && rows == find(L"/Script/MadeInAbyss.SpawnTableData");
+}
+
 /// Classifies the stock placement from its serialized encounter settings.
 bool ordinary_spawner_definition(UObject* spawner) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
@@ -68,8 +90,9 @@ bool ordinary_spawner_definition(UObject* spawner) {
         return condition && count && *condition->ContainerPtrToValuePtr<std::int32_t>(spawner) == 0 &&
                *count->ContainerPtrToValuePtr<std::int32_t>(spawner) == 0;
     }
-    auto* native_simple = find(L"/Script/MadeInAbyss.MIASpawnSimple");
     auto* base = type->GetSuperClass();
+    if (ambient_table_spawner(spawner, base, path)) return true;
+    auto* native_simple = find(L"/Script/MadeInAbyss.MIASpawnSimple");
     constexpr auto Simple = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C";
     constexpr auto Plant = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnBakuhaShokubutu.BP_SpawnBakuhaShokubutu_C";
     const bool standard = path == Simple && usable(native_simple) && base == native_simple;

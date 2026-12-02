@@ -4418,6 +4418,7 @@ private:
 #include "shared_loot_animation.inc"
 #include "companion_capture.inc"
 #include "companion_visual.inc"
+#include "player_reflections.inc"
 
 /// Protects the callback code and native spawn detour for the process lifetime.
 bool pin_callbacks() {
@@ -4609,6 +4610,7 @@ struct GameBridge::Impl {
     ULONGLONG next_spawn{};
     ULONGLONG last_error{};
     std::unordered_map<PeerId, Proxy> proxies;
+    PlayerReflections player_reflections; // Owns the remote mesh entries in scoped reflections.
     CompanionCapture companion_capture; // Only the local player's stock party can publish companions.
     CompanionDisplay companion_display; // Remote companions are visual actors owned by this bridge.
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
@@ -4973,6 +4975,7 @@ struct GameBridge::Impl {
         sampled_health.reset();
         sampled_vitals.reset();
         next_health_sample = next_health_hud = 0;
+        player_reflections.clear();
         for (auto& [peer, proxy] : proxies) {
             retire(proxy);
         }
@@ -5812,6 +5815,7 @@ struct GameBridge::Impl {
         }
         present(actor, world, pose, remotes, now);
         companion_display.show(world, map, remotes, now, log);
+        player_reflections.update(actor, world, proxies, companion_display, now);
         enemy_mirror.show(world, map, enemies, corpse_view.get(), now, log);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
@@ -6661,6 +6665,7 @@ void GameBridge::stop() {
     } else if (thread) {
         impl_->cancel_loot_action();
         impl_->silkfang_trap.clear();
+        impl_->player_reflections.clear();
         impl_->companion_display.clear();
     }
     for (auto& callback : impl_->callbacks) {
@@ -6933,7 +6938,8 @@ void GameBridge::publish_loot(const LootView& view) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (!view.map) impl_->desired_loot.reset();
     else if (!impl_->desired_loot || impl_->desired_loot->map != view.map || impl_->desired_loot->items != view.items ||
-             impl_->desired_loot->depleted_mines != view.depleted_mines) {
+             impl_->desired_loot->depleted_mines != view.depleted_mines ||
+             impl_->desired_loot->depleted_gathers != view.depleted_gathers) {
         impl_->desired_loot = std::make_shared<LootView>(view);
     }
 }

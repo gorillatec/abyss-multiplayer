@@ -47,6 +47,12 @@ class SharedLootNative {
     };
     using GatherParts = std::array<std::optional<GatherPartLease>, GatherPartFields.size()>;
 
+    /// Keeps one local plant's original visibility and checked stock placement key.
+    struct GatherLease {
+        GatherParts parts;
+        std::uint64_t placement{};
+    };
+
     /// Native actor properties temporarily changed to prevent duplicate loot.
     struct VisibilityLease {
         FWeakObjectPtr actor;
@@ -54,7 +60,7 @@ class SharedLootNative {
         bool collision{};
         bool interactable{};
         std::optional<BodyLease> body;
-        std::optional<GatherParts> gather_parts{};
+        std::optional<GatherLease> gathering{};
     };
 
     /// Verified stock inventory record for a ground pickup.
@@ -78,8 +84,10 @@ class SharedLootNative {
 
     std::unordered_map<AActor*, Source> sources_; // Checked weak identities prevent reuse of a recycled actor slot.
     std::set<std::uint16_t> spent_mines_; // Retains observed stock states when their sublevels stream out.
+    std::set<std::uint64_t> spent_gathers_; // Native collecting state survives temporary actor unloads.
     std::unordered_map<std::uint16_t, FWeakObjectPtr> host_mines_; // Verified live host mining placements.
     std::unordered_map<std::uint16_t, FWeakObjectPtr> guest_unspent_mines_; // A local transition requires this exact prior witness.
+    std::vector<std::uint64_t> guest_spent_gathers_; // Latest host view used by guest discovery and stream-in.
     std::vector<MiningCompletion> completed_mines_; // Newly finished stock excavations for the network pump.
     SharedGlassRocks glass_rocks_; // Tracks only audited stock breakable barriers.
     std::vector<VisibilityLease> hidden_;
@@ -447,15 +455,16 @@ private:
         return component && component->GetClassPrivate() == find(type) ? component : nullptr;
     }
 
-    /// Keeps stock fade callbacks from revealing a guest duplicate through its own mesh or marker.
-    static void hide_gather_parts(AActor* actor, GatherParts& parts) {
+    /// Shows only the stock collected mesh once the host has committed this authored plant.
+    static void display_gather_parts(AActor* actor, GatherParts& parts, bool spent) {
         for (std::size_t index = 0; index < parts.size(); ++index) {
             auto* component = gather_part(actor, index);
             const auto visible = component ? enemy_flag(component, L"bVisible") : std::nullopt;
             if (!visible) continue;
             auto& part = parts[index];
             if (!part || !part->identity.matches(component)) part = GatherPartLease{EffectIdentity(component), *visible};
-            if (*visible) pickup_visibility(component, false, false);
+            const bool shown = spent && index == 1; // The completed native branch displays MeshAfter alone.
+            if (*visible != shown) pickup_visibility(component, shown, false);
         }
     }
 
@@ -475,7 +484,7 @@ private:
     static void restore(const VisibilityLease& prior) {
         auto* actor = static_cast<AActor*>(prior.actor.Get());
         if (usable(actor)) {
-            if (prior.gather_parts) restore_gather_parts(actor, *prior.gather_parts);
+            if (prior.gathering) restore_gather_parts(actor, prior.gathering->parts);
             auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
                                  actor->GetClassPrivate()->GetPropertiesSize());
             if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, prior.interactable);
@@ -546,6 +555,7 @@ private:
         clear_mining();
         glass_rocks_.clear();
         guest_unspent_mines_.clear();
+        guest_spent_gathers_.clear();
         completed_mines_.clear();
         for (const auto& prior : hidden_) restore(prior);
         hidden_.clear();
@@ -561,14 +571,17 @@ private:
             return prior.actor.Get() == actor;
         });
         if (state == hidden_.end()) {
-            const bool gathering = !dead && gather(actor, guest_world_, false).has_value();
+            const auto gathering = dead ? std::nullopt : gather(actor, guest_world_, false);
             if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) :
                 !gathering && !ground(actor, guest_world_) && !fish_on_ground(actor, false) &&
                     !quest_pickup(actor, guest_world_, false) && !tree_apple(actor, guest_world_) &&
                     !explorer_pack(actor, guest_world_, false)) return;
             auto prior = hide(actor, !dead);
             if (!prior) return;
-            if (gathering) hide_gather_parts(actor, prior->gather_parts.emplace());
+            if (gathering) {
+                prior->gathering.emplace().placement = spent_gather_placement(actor, *gathering);
+                show_gather_lease(actor, *prior->gathering);
+            }
             if (!dead || hide_body(dead, prior->body)) hidden_.push_back(std::move(*prior));
             else restore(*prior);
             return;
@@ -579,9 +592,23 @@ private:
             return;
         }
         if (dead) hide_body(dead, state->body);
-        if (state->gather_parts) hide_gather_parts(actor, *state->gather_parts);
+        if (state->gathering) {
+            if (actor->GetActorEnableCollision() || enemy_flag(actor, L"bInteractable").value_or(false)) {
+                if (!hide(actor, true)) return;
+            }
+            show_gather_lease(actor, *state->gathering);
+            return;
+        }
         if (!enemy_flag(actor, L"bHidden").value_or(false) || actor->GetActorEnableCollision() ||
             enemy_flag(actor, L"bInteractable").value_or(false)) hide(actor, !dead);
+    }
+
+    /// Uses the local actor's original after mesh and materials without changing its stock save record.
+    void show_gather_lease(AActor* actor, GatherLease& lease) const {
+        const bool spent = lease.placement && std::binary_search(guest_spent_gathers_.begin(), guest_spent_gathers_.end(),
+                                                                 lease.placement);
+        display_gather_parts(actor, lease.parts, spent);
+        if (enemy_flag(actor, L"bHidden") == spent) actor->SetActorHiddenInGame(!spent);
     }
 
 public:
@@ -624,6 +651,7 @@ public:
         if (host_world_ != world || map_ != map) {
             sources_.clear();
             spent_mines_.clear();
+            spent_gathers_.clear();
             host_mines_.clear();
             host_world_ = world;
             map_ = map;
@@ -655,6 +683,13 @@ public:
         static const FName new_mine(L"BP_GM_NewMiningPoint_C", FNAME_Add);
         std::vector<Candidate> candidates;
         std::unordered_map<std::int32_t, AActor*> collecting_slots; // A null owner marks an ambiguous native record.
+        struct GatherObservation {
+            AActor* actor{};
+            std::int32_t slot{};
+            std::uint64_t placement{};
+            bool depleted{};
+        };
+        std::vector<GatherObservation> gather_observations;
         const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
             auto* type = actor->GetClassPrivate();
             const auto name = type->GetNamePrivate();
@@ -681,6 +716,13 @@ public:
                 if (const auto slot = collecting_slot(actor)) {
                     const auto [owner, first] = collecting_slots.try_emplace(*slot, actor);
                     if (!first && owner->second != actor) owner->second = nullptr;
+                }
+            }
+            const auto node = gathering ? gather(actor, world, false) : std::nullopt;
+            const auto collected = node ? gathering_state(*node) : std::nullopt;
+            if (node && collected) {
+                if (const auto placement = spent_gather_placement(actor, *node)) {
+                    gather_observations.push_back({actor, node->index, placement, *collected > 0});
                 }
             }
             const auto published = sources_.find(actor);
@@ -742,8 +784,7 @@ public:
                     candidates.push_back({actor, nullptr, SourceKind::fish, published->second.index, 0, 0, pose, distance});
                 }
             } else if (gathering) {
-                const auto node = gather(actor, world, false);
-                if (node && gathering_state(*node) == 0 &&
+                if (node && collected == 0 &&
                     (interactable(actor) || (known && object_field(actor, L"InteractingCharacter")))) {
                     candidates.push_back({actor, nullptr, SourceKind::gather, node->index, node->item, 0, pose, distance});
                 }
@@ -760,11 +801,18 @@ public:
             }
         }, pickup_world);
         if (!ok) return std::nullopt;
+        for (const auto& observed : gather_observations) {
+            const auto owner = collecting_slots.find(observed.slot);
+            const bool unique = owner != collecting_slots.end() && owner->second == observed.actor;
+            if (!unique || !observed.depleted) spent_gathers_.erase(observed.placement);
+            else if (spent_gathers_.size() < MaxDepletedGathers) spent_gathers_.insert(observed.placement);
+        }
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
             return left.distance < right.distance;
         });
         LootView view{map, {}};
         view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
+        view.depleted_gathers.assign(spent_gathers_.begin(), spent_gathers_.end());
         for (const auto& entry : sources_) {
             const auto& source = entry.second;
             if (source.fade_until <= now || view.items.size() >= MaxHostLootSources) continue;
@@ -942,6 +990,10 @@ public:
             clear_guest();
             guest_world_ = world;
         }
+        if (guest_spent_gathers_ != view->depleted_gathers) {
+            guest_spent_gathers_ = view->depleted_gathers;
+            next_guest_sample_ = 0;
+        }
         if (now < next_guest_sample_) return;
         next_guest_sample_ = now + SampleInterval;
         std::erase_if(hidden_, [](const VisibilityLease& prior) {
@@ -995,6 +1047,7 @@ public:
         clear_guest();
         sources_.clear();
         spent_mines_.clear();
+        spent_gathers_.clear();
         host_mines_.clear();
         host_world_ = nullptr;
         map_ = 0;

@@ -276,6 +276,20 @@ class CompanionDisplay {
     }
 
 public:
+    /// Exposes the transient mesh owners for scene captures that already show the local player.
+    template <typename Visit>
+    void visit_mesh_actors(Visit visit) const {
+        for (const auto& [peer, owner] : owners_) {
+            for (const auto& replica : owner.slots) {
+                visit(replica.actor);
+                for (const auto& part : replica.parts) visit(part);
+            }
+        }
+    }
+
+    /// Tests whether there are any current same-map companion owners.
+    bool empty() const { return owners_.empty(); }
+
     /// Removes replicas on disconnect, travel, and UE4SS teardown.
     void clear() {
         for (auto& [peer, owner] : owners_) for (auto& replica : owner.slots) retire(replica);

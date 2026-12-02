@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace abyss {
@@ -66,7 +68,8 @@ static_assert(StockVineStopperMesh.size() + 2 <= MaxEnemyMeshPath,
 static_assert(20 + MaxSharedEnemies * (5 + MaxEnemyMeshPath + 9 * sizeof(float)) <= MaxPacket,
               "A complete enemy roster must fit in one Steam message.");
 static_assert(MaxSharedLoot <= std::numeric_limits<std::uint8_t>::max());
-static_assert(25 + MaxDepletedMines * sizeof(std::uint16_t) +
+static_assert(MaxDepletedGathers <= std::numeric_limits<std::uint8_t>::max());
+static_assert(27 + MaxDepletedMines * sizeof(std::uint16_t) + MaxDepletedGathers * sizeof(std::uint64_t) +
               MaxSharedLoot * (14 + sizeof(std::uint32_t) + MaxLootMeshPath + 15 * sizeof(float)) <= MaxHostLootPayload,
               "A complete loot delta with replacements must fit in one Steam message.");
 
@@ -2367,12 +2370,14 @@ void Session::update_loot(const LootView& view) {
     next.items.erase(std::unique(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) {
         return first.id == second.id;
     }), next.items.end());
-    const auto mine_count = std::min(view.depleted_mines.size(), MaxDepletedMines);
-    next.depleted_mines.assign(view.depleted_mines.begin(), view.depleted_mines.begin() + mine_count);
-    next.depleted_mines.erase(std::remove(next.depleted_mines.begin(), next.depleted_mines.end(), 0),
-                              next.depleted_mines.end());
-    std::sort(next.depleted_mines.begin(), next.depleted_mines.end());
-    next.depleted_mines.erase(std::unique(next.depleted_mines.begin(), next.depleted_mines.end()), next.depleted_mines.end());
+    const auto copy_depleted = [](auto& target, const auto& source, std::size_t limit, auto valid) {
+        const auto end = source.begin() + std::min(source.size(), limit);
+        std::copy_if(source.begin(), end, std::back_inserter(target), valid);
+        std::sort(target.begin(), target.end());
+        target.erase(std::unique(target.begin(), target.end()), target.end());
+    };
+    copy_depleted(next.depleted_mines, view.depleted_mines, MaxDepletedMines, [](std::uint16_t mine) { return mine != 0; });
+    copy_depleted(next.depleted_gathers, view.depleted_gathers, MaxDepletedGathers, valid_gather_placement_key);
     if (next.map == loot_.map) {
         for (auto& item : next.items) {
             const auto* prior = find_loot_source(loot_.items, item.id);
@@ -2401,7 +2406,7 @@ void Session::send_loot(PeerId peer, Guest& guest) {
     }
     auto& previous = guest.sent_loot;
     const bool delta = loot_.map && previous.map == loot_.map && guest.loot_revision;
-    if (delta && previous.depleted_mines == loot_.depleted_mines &&
+    if (delta && previous.depleted_mines == loot_.depleted_mines && previous.depleted_gathers == loot_.depleted_gathers &&
         std::equal(visible.begin(), visible.end(), previous.items.begin(), previous.items.end(),
             [](const auto* item, const LootVisual& prior) {
                 return same_loot_description(*item, prior) && same_loot_body_state(*item, prior) && !changed(item->pose, prior.pose);
@@ -2462,17 +2467,33 @@ void Session::send_loot(PeerId peer, Guest& guest) {
             }
         }
     }
-    const bool changed_mines = !delta || previous.depleted_mines != loot_.depleted_mines;
-    append(bytes, static_cast<std::uint8_t>(changed_mines));
-    if (changed_mines) {
-        append(bytes, static_cast<std::uint8_t>(loot_.depleted_mines.size()));
-        for (const auto index : loot_.depleted_mines) append(bytes, index);
+    const auto append_depleted = [&](const auto& current, const auto& prior) {
+        const bool changed_rows = !delta || prior != current;
+        append(bytes, static_cast<std::uint8_t>(changed_rows));
+        if (changed_rows) {
+            append(bytes, static_cast<std::uint8_t>(current.size()));
+            for (const auto index : current) append(bytes, index);
+        }
+    };
+    append_depleted(loot_.depleted_mines, previous.depleted_mines);
+    const auto& gathered = loot_.depleted_gathers;
+    const auto& prior_gathered = previous.depleted_gathers;
+    if (delta && gathered.size() > prior_gathered.size() &&
+        std::includes(gathered.begin(), gathered.end(), prior_gathered.begin(), prior_gathered.end())) {
+        append(bytes, std::uint8_t{2}); // Add only newly gathered plants during the current visit.
+        append(bytes, static_cast<std::uint8_t>(gathered.size() - prior_gathered.size()));
+        for (const auto key : gathered) {
+            if (!std::binary_search(prior_gathered.begin(), prior_gathered.end(), key)) append(bytes, key);
+        }
+    } else {
+        append_depleted(gathered, prior_gathered);
     }
     /// Deltas depend on the preceding queued revision and must be delivered in order.
     enqueue(peer, true, std::move(bytes));
     if (overflowed_) return;
     previous.map = loot_.map;
     previous.depleted_mines = loot_.depleted_mines;
+    previous.depleted_gathers = loot_.depleted_gathers;
     previous.items = std::move(sent);
     guest.loot_revision = loot_.map ? revision : 0;
 }
@@ -2565,20 +2586,29 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
         next.items.erase(position);
         previous_id = id;
     }
-    std::uint8_t changed_mines{};
-    if (next.items.size() > MaxSharedLoot || !reader.read(changed_mines) || changed_mines > 1 || (!base && !changed_mines)) return;
-    if (changed_mines) {
-        std::uint8_t mine_count{};
-        if (!reader.read(mine_count) || mine_count > MaxDepletedMines || (!map && mine_count)) return;
-        next.depleted_mines.clear();
-        next.depleted_mines.reserve(mine_count);
-        for (unsigned index = 0; index < mine_count; ++index) {
-            std::uint16_t mine{};
-            if (!reader.read(mine) || !mine || (!next.depleted_mines.empty() && mine <= next.depleted_mines.back())) return;
-            next.depleted_mines.push_back(mine);
+    const auto read_depleted = [&](auto& depleted, std::size_t limit, auto valid, bool allow_additions) {
+        std::uint8_t changed_rows{}, rows{};
+        if (!reader.read(changed_rows) || changed_rows > (allow_additions ? 2 : 1) || (!base && changed_rows != 1)) return false;
+        if (!changed_rows) return true;
+        if (!reader.read(rows) || rows > limit || (!map && rows)) return false;
+        if (changed_rows == 1) depleted.clear();
+        const auto prior_count = depleted.size();
+        if (changed_rows == 2 && (!rows || prior_count + rows > limit)) return false;
+        depleted.reserve(prior_count + rows);
+        for (unsigned index = 0; index < rows; ++index) {
+            typename std::decay_t<decltype(depleted)>::value_type key{};
+            if (!reader.read(key) || !valid(key) || (index && key <= depleted.back())) return false;
+            depleted.push_back(key);
         }
-    }
-    if (!reader.empty()) return;
+        if (changed_rows == 2) {
+            std::inplace_merge(depleted.begin(), depleted.begin() + prior_count, depleted.end());
+            if (std::adjacent_find(depleted.begin(), depleted.end()) != depleted.end()) return false;
+        }
+        return true;
+    };
+    if (next.items.size() > MaxSharedLoot ||
+        !read_depleted(next.depleted_mines, MaxDepletedMines, [](std::uint16_t mine) { return mine != 0; }, false) ||
+        !read_depleted(next.depleted_gathers, MaxDepletedGathers, valid_gather_placement_key, true) || !reader.empty()) return;
     if (!next.map) {
         loot_requests_.clear();
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {

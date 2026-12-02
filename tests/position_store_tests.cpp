@@ -43,9 +43,7 @@ public:
 
     ~ScratchDirectory() {
         std::error_code error;
-        fs::remove(record(path, FirstPlayer), error);
-        fs::remove(record(path, SecondPlayer), error);
-        fs::remove(path, error);
+        fs::remove_all(path, error);
     }
 
     const fs::path path; // Exact directory created by this fixture.
@@ -133,4 +131,68 @@ int main() {
 
     require(position_store_root(0, Campaign::deep).empty(), "accepted an unauthenticated host");
     require(position_store_root(FirstPlayer, Campaign::unknown).empty(), "accepted an unknown host campaign");
+
+    // Run the menu storage against isolated host/campaign paths.
+    const auto base = scratch.path / L"host" / L"deep" / L"players";
+    const PositionStore legacy(base);
+    require(legacy.save(FirstPlayer, second) && legacy.save(SecondPlayer, second), "could not seed legacy autosave");
+    require(!legacy.pvp_enabled(), "PvP must start off");
+    const CheckpointRecords playing{{FirstPlayer, first}};
+    const auto id = legacy.save_slot(0, R"(A "named" save\Deep)", FirstPlayer, playing);
+    require(id && *id == 1, "failed to create a named slot");
+    const auto slots = legacy.slots();
+    require(slots.size() == 1 && slots[0].id == *id && slots[0].level == first.level &&
+            slots[0].name == R"(A "named" save\Deep)", "slot header failed to round trip");
+    const auto snapshot = legacy.load_slot(*id);
+    require(snapshot && snapshot->size() == 2 &&
+            (*snapshot)[0].first == FirstPlayer && matches((*snapshot)[0].second, first) &&
+            (*snapshot)[1].first == SecondPlayer && matches((*snapshot)[1].second, second),
+            "snapshot lost the host's latest point or offline player's checkpoint");
+
+    require(legacy.save_pvp(true), "failed to persist PvP enable");
+    const auto other_campaign = scratch.path / L"host" / L"hello" / L"players";
+    const auto fresh = legacy.activate_profile("New relay lobby");
+    require(fresh && fresh->server_name() == "New relay lobby" && !fresh->load(FirstPlayer) &&
+            matches(*legacy.load(FirstPlayer), second), "fresh server inherited or changed default checkpoints");
+    require(fresh->pvp_enabled() && PositionStore(other_campaign).pvp_enabled(), "PvP did not follow the host across profiles/campaigns");
+    require(!PositionStore(scratch.path / L"other-host" / L"deep" / L"players").pvp_enabled(),
+            "PvP settings leaked across host accounts");
+    require(PositionStore::open_active(base).server_name() == "New relay lobby", "active profile was not persisted");
+    require(!fresh->activate_profile("Broken save", {{FirstPlayer, invalid}}),
+            "activated a partially seeded profile");
+    require(PositionStore::open_active(base).server_name() == "New relay lobby",
+            "a failed seed changed the active profile");
+
+    const auto loaded = fresh->activate_profile(fresh->server_name(), *snapshot);
+    require(loaded && loaded->load(FirstPlayer) && matches(*loaded->load(FirstPlayer), first) &&
+            loaded->load(SecondPlayer) && matches(*loaded->load(SecondPlayer), second),
+            "restoring a slot failed to seed the next autosave");
+    require(loaded->save(FirstPlayer, second), "new active profile was not writable");
+    const auto prior = loaded->load_slot(*id);
+    require(prior && matches((*prior)[0].second, first), "autosave mutated the named snapshot");
+    require(loaded->save_pvp(false) && !PositionStore::open_active(base).pvp_enabled(), "PvP disable did not persist");
+    require(loaded->save_slot(*id, {}, FirstPlayer, {{FirstPlayer, second}}) == id &&
+            loaded->slots()[0].name == slots[0].name, "overwrite replaced the existing name");
+    const std::string escaped_label(120, '\\');
+    const auto escaped_slot = loaded->save_slot(0, escaped_label, FirstPlayer, playing);
+    require(escaped_slot && loaded->load_slot(*escaped_slot) && loaded->slots()[1].name == escaped_label,
+            "the maximum escaped label was not readable");
+
+    for (unsigned slot = 0; slot < 33; ++slot) {
+        require(loaded->save_slot(0, {}, FirstPlayer, playing).has_value(), "save list was capped");
+    }
+    require(loaded->slots().size() == 35, "list did not include every explicit save");
+
+    const auto truncated_slot = base.parent_path() / L"slots" / L"35.slot";
+    std::string header;
+    std::string only_host;
+    {
+        std::ifstream file(truncated_slot, std::ios::binary);
+        require(static_cast<bool>(std::getline(file, header) && std::getline(file, only_host)), "could not read slot fixture");
+    }
+    {
+        std::ofstream file(truncated_slot, std::ios::binary);
+        require(static_cast<bool>(file << header << '\n' << only_host << '\n'), "could not truncate slot fixture");
+    }
+    require(!loaded->load_slot(35), "accepted a truncated snapshot after a complete host record");
 }

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <share.h>
 #include <utility>
 
@@ -63,14 +64,32 @@ bool pressed(int key, bool& previous) {
     return owner == GetCurrentProcessId();
 }
 
+/// Converts user-visible names between Unreal's strings and the persisted UTF-8 format.
+std::wstring wide_name(std::string_view name) {
+    wchar_t buffer[129]{};
+    if (name.empty() || name.size() > 128) return {};
+    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
+                                          static_cast<int>(name.size()), buffer, 128);
+    return {buffer, static_cast<std::size_t>(count)};
+}
+
+/// Bounds native menu names before saving them locally or advertising them on Steam.
+std::string utf8_name(std::wstring_view name) {
+    char buffer[129]{};
+    if (name.empty() || name.size() > 32) return {};
+    const auto count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(),
+                                          static_cast<int>(name.size()), buffer, 128, nullptr, nullptr);
+    return {buffer, static_cast<std::size_t>(count)};
+}
+
 /// Owns the session and routes state between Steam and the game-thread bridge.
 class MultiplayerMod final : public RC::CppUserModBase {
 public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.84");
-        ModDescription = STR("Same-map player movement over Steam Networking Sockets");
+        ModVersion = STR("0.1.85");
+        ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
         const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase),
@@ -79,7 +98,7 @@ public:
             const auto path = std::filesystem::path(filename).parent_path().parent_path() / L"multiplayer.log";
             log_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
         }
-        write_log("Abyss Multiplayer loaded. F6 hosts or invites. F8 leaves.");
+        write_log("Abyss Multiplayer loaded. F6 opens the multiplayer menu. F8 leaves.");
     }
 
     /// Stops transport and game callbacks before destroying their owners.
@@ -109,43 +128,69 @@ public:
         }
         next_update_ = now + PumpIntervalMs;
 
-        const bool host = pressed(VK_F6, host_down_);
+        const bool menu = pressed(VK_F6, menu_down_);
+        const bool escape = pressed(VK_ESCAPE, escape_down_);
         const bool loot = pressed(VK_F7, loot_down_);
         const bool interact = pressed('E', interact_down_);
         const bool leave = pressed(VK_F8, leave_down_);
-        if (!steam_ready_ && (host || now >= next_steam_attempt_)) {
+        if (!steam_ready_ && (menu || now >= next_steam_attempt_)) {
             next_steam_attempt_ = now + 5000;
             steam_ready_ = transport_.initialize();
         }
         if (steam_ready_) {
             if (leave) {
+                opening_lobby_ = false;
                 transport_.leave();
-            } else if (host) {
-                transport_.host_or_invite();
             }
             transport_.tick();
             sync_role();
             receive_events();
+            if (opening_lobby_ && !transport_.lobby_pending()) {
+                opening_lobby_ = false;
+                if (role_ == SessionRole::idle) menu_status_ = L"Steam could not create the lobby.";
+            }
         }
-        if (role_ == SessionRole::guest) {
+        if (role_ == SessionRole::guest && !game_.menu_open() && !menu) {
             if (loot) game_.request_loot(false);
             if (interact) game_.request_loot(true);
         }
 
         const auto guest_contacts = game_.take_local_enemy_hits(); // Read contacts before the actor snapshot that produced them.
+        const auto pvp_contact = session_.pvp_enabled() ? game_.take_pvp_contact() : std::nullopt;
         bool retain_host_loot{}; // The pawn and its death hold come from one game-thread snapshot.
         auto local = game_.local_player(&retain_host_loot);
         if (role_ == SessionRole::host && !host_world_ready_ && local) {
             open_host_world(local->campaign);
         }
         if (auto checkpoint = session_.take_restore()) {
-            begin_restore(*checkpoint);
+            begin_restore(*checkpoint, false, true);
         }
+        if (!restoring_) {
+            if (const auto request = session_.take_peer_restore()) begin_restore(request->checkpoint, request->same_map_only);
+        }
+        for (const auto& result : session_.take_peer_restore_results()) {
+            if (result.restored) protected_checkpoints_.erase(result.peer);
+            else menu_status_ = L"A guest could not apply their checkpoint. Their saved slot is still available.";
+        }
+        for (const auto& command : game_.take_menu_commands()) {
+            apply_menu(command, local, now);
+        }
+        if (menu || (game_.menu_open() && now >= next_menu_refresh_)) {
+            next_menu_refresh_ = now + 125;
+            sync_menu(local);
+        }
+        if (menu || escape || leave) game_.request_menu(menu, escape || leave);
         if (restoring_) {
             if (const auto result = game_.take_restore_result()) {
                 restoring_ = false;
-                session_.complete_restore(*result);
+                if (restore_admission_) session_.complete_restore(*result);
+                else session_.complete_peer_restore(*result);
+                restore_admission_ = false;
                 local = game_.local_player(&retain_host_loot);
+                if (role_ == SessionRole::host) {
+                    if (*result) protected_checkpoints_.erase(transport_.local_id());
+                    menu_status_ = *result ? L"Checkpoint restored for the host." : L"The host checkpoint could not be applied.";
+                }
                 write_log(*result ? "Saved player checkpoint restored." : "Saved player checkpoint could not be fully restored.");
             } else {
                 local.reset();
@@ -159,6 +204,12 @@ public:
         };
         if (session_.host_loot_suspended()) send_loot_grants(); // Settle prior receipts before exposing the replacement pawn.
         session_.update(local, now, retain_host_loot);
+        if (session_.pvp_enabled()) {
+            if (pvp_contact) session_.submit_pvp_contact(*pvp_contact);
+            for (const auto& strike : game_.take_approved_pvp_strikes()) session_.send_pvp_damage(strike);
+        }
+        game_.publish_pvp(local ? session_.pvp_rule() : 0, transport_.local_id(), role_ == SessionRole::host,
+                          session_.take_pvp_strikes());
         if (const auto enemies = game_.local_enemies()) {
             session_.update_enemies(*enemies, now);
         }
@@ -235,12 +286,156 @@ public:
     }
 
 private:
+    /// Resolves a stored profile without altering any of the game's save files.
+    PositionStore active_profile(Campaign campaign) const {
+        return PositionStore::open_active(position_store_root(transport_.local_id(), campaign));
+    }
+
+    /// Copies the authenticated lobby roster and local save list only while the interface is in use.
+    void sync_menu(const std::optional<LocalPlayer>& local) {
+        MenuView view;
+        const bool hosting = role_ == SessionRole::host;
+        view.connected = role_ != SessionRole::idle;
+        view.host_world_ready = hosting && positions_.has_value() && local && !restoring_;
+        view.can_create = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && local &&
+                          local->campaign != Campaign::unknown && !restoring_;
+        view.status = menu_status_;
+        view.server_name = positions_ ? wide_name(positions_->server_name()) : wide_name(transport_.lobby_name());
+        if (view.server_name.empty()) view.server_name = view.connected ? L"Steam lobby" : L"No active lobby";
+        const auto id = transport_.local_id();
+        const auto host = hosting ? id : session_.host_id();
+        auto members = transport_.lobby_members();
+        if (members.empty() && id) members.push_back(id);
+        for (const auto member : members) {
+            const auto name = transport_.display_name(member);
+            view.players.push_back({member, name ? *name : member == id ? L"You" : L"Steam player", member == host, member == id});
+        }
+        if (view.players.size() > 1) {
+            std::stable_sort(view.players.begin(), view.players.end(), [](const auto& left, const auto& right) {
+                return left.host && !right.host;
+            });
+        }
+        view.can_invite = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && members.size() < MaxPlayers;
+        view.slots = menu_slots_;
+        view.pvp_enabled = session_.pvp_enabled();
+        game_.publish_menu(std::move(view));
+    }
+
+    /// Refreshes the saved checkpoint list after opening a profile or recording a snapshot.
+    void refresh_slots() {
+        menu_slots_.clear();
+        if (positions_) {
+            for (const auto& slot : positions_->slots()) {
+                menu_slots_.push_back({slot.id, wide_name(slot.name), slot.level});
+            }
+        }
+    }
+
+    /// Evaluates one local menu command using the current Steam role and gameplay snapshot.
+    void apply_menu(const MenuCommand& command, const std::optional<LocalPlayer>& local, std::uint64_t now) {
+        const auto id = transport_.local_id();
+        if (command.action == MenuAction::leave) {
+            if (role_ != SessionRole::idle) {
+                transport_.leave();
+                sync_role();
+                game_.request_menu(false, true);
+            }
+            return;
+        }
+        if (command.action == MenuAction::invite) {
+            if (steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
+                transport_.lobby_members().size() < MaxPlayers) {
+                const auto name = local && role_ == SessionRole::idle ? active_profile(local->campaign).server_name() : std::string{};
+                const auto requested = transport_.host_or_invite(true, name);
+                opening_lobby_ = requested && role_ == SessionRole::idle;
+                menu_status_ = requested ? L"Steam invite requested." : L"Steam invite unavailable. Check the overlay and try again.";
+            }
+            return;
+        }
+        if (!local || local->campaign == Campaign::unknown || restoring_ || role_ == SessionRole::guest) return;
+        if (command.action == MenuAction::new_server && steam_ready_ && !transport_.lobby_pending()) {
+            save_locations();
+            const auto name = utf8_name(command.name);
+            auto fresh = active_profile(local->campaign).activate_profile(name.empty() ? "New server" : name);
+            if (!fresh) {
+                menu_status_ = L"Could not create the server profile.";
+                return;
+            }
+            transport_.leave();
+            sync_role();
+            opening_lobby_ = transport_.host_or_invite(false, fresh->server_name());
+            menu_status_ = opening_lobby_ ? L"Creating a private Steam lobby." :
+                                            L"Could not start the Steam lobby. Use Invite Friends to retry.";
+            return;
+        }
+        if (role_ != SessionRole::host || !positions_ || local->campaign != campaign_) return;
+        switch (command.action) {
+        case MenuAction::save:
+            if (positions_->save_slot(command.selection, utf8_name(command.name), id, session_.checkpoints())) {
+                refresh_slots();
+                menu_status_ = L"Party checkpoints saved.";
+            } else {
+                menu_status_ = L"Could not save the party checkpoints.";
+            }
+            break;
+        case MenuAction::load: {
+            const auto saved = positions_->load_slot(command.selection);
+            if (!saved) {
+                menu_status_ = L"Could not read the selected checkpoint slot.";
+                break;
+            }
+            const auto host = std::ranges::find(*saved, id, &CheckpointRecord::first);
+            if (host == saved->end() || host->second.campaign != campaign_) break;
+            save_locations();
+            auto loaded = positions_->activate_profile(positions_->server_name(), *saved);
+            if (!loaded) {
+                menu_status_ = L"Could not activate the selected checkpoint slot.";
+                break;
+            }
+            positions_ = std::move(loaded);
+            committed_.clear();
+            protected_checkpoints_.clear();
+            next_checkpoint_ = now + CheckpointIntervalMs;
+            for (const auto& [peer, checkpoint] : *saved) {
+                protected_checkpoints_.insert(peer);
+                if (peer != id) session_.restore_peer(peer, checkpoint);
+            }
+            begin_restore(host->second);
+            game_.request_menu(false, true);
+            menu_status_ = L"Restoring party checkpoints.";
+            break;
+        }
+        case MenuAction::teleport:
+        case MenuAction::teleport_all: {
+            const auto target = command.action == MenuAction::teleport ? std::optional<PeerId>(command.selection) : std::nullopt;
+            const auto count = session_.teleport_to_host(target);
+            menu_status_ = count ? L"Teleport requested for " + std::to_wstring(count) + L" player(s)." :
+                                   L"No eligible guests are ready in your campaign.";
+            break;
+        }
+        case MenuAction::pvp: {
+            const bool enabled = !session_.pvp_enabled();
+            if (positions_->save_pvp(enabled)) {
+                session_.set_pvp_enabled(enabled);
+                menu_status_ = enabled ? L"PvP enabled for Pickels and Machetes on the host's map." : L"PvP disabled.";
+            } else {
+                menu_status_ = L"Could not save the PvP setting.";
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+
     /// Opens the host account's checkpoint store for the active campaign.
     void open_host_world(Campaign campaign) {
         host_world_ready_ = true;
         campaign_ = campaign;
         if (campaign != Campaign::unknown) {
-            positions_.emplace(position_store_root(transport_.local_id(), campaign));
+            positions_ = active_profile(campaign);
+            refresh_slots();
+            session_.set_pvp_enabled(positions_->pvp_enabled());
+            menu_status_ = L"Hosting a private Steam lobby.";
             if (const auto checkpoint = positions_->load(transport_.local_id());
                 checkpoint && checkpoint->campaign == campaign_) {
                 begin_restore(*checkpoint);
@@ -259,24 +454,26 @@ private:
             checkpoint.reset();
         }
         session_.on_peer_joined(peer, checkpoint);
+        protected_checkpoints_.erase(peer); // Admission starts with no prior-session pose to overwrite the saved seed.
         write_log(checkpoint ? "Peer joined with a saved location." : "Peer joined without a saved location.");
     }
 
     /// Pauses published poses until the game thread finishes applying the checkpoint.
-    void begin_restore(const PlayerCheckpoint& checkpoint) {
+    void begin_restore(const PlayerCheckpoint& checkpoint, bool same_map_only = false, bool admission = false) {
         restoring_ = true;
-        game_.request_restore(checkpoint);
+        restore_admission_ = admission;
+        game_.request_restore(checkpoint, same_map_only);
         write_log("Restoring saved player location.");
     }
 
     /// Flushes changed, verified locations on the pump and before discarding a peer.
     void save_locations() noexcept {
-        if (!positions_) {
+        if (!positions_ || restoring_) {
             return;
         }
         try {
             for (const auto& [peer, point] : session_.checkpoints()) {
-                if (point.campaign != campaign_) {
+                if (point.campaign != campaign_ || protected_checkpoints_.contains(peer)) {
                     continue;
                 }
                 const auto saved = committed_.find(peer);
@@ -310,10 +507,14 @@ private:
             save_locations();
             game_.cancel_restore();
             restoring_ = false;
+            restore_admission_ = false;
             host_world_ready_ = false;
             positions_.reset();
+            menu_slots_.clear();
+            if (role == SessionRole::idle) menu_status_.clear();
             pending_joins_.clear();
             committed_.clear();
+            protected_checkpoints_.clear();
             checkpoint_error_ = false;
             next_checkpoint_ = 0;
             role_ = role;
@@ -418,6 +619,7 @@ private:
     Session session_; // Owns replication rules and the message queue.
     std::optional<PositionStore> positions_; // Active host campaign's local checkpoint directory.
     std::map<PeerId, PlayerCheckpoint> committed_; // Avoid rewriting unchanged records.
+    std::set<PeerId> protected_checkpoints_; // Preserve freshly loaded seeds until the associated player restores or rejoins.
     std::vector<PeerId> pending_joins_; // Guests connected before the host loaded a campaign.
     Campaign campaign_{}; // Campaign selected when the host enters gameplay.
     std::uint64_t next_checkpoint_{}; // Next periodic checkpoint write time.
@@ -431,8 +633,14 @@ private:
     std::uint64_t blocked_since_{}; // Time the current reliable retry began.
     std::uint64_t next_update_{}; // Earliest next network pump in milliseconds.
     std::uint64_t next_steam_attempt_{}; // Earliest automatic retry after a startup failure.
+    std::uint64_t next_menu_refresh_{}; // Menu state needs no per-frame Steam or filesystem work.
+    std::vector<MenuSlot> menu_slots_; // Changed when the local checkpoint list changes.
+    std::wstring menu_status_; // Result of the most recent menu action.
     bool steam_ready_{}; // Steam initialization completed.
-    bool host_down_{}; // Previous state of the host key.
+    bool opening_lobby_{}; // Steam has not completed a requested private lobby.
+    bool menu_down_{}; // Previous state of F6.
+    bool escape_down_{}; // Previous state of Escape.
+    bool restore_admission_{}; // Only an initial join restore gates admission to the session.
     bool loot_down_{}; // Previous state of the guest pickup key.
     bool interact_down_{}; // Keyboard interaction edge while the guest window has focus.
     bool leave_down_{}; // Previous state of the leave key.

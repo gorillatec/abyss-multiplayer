@@ -2580,6 +2580,9 @@ struct EffectIdentity {
     bool serial_backed{};
 };
 
+#include "multiplayer_menu_widgets.inc"
+#include "multiplayer_menu.inc"
+
 /// Retains the initial grip for the lifetime of one attached particle activation.
 struct LocalEffect {
     EffectIdentity component;
@@ -3301,6 +3304,29 @@ float box_distance_squared(const ActorBox& box, const std::array<float, 3>& poin
     return distance;
 }
 
+struct StockMeleeSphere {
+    UObject* item{};
+    std::array<float, 3> center{};
+    float radius{};
+};
+
+/// Reads the same active weapon sphere the stock attack notify owns.
+std::optional<StockMeleeSphere> stock_melee_sphere(AActor* player) {
+    auto* manager = object_field(player, L"HoldingItemManagerComponent");
+    auto* item = object_field(manager, L"CurrentHoldingItem");
+    auto* melee = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase"));
+    if (!usable(item) || !usable(melee) || !item->IsA(melee) || object_field(item, L"Owner") != player ||
+        !enemy_flag(item, L"bIsAttacking").value_or(false)) return std::nullopt;
+    auto* sphere = object_field(item, L"BoundingSphereComponent");
+    auto* sphere_class = static_cast<UClass*>(find(L"/Script/Engine.SphereComponent"));
+    if (!usable(sphere) || !usable(sphere_class) || !sphere->IsA(sphere_class)) return std::nullopt;
+    const auto radius = native_float(sphere, L"/Script/Engine.SphereComponent:GetScaledSphereRadius");
+    std::array<float, 3> center{};
+    if (!radius || *radius <= 0.0f || !components(sphere, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", center) ||
+        !std::all_of(center.begin(), center.end(), [](float value) { return std::isfinite(value); })) return std::nullopt;
+    return StockMeleeSphere{item, center, std::min(*radius, 110.0f)};
+}
+
 /// Tests live visibility from the authenticated attacker position, ignoring the verified combat actors.
 bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) {
     constexpr float Reach = 275.0f; // Broad upper bound in centimeters before the stock visibility trace.
@@ -3699,24 +3725,9 @@ public:
 
     /// Matches the real equipped weapon's active stock attack sphere against a visible host enemy.
     std::optional<GuestMeleeContact> melee_contact(AActor* player, std::uint32_t attack, ULONGLONG now) {
-        auto* manager = object_field(player, L"HoldingItemManagerComponent");
-        auto* item = object_field(manager, L"CurrentHoldingItem");
-        auto* melee = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase"));
-        if (replicas_.empty() || !item || !usable(melee) || !item->IsA(melee) || object_field(item, L"Owner") != player) {
-            return std::nullopt;
-        }
-        auto* attacking = scalar(item, L"bIsAttacking", L"BoolProperty", 1, item->GetClassPrivate()->GetPropertiesSize());
-        if (!attacking || !static_cast<FBoolProperty*>(attacking)->GetPropertyValueInContainer(item)) {
-            return std::nullopt;
-        }
-        auto* sphere = object_field(item, L"BoundingSphereComponent");
-        const auto radius = native_float(sphere, L"/Script/Engine.SphereComponent:GetScaledSphereRadius");
-        std::array<float, 3> center{};
-        if (!radius || *radius <= 0.0f || !sphere ||
-            !components(sphere, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", center) ||
-            !std::all_of(center.begin(), center.end(), [](float value) { return std::isfinite(value); })) {
-            return std::nullopt;
-        }
+        const auto sphere = replicas_.empty() ? std::nullopt : stock_melee_sphere(player);
+        if (!sphere) return std::nullopt;
+        const auto& [item, center, reach] = *sphere;
         auto midpoint = center; // A brief sweep catches contact between rendered weapon samples.
         if (attack == prior_melee_attack_ && item == prior_melee_item_ && now - prior_melee_at_ <= 50 &&
             std::hypot(center[0] - prior_melee_center_[0], center[1] - prior_melee_center_[1],
@@ -3729,7 +3740,6 @@ public:
         prior_melee_item_ = item;
         prior_melee_attack_ = attack;
         prior_melee_at_ = now;
-        const auto reach = std::min(*radius, 110.0f); // Keep the stock sphere bounded in the guest contact check.
         float nearest = reach * reach;
         GuestMeleeContact contact{};
         std::array<float, 3> normal{}; // Outward direction from the body toward the weapon sample.
@@ -4472,6 +4482,19 @@ struct GameBridge::Impl {
     };
     std::vector<PendingGuestStrike> accepted_hits; // Network-validated intents for the host game thread.
     std::vector<PendingGuestStrike> pending_proxy_hits; // Game-thread-only strikes awaiting their matching pawn.
+    static constexpr ULONGLONG PvpLifetime = 250; // Contact is only meaningful near the captured frame.
+    std::atomic<std::uint32_t> pvp_rule{};
+    PeerId pvp_local_id{}; // Shared under the mailbox lock.
+    bool pvp_host{};
+    std::uint32_t last_pvp_attack{}; // The game thread reports at most one contact per swing.
+    std::optional<PvpContact> pvp_contact;
+    ULONGLONG pvp_contact_until{};
+    struct TimedPvpStrike {
+        PvpStrike strike;
+        ULONGLONG expires{};
+    };
+    std::vector<TimedPvpStrike> pvp_incoming;
+    std::vector<TimedPvpStrike> pvp_approved;
     GuestEnemyView guest_enemy_view; // Suspends local ordinary enemies in the shared encounter.
     EnemyGuestTargets guest_targets; // Host owns each guest's native AI target and its stock party lease.
     PlayerZeroEnemyTargets player_zero_targets; // Owns the audited stock target substitutions on the host.
@@ -4542,6 +4565,7 @@ struct GameBridge::Impl {
         ULONGLONG deadline{}; // Latest time at which this restore is valid.
         std::uint64_t generation{}; // Distinguishes work from a previous connection.
         bool travel_started{}; // Request at most one native map transition.
+        bool same_map_only{}; // Menu teleports may never initiate stock map travel.
     };
 
     /// Snapshot data shared with the network update thread.
@@ -4549,6 +4573,11 @@ struct GameBridge::Impl {
     std::optional<LocalPlayer> local;
     std::vector<RemotePlayer> desired;
     std::vector<PeerHealth> desired_health; // The connected party, including peers on other maps.
+    std::shared_ptr<const MenuView> menu_view; // Immutable UI snapshot from the session thread.
+    std::vector<MenuCommand> menu_commands; // Completed clicks waiting for the session owner.
+    std::atomic<ULONGLONG> menu_toggle_until{0}; // F6 expires while stock gameplay is paused.
+    std::atomic<bool> menu_close{false}; // Escape or explicit close request.
+    std::atomic<bool> menu_is_open{false}; // Shared input ownership status.
     ULONGLONG local_at{};
     /// The exact stock death that allows the host to keep presenting its last shared loot.
     struct HostLootDeath {
@@ -4605,6 +4634,7 @@ struct GameBridge::Impl {
     ULONGLONG next_held_sample{}; // Item checks run separately from the fast motion path.
     std::shared_ptr<const HeldItemAppearance> held_item; // Reused until the visible grip changes.
     PeerHealthHud health_hud; // Owns only the multiplayer widgets appended to the stock panel.
+    MultiplayerMenu multiplayer_menu; // Owns the stock-styled F6 widget tree.
     bool stock_hud_hidden{}; // Follows the current local HUD's explicit hide/show events.
     std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
@@ -4963,6 +4993,8 @@ struct GameBridge::Impl {
 
     /// Clears the previous map even if a network frame is still in flight.
     void clear_world(bool retrying_host = false) {
+        multiplayer_menu.close();
+        menu_is_open.store(false);
         menu_session_running = false;
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
@@ -4985,6 +5017,7 @@ struct GameBridge::Impl {
         enemy_mirror.clear();
         next_enemy_capture = 0;
         last_contact_attack = 0;
+        last_pvp_attack = 0;
         melee_contacts = {};
         next_melee_contact = 0;
         health_hud.clear();
@@ -5045,6 +5078,9 @@ struct GameBridge::Impl {
         outgoing_silkfang_traps.clear();
         incoming_projectile_appearance = 0;
         local_hits.clear();
+        pvp_contact.reset();
+        pvp_incoming.clear();
+        pvp_approved.clear();
         accepted_hits.clear();
         host_enemy_damage.clear();
         incoming_enemy_damage.clear();
@@ -5103,6 +5139,10 @@ struct GameBridge::Impl {
             return true;
         }
         const auto& checkpoint = request->checkpoint;
+        if (request->same_map_only && (map != checkpoint.map || level != checkpoint.level)) {
+            finish_restore(request->generation, std::nullopt, now);
+            return true;
+        }
         if (map == checkpoint.map && level == checkpoint.level) {
             const auto floor = stock_kill_z(world);
             if (floor && checkpoint.pose.z <= *floor) {
@@ -5537,6 +5577,86 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Resolves one exact live party appearance in the current world.
+    AActor* pvp_body(UWorld* world, const RemotePlayer& peer) {
+        if (!peer.combat_alive || peer.map != map) return nullptr;
+        const auto proxy = proxies.find(peer.peer);
+        if (proxy == proxies.end() || proxy->second.appearance != peer.appearance) return nullptr;
+        auto* body = static_cast<AActor*>(proxy->second.actor.Get());
+        return usable(body) && body->GetWorld() == world ? body : nullptr;
+    }
+
+    /// Samples player contact from the retail weapon and settles only host-approved native damage.
+    void update_pvp(AActor* player, UWorld* world, const std::vector<RemotePlayer>& remotes,
+                    std::uint32_t attack, ULONGLONG now) {
+        const auto rule = pvp_rule.load();
+        if (!rule || remotes.empty() || !sampled_health || sampled_health->current <= 0.0f) return;
+        auto* controller = object_field(player, L"Controller");
+        if (!controller || enemy_flag(controller, L"bIsEventPlay").value_or(true)) return;
+        std::vector<TimedPvpStrike> strikes;
+        PeerId local_id{};
+        bool hosting{};
+        {
+            const std::lock_guard lock(mailbox);
+            if (pvp_rule.load() != rule) return;
+            local_id = pvp_local_id;
+            hosting = pvp_host;
+            strikes.swap(pvp_incoming);
+        }
+        const auto body_for = [&](PeerId id, std::uint32_t appearance) -> AActor* {
+            if (id == local_id) return player;
+            const auto peer = std::ranges::find(remotes, id, &RemotePlayer::peer);
+            return peer != remotes.end() && peer->appearance == appearance ? pvp_body(world, *peer) : nullptr;
+        };
+        for (const auto& pending : strikes) {
+            const auto& strike = pending.strike;
+            const auto& contact = strike.contact;
+            if (now >= pending.expires || contact.rule != rule || contact.map != map ||
+                contact.target == strike.attacker || pvp_rule.load() != rule) continue;
+            auto* source = body_for(strike.attacker, strike.attacker_appearance);
+            auto* victim = body_for(contact.target, contact.appearance);
+            if (!source || !victim) continue;
+            if (hosting && !reachable_enemy(player, source == player ? nullptr : source, victim, strike.origin)) continue;
+            if (victim == player) {
+                const auto current = actor_pose(player);
+                if (!finite(current) || std::hypot(current.x - strike.origin.x, current.y - strike.origin.y,
+                                                   current.z - strike.origin.z) > 325.0f) continue;
+                if (pvp_rule.load() == rule &&
+                    apply_stock_point_damage(player, source, nullptr, strike.origin, strike.damage)) {
+                    next_health_sample = 0;
+                    if (log) log("PvP strike reduced the local player's native health.");
+                }
+            } else if (hosting) {
+                const std::lock_guard lock(mailbox);
+                if (pvp_rule.load() == rule && pvp_approved.size() < MaxPendingPartyHits) pvp_approved.push_back(pending);
+            }
+        }
+
+        if (!attack || attack == last_pvp_attack) return;
+        const auto sphere = stock_melee_sphere(player);
+        if (!sphere) return;
+        const RemotePlayer* victim{};
+        float nearest = sphere->radius * sphere->radius;
+        for (const auto& peer : remotes) {
+            auto* body = pvp_body(world, peer);
+            const auto box = body ? actor_box(body) : std::nullopt;
+            if (!box) continue;
+            const float distance = box_distance_squared(*box, sphere->center);
+            if (distance < nearest || (victim && distance == nearest && peer.peer < victim->peer)) {
+                victim = &peer;
+                nearest = distance;
+            }
+        }
+        if (victim) {
+            const std::lock_guard lock(mailbox);
+            if (pvp_rule.load() == rule) {
+                last_pvp_attack = attack;
+                pvp_contact = PvpContact{map, victim->peer, victim->appearance, attack, rule};
+                pvp_contact_until = now + PvpLifetime;
+            }
+        }
+    }
+
     /// Removes map presence only for a lost pawn or possession, regardless of frame timing.
     void recheck_tracked_pawn(ULONGLONG now) {
         if (now < next_pawn_check) {
@@ -5650,6 +5770,28 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Services pending native menu work on the game thread.
+    void tick_multiplayer_menu(UObject* controller) {
+        const bool toggle = menu_toggle_until.exchange(0) > game_time_ms();
+        const bool close = menu_close.exchange(false);
+        if (!toggle && !close && !multiplayer_menu.visible()) return;
+        std::shared_ptr<const MenuView> view;
+        {
+            const std::lock_guard lock(mailbox);
+            view = menu_view;
+        }
+        multiplayer_menu.tick(controller, toggle, close, view ? *view : MenuView{}, log);
+        menu_is_open.store(multiplayer_menu.visible());
+        auto commands = multiplayer_menu.take_commands();
+        if (!commands.empty()) {
+            const std::lock_guard lock(mailbox);
+            if (menu_commands.size() + commands.size() <= 8) {
+                menu_commands.insert(menu_commands.end(), std::make_move_iterator(commands.begin()),
+                                     std::make_move_iterator(commands.end()));
+            }
+        }
+    }
+
     /// Handles one proven local player tick. All gameplay calls stay on this thread.
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
@@ -5715,6 +5857,7 @@ struct GameBridge::Impl {
             menu_session_running = shared_menu_world;
             sync_stock_menu_pause(actor);
         }
+        if (map) tick_multiplayer_menu(controller);
         if (!map || restore_player(actor, world, now)) {
             cancel_loot_action();
             guest_enemy_view.clear();
@@ -5832,6 +5975,7 @@ struct GameBridge::Impl {
             name_roster = std::move(party_health);
         }
         present(actor, world, pose, remotes, now);
+        update_pvp(actor, world, remotes, attack, now);
         companion_display.show(actor, world, map, pose, remotes, now, log);
         player_reflections.update(actor, world, proxies, companion_display, now);
         enemy_mirror.show(world, map, enemies, corpse_view.get(), now, log);
@@ -6653,6 +6797,10 @@ void GameBridge::start() {
         }, options(L"Observe stock events before dispatch"));
         if (event_pre != Hook::ERROR_ID) {
             event_post = Hook::RegisterProcessEventPostCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
+                if (shared->active.load() && shared->menu_is_open.load() && shared->game_thread.load() == GetCurrentThreadId()) {
+                    try { shared->multiplayer_menu.clicked(receiver, notify); }
+                    catch (...) { shared->report("A multiplayer menu action could not be completed."); }
+                }
                 shared->on_footstep(notify, frame, true);
                 shared->on_projectile_end(receiver, notify);
                 shared->on_enemy_death_fade(receiver, notify);
@@ -6682,6 +6830,7 @@ void GameBridge::stop() {
         const auto tick = std::exchange(impl_->callbacks.front(), Hook::ERROR_ID);
         if (tick != Hook::ERROR_ID) impl_->cleanup_tick.store(tick);
     } else if (thread) {
+        impl_->multiplayer_menu.close();
         impl_->cancel_loot_action();
         impl_->silkfang_trap.clear();
         impl_->player_reflections.clear();
@@ -6695,6 +6844,9 @@ void GameBridge::stop() {
     impl_->apply_spawn_role_locked();
     impl_->desired.clear();
     impl_->desired_health.clear();
+    impl_->menu_view.reset();
+    impl_->menu_commands.clear();
+    impl_->menu_is_open.store(false);
     impl_->desired_enemies = {};
     impl_->local_enemy_view = {};
     impl_->local_spawn_notices.clear();
@@ -6740,7 +6892,7 @@ std::optional<LocalPlayer> GameBridge::local_player(bool* retain_host_loot) cons
     return player;
 }
 
-void GameBridge::request_restore(PlayerCheckpoint checkpoint) {
+void GameBridge::request_restore(PlayerCheckpoint checkpoint, bool same_map_only) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     impl_->restore_request.reset();
     impl_->restore_result.reset();
@@ -6751,7 +6903,27 @@ void GameBridge::request_restore(PlayerCheckpoint checkpoint) {
     }
     impl_->local.reset();
     impl_->restore_request = Impl::RestoreRequest{checkpoint, game_time_ms() + RestoreTimeout,
-                                                  ++impl_->restore_generation};
+                                                  ++impl_->restore_generation, false, same_map_only};
+}
+
+void GameBridge::request_menu(bool toggle, bool close) {
+    if (toggle) impl_->menu_toggle_until.store(game_time_ms() + PawnTickGap);
+    if (close) impl_->menu_close.store(true);
+}
+
+void GameBridge::publish_menu(MenuView view) {
+    auto snapshot = std::make_shared<const MenuView>(std::move(view));
+    const std::lock_guard lock(impl_->mailbox);
+    impl_->menu_view = std::move(snapshot);
+}
+
+bool GameBridge::menu_open() const {
+    return impl_->menu_is_open.load();
+}
+
+std::vector<MenuCommand> GameBridge::take_menu_commands() {
+    const std::lock_guard lock(impl_->mailbox);
+    return std::exchange(impl_->menu_commands, {});
 }
 
 void GameBridge::cancel_restore() {
@@ -6883,6 +7055,43 @@ void GameBridge::queue_spawn_requests(std::vector<GuestSpawnRequest> requests) {
 std::vector<EnemyHit> GameBridge::take_local_enemy_hits() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     return std::exchange(impl_->local_hits, {});
+}
+
+void GameBridge::publish_pvp(std::uint32_t rule, PeerId local_id, bool hosting, std::vector<PvpStrike> strikes) {
+    const std::lock_guard lock(impl_->mailbox);
+    if (impl_->pvp_rule.load() != rule || impl_->pvp_local_id != local_id || impl_->pvp_host != hosting) {
+        impl_->pvp_contact.reset();
+        impl_->pvp_incoming.clear();
+        impl_->pvp_approved.clear();
+        impl_->pvp_local_id = local_id;
+        impl_->pvp_host = hosting;
+        impl_->pvp_rule.store(rule);
+    }
+    if (!rule || strikes.empty()) return;
+    const auto now = game_time_ms();
+    std::erase_if(impl_->pvp_incoming, [now](const auto& entry) { return now >= entry.expires; });
+    for (const auto& strike : strikes) {
+        if (impl_->pvp_incoming.size() >= MaxPendingPartyHits) break;
+        if (strike.contact.rule == rule) impl_->pvp_incoming.push_back({strike, now + Impl::PvpLifetime});
+    }
+}
+
+std::optional<PvpContact> GameBridge::take_pvp_contact() {
+    const std::lock_guard lock(impl_->mailbox);
+    auto contact = std::exchange(impl_->pvp_contact, std::nullopt);
+    return game_time_ms() < impl_->pvp_contact_until ? contact : std::nullopt;
+}
+
+std::vector<PvpStrike> GameBridge::take_approved_pvp_strikes() {
+    const std::lock_guard lock(impl_->mailbox);
+    const auto now = game_time_ms();
+    std::vector<PvpStrike> strikes;
+    strikes.reserve(impl_->pvp_approved.size());
+    for (const auto& entry : impl_->pvp_approved) {
+        if (now < entry.expires) strikes.push_back(entry.strike);
+    }
+    impl_->pvp_approved.clear();
+    return strikes;
 }
 
 void GameBridge::queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits) {

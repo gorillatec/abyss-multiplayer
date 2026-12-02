@@ -17,7 +17,8 @@ enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
     vitals, enemy_roster, enemy_motion, enemy_hit, enemy_action, enemy_damage, loot_roster = LootRosterOpcode, loot_claim, loot_grant,
     enemy_hit_confirmed, stock_spawn_request, projectile_spawn, projectile_stop, shared_hit_effect, silkfang_trap, mining_complete,
-    companion_roster, companion_motion, companion_action, companion_effects, enemy_presentation, companion_held_item
+    companion_roster, companion_motion, companion_action, companion_effects, enemy_presentation, companion_held_item,
+    peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result
 };
 
 constexpr std::size_t HostOutboxLimit = 2304; // Allows one full-party visibility and enemy-state burst.
@@ -37,6 +38,9 @@ constexpr std::uint64_t LootClaimPoseAgeMs = 500; // Require the companion's rec
 constexpr std::uint64_t SpawnFreshnessMs = 500; // Age limit for both the validated position and its queued detection.
 constexpr std::uint64_t SpawnWindowMs = 1000; // Groups near-simultaneous detections and filters repeated native notifications.
 constexpr float MaxEnemyDamage = 1'000.0f; // Bounds one native hit notification.
+constexpr float MaxPvpDamage = 330.0f; // Highest validated stock Pickel offense.
+constexpr float PvpReach = 250.0f; // Maximum distance between player capsules.
+constexpr std::size_t MaxPendingPvp = MaxGuests + 1; // At most one pending swing per party member.
 constexpr std::size_t MaxPacket = MaxSessionPayload;
 constexpr std::size_t MaxAssetPath = 192;
 constexpr std::size_t MaxSocketName = 64;
@@ -298,13 +302,12 @@ float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance
 }
 
 /// Coarse host-side admission before the native visibility and contact check.
-bool enemy_in_melee_reach(const Pose& attacker, const Pose& enemy) {
-    constexpr float MaxCenterDistance = 375.0f; // The game thread checks the native body and obstructions.
+bool in_melee_reach(const Pose& attacker, const Pose& target, float max_distance) {
     constexpr float DegreesToRadians = 0.01745329252f;
-    const auto dx = enemy.x - attacker.x;
-    const auto dy = enemy.y - attacker.y;
+    const auto dx = target.x - attacker.x;
+    const auto dy = target.y - attacker.y;
     const auto distance = std::hypot(dx, dy);
-    if (std::hypot(distance, enemy.z - attacker.z) > MaxCenterDistance) return false;
+    if (std::hypot(distance, target.z - attacker.z) > max_distance) return false;
     const auto yaw = std::remainder(attacker.yaw, 360.0f) * DegreesToRadians;
     return distance < 20.0f || std::cos(yaw) * dx + std::sin(yaw) * dy >= -0.5f * distance; // Wide stock side swings.
 }
@@ -413,6 +416,16 @@ void append_vitals(std::vector<std::uint8_t>& bytes, PlayerVitals vitals) {
     append_scalar(bytes, vitals.health);
     append_scalar(bytes, vitals.satiety);
     append_scalar(bytes, vitals.stamina);
+}
+
+/// Shares the same validated checkpoint format between admission and menu commands.
+void append_checkpoint(std::vector<std::uint8_t>& bytes, PlayerCheckpoint checkpoint) {
+    append(bytes, checkpoint.map);
+    append(bytes, checkpoint.level);
+    append(bytes, static_cast<std::uint8_t>(checkpoint.campaign));
+    checkpoint.pose.velocity = {};
+    append_pose(bytes, checkpoint.pose);
+    if (checkpoint.vitals && valid_player_vitals(*checkpoint.vitals)) append_vitals(bytes, *checkpoint.vitals);
 }
 
 /// All strings use a bounded one-byte length followed by ASCII bytes.
@@ -604,6 +617,23 @@ bool read_health(Reader& reader, PlayerHealth& health) {
 bool read_vitals(Reader& reader, PlayerVitals& vitals) {
     return reader.scalar(vitals.health, PlayerVitalsLimit) && reader.scalar(vitals.satiety, PlayerVitalsLimit) &&
            reader.scalar(vitals.stamina, PlayerVitalsLimit) && reader.empty() && valid_player_vitals(vitals);
+}
+
+/// Reads a full checkpoint and rejects partial trailers and unsupported destinations.
+std::optional<PlayerCheckpoint> read_checkpoint(Reader& reader) {
+    PlayerCheckpoint checkpoint{};
+    std::uint8_t campaign{};
+    if (!reader.read(checkpoint.map) || !reader.read(checkpoint.level) || !reader.read(campaign) ||
+        !reader.pose(checkpoint.pose)) return std::nullopt;
+    checkpoint.campaign = static_cast<Campaign>(campaign);
+    if (!valid_checkpoint(checkpoint)) return std::nullopt;
+    checkpoint.pose.velocity = {};
+    if (!reader.empty()) {
+        PlayerVitals vitals{};
+        if (!read_vitals(reader, vitals)) return std::nullopt;
+        checkpoint.vitals = vitals;
+    }
+    return checkpoint;
 }
 
 /// Rejects incomplete outfits and messages with extra data.
@@ -853,17 +883,13 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
         }
         auto bytes = packet(Kind::join);
         if (checkpoint && valid_checkpoint(*checkpoint)) {
-            append(bytes, checkpoint->map);
-            append(bytes, checkpoint->level);
-            append(bytes, static_cast<std::uint8_t>(checkpoint->campaign));
-            checkpoint->pose.velocity = {};
-            append_pose(bytes, checkpoint->pose);
+            append_checkpoint(bytes, *checkpoint);
             if (checkpoint->vitals && valid_player_vitals(*checkpoint->vitals)) {
                 guest->second.vitals = checkpoint->vitals;
-                append_vitals(bytes, *checkpoint->vitals);
             }
         }
         enqueue(peer, true, std::move(bytes));
+        if (pvp_revision_) send_pvp_rule(peer);
         if (local_health_) {
             send_health(peer, local_id_, local_health_);
         }
@@ -882,6 +908,9 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 
 void Session::on_peer_left(PeerId peer) {
     clear_peer_spawns(peer);
+    pvp_strikes_.erase(std::remove_if(pvp_strikes_.begin(), pvp_strikes_.end(), [peer](const PvpStrike& strike) {
+        return strike.attacker == peer || strike.contact.target == peer;
+    }), pvp_strikes_.end());
     enemy_hits_.erase(std::remove_if(enemy_hits_.begin(), enemy_hits_.end(),
         [peer](const GuestEnemyHit& pending) { return pending.peer == peer; }), enemy_hits_.end());
     loot_claims_.erase(std::remove_if(loot_claims_.begin(), loot_claims_.end(),
@@ -891,9 +920,11 @@ void Session::on_peer_left(PeerId peer) {
     outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
         return pending.packet.peer == peer || (pending.subject == peer &&
                (!pending.packet.reliable || replaceable_state_packet(pending.packet.bytes) ||
-                companion_packet(static_cast<Kind>(pending.packet.bytes.front()))));
+                companion_packet(static_cast<Kind>(pending.packet.bytes.front())) ||
+                pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::pvp_damage)));
     }), outbox_.end());
     if (role_ == SessionRole::host) {
+        peer_restore_results_.erase(peer);
         const auto found = guests_.find(peer);
         if (found != guests_.end()) {
             const Guest departed = found->second;
@@ -904,6 +935,9 @@ void Session::on_peer_left(PeerId peer) {
             }
         }
     } else if (peer == host_peer_) {
+        pvp_enabled_ = false;
+        pvp_revision_ = pvp_damage_serial_ = 0;
+        pvp_strikes_.clear();
         clear_spawn_requests();
         replicas_.clear();
         clear_enemies();
@@ -918,6 +952,9 @@ void Session::on_peer_left(PeerId peer) {
         next_vitals_ms_ = 0;
         host_peer_ = 0;
         restore_.reset();
+        peer_restore_.reset();
+        peer_restore_serial_ = 0;
+        active_peer_restore_ = 0;
         received_join_ = admitted_ = false;
     }
 }
@@ -941,6 +978,77 @@ void Session::complete_restore(bool restored) {
     if (local_health_) {
         send_health(host_peer_, local_id_, local_health_);
     }
+}
+
+bool Session::queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint, bool teleport) {
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit ||
+        !valid_checkpoint(checkpoint) || (checkpoint.vitals && !valid_player_vitals(*checkpoint.vitals))) return false;
+    const auto found = guests_.find(peer); // The authenticated connection supplies the recipient's map visit.
+    if (found == guests_.end()) return false;
+    auto& guest = found->second;
+    const auto& viewer = guest.presence;
+    if (!viewer.map || !viewer.epoch || viewer.campaign != checkpoint.campaign ||
+        (teleport && guest.pending_restore_serial)) return false;
+
+    auto bytes = packet(teleport ? Kind::peer_teleport : Kind::peer_restore);
+    const auto serial = advance(peer_restore_serial_);
+    append(bytes, viewer.epoch);
+    append(bytes, serial);
+    append_checkpoint(bytes, checkpoint);
+    enqueue(peer, true, std::move(bytes));
+    if (!teleport) {
+        guest.pending_restore_serial = serial;
+        guest.checkpoint_blocked = true;
+        guest.checkpoint.reset();
+        guest.vitals.reset();
+        peer_restore_results_.erase(peer);
+    }
+    return true;
+}
+
+std::size_t Session::teleport_to_host(std::optional<PeerId> target) {
+    if (role_ != SessionRole::host || !local_.map || !latest_local_pose_) return 0;
+    const PlayerCheckpoint destination{local_.map, local_.level, local_.campaign, *latest_local_pose_};
+    if (target) return queue_peer_restore(*target, destination, true) ? 1 : 0;
+    std::size_t sent{};
+    for (const auto& member : guests_) {
+        if (queue_peer_restore(member.first, destination, true)) ++sent;
+    }
+    return sent;
+}
+
+bool Session::restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint) {
+    return queue_peer_restore(peer, checkpoint, false);
+}
+
+std::optional<PeerRestore> Session::take_peer_restore() {
+    if (active_peer_restore_) return std::nullopt;
+    if (peer_restore_ && queued_named_restore_) active_peer_restore_ = peer_restore_serial_;
+    return std::exchange(peer_restore_, std::nullopt);
+}
+
+void Session::complete_peer_restore(bool restored) {
+    const auto serial = std::exchange(active_peer_restore_, 0);
+    if (!serial || role_ != SessionRole::guest || !host_peer_ || !admitted_) return;
+    auto bytes = packet(Kind::peer_restore_result);
+    append(bytes, serial);
+    append(bytes, static_cast<std::uint8_t>(restored));
+    enqueue(host_peer_, true, std::move(bytes));
+    if (restored) {
+        // Publish a fresh reliable visit and gauges after the acknowledgement, even for same-map loads.
+        if (local_.map) change_map(0, {});
+        reported_vitals_.reset();
+        next_vitals_ms_ = 0;
+        report_vitals_ = true;
+    }
+}
+
+std::vector<PeerRestoreResult> Session::take_peer_restore_results() {
+    std::vector<PeerRestoreResult> results; // Bounded by the current party size.
+    results.reserve(peer_restore_results_.size());
+    for (const auto& [peer, restored] : peer_restore_results_) results.push_back({peer, restored});
+    peer_restore_results_.clear();
+    return results;
 }
 
 std::vector<std::pair<PeerId, PlayerCheckpoint>> Session::checkpoints() const {
@@ -1083,6 +1191,8 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
 
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot) {
     const MapId prior_map = local_.map;
+    peer_restore_.reset();
+    pvp_strikes_.clear();
     clear_spawn_requests();
     clear_enemies();
     last_projectile_spawn_ = 0;
@@ -1114,7 +1224,9 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     companion_motion_ms_ = now_ms_;
     companion_settlement_ = false;
     outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [this](const Pending& pending) {
-        return pending.subject == local_id_ && companion_packet(static_cast<Kind>(pending.packet.bytes.front()));
+        const auto kind = static_cast<Kind>(pending.packet.bytes.front());
+        return kind == Kind::peer_teleport || kind == Kind::pvp_contact || kind == Kind::pvp_damage ||
+               (pending.subject == local_id_ && companion_packet(kind));
     }), outbox_.end());
     pending_settlement_ = has_velocity(pose);
     if (role_ == SessionRole::host) {
@@ -2003,6 +2115,150 @@ bool Session::enemy_motion_fresh() const {
     return enemy_authority_map() && now_ms_ - enemy_received_at_ < EnemyTimeoutMs;
 }
 
+void Session::send_pvp_rule(PeerId peer) {
+    auto bytes = packet(Kind::pvp_rule);
+    append(bytes, pvp_revision_);
+    append(bytes, static_cast<std::uint8_t>(pvp_enabled_));
+    enqueue(peer, true, std::move(bytes));
+}
+
+void Session::set_pvp_enabled(bool enabled) {
+    if (role_ != SessionRole::host || pvp_enabled_ == enabled) return;
+    pvp_enabled_ = enabled;
+    advance(pvp_revision_);
+    pvp_strikes_.clear();
+    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+        const auto kind = static_cast<Kind>(pending.packet.bytes.front());
+        return kind == Kind::pvp_rule || kind == Kind::pvp_damage;
+    }), outbox_.end());
+    for (const auto& member : guests_) send_pvp_rule(member.first);
+}
+
+const Session::Presence* Session::pvp_presence(PeerId peer, std::uint32_t appearance) const {
+    if (!local_.map || !latest_local_pose_ || !appearance) return nullptr;
+    if (peer == local_id_) {
+        return local_appearance_ == appearance && local_health_ && local_health_->current > 0.0f ? &local_ : nullptr;
+    }
+    const auto found = guests_.find(peer);
+    const auto health = peer_health_.find(peer);
+    if (found == guests_.end() || found->second.appearance != appearance || health == peer_health_.end() ||
+        health->second.current <= 0.0f) return nullptr;
+    const auto& presence = found->second.presence;
+    if (presence.map != local_.map || presence.level != local_.level || presence.campaign != local_.campaign ||
+        (has_velocity(presence.pose) && now_ms_ - found->second.pose_at > EnemyHitPoseAgeMs)) return nullptr;
+    return &presence;
+}
+
+bool Session::accept_pvp_contact(const PvpContact& contact, PeerId attacker, std::uint32_t appearance,
+                                 const Pose& origin, float damage) {
+    if (contact.target == attacker || damage <= 0.0f || pvp_strikes_.size() >= MaxPendingPvp ||
+        !pvp_presence(attacker, appearance)) return false;
+    const auto* target = pvp_presence(contact.target, contact.appearance);
+    if (!target || !in_melee_reach(origin, contact.target == local_id_ ? *latest_local_pose_ : target->pose, PvpReach)) {
+        return false;
+    }
+    pvp_strikes_.push_back({contact, attacker, appearance, origin, damage});
+    return true;
+}
+
+bool Session::submit_pvp_contact(const PvpContact& contact) {
+    if (!pvp_enabled_ || overflowed_ || contact.rule != pvp_revision_ || !contact.map || contact.map != local_.map ||
+        !contact.target || contact.target == local_id_ || !contact.appearance || !latest_local_pose_ ||
+        !local_health_ || local_health_->current <= 0.0f || !newer_epoch(contact.attack, submitted_pvp_attack_) ||
+        !local_.action_animation || local_.action_animation->instance != contact.attack) return false;
+    const float damage = stock_melee_damage(local_.action_animation.get(), local_.held_item.get());
+    if (!damage) return false;
+    if (role_ == SessionRole::host) {
+        if (!accept_pvp_contact(contact, local_id_, local_appearance_, *latest_local_pose_, damage)) return false;
+    } else {
+        const auto host = replicas_.find(host_peer_);
+        const auto target = replicas_.find(contact.target);
+        if (!admitted_ || host == replicas_.end() || host->second.map != local_.map || target == replicas_.end() ||
+            target->second.map != local_.map || target->second.epoch != contact.appearance ||
+            !in_melee_reach(*latest_local_pose_, target->second.pose, PvpReach)) return false;
+        // Place the attacker at the contact before the host reads this reliable intent.
+        send_local_pose(*latest_local_pose_, true);
+        last_motion_ms_ = now_ms_;
+        pending_settlement_ = has_velocity(*latest_local_pose_);
+        auto bytes = packet(Kind::pvp_contact);
+        append(bytes, local_.epoch);
+        append(bytes, contact.rule);
+        append(bytes, contact.target);
+        append(bytes, contact.appearance);
+        append(bytes, contact.attack);
+        enqueue(host_peer_, true, std::move(bytes));
+        if (overflowed_) return false;
+    }
+    submitted_pvp_attack_ = contact.attack;
+    return true;
+}
+
+void Session::receive_pvp_contact(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size) {
+    if (!pvp_enabled_ || now_ms_ - guest.pose_at > EnemyHitPoseAgeMs ||
+        now_ms_ - guest.action_at > EnemyHitActionAgeMs ||
+        (guest.pvp_attack_at && now_ms_ - *guest.pvp_attack_at < EnemyHitCooldownMs)) return;
+    Reader reader(bytes + 1, size - 1);
+    PvpContact contact{local_.map};
+    std::uint32_t epoch{};
+    if (!reader.read(epoch) || epoch != guest.presence.epoch ||
+        !reader.read(contact.rule) || contact.rule != pvp_revision_ ||
+        !reader.read(contact.target) || !reader.read(contact.appearance) ||
+        !reader.read(contact.attack) || !reader.empty() ||
+        !newer_epoch(contact.attack, guest.last_pvp_attack) || contact.attack != guest.latest_action ||
+        !guest.presence.action_animation || guest.presence.action_animation->instance != contact.attack) return;
+    const auto damage = stock_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get());
+    if (accept_pvp_contact(contact, peer, guest.appearance, guest.presence.pose, damage)) {
+        guest.last_pvp_attack = contact.attack;
+        guest.pvp_attack_at = now_ms_;
+    }
+}
+
+std::vector<PvpStrike> Session::take_pvp_strikes() {
+    return std::exchange(pvp_strikes_, {});
+}
+
+bool Session::send_pvp_damage(const PvpStrike& strike) {
+    const auto& contact = strike.contact;
+    if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit ||
+        !pvp_enabled_ || contact.rule != pvp_revision_ ||
+        contact.map != local_.map || contact.target == local_id_ || contact.target == strike.attacker ||
+        !pvp_presence(strike.attacker, strike.attacker_appearance) || !pvp_presence(contact.target, contact.appearance) ||
+        !valid_scalar(strike.damage, MaxPvpDamage) || strike.damage <= 0.0f || !valid_sample(strike.origin)) return false;
+    auto bytes = packet(Kind::pvp_damage);
+    append(bytes, guests_.at(contact.target).presence.epoch);
+    append(bytes, contact.map);
+    append(bytes, contact.rule);
+    append(bytes, advance(pvp_damage_serial_));
+    append(bytes, contact.target);
+    append(bytes, strike.attacker);
+    append(bytes, strike.attacker_appearance);
+    append_pose(bytes, strike.origin);
+    append_scalar(bytes, strike.damage);
+    enqueue(contact.target, true, std::move(bytes), strike.attacker);
+    return !overflowed_;
+}
+
+void Session::receive_pvp_damage(const std::uint8_t* bytes, std::size_t size) {
+    if (!pvp_enabled_ || !local_.map || !local_health_ || local_health_->current <= 0.0f ||
+        pvp_strikes_.size() >= MaxPendingPvp) return;
+    Reader reader(bytes + 1, size - 1);
+    PvpStrike strike{};
+    std::uint32_t epoch{}, serial{};
+    if (!reader.read(epoch) || epoch != local_.epoch || !reader.read(strike.contact.map) || strike.contact.map != local_.map ||
+        !reader.read(strike.contact.rule) || strike.contact.rule != pvp_revision_ ||
+        !reader.read(serial) || !newer_epoch(serial, pvp_damage_serial_) ||
+        !reader.read(strike.contact.target) || strike.contact.target != local_id_ ||
+        !reader.read(strike.attacker) || strike.attacker == local_id_ ||
+        !reader.read(strike.attacker_appearance) || !strike.attacker_appearance ||
+        !reader.pose(strike.origin) || !reader.scalar(strike.damage, MaxPvpDamage) || strike.damage <= 0.0f || !reader.empty()) return;
+    const auto host = replicas_.find(host_peer_);
+    const auto attacker = replicas_.find(strike.attacker);
+    if (host == replicas_.end() || host->second.map != local_.map || attacker == replicas_.end() ||
+        attacker->second.map != local_.map || attacker->second.epoch != strike.attacker_appearance) return;
+    pvp_damage_serial_ = serial;
+    pvp_strikes_.push_back(strike);
+}
+
 bool Session::submit_enemy_hit(EnemyHit hit) {
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !local_.map || !latest_local_pose_ ||
         !hit.enemy || !newer_epoch(hit.attack, submitted_enemy_attack_) || !local_.action_animation ||
@@ -2060,7 +2316,7 @@ void Session::receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* b
     const auto enemy = std::find_if(enemies_.enemies.begin(), enemies_.enemies.end(),
                                     [&](const EnemyVisual& candidate) { return candidate.id == hit.enemy; });
     if (!damage || enemy == enemies_.enemies.end() || enemy->health.current <= 0.0f ||
-        !enemy_in_melee_reach(guest.presence.pose, enemy->pose)) {
+        !in_melee_reach(guest.presence.pose, enemy->pose, 375.0f)) {
         return;
     }
     const bool machete = guest.presence.action_animation->asset.find("/Machete/") != std::string::npos;
@@ -2978,7 +3234,12 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
     if (enemy_packet(kind) || kind == Kind::enemy_damage || kind == Kind::shared_hit_effect ||
+        kind == Kind::peer_teleport || kind == Kind::peer_restore || kind == Kind::pvp_rule || kind == Kind::pvp_damage ||
         kind == Kind::silkfang_trap || projectile_packet(kind)) {
+        return;
+    }
+    if (kind == Kind::pvp_contact) {
+        if (reliable) receive_pvp_contact(peer, guest, bytes, size);
         return;
     }
     if (loot_packet(kind)) {
@@ -2996,9 +3257,20 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         if (reliable) receive_spawn_request(peer, guest, bytes, size);
         return;
     }
+    if (kind == Kind::peer_restore_result) {
+        std::uint32_t serial{};
+        std::uint8_t restored{};
+        if (reliable && reader.read(serial) && serial && serial == guest.pending_restore_serial &&
+            reader.read(restored) && restored <= 1 && reader.empty()) {
+            guest.pending_restore_serial = 0;
+            guest.checkpoint_blocked = !restored;
+            peer_restore_results_.insert_or_assign(peer, restored != 0);
+        }
+        return;
+    }
     if (kind == Kind::vitals) {
         PlayerVitals vitals{}; // The authenticated connection identifies the guest.
-        if (reliable && read_vitals(reader, vitals)) {
+        if (!guest.checkpoint_blocked && reliable && read_vitals(reader, vitals)) {
             guest.vitals = vitals;
             if (guest.checkpoint) {
                 guest.checkpoint->vitals = vitals;
@@ -3036,6 +3308,9 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         const auto prior_appearance = guest.appearance;
         clear_peer_spawns(peer);
         guest.spawn_budget = {};
+        pvp_strikes_.erase(std::remove_if(pvp_strikes_.begin(), pvp_strikes_.end(), [peer](const PvpStrike& strike) {
+            return strike.attacker == peer || strike.contact.target == peer;
+        }), pvp_strikes_.end());
         enemy_hits_.erase(std::remove_if(enemy_hits_.begin(), enemy_hits_.end(),
             [peer](const GuestEnemyHit& pending) { return pending.peer == peer; }), enemy_hits_.end());
         loot_claims_.erase(std::remove_if(loot_claims_.begin(), loot_claims_.end(),
@@ -3045,8 +3320,10 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
             const auto opcode = static_cast<Kind>(pending.packet.bytes.front());
             return (companion_packet(opcode) && (pending.subject == peer || pending.packet.peer == peer)) ||
+                   (opcode == Kind::pvp_damage && pending.subject == peer) ||
                    (pending.packet.peer == peer &&
                     (opcode == Kind::enemy_damage || opcode == Kind::shared_hit_effect || opcode == Kind::silkfang_trap ||
+                     opcode == Kind::peer_teleport || opcode == Kind::peer_restore || opcode == Kind::pvp_damage ||
                      loot_packet(opcode) || projectile_packet(opcode)));
         }), outbox_.end());
         guest.presence = next;
@@ -3058,10 +3335,11 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         guest.loot_requests.clear();
         guest.latest_action = 0;
         guest.last_enemy_attack = 0;
+        guest.last_pvp_attack = 0;
         guest.pose_at = now_ms_;
         guest.action_at = 0;
         PlayerCheckpoint point{next.map, next.level, next.campaign, next.pose, guest.vitals};
-        if (valid_checkpoint(point)) {
+        if (!guest.checkpoint_blocked && valid_checkpoint(point)) {
             point.pose.velocity = {};
             guest.checkpoint = point;
         }
@@ -3127,7 +3405,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
 void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable) {
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
-    if (kind == Kind::stock_spawn_request) return;
+    if (kind == Kind::stock_spawn_request || kind == Kind::pvp_contact || kind == Kind::peer_restore_result) return;
     if (kind == Kind::join && reliable && !received_join_) {
         if (reader.empty()) {
             admitted_ = received_join_ = true;
@@ -3135,26 +3413,10 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             if (local_health_) {
                 send_health(host_peer_, local_id_, local_health_);
             }
-        } else {
-            PlayerCheckpoint checkpoint{};
-            std::uint8_t campaign{};
-            if (reader.read(checkpoint.map) && reader.read(checkpoint.level) && reader.read(campaign) &&
-                reader.pose(checkpoint.pose)) {
-                if (!reader.empty()) {
-                    PlayerVitals vitals{};
-                    if (!read_vitals(reader, vitals)) {
-                        return;
-                    }
-                    checkpoint.vitals = vitals;
-                }
-                checkpoint.campaign = static_cast<Campaign>(campaign);
-                if (valid_checkpoint(checkpoint)) {
-                    checkpoint.pose.velocity = {};
-                    restore_ = checkpoint;
-                    report_vitals_ = !checkpoint.vitals;
-                    received_join_ = true;
-                }
-            }
+        } else if (const auto checkpoint = read_checkpoint(reader)) {
+            restore_ = checkpoint;
+            report_vitals_ = !checkpoint->vitals;
+            received_join_ = true;
         }
         return;
     }
@@ -3173,7 +3435,40 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         }
         return;
     }
+    if (kind == Kind::pvp_rule) {
+        std::uint32_t revision{};
+        std::uint8_t enabled{};
+        if (reliable && received_join_ && reader.read(revision) && newer_epoch(revision, pvp_revision_) &&
+            reader.read(enabled) && enabled <= 1 && reader.empty()) {
+            pvp_revision_ = revision;
+            pvp_enabled_ = enabled != 0;
+            pvp_strikes_.clear();
+            outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+                return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::pvp_contact);
+            }), outbox_.end());
+        }
+        return;
+    }
     if (!admitted_) {
+        return;
+    }
+    if (kind == Kind::pvp_damage) {
+        if (reliable) receive_pvp_damage(bytes, size);
+        return;
+    }
+    if (kind == Kind::peer_teleport || kind == Kind::peer_restore) {
+        std::uint32_t epoch{}, serial{};
+        if (!reliable || !local_.map || !reader.read(epoch) || epoch != local_.epoch ||
+            !reader.read(serial) || !newer_epoch(serial, peer_restore_serial_)) return;
+        const auto checkpoint = read_checkpoint(reader);
+        const bool teleport = kind == Kind::peer_teleport;
+        if (!checkpoint || checkpoint->campaign != local_.campaign ||
+            (teleport && (checkpoint->vitals || active_peer_restore_ ||
+                          (peer_restore_ && queued_named_restore_)))) return;
+        peer_restore_serial_ = serial;
+        queued_named_restore_ = !teleport;
+        const bool stays_on_map = checkpoint->map == local_.map && checkpoint->level == local_.level;
+        peer_restore_ = PeerRestore{*checkpoint, teleport && stays_on_map};
         return;
     }
     if (projectile_packet(kind)) {

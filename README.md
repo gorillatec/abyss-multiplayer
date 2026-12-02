@@ -12,13 +12,20 @@ Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Ste
 
 ## Play
 
-1. Launch the game through Steam. The host presses **F6** to open the Steam invite dialog. Guests accept the invite with the game open.
+1. Launch through Steam and enter gameplay. Press **F6** to open the Multiplayer menu. The host selects **Invite Friends** to open Steam's invite dialog. Guests accept the invite with the game open.
 2. Load the same campaign and meet on the same map. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
-3. Press **F8** to leave. If the host leaves, the session ends.
+3. Use **Leave** in the menu or press **F8**. If the host leaves, the session ends.
 
 You can see companions that other players bring to the same map. Each companion stays with the player who brought them.
 
 The host saves each guest’s location, health, hunger, and stamina. Rejoin the same host in the same campaign to restore them.
+
+### Host controls
+
+- **New save** captures the party's checkpoints. Enter an optional name first. Select an existing slot to update it with **Save** or restore it with **Load**. Checkpoints cover maps, positions, facing, and available health, hunger, and stamina. The game's own saves still hold inventory and story progress.
+- Select a player and choose **Teleport to me**, or choose **Teleport everyone**. Guests must be in the same campaign and have a loaded character.
+- **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies.
+- **New server** creates a fresh lobby and disconnects the current party. Named save slots stay available.
 
 ## Troubleshooting
 

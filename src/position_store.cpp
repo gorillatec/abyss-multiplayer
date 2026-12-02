@@ -1,26 +1,39 @@
 #include "position_store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cwchar>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <map>
 #include <sstream>
 #include <string>
 #include <utility>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 namespace abyss {
 namespace {
 
+namespace fs = std::filesystem;
+
 constexpr char Signature[] = "ABYSS_POSITION"; // Identifies this mod's position files.
+constexpr char SlotSignature[] = "ABYSS_SLOT"; // Identifies a named snapshot.
+constexpr char ProfileSignature[] = "ABYSS_PROFILE"; // Identifies an active autosave pointer.
 constexpr unsigned Version = 2; // Supports the optional native stats trailer.
 constexpr unsigned PositionOnlyVersion = 1; // The original position-only format.
 constexpr std::size_t MaxRecordBytes = 256; // Bounds parsing even if a file is damaged.
+constexpr std::size_t MaxNameBytes = 120; // Bounds UTF-8 names supplied by the menu.
+constexpr std::size_t MaxSlotLineBytes = MaxRecordBytes + 64; // Allows escaping every byte of a slot label.
 constexpr auto MaxLevel = 1000u; // Rejects invalid native map identifiers.
 constexpr float CoordinateLimit = 10'000'000.0f; // Matches the session's world bounds.
 constexpr float YawLimit = 1'000'000.0f; // Matches the session's rotation bounds.
@@ -51,7 +64,8 @@ std::filesystem::path record_path(const std::filesystem::path& directory, PeerId
 }
 
 /// Uses a same-directory atomic replacement; a failed write leaves the old file intact.
-bool commit(const std::filesystem::path& destination, const std::string& record) {
+bool commit(const fs::path& destination, const std::string& record, bool replace = true) {
+    if (record.size() > std::numeric_limits<DWORD>::max()) return false;
     const auto temporary = std::filesystem::path(
         destination.native() + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
         std::to_wstring(next_temporary.fetch_add(1, std::memory_order_relaxed)) + L".tmp");
@@ -65,62 +79,130 @@ bool commit(const std::filesystem::path& destination, const std::string& record)
     const bool flushed = WriteFile(file, record.data(), size, &written, nullptr) &&
                          written == size && FlushFileBuffers(file);
     const bool closed = CloseHandle(file) != FALSE;
-    if (flushed && closed && MoveFileExW(temporary.c_str(), destination.c_str(),
-                                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (flushed && closed && MoveFileExW(temporary.c_str(), destination.c_str(), flags)) {
         return true;
     }
     DeleteFileW(temporary.c_str());
     return false;
 }
 
+/// Reads a complete unsigned identifier without tolerating a minus sign or trailing text.
+std::uint64_t read_id(std::istream& input) {
+    std::string token;
+    std::uint64_t id{};
+    if (!(input >> token)) return 0;
+    const auto* end = token.data() + token.size();
+    const auto parsed = std::from_chars(token.data(), end, id);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? id : 0;
+}
+
+/// Detects legacy and current single-player records, including records inside a slot.
+std::optional<PlayerCheckpoint> read_checkpoint(std::istream& input) {
+    std::string signature;
+    unsigned version{};
+    unsigned campaign{};
+    PlayerCheckpoint checkpoint{};
+    auto& pose = checkpoint.pose;
+    if (!(input >> signature >> version) || signature != Signature ||
+        (version != Version && version != PositionOnlyVersion)) return std::nullopt;
+    checkpoint.map = read_id(input);
+    if (!(input >> checkpoint.level >> campaign >> pose.x >> pose.y >> pose.z >> pose.yaw) ||
+        (campaign != static_cast<unsigned>(Campaign::hello) &&
+         campaign != static_cast<unsigned>(Campaign::deep))) return std::nullopt;
+    checkpoint.campaign = static_cast<Campaign>(campaign);
+    input >> std::ws;
+    if (version == Version && !input.eof()) {
+        PlayerVitals vitals{};
+        if (!(input >> vitals.health >> vitals.satiety >> vitals.stamina)) return std::nullopt;
+        checkpoint.vitals = vitals;
+        input >> std::ws;
+    }
+    if (!input.eof() || !valid(checkpoint)) return std::nullopt;
+    return checkpoint;
+}
+
+/// Writes one player in the same format used by the existing autosave loader.
+void write_checkpoint(std::ostream& record, const PlayerCheckpoint& checkpoint, char separator) {
+    const auto& pose = checkpoint.pose;
+    record << Signature << ' ' << Version << separator << checkpoint.map << ' ' << checkpoint.level << ' '
+           << static_cast<unsigned>(checkpoint.campaign) << separator
+           << std::setprecision(std::numeric_limits<float>::max_digits10)
+           << pose.x << ' ' << pose.y << ' ' << pose.z << ' ' << pose.yaw;
+    if (const auto& vitals = checkpoint.vitals) {
+        record << separator << vitals->health << ' ' << vitals->satiety << ' ' << vitals->stamina;
+    }
+    record << '\n';
+}
+
+/// Accepts only the numeric names this mod creates, independent of Windows locale.
+std::uint64_t file_id(const fs::path& file, const wchar_t* extension) {
+    if (file.extension() != extension) return 0;
+    const auto name = file.stem().wstring();
+    const auto id = std::wcstoull(name.c_str(), nullptr, 10);
+    return id && name == std::to_wstring(id) ? id : 0;
+}
+
+/// Reads a bounded line even when a local checkpoint file is damaged.
+std::string read_line(std::istream& file) {
+    std::array<char, MaxSlotLineBytes + 1> buffer{};
+    if (!file.getline(buffer.data(), static_cast<std::streamsize>(buffer.size()))) return {};
+    const auto size = static_cast<std::size_t>(file.gcount()) - (file.eof() ? 0 : 1);
+    return std::string(buffer.data(), size);
+}
+
+/// Keeps names displayable as one line and checks that they are valid UTF-8.
+bool valid_name(std::string_view name) {
+    return !name.empty() && name.size() <= MaxNameBytes &&
+           std::none_of(name.begin(), name.end(), [](unsigned char value) { return value < 32 || value == 127; }) &&
+           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), nullptr, 0);
+}
+
+/// Treats a blank entered label as a request for the default label.
+std::string_view trimmed_name(std::string_view name) {
+    const auto first = name.find_first_not_of(' ');
+    return first == std::string_view::npos ? std::string_view{} :
+        name.substr(first, name.find_last_not_of(' ') - first + 1);
+}
+
+/// Snapshots and autosave profiles are siblings under the campaign directory.
+fs::path slot_path(const fs::path& root, std::uint64_t id) {
+    return root / L"slots" / (std::to_wstring(id) + L".slot");
+}
+
+/// Reads the slot metadata without parsing every player's location.
+std::optional<CheckpointSlot> read_slot_header(std::istream& file, std::uint64_t id,
+                                               PeerId& host, std::uint64_t& count) {
+    std::istringstream header(read_line(file));
+    header.imbue(std::locale::classic());
+    std::string signature;
+    unsigned version{};
+    CheckpointSlot slot{id, {}, 0};
+    if (!(header >> signature >> version >> std::quoted(slot.name)) ||
+        signature != SlotSignature || version != 1 || !valid_name(slot.name)) return std::nullopt;
+    host = read_id(header);
+    if (!host || !(header >> slot.level) || !slot.level || slot.level > MaxLevel) return std::nullopt;
+    count = read_id(header);
+    if (!count || !(header >> std::ws).eof()) return std::nullopt;
+    return slot;
+}
+
 } // namespace
 
-PositionStore::PositionStore(std::filesystem::path directory) : directory_(std::move(directory)) {}
+PositionStore::PositionStore(fs::path directory)
+    : directory_(std::move(directory)), root_(directory_.parent_path()) {}
 
 std::optional<PlayerCheckpoint> PositionStore::load(PeerId player) const noexcept {
-    if (directory_.empty() || !player) {
-        return std::nullopt;
-    }
+    if (directory_.empty() || !player) return std::nullopt;
     try {
         std::ifstream file(record_path(directory_, player), std::ios::binary);
         std::array<char, MaxRecordBytes + 1> bytes{};
         file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         if (!file.eof() || file.bad() || file.gcount() <= 0 ||
-            file.gcount() > static_cast<std::streamsize>(MaxRecordBytes)) {
-            return std::nullopt;
-        }
-
+            file.gcount() > static_cast<std::streamsize>(MaxRecordBytes)) return std::nullopt;
         std::istringstream input(std::string(bytes.data(), static_cast<std::size_t>(file.gcount())));
         input.imbue(std::locale::classic());
-        std::string signature;
-        std::string map_token; // Parse unsigned map keys without accepting negative values.
-        unsigned version{};
-        unsigned campaign{};
-        PlayerCheckpoint checkpoint;
-        auto& pose = checkpoint.pose;
-        if (!(input >> signature >> version >> map_token >> checkpoint.level >> campaign >>
-              pose.x >> pose.y >> pose.z >> pose.yaw) ||
-            signature != Signature || (version != Version && version != PositionOnlyVersion) ||
-            (campaign != static_cast<unsigned>(Campaign::hello) &&
-             campaign != static_cast<unsigned>(Campaign::deep))) {
-            return std::nullopt;
-        }
-        const auto* map_end = map_token.data() + map_token.size();
-        const auto parsed = std::from_chars(map_token.data(), map_end, checkpoint.map);
-        checkpoint.campaign = static_cast<Campaign>(campaign);
-        input >> std::ws;
-        if (version == Version && !input.eof()) {
-            PlayerVitals vitals{};
-            if (!(input >> vitals.health >> vitals.satiety >> vitals.stamina)) {
-                return std::nullopt;
-            }
-            checkpoint.vitals = vitals;
-            input >> std::ws;
-        }
-        if (parsed.ec != std::errc{} || parsed.ptr != map_end || !input.eof() || !valid(checkpoint)) {
-            return std::nullopt;
-        }
-        return checkpoint;
+        return read_checkpoint(input);
     } catch (...) {
         return std::nullopt;
     }
@@ -136,23 +218,196 @@ bool PositionStore::save(PeerId player, const PlayerCheckpoint& checkpoint) cons
         if (error) {
             return false;
         }
-        const auto& pose = checkpoint.pose;
-        auto vitals = checkpoint.vitals; // An unavailable sample must not erase saved stats.
-        if (!vitals) {
+        auto next = checkpoint; // An unavailable sample must not erase saved stats.
+        if (!next.vitals) {
             if (const auto previous = load(player); previous && previous->campaign == checkpoint.campaign) {
-                vitals = previous->vitals;
+                next.vitals = previous->vitals;
             }
         }
         std::ostringstream record;
         record.imbue(std::locale::classic());
-        record << Signature << ' ' << Version << '\n' << checkpoint.map << ' ' << checkpoint.level << ' '
-               << static_cast<unsigned>(checkpoint.campaign) << '\n'
-               << std::setprecision(std::numeric_limits<float>::max_digits10)
-               << pose.x << ' ' << pose.y << ' ' << pose.z << ' ' << pose.yaw << '\n';
-        if (vitals) {
-            record << vitals->health << ' ' << vitals->satiety << ' ' << vitals->stamina << '\n';
-        }
+        write_checkpoint(record, next, '\n');
         return record && commit(record_path(directory_, player), record.str());
+    } catch (...) {
+        return false;
+    }
+}
+
+PositionStore PositionStore::open_active(fs::path default_directory) {
+    PositionStore store(std::move(default_directory));
+    if (store.root_.empty()) return store;
+    try {
+        std::ifstream file(store.root_ / L"active-profile.dat", std::ios::binary);
+        std::istringstream record(read_line(file));
+        record.imbue(std::locale::classic());
+        std::string signature;
+        unsigned version{};
+        std::string name;
+        if (!(record >> signature >> version) || signature != ProfileSignature || version != 1) return store;
+        const auto id = read_id(record);
+        if (!id || !(record >> std::quoted(name)) || !valid_name(name) || !(record >> std::ws).eof()) return store;
+        auto players = store.root_ / L"profiles" / std::to_wstring(id) / L"players";
+        if (fs::is_directory(players)) {
+            store.directory_ = std::move(players);
+            store.server_name_ = std::move(name);
+        }
+    } catch (...) {
+        // An unreadable profile selector leaves the original autosave available.
+    }
+    return store;
+}
+
+std::vector<CheckpointSlot> PositionStore::slots() const noexcept {
+    if (root_.empty()) return {};
+    try {
+        std::vector<CheckpointSlot> result;
+        std::error_code error;
+        for (const auto& file : fs::directory_iterator(root_ / L"slots", error)) {
+            const auto id = file_id(file.path(), L".slot");
+            if (!id || !file.is_regular_file()) continue;
+            std::ifstream saved(file.path(), std::ios::binary);
+            PeerId host{};
+            std::uint64_t count{};
+            if (auto slot = read_slot_header(saved, id, host, count)) result.push_back(std::move(*slot));
+        }
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        return result;
+    } catch (...) {
+        return {};
+    }
+}
+
+std::optional<std::uint64_t> PositionStore::save_slot(std::uint64_t id, std::string_view name, PeerId host,
+                                                      const CheckpointRecords& current) const noexcept {
+    if (root_.empty() || !host) return std::nullopt;
+    try {
+        const auto own = std::find_if(current.begin(), current.end(), [host](const auto& row) { return row.first == host; });
+        if (own == current.end() || !valid(own->second)) return std::nullopt;
+        const auto campaign = own->second.campaign;
+        std::map<PeerId, PlayerCheckpoint> snapshot; // Includes guests who are currently offline.
+        std::error_code error;
+        for (const auto& file : fs::directory_iterator(directory_, error)) {
+            const auto peer = file_id(file.path(), L".dat");
+            if (const auto checkpoint = load(peer); checkpoint && checkpoint->campaign == campaign) {
+                snapshot.emplace(peer, *checkpoint);
+            }
+        }
+        if (error && error != std::errc::no_such_file_or_directory) return std::nullopt;
+        for (const auto& [peer, checkpoint] : current) {
+            if (!peer || !valid(checkpoint) || checkpoint.campaign != campaign) continue;
+            auto& saved = snapshot[peer];
+            const auto vitals = saved.vitals;
+            saved = checkpoint;
+            if (!saved.vitals) saved.vitals = vitals;
+        }
+        const bool create = !id;
+        std::string label(trimmed_name(name));
+        const auto folder = root_ / L"slots";
+        if (create) {
+            fs::create_directories(folder);
+            for (const auto& file : fs::directory_iterator(folder)) id = std::max(id, file_id(file.path(), L".slot"));
+            if (id == std::numeric_limits<std::uint64_t>::max()) return std::nullopt;
+            ++id;
+            if (label.empty()) label = "Slot " + std::to_string(id);
+        } else {
+            std::ifstream saved(slot_path(root_, id), std::ios::binary);
+            PeerId owner{};
+            std::uint64_t count{};
+            const auto slot = read_slot_header(saved, id, owner, count);
+            if (!slot || owner != host) return std::nullopt;
+            if (label.empty()) label = slot->name;
+        }
+        if (!valid_name(label)) return std::nullopt;
+        std::ostringstream record;
+        record.imbue(std::locale::classic());
+        record << SlotSignature << " 1 " << std::quoted(label) << ' ' << host << ' ' << own->second.level << ' '
+               << snapshot.size() << '\n';
+        for (const auto& [peer, checkpoint] : snapshot) {
+            record << peer << ' ';
+            write_checkpoint(record, checkpoint, ' ');
+        }
+        if (record && commit(slot_path(root_, id), record.str(), !create)) return id;
+    } catch (...) {
+        // Atomic replacement preserves the previous snapshot when saving fails.
+    }
+    return std::nullopt;
+}
+
+std::optional<CheckpointRecords> PositionStore::load_slot(std::uint64_t id) const noexcept {
+    if (root_.empty() || !id) return std::nullopt;
+    try {
+        std::ifstream file(slot_path(root_, id), std::ios::binary);
+        PeerId host{};
+        std::uint64_t count{};
+        const auto slot = read_slot_header(file, id, host, count);
+        if (!slot) return std::nullopt;
+        CheckpointRecords players;
+        auto campaign = Campaign::unknown;
+        bool found_host{};
+        while (file.peek() != std::char_traits<char>::eof()) {
+            std::istringstream input(read_line(file));
+            input.imbue(std::locale::classic());
+            const auto peer = read_id(input);
+            const auto checkpoint = read_checkpoint(input);
+            if (players.size() >= count || !peer || !checkpoint || (!players.empty() && players.back().first >= peer) ||
+                (campaign != Campaign::unknown && campaign != checkpoint->campaign)) return std::nullopt;
+            campaign = checkpoint->campaign;
+            if (peer == host) found_host = checkpoint->level == slot->level;
+            players.emplace_back(peer, *checkpoint);
+        }
+        if (found_host && players.size() == count && file.eof() && !file.bad()) return players;
+    } catch (...) {
+        // The caller can keep its active profile if a slot cannot be loaded.
+    }
+    return std::nullopt;
+}
+
+std::optional<PositionStore> PositionStore::activate_profile(std::string_view name,
+                                                             const CheckpointRecords& records) const noexcept {
+    if (root_.empty()) return std::nullopt;
+    try {
+        name = trimmed_name(name);
+        if (name.empty()) name = "New server";
+        if (!valid_name(name)) return std::nullopt;
+        const auto profiles = root_ / L"profiles";
+        fs::create_directories(profiles);
+        auto id = static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+        auto profile = profiles / std::to_wstring(id);
+        while (!fs::create_directory(profile)) profile = profiles / std::to_wstring(++id);
+        PositionStore next(profile / L"players");
+        next.root_ = root_;
+        next.server_name_ = name;
+        fs::create_directory(next.directory_);
+        for (const auto& [peer, checkpoint] : records) {
+            if (!next.save(peer, checkpoint)) return std::nullopt;
+        }
+        std::ostringstream record;
+        record.imbue(std::locale::classic());
+        record << ProfileSignature << " 1 " << id << ' ' << std::quoted(next.server_name_) << '\n';
+        if (record && commit(root_ / L"active-profile.dat", record.str())) return next;
+    } catch (...) {
+        // A partial seeding never becomes the active autosave.
+    }
+    return std::nullopt;
+}
+
+bool PositionStore::pvp_enabled() const noexcept {
+    try {
+        const auto account = root_.parent_path();
+        if (account.empty()) return false;
+        std::ifstream setting(account / L"pvp-enabled.dat", std::ios::binary);
+        return read_line(setting) == "1" && setting.peek() == std::char_traits<char>::eof() && !setting.bad();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool PositionStore::save_pvp(bool enabled) const noexcept {
+    try {
+        const auto account = root_.parent_path();
+        if (account.empty()) return false;
+        fs::create_directories(account);
+        return commit(account / L"pvp-enabled.dat", enabled ? "1\n" : "0\n");
     } catch (...) {
         return false;
     }

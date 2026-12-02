@@ -24,6 +24,18 @@ struct SessionPacket {
     std::vector<std::uint8_t> bytes;
 };
 
+/// An authenticated host command to move one guest after admission.
+struct PeerRestore {
+    PlayerCheckpoint checkpoint; ///< Destination and optional saved gauges.
+    bool same_map_only{}; ///< A party teleport never starts native map travel.
+};
+
+/// Outcome reported by the authenticated recipient of a named checkpoint load.
+struct PeerRestoreResult {
+    PeerId peer{}; ///< Steam identity that completed its pending named-slot command.
+    bool restored{}; ///< Native location and any supplied gauges were applied.
+};
+
 /// Independent reliable visual state for an authenticated native Party slot.
 enum class CompanionDetail : std::size_t { action, effects, held_item, count };
 using CompanionDetailRevisions = std::array<std::array<std::uint32_t, static_cast<std::size_t>(CompanionDetail::count)>, MaxStockCompanions>;
@@ -59,6 +71,13 @@ public:
     bool enemy_motion_fresh() const;
     /// Exposes the authenticated host for guest-side world presentation.
     PeerId host_id() const { return host_peer_; }
+    /// The host owns the rule. Guests receive the current setting with their admission.
+    void set_pvp_enabled(bool enabled);
+    bool pvp_enabled() const { return pvp_enabled_; }
+    std::uint32_t pvp_rule() const { return pvp_enabled_ ? pvp_revision_ : 0; }
+    bool submit_pvp_contact(const PvpContact& contact);
+    std::vector<PvpStrike> take_pvp_strikes();
+    bool send_pvp_damage(const PvpStrike& strike);
     /// Queues one guest hit intent for the current stock melee swing.
     bool submit_enemy_hit(EnemyHit hit);
     /// Hands the host's verified requests to its game thread and clears the inbox.
@@ -112,6 +131,16 @@ public:
     std::optional<PlayerCheckpoint> take_restore();
     /// Releases guest publication after the game has completed or declined the restore.
     void complete_restore(bool restored);
+    /// Queues a positional teleport for one guest, or all guests sharing the host's campaign.
+    std::size_t teleport_to_host(std::optional<PeerId> target = std::nullopt);
+    /// Sends one connected guest their checkpoint from a slot selected by the host.
+    bool restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint);
+    /// Hands the game thread the latest valid menu command for the local guest.
+    std::optional<PeerRestore> take_peer_restore();
+    /// Acknowledges a consumed named-slot restore after native completion.
+    void complete_peer_restore(bool restored);
+    /// Returns the latest matched acknowledgments from the connected guests.
+    std::vector<PeerRestoreResult> take_peer_restore_results();
     /// Returns last playable positions, including peers currently between maps.
     std::vector<std::pair<PeerId, PlayerCheckpoint>> checkpoints() const;
 
@@ -169,10 +198,14 @@ private:
         std::uint32_t appearance{};
         std::optional<PlayerCheckpoint> checkpoint{};
         std::optional<PlayerVitals> vitals{}; // Survives travel until this guest disconnects.
+        std::uint32_t pending_restore_serial{}; // Only this outstanding named command can be acknowledged.
+        bool checkpoint_blocked{}; // A failed restore must preserve the loaded disk record until rejoin.
         std::uint32_t enemy_revision{}; // Last enemy roster queued for this map visit.
         std::uint32_t first_enemy_revision{}; // Earliest roster sent in the current host world.
         std::uint32_t latest_action{}; // Monotonic stock animation instance last received.
         std::uint32_t last_enemy_attack{}; // Last accepted hit for this map visit.
+        std::uint32_t last_pvp_attack{}; // One victim per authenticated stock swing.
+        std::optional<std::uint64_t> pvp_attack_at{};
         std::uint64_t pose_at{}; // Arrival time of the latest authenticated position.
         std::uint64_t action_at{}; // Arrival time of this swing, excluding rate updates.
         std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
@@ -199,6 +232,8 @@ private:
     /// Bounds the outbox and retains each latest replaceable snapshot per peer and subject.
     void enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0,
                  std::uint32_t enemy = 0);
+    /// Sends a reliable command scoped to the connected guest's current map visit.
+    bool queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint, bool teleport);
 
     /// Handles the controlled pawn entering a different map or leaving gameplay.
     void change_map(MapId map, const Pose& pose, std::uint32_t level = 0,
@@ -305,6 +340,12 @@ private:
 
     /// Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    void send_pvp_rule(PeerId peer);
+    void receive_pvp_contact(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    void receive_pvp_damage(const std::uint8_t* bytes, std::size_t size);
+    const Presence* pvp_presence(PeerId peer, std::uint32_t appearance) const;
+    bool accept_pvp_contact(const PvpContact& contact, PeerId attacker, std::uint32_t appearance,
+                            const Pose& origin, float damage);
 
     /// Validates the host's visibility and movement messages for the active local map.
     void receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable);
@@ -316,6 +357,14 @@ private:
     bool admitted_{}; // The guest may publish a map only after host admission or restore.
     bool received_join_{}; // A second join message cannot replace an in-flight checkpoint.
     std::optional<PlayerCheckpoint> restore_{};
+    std::optional<PeerRestore> peer_restore_{}; // Latest menu command for the current guest map visit.
+    bool queued_named_restore_{}; // Cross-map party teleports do not acknowledge a saved slot.
+    std::uint32_t peer_restore_serial_{}; // Commands advance on the host and reject replays on a guest.
+    std::uint32_t active_peer_restore_{}; // Guest command currently applying natively.
+    std::map<PeerId, bool> peer_restore_results_; // Latest matched acknowledgments awaiting persistence handling.
+    bool pvp_enabled_{};
+    std::uint32_t pvp_revision_{}, pvp_damage_serial_{}, submitted_pvp_attack_{};
+    std::vector<PvpStrike> pvp_strikes_; // Host checks contacts live. Guests receive only their approved damage.
 
     /// One local presence, host-side guests, and rendered remote presences on guests.
     Presence local_{};

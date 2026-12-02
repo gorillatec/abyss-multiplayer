@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace abyss {
@@ -41,7 +42,13 @@ public:
     void tick();
 
     /// Creates a private lobby or reopens the current host's invite dialog.
-    void host_or_invite();
+    bool host_or_invite(bool show_invites = true, std::string_view name = {});
+    /// Indicates a Steam lobby create or join has no result yet.
+    bool lobby_pending() const;
+    /// Lists up to sixteen accounts from the current Steam lobby.
+    std::vector<PeerId> lobby_members() const;
+    /// Returns the displayed server name published by Steam's lobby owner.
+    std::string lobby_name() const;
 
     /// Ends this client's participation in the current session.
     void leave();

@@ -26,7 +26,8 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "45"; // Shares authored collection sparkles on mesh-based gathering nodes.
+constexpr char LobbyVersion[] = "46"; // Adds reliable menu actions and PvP rules.
+constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned by the active host.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 
 /// Limit session fan-out and work per game update.
@@ -204,40 +205,43 @@ struct SteamTransport::Impl {
     }
 
     /// Creates an invite-only Steam lobby and a Steam P2P listen socket.
-    void host_or_invite() {
+    bool host_or_invite(bool show_invites, std::string_view name) {
         if (!initialize()) {
-            return;
+            return false;
         }
         if (role_ == TransportRole::host) {
-            show_invite_dialog();
-            return;
+            return !show_invites || show_invite_dialog();
         }
         if (role_ != TransportRole::idle || request_ != Request::none) {
             log("Leave the current Steam lobby before hosting.");
-            return;
+            return false;
         }
         listener_ = sockets_->CreateListenSocketP2P(VirtualPort, 0, nullptr);
         if (listener_ == k_HSteamListenSocket_Invalid) {
             log("Could not open the Steam P2P listener.");
-            return;
+            return false;
         }
         const auto call = matchmaking_->CreateLobby(k_ELobbyTypePrivate, static_cast<int>(MaxPlayers));
         if (call == k_uAPICallInvalid) {
             log("Could not request a private Steam lobby.");
             close_session();
-            return;
+            return false;
         }
+        invite_on_create_ = show_invites;
+        name_on_create_ = name;
         request_ = Request::create;
         create_result_.Set(call, this, &Impl::on_created);
+        return true;
     }
 
     /// Uses Steam's existing overlay for friend selection.
-    void show_invite_dialog() {
+    bool show_invite_dialog() {
         if (SteamUtils()->IsOverlayEnabled()) {
             friends_->ActivateGameOverlayInviteDialog(lobby_);
-        } else {
-            log("Steam Overlay is unavailable. Invite players from your Steam friends list.");
+            return true;
         }
+        log("Steam Overlay is unavailable. Invite players from your Steam friends list.");
+        return false;
     }
 
     /// Commits a newly created room, then publishes its immutable host identity.
@@ -263,7 +267,27 @@ struct SteamTransport::Impl {
             return;
         }
         role_ = TransportRole::host;
-        show_invite_dialog();
+        matchmaking_->SetLobbyData(lobby_, LobbyNameKey, name_on_create_.empty() ? "Abyss Multiplayer" : name_on_create_.c_str());
+        if (invite_on_create_) show_invite_dialog();
+    }
+
+    /// Reads Steam's current lobby roster without inferring membership from motion packets.
+    std::vector<PeerId> lobby_members() const {
+        std::vector<PeerId> members;
+        if (!matchmaking_ || !lobby_.IsValid() || role_ == TransportRole::idle) return members;
+        const auto count = std::min(matchmaking_->GetNumLobbyMembers(lobby_), static_cast<int>(MaxPlayers));
+        for (int index = 0; index < count; ++index) {
+            const auto id = matchmaking_->GetLobbyMemberByIndex(lobby_, index).ConvertToUint64();
+            if (id) members.push_back(id);
+        }
+        return members;
+    }
+
+    /// Returns a bounded label set by the lobby owner.
+    std::string lobby_name() const {
+        if (!matchmaking_ || !lobby_.IsValid() || role_ == TransportRole::idle) return {};
+        const auto* name = matchmaking_->GetLobbyData(lobby_, LobbyNameKey);
+        return name && std::strlen(name) <= 128 ? name : "";
     }
 
     /// Starts joining only while idle so a late invite cannot disrupt a game.
@@ -626,6 +650,8 @@ struct SteamTransport::Impl {
     TransportRole role_{TransportRole::idle};
     Request request_{Request::none};
     bool cancelled_{};
+    bool invite_on_create_{}; // New Server can create an empty private lobby without opening the overlay.
+    std::string name_on_create_; // Name retained across Steam's asynchronous creation callback.
     std::map<HSteamNetConnection, Connection> connections_;
     std::map<PeerId, PersonaLabel> personas_; // Display text for at most seven lobby peers.
     std::deque<TransportEvent> events_;
@@ -646,7 +672,14 @@ SteamTransport::SteamTransport(void (*log)(const char*)) : impl_(std::make_uniqu
 SteamTransport::~SteamTransport() = default;
 bool SteamTransport::initialize() { return impl_->initialize(); }
 void SteamTransport::tick() { impl_->tick(); }
-void SteamTransport::host_or_invite() { impl_->host_or_invite(); }
+bool SteamTransport::host_or_invite(bool show_invites, std::string_view name) {
+    return impl_->host_or_invite(show_invites, name);
+}
+
+std::vector<PeerId> SteamTransport::lobby_members() const { return impl_->lobby_members(); }
+bool SteamTransport::lobby_pending() const { return impl_->request_ != Request::none; }
+
+std::string SteamTransport::lobby_name() const { return impl_->lobby_name(); }
 void SteamTransport::leave() { impl_->leave(); }
 void SteamTransport::disconnect(PeerId peer) { impl_->disconnect(peer); }
 TransportRole SteamTransport::role() const { return impl_->role_; }

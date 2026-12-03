@@ -740,6 +740,13 @@ struct LootGrant {
     bool survey{}; ///< One ordinary stock gathering completion for the claimant's survey.
 };
 
+/// Compares ASCII stock names using Unreal's case-insensitive name lookup.
+inline bool same_stock_name(std::string_view left, std::string_view right) {
+    const auto lower = [](char value) { return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value; };
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                      [&](char a, char b) { return lower(a) == lower(b); });
+}
+
 /// Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
 inline bool stock_enemy_mesh(std::string_view path) {
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
@@ -751,16 +758,22 @@ inline bool stock_enemy_mesh(std::string_view path) {
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==
                std::string_view::npos &&
            slash != std::string_view::npos && dot != std::string_view::npos && dot > slash + 1 &&
-           path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+           same_stock_name(path.substr(slash + 1, dot - slash - 1), path.substr(dot + 1));
 }
 
 /// Resolves the authored animation family for the stock enemy mesh.
 inline std::string_view stock_enemy_animation_family(std::string_view mesh) {
     constexpr std::string_view Hammerbeak =
         "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
-    /// BP_1050Tuchibashi replaces the body but inherits the 1160 animation assets.
+    constexpr std::string_view RareManToyer =
+        "/Game/MadeInAbyss/Enemies/1250Fuchiitachi/Meshes/SK_1250_body.SK_1250_Body";
+    if (!stock_enemy_mesh(mesh)) return {};
+    // These stock child Blueprints replace the body and inherit their parent's animation assets.
     if (mesh == Hammerbeak) return "/Game/MadeInAbyss/Enemies/1160Onituchibashi";
-    return stock_enemy_mesh(mesh) ? mesh.substr(0, mesh.find("/Meshes/")) : std::string_view{};
+    if (same_stock_name(mesh, RareManToyer)) {
+        return "/Game/MadeInAbyss/Enemies/1180Fuchiitachi";
+    }
+    return mesh.substr(0, mesh.find("/Meshes/"));
 }
 
 /// Both stock Vine-stopper variants use this same cooked skeletal mesh.
@@ -775,18 +788,28 @@ inline bool stock_vine_stopper_mesh(std::string_view mesh) {
 /// Enemy playback stays within the audited stock animation family.
 inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) {
     constexpr std::string_view Animations = "/Animations/";
+    constexpr std::string_view BlueSwarmShocker =
+        "/Game/MadeInAbyss/Enemies/1430Kurage/Meshes/SK_1430_Body.SK_1430_Body";
+    constexpr std::string_view PurpleSwarmShocker =
+        "/Game/MadeInAbyss/Enemies/1440Kurage/Meshes/SK_1440_Body.SK_1440_Body";
+    constexpr std::string_view SharedSwarmAnimations = "/Game/MadeInAbyss/Enemies/1450Kurage";
     const auto root = stock_enemy_animation_family(mesh);
     if (root.empty() || clip.size() > 192) {
         return false;
     }
+    const auto in_family = [&](std::string_view family) {
+        return clip.substr(0, family.size()) == family && clip.substr(family.size(), Animations.size()) == Animations;
+    };
+    // Both smaller Swarm-shocker variants have their own clips and inherit stock Orange clips.
+    if (!in_family(root) && !((mesh == BlueSwarmShocker || mesh == PurpleSwarmShocker) &&
+        in_family(SharedSwarmAnimations))) return false;
     const auto slash = clip.rfind('/');
     const auto dot = clip.find('.');
-    return clip.substr(0, root.size()) == root && clip.substr(root.size(), Animations.size()) == Animations &&
-           clip.find("//") == std::string_view::npos && clip.find("..") == std::string_view::npos &&
-           clip.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") ==
+    return clip.find("//") == std::string_view::npos && clip.find("..") == std::string_view::npos &&
+           clip.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.-") ==
                std::string_view::npos &&
            slash != std::string_view::npos && dot != std::string_view::npos && dot > slash + 1 &&
-           clip.substr(slash + 1, dot - slash - 1) == clip.substr(dot + 1);
+           same_stock_name(clip.substr(slash + 1, dot - slash - 1), clip.substr(dot + 1));
 }
 
 /// Only the stock Hammerbeak death flight continues using live enemy motion at zero HP.

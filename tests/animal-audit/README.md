@@ -6,27 +6,29 @@ The mod sends asset references in its session packets. The game loads the matchi
 
 ## Recorded result
 
-The audit used multiplayer source commit `6c7dbd1` and the effective stock Steam base and patch data.
+The audit used the effective stock Steam base and patch data. The initial run at `6c7dbd1` passed 2,626 of 2,661 cases. The rerun uses the same case and file inventories, with matching SHA-256 hashes for both lists.
 
 | Check | Result |
 | --- | --- |
 | Inventory | 133 rows covering 100 monster-table IDs, 17 fish IDs, and decorative fauna. The animal subset contains 59 enemy fauna IDs, 17 fish IDs (8 shared body meshes), one separately authored Amakagame ID, and four unnumbered ambient entries. |
 | Stock packages | 6,877 distinct effective package files associated with the inventory and the authored references. Every reference included in the packet cases resolved to an exact cooked export. |
 | Client files | SHA-256 and byte counts for both full stock archives match the catalogue from the desktop and from inside the guest's Sandboxie box. [Archive results](archive-results.tsv) |
-| Production packet tests | 2,626 of 2,661 passed. All 17 fish fillet cases and 63 of 64 mapped enemy body cases passed. Four enemy fauna IDs had no separately verified body or actor to test. |
-| Rejected packet cases | The Rare Man-toyer package name and exported mesh name differ in case, which rejects its roster and 14 associated reference cases. Twenty further animation cases fail the current path rules, including Blue/Purple Swarm-shocker shared-family candidates and two stock clip names containing hyphens. |
+| Production packet tests | All 2,661 passed, including all 64 mapped enemy body cases, 17 fish fillet cases, 2,149 animation cases, and 431 sound bank, blood, and impact cases. Four enemy fauna IDs had no separately verified body or actor to test. |
+| Fixed references | The Rare Man-toyer's cooked body has differing package and export capitalization and inherits Man-toyer clips. Blue and Purple Swarm-shockers can use verified Orange clips, and the stock Crimson Splitjaw and Stingerhead clips with hyphenated names pass validation. |
 
-The [per-animal results](animal-results.csv) record eligible packet coverage, material overrides, and the scope of the fish lane. The [rejected packet cases](packet-failures.tsv) identify each rejected reference.
+The [per-animal results](animal-results.csv) record eligible packet coverage, material overrides, and the scope of the fish lane.
 
 ## Run
 
-Run from the repository root. Supply the effective Made in Abyss Data Toolkit catalogue used to derive the list.
+Run the checked-in regression suites from the repository root.
 
 ```powershell
-cmake -S tests/animal-audit -B tests/temp/animal-audit-build -G "Visual Studio 17 2022" -A x64
-cmake --build tests/temp/animal-audit-build --config Release
-python tests/animal-audit/build_cases.py --catalog "<retail exports directory>/catalog" --output tests/temp/animal-audit-results --runner tests/temp/animal-audit-build/Release/animal_replication_audit.exe
+cmake -S tests/session -B tests/temp/session-build -G "Visual Studio 17 2022" -A x64
+cmake --build tests/temp/session-build --config Release
+ctest --test-dir tests/temp/session-build -C Release --output-on-failure
 ```
+
+The one-time retail audit harness and its generated fixtures are local under `tests/temp/animal-audit/`. It reads the effective Made in Abyss Data Toolkit catalogue and produces the following files.
 
 | Result file | What it shows |
 | --- | --- |
@@ -35,7 +37,7 @@ python tests/animal-audit/build_cases.py --catalog "<retail exports directory>/c
 | `packaged-files.tsv` | Effective stock files, including companion package payload files, for the identified creature families and authored references. |
 | `missing-packages.tsv` and `unverified-objects.tsv` | References whose effective package or exact cooked export could not be verified. |
 
-Family animation cases establish whether the wire accepts a cooked sequence for that mesh. Authored cases use actual Blueprint defaults and verified inherited references from [native-references.tsv](native-references.tsv). Catalogue and packet results alone cannot establish that the host captures a particular spawn or that an animation or cue plays on a guest.
+Family animation cases establish whether the wire accepts a cooked sequence for that mesh. Authored cases use cooked Blueprint defaults and verified inherited references. Host capture of individual spawns and guest playback require the live checks below.
 
 ## Production gaps found during the audit
 

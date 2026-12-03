@@ -479,7 +479,7 @@ private:
         UObject* rock{}; // Stock mesh component altered by a completed mining interaction.
         UObject* interaction{}; // Stock collision component used to enter mining.
         const FScriptArray* stages{}; // Authored mesh stages for this game-thread operation.
-        UObject* marker{}; // Optional stock particle marker on a modern rock.
+        UObject* marker{}; // Optional stock particle marker owned by the rock.
     };
 
     /// Calls the same native state entry points as each stock mining Blueprint.
@@ -567,7 +567,7 @@ private:
         if (map <= 0) return std::nullopt;
         MiningNode node{*index, map, 0, 0, life, false, minigame, crystal,
                         object_field(game, L"GimmickState"), rock, interaction, stages};
-        auto* marker = minigame ? object_field(actor, L"PS_CollectionPoint") : nullptr;
+        auto* marker = object_field(actor, L"PS_CollectionPoint");
         auto* marker_type = static_cast<UClass*>(find(GatherMarkerComponent));
         if (marker && usable(marker_type) && marker->IsA(marker_type) && marker->GetOuterPrivate() == actor) node.marker = marker;
         const auto record = mining_record(node);
@@ -576,6 +576,46 @@ private:
         node.item = record->second;
         node.depleted = minigame ? node.hits > 0 : node.hits >= life;
         return node;
+    }
+
+    /// Uses only the legacy stock Blueprint's weighted item roll, with no inventory side effects.
+    static std::optional<std::vector<LootStack>> legacy_ore_rewards(AActor* actor) {
+        if (!usable(actor)) return std::nullopt;
+        const auto node = mining_node(actor, pickup_world(actor));
+        if (!node || node->minigame || node->depleted) return std::nullopt;
+        auto* call = actor->GetFunctionByNameInChain(L"GetItemId");
+        auto* expected = find(L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/"
+                              L"BP_GM_MiningPoint_Logic.BP_GM_MiningPoint_Logic_C:GetItemId");
+        if (!usable(call) || call != expected || call->GetNumParms() != 1 || call->GetParmsSize() != 4 ||
+            call->HasAnyFunctionFlags(FUNC_Native | FUNC_Static) ||
+            !call->HasAnyFunctionFlags(FUNC_BlueprintPure)) return std::nullopt;
+        auto* item = scalar(call, L"ItemId", L"IntProperty", 4, call->GetParmsSize());
+        if (!item) return std::nullopt;
+        alignas(8) std::array<std::byte, 4> frame{};
+        actor->ProcessEvent(call, frame.data());
+        const auto id = *item->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+        if (!ordinary_item(id)) return std::nullopt;
+        return std::vector<LootStack>{{static_cast<std::uint32_t>(id), 1, -1}};
+    }
+
+    /// Suppresses the guest's local ore while preserving its exact original actor state for F8.
+    bool suppress_legacy_ore(AActor* actor, const MiningNode& node) {
+        if (!usable(actor) || node.minigame || pickup_world(actor) != guest_world_) return false;
+        const auto prior = std::find_if(hidden_.begin(), hidden_.end(), [actor](const VisibilityLease& lease) {
+            return lease.actor.Get() == actor;
+        });
+        if (prior != hidden_.end() && enemy_flag(actor, L"bHidden") == true && !actor->GetActorEnableCollision() &&
+            enemy_flag(actor, L"bInteractable") == false) return true;
+        if (!stock_idle(actor) || object_field(actor, L"InteractingCharacter")) return false;
+        auto saved = hide(actor);
+        if (!saved) return false;
+        if (prior == hidden_.end()) hidden_.push_back(std::move(*saved));
+        auto* owner = find(L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C");
+        if (auto* hide_help = gather_visual_event(actor, owner,
+                L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C:HideActionHelp")) {
+            actor->ProcessEvent(hide_help, nullptr);
+        }
+        return true;
     }
 
     /// Saves local gameplay appearance so a host mirror can be undone after leaving.
@@ -906,18 +946,18 @@ private:
 
     /// Projects the stock terminal mesh and collision controls without awarding an item.
     static bool finish_mining_visual(AActor* actor, const MiningNode& node, UObject* mesh, FBoolProperty* enabled) {
-        if (object_field(node.rock, L"StaticMesh") != mesh && !bind_item_static_mesh(node.rock, mesh)) return false;
         const auto disabled = std::uint8_t{0};
         if (mining_collision(node.interaction) != disabled) mining_collision(node.interaction, disabled);
         if (!node.minigame && mining_collision(node.rock) != disabled) mining_collision(node.rock, disabled);
         enabled->SetPropertyValueInContainer(actor, false);
         if (node.marker) set_mining_visibility(node.marker, false);
+        const bool mesh_applied = object_field(node.rock, L"StaticMesh") == mesh || bind_item_static_mesh(node.rock, mesh);
         auto* owner = find(L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C");
         if (auto* hide = gather_visual_event(actor, owner,
                 L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C:HideActionHelp")) {
             actor->ProcessEvent(hide, nullptr);
         }
-        return true;
+        return mesh_applied;
     }
 
     /// Commits a completed guest strike count to the host's exact native record.
@@ -935,8 +975,9 @@ private:
         if (!mesh || !enabled || !count || !mining_record(*current, completed)) return false;
         if (mining_record(*current) != std::pair{completed, current->item}) return false;
         *count->ContainerPtrToValuePtr<std::int32_t>(actor) = completed;
-        if (finish_mining_visual(actor, *current, *mesh, static_cast<FBoolProperty*>(enabled)) && *mesh && !current->minigame) {
-            if (!start_legacy_mining_fade(actor)) set_mining_visibility(current->rock, false);
+        const bool mesh_applied = finish_mining_visual(actor, *current, *mesh, static_cast<FBoolProperty*>(enabled));
+        if (!current->minigame && (!mesh_applied || (*mesh && !start_legacy_mining_fade(actor)))) {
+            set_mining_visibility(current->rock, false);
         }
         return true; // The persistent native state controls the award even if a visual component disappears.
     }

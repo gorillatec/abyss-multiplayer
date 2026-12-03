@@ -6274,16 +6274,26 @@ struct GameBridge::Impl {
                         local_loot_request = claim;
                         return;
                     }
-                    if (!loot_movement.acquire(player)) return;
-                    const auto animation = play_stock_loot_animation(player, item->kind);
+                    const bool ore = item->kind == LootKind::ore;
+                    const bool locked = loot_movement.acquire(player);
+                    if (!locked && !ore) return;
+                    const auto animation = locked ? play_stock_loot_animation(player, item->kind) : std::nullopt;
                     if (!animation) {
-                        loot_movement.release();
-                        if (log) log("Guest pickup could not start its stock animation.");
+                        if (locked) loot_movement.release();
+                        if (ore) {
+                            // The host still checks reach, equipment and the live deposit when playback is unavailable.
+                            const std::lock_guard<std::mutex> lock(mailbox);
+                            local_loot_request = claim;
+                        } else if (log) {
+                            log("Guest pickup could not start its stock animation.");
+                        }
                         return;
                     }
                     const auto dx = item->pose.x - pose.x;
                     const auto dy = item->pose.y - pose.y;
-                    if (std::hypot(dx, dy) > 1.0f) player->K2_SetActorRotation({0, std::atan2(dy, dx) / DegreesToRadians, 0}, true);
+                    if (!ore && std::hypot(dx, dy) > 1.0f) {
+                        player->K2_SetActorRotation({0, std::atan2(dy, dx) / DegreesToRadians, 0}, true);
+                    }
                     loot_action = LootAction{claim, *animation,
                         now + static_cast<ULONGLONG>(animation->duration * 1000.0f) + 750};
                     loot_prompt.clear();

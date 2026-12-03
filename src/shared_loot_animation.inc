@@ -104,8 +104,8 @@ std::string_view stock_loot_montage_name(LootKind kind) {
     }
 }
 
-/// Allows stock cosmetic audio on the sequence; award and cancel notifies stay on the unseen original montage.
-bool cosmetic_loot_sequence(UObject* clip) {
+/// Allows stock cosmetic notifies on the sequence; the original montage's gameplay contact is never dispatched.
+bool cosmetic_loot_sequence(UObject* clip, bool ore) {
     auto* type = clip->GetClassPrivate();
     const auto* field = scalar(clip, L"Notifies", L"ArrayProperty", sizeof(FScriptArray), type->GetPropertiesSize());
     if (!field) return false;
@@ -117,9 +117,16 @@ bool cosmetic_loot_sequence(UObject* clip) {
         const auto row = rows.row(index);
         const auto cue = animation_field<UObject*>(row, L"Notify", L"ObjectProperty");
         const auto state = animation_field<UObject*>(row, L"NotifyStateClass", L"ObjectProperty");
-        if (!cue || !usable(*cue) || !state || *state) return false;
+        if (!cue || !state) return false;
+        if (*state) {
+            if (!ore || *cue || !usable(*state) ||
+                (*state)->GetClassPrivate()->GetPathName() != L"/Script/MadeInAbyss.MIAANS_Facial") return false;
+            continue;
+        }
+        if (!usable(*cue)) return false;
         const auto path = (*cue)->GetClassPrivate()->GetPathName();
-        if (path != L"/Script/MadeInAbyss.MIAAN_PlayFootStepSe" && path != L"/Script/MadeInAbyss.MIAAN_SeekerActionSe") return false;
+        if (path != L"/Script/MadeInAbyss.MIAAN_PlayFootStepSe" && path != L"/Script/MadeInAbyss.MIAAN_SeekerActionSe" &&
+            !(ore && path == L"/Script/Engine.AnimNotify_PlayParticleEffect")) return false;
     }
     return true;
 }
@@ -137,29 +144,51 @@ float loot_montage_blend_in(UObject* stock, float fallback) {
     return blend && std::isfinite(*blend) && *blend >= 0.0f && *blend <= 0.5f ? *blend : fallback;
 }
 
+std::optional<bool> checkpoint_player_tag(AActor* actor, const wchar_t* name);
+
+/// Uses the exact legacy GetPickelAnimMontage choices from both stock ore classes.
+std::string_view stock_ore_montage(AActor* player) {
+    if (checkpoint_player_tag(player, L"State.Roping").value_or(false)) {
+        return "/Game/MadeInAbyss/Characters/Seeker/Montages/RopeAccess/"
+               "AM_Seeker_C_RopeAccess_Pickel_Mining.AM_Seeker_C_RopeAccess_Pickel_Mining";
+    }
+    if (checkpoint_player_tag(player, L"State.Climbing").value_or(false)) {
+        return "/Game/MadeInAbyss/Characters/Seeker/Montages/WallClimb/"
+               "AM_Seeker_C_WallClimb_Pickel_Mining.AM_Seeker_C_WallClimb_Pickel_Mining";
+    }
+    return "/Game/MadeInAbyss/Characters/Seeker/Montages/Pickel/AM_Seeker_C_Mining.AM_Seeker_C_Mining";
+}
+
 /// Plays only the stock sequence, returning its contact marker and an identity suitable for real phase checks.
 std::optional<StockLootAnimation> play_stock_loot_animation(AActor* player, LootKind kind) {
+    const bool ore = kind == LootKind::ore;
     const auto stem = stock_loot_montage_name(kind);
-    if (stem.empty()) return std::nullopt;
+    if (!ore && stem.empty()) return std::nullopt;
     auto* body = object_field(player, L"Mesh");
     auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
     auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
-    const auto backpack = stock_loot_backpack(player);
-    if (!anim || !skeleton || !backpack || animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage")) {
+    if (!anim || !skeleton || animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage")) {
         return std::nullopt;
     }
 
-    constexpr auto Root = "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/";
-    auto object = std::string(stem);
-    if (*backpack) object += "_Bkpk";
-    auto* stock = load_typed_asset(Root + object + "." + object, L"/Script/Engine.AnimMontage", L"AnimMontage");
+    std::string path;
+    if (ore) {
+        path = stock_ore_montage(player);
+    } else {
+        const auto backpack = stock_loot_backpack(player);
+        if (!backpack) return std::nullopt;
+        auto object = std::string(stem);
+        if (*backpack) object += "_Bkpk";
+        path = "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/" + object + "." + object;
+    }
+    auto* stock = load_typed_asset(path, L"/Script/Engine.AnimMontage", L"AnimMontage");
     const auto sample = sample_montage(stock, 0.0f, 1.0f);
     if (!sample || sample->looping || std::abs(sample->rate - 1.0f) > 0.01f || sample->clip_start != 0.0f) return std::nullopt;
     auto* clip = sample->sequence;
     const auto length = action_length(clip);
     if (!length || *length > 3.0f || std::abs(sample->clip_end - *length) > 0.01f ||
         object_field(clip, L"Skeleton") != skeleton || enemy_flag(clip, L"bEnableRootMotion").value_or(true) ||
-        !cosmetic_loot_sequence(clip)) return std::nullopt;
+        !cosmetic_loot_sequence(clip, ore)) return std::nullopt;
 
     const auto tracks = animation_rows({stock->GetClassPrivate(), stock}, L"SlotAnimTracks", L"/Script/Engine.SlotAnimationTrack", 1);
     const auto slot = tracks.count == 1 ? animation_field<FName>(tracks.row(0), L"SlotName", L"NameProperty") : std::nullopt;

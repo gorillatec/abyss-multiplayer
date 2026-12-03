@@ -65,18 +65,70 @@ class SharedLootDisplay {
         return SharedLootNative::gather_sparkle_template(type);
     }
 
+    /// Both audited legacy ore variants use the same cooked mining marker and parameter defaults.
+    static UObject* ore_sparkle_template() {
+        for (const auto* path : {
+            L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint.BP_GM_MiningPoint_C",
+            L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint_Crystal.BP_GM_MiningPoint_Crystal_C"
+        }) {
+            if (auto* stock = collection_sparkle_template(find(path))) return stock;
+        }
+        return nullptr;
+    }
+
+    /// Replays InitEffect's four rare deposit parameter overrides on the private replica.
+    static bool tint_rare_ore_sparkle(UObject* component) {
+        auto* type = component->GetClassPrivate();
+        const auto rows = animation_rows({type, component}, L"InstanceParameters", L"/Script/Engine.ParticleSysParam", 32);
+        if (!rows.type) return false;
+        const auto extent = rows.type->GetStructureSize();
+        auto* vec = scalar(rows.type, L"Vector", L"StructProperty", sizeof(std::array<float, 3>), extent);
+        auto* vec_low = scalar(rows.type, L"Vector_Low", L"StructProperty", sizeof(std::array<float, 3>), extent);
+        auto* strength = scalar(rows.type, L"Scalar", L"FloatProperty", sizeof(float), extent);
+        auto* strength_low = scalar(rows.type, L"Scalar_Low", L"FloatProperty", sizeof(float), extent);
+        if (!vec || !vec_low || !strength || !strength_low) return false;
+
+        const FName color(L"Color", FNAME_Find), brightness(L"ScaleColor", FNAME_Find);
+        const FName size(L"ParticleSize", FNAME_Find), frequency(L"ParticleSpawn", FNAME_Find);
+        if (color == FName{} || brightness == FName{} || size == FName{} || frequency == FName{}) return false;
+        unsigned applied{};
+        for (int index = 0; index < rows.count; ++index) {
+            const auto row = rows.row(index);
+            const auto name = animation_field<FName>(row, L"Name", L"NameProperty");
+            if (name == color) {
+                *vec->ContainerPtrToValuePtr<std::array<float, 3>>(row.data) = {100.0f, 30.0f, 0.0f};
+                applied |= 1;
+            } else if (name == brightness) {
+                *vec->ContainerPtrToValuePtr<std::array<float, 3>>(row.data) = {10.0f, 3.0f, 0.0f};
+                applied |= 2;
+            } else if (name == size) {
+                *vec->ContainerPtrToValuePtr<std::array<float, 3>>(row.data) = {25.0f, 0.0f, 0.0f};
+                *vec_low->ContainerPtrToValuePtr<std::array<float, 3>>(row.data) = {15.0f, 0.0f, 0.0f};
+                applied |= 4;
+            } else if (name == frequency) {
+                *strength->ContainerPtrToValuePtr<float>(row.data) = 3.0f;
+                *strength_low->ContainerPtrToValuePtr<float>(row.data) = 2.0f;
+                applied |= 8;
+            }
+        }
+        return applied == 15;
+    }
+
     /// Attaches the stock marker with the exact Blueprint particle parameters.
     static bool spawn_collection_sparkle(AActor* actor, UObject* stock, CharacterEffect effect, RemoteEffectSlot& sparkle,
-                                         bool fruit) {
+                                         bool fruit, std::uint16_t ore = 0) {
         constexpr std::string_view Grass =
             "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_PointGrass.PS_Collection_PointGrass";
         constexpr std::string_view Default =
             "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_Point.PS_Collection_Point";
+        constexpr std::string_view Mining =
+            "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_Point_Mining.PS_Collection_Point_Mining";
         auto* particle_type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystemComponent"));
         if (!usable(stock) || !usable(particle_type) || stock->GetClassPrivate() != particle_type) return false;
         auto* asset = object_field(stock, L"Template");
         effect.asset = asset ? item_name(asset->GetPathName()) : std::string{};
-        if (effect.asset != Grass && (fruit || (effect.asset != Default && effect.asset != StockBaitMarker))) return false;
+        if (ore ? (ore > 2 || effect.asset != Mining) :
+            (effect.asset != Grass && (fruit || (effect.asset != Default && effect.asset != StockBaitMarker)))) return false;
 
         const auto size = particle_type->GetPropertiesSize();
         auto* parameters = scalar(stock, L"InstanceParameters", L"ArrayProperty", sizeof(FScriptArray), size);
@@ -93,7 +145,8 @@ class SharedLootDisplay {
             !stock->IsA(static_cast<UClass*>(cull->GetOuterPrivate())) ||
             !stock->IsA(static_cast<UClass*>(activate->GetOuterPrivate()))) return false;
         const auto* source = parameters->ContainerPtrToValuePtr<FScriptArray>(stock);
-        const auto max_distance = *draw_distance->ContainerPtrToValuePtr<float>(stock);
+        const auto authored_distance = *draw_distance->ContainerPtrToValuePtr<float>(stock);
+        const auto max_distance = ore && authored_distance == 0.0f ? 2500.0f : authored_distance;
         if (source->Num() <= 0 || source->Num() > 32 || source->Max() < source->Num() || !source->GetData() ||
             !std::isfinite(max_distance) || max_distance <= 0.0f || max_distance > KeepRange) return false;
 
@@ -104,6 +157,10 @@ class SharedLootDisplay {
             return false;
         }
         parameters->CopyCompleteValue(parameters->ContainerPtrToValuePtr<void>(component), source);
+        if (ore == 2 && !tint_rare_ore_sparkle(component)) {
+            stop_remote_effect(sparkle);
+            return false;
+        }
         alignas(8) std::array<std::byte, 8> frame{};
         *distance->ContainerPtrToValuePtr<float>(frame.data()) = max_distance;
         component->ProcessEvent(cull, frame.data());
@@ -120,7 +177,9 @@ class SharedLootDisplay {
             display.sparkle_attempt = 0;
         }
         const bool fruit = display.kind == LootKind::fruit && item.mesh == StockAppleMesh;
-        if ((!fruit && (!mesh_gather_loot(display.kind) || !item.sparkle || !valid_gather_sparkle(*item.sparkle))) ||
+        const bool ore = display.kind == LootKind::ore;
+        if ((!fruit && ((!mesh_gather_loot(display.kind) && !ore) || !item.sparkle ||
+                         !valid_gather_sparkle(*item.sparkle) || (ore && item.sparkle->blueprint > 2))) ||
             display.sparkle.spawned ||
             now < display.sparkle_attempt) return;
         display.sparkle_attempt = now + 1000;
@@ -131,12 +190,13 @@ class SharedLootDisplay {
             stock = collection_sparkle_template(find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C"));
             effect.rotation[0] = -90.0f; // AppleMesh is pitched +90 relative to the native marker root.
         } else {
-            stock = plant_sparkle_template(item.sparkle->blueprint);
+            stock = ore ? ore_sparkle_template() : plant_sparkle_template(item.sparkle->blueprint);
             effect.location = item.sparkle->location;
             effect.rotation = item.sparkle->rotation;
             effect.scale = item.sparkle->scale;
         }
-        spawn_collection_sparkle(actor, stock, std::move(effect), display.sparkle, fruit);
+        spawn_collection_sparkle(actor, stock, std::move(effect), display.sparkle, fruit,
+                                 ore ? item.sparkle->blueprint : 0);
     }
 
 public:
@@ -431,6 +491,18 @@ private:
         return true;
     }
 
+    /// Restores the cooked half-scale used by both legacy mining mesh components.
+    static bool apply_ore_scale(UObject* component) {
+        constexpr std::array<float, 3> stock_scale{.5f, .5f, .5f};
+        auto* call = function(L"/Script/Engine.SceneComponent:SetWorldScale3D", 1, 16);
+        auto* value = call ? scalar(call, L"NewScale", L"StructProperty", sizeof(stock_scale), call->GetParmsSize()) : nullptr;
+        if (!value || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+        alignas(16) std::array<std::byte, 16> frame{};
+        std::memcpy(value->ContainerPtrToValuePtr<void>(frame.data()), stock_scale.data(), sizeof(stock_scale));
+        component->ProcessEvent(call, frame.data());
+        return true;
+    }
+
     /// Uses a stock mesh or a stock collection marker on an inert actor.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
         const bool marker = item.kind == LootKind::gather_marker;
@@ -460,7 +532,8 @@ private:
             ready = spawn_remote_effect(marker_slot, actor, effect);
         } else if (component && mesh) {
             ready = (skeletal ? bind_mesh(component, mesh) : bind_item_static_mesh(component, mesh)) &&
-                (item.kind != LootKind::corpse || corpse_pose(component, mesh, item.mesh));
+                (item.kind != LootKind::corpse || corpse_pose(component, mesh, item.mesh)) &&
+                (item.kind != LootKind::ore || apply_ore_scale(component));
         }
         if (ready && renew(actor)) return actor;
         actor->K2_DestroyActor();
@@ -575,7 +648,7 @@ private:
         auto* input = scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize());
         auto* text = text_parameter(convert, L"ReturnValue");
         if (!activate || !label || !input || !text) return false;
-        const auto* prompt = kind == LootKind::gather_take_out ? L"Take" :
+        const auto* prompt = kind == LootKind::ore ? L"Excavate" : kind == LootKind::gather_take_out ? L"Take" :
             carve_loot(kind) ? L"Dismantle" : gather_loot(kind) ? L"Gather" : L"Pick up";
         const FString name{prompt};
         alignas(16) std::array<std::byte, 48> conversion{};

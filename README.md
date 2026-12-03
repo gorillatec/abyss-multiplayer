@@ -18,6 +18,8 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 
 You can see companions that other players bring to the same map. Each companion stays with the player who brought them.
 
+Legacy ore deposits, including the wall ores in Netherworld Gate, use the host's placements. Guests can excavate an in-range deposit with a stock pickaxe. The host rolls the stock reward and grants it once to the player who mines the deposit.
+
 The host saves player checkpoints by Steam account. They include location, facing, health, hunger, stamina, money, backpack contents, storage and key items, item durability, equipment, the selected weapon or tool, and hired companions. Poison, numbness, and limb injuries include their remaining duration. Rejoin the same host in the same campaign to restore your checkpoint.
 
 ### Host controls

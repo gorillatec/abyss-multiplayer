@@ -1,7 +1,7 @@
 
 # Abyss Multiplayer
 
-Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Steam. A lobby holds up to 16 players, including the host. The mod is still in testing, so back up your saves before playing.
+Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an invite-only lobby or join a public one. A lobby holds up to 16 players, including the host. The mod is still in testing, so back up your saves before playing.
 
 ## Install
 
@@ -12,7 +12,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Ste
 
 ## Play
 
-1. Launch through Steam and enter gameplay. Press **F6** to open the Multiplayer menu. The host selects **Invite Friends** to open Steam's invite dialog. Guests accept the invite with the game open.
+1. Launch through Steam and enter gameplay. Press **F6** to open the Multiplayer menu. Accept a Steam invite with the game open, or use **Browse Public Servers** while outside a lobby. The browser shows compatible lobbies with open slots, their names, player counts, and PvP settings. Select a server to join.
 2. Load the same campaign and meet on the same map. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
 3. Use **Leave** in the menu or press **F8**. If the host leaves, the session ends.
 
@@ -28,7 +28,7 @@ The menu shows three save rows and four player rows. Filled rows beyond those co
 - Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Click your own player row to heal yourself. Heal refills a living character's health, stamina, and hunger and clears stock harmful conditions.
 - Use **Teleport everyone** to bring over all eligible guests. Use **Banned list** near **Leave** to review bans and unban players. Bans follow Steam accounts across the host's lobbies and game restarts.
 - **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The same artwork fades between gray for **PvP off** and green for **PvP on**.
-- **New server** creates a fresh lobby and disconnects the current party. Named save slots stay available.
+- Use **New server** to host a **Public** or **Invite-only** lobby. Starting a new one disconnects the current party. Named save slots stay available. **Invite Friends** opens Steam's invite dialog and creates an invite-only lobby if you have no lobby yet.
 
 Checkpoints record active Abyss Curse and wall-climb states. A saved climb resumes at a stock landing position. The game reassesses the curse during play and rebuilds hired companions during normal map loading. Story and quest progression remain in the stock campaign save.
 

@@ -31,7 +31,19 @@ struct BannedPlayer {
     std::wstring display_name;
 };
 
-/// Owns the private Steam lobby and its star of peer connections.
+/// One compatible, joinable lobby returned by Steam matchmaking.
+struct PublicLobby {
+    std::uint64_t id{};
+    std::wstring name;
+    unsigned players{};
+    unsigned capacity{};
+    bool pvp{};
+};
+
+/// State of the last explicitly requested public lobby search.
+enum class PublicLobbySearch { idle, searching, ready, failed };
+
+/// Owns the Steam lobby and its star of peer connections.
 /// The caller uses this object on one thread. Steam callbacks only post to an inbox.
 class SteamTransport {
 public:
@@ -47,16 +59,29 @@ public:
     /// Pumps Steam callbacks, updates membership and polls connected sockets.
     void tick();
 
-    /// Creates a private lobby or reopens the current host's invite dialog.
-    bool host_or_invite(bool show_invites = true, std::string_view name = {});
+    /// Creates a lobby with the chosen visibility or reopens the current host's invite dialog.
+    bool host_or_invite(bool show_invites = true, std::string_view name = {},
+                        bool public_lobby = false, bool pvp = false);
+    /// Indicates whether Steam has published the lobby hosted by this transport.
+    bool is_public_lobby() const;
+    /// Requests a bounded worldwide snapshot of compatible public lobbies.
+    bool browse_public_lobbies();
+    /// Joins a lobby from the last completed public search through normal admission.
+    bool join_public_lobby(std::uint64_t lobby);
+    /// Returns the latest public search status.
+    PublicLobbySearch public_lobby_search() const;
+    /// Returns the cached rows from the latest completed public search.
+    const std::vector<PublicLobby>& public_lobbies() const;
+    /// Publishes changed PvP rules on the host's public listing.
+    void set_lobby_pvp(bool enabled);
     /// Indicates a Steam lobby create or join has no result yet.
     bool lobby_pending() const;
     /// Lists up to sixteen accounts from the current Steam lobby.
     std::vector<PeerId> lobby_members() const;
     /// Checks native capacity, including members whose socket has just been closed.
     bool lobby_full() const;
-    /// Returns the displayed server name published by Steam's lobby owner.
-    std::string lobby_name() const;
+    /// Returns the current lobby's sanitized server name or an empty label when idle.
+    std::wstring lobby_name() const;
 
     /// Ends this client's participation in the current session.
     void leave();

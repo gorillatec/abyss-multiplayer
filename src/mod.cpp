@@ -139,11 +139,22 @@ public:
         }
         if (steam_ready_) {
             if (leave) {
+                joining_public_ = false;
+                public_join_failed_ = false;
                 transport_.leave();
             }
             transport_.tick();
             sync_role();
             receive_events();
+            if (joining_public_ && !transport_.lobby_pending()) {
+                if (role_ == SessionRole::guest && transport_.peer_connected(session_.host_id())) {
+                    joining_public_ = false;
+                } else if (role_ == SessionRole::idle) {
+                    joining_public_ = false;
+                    public_join_failed_ = true;
+                    write_log("Could not connect to the selected public lobby.");
+                }
+            }
         }
         if (role_ == SessionRole::guest && !game_.menu_open() && !menu) {
             if (loot) game_.request_loot(false);
@@ -290,12 +301,13 @@ private:
     void sync_menu(const std::optional<LocalPlayer>& local) {
         MenuView view;
         const bool hosting = role_ == SessionRole::host;
-        view.connected = role_ != SessionRole::idle;
+        view.connected = role_ != SessionRole::idle && !joining_public_;
         view.host_world_ready = hosting && positions_.has_value() && local && !restoring_;
         view.can_create = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && local &&
                           local->campaign != Campaign::unknown && !restoring_;
-        view.server_name = positions_ ? wide_name(positions_->server_name()) : wide_name(transport_.lobby_name());
+        view.server_name = positions_ ? wide_name(positions_->server_name()) : transport_.lobby_name();
         if (view.server_name.empty()) view.server_name = view.connected ? L"Steam lobby" : L"No active lobby";
+        if (hosting) view.server_name += transport_.is_public_lobby() ? L"  ·  Public" : L"  ·  Invite-only";
         const auto id = transport_.local_id();
         const auto host = hosting ? id : session_.host_id();
         auto members = transport_.lobby_members();
@@ -311,6 +323,20 @@ private:
             });
         }
         view.can_invite = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && !transport_.lobby_full();
+        view.can_browse_public = steam_ready_ && (role_ == SessionRole::idle || joining_public_);
+        view.joining_public = joining_public_;
+        view.public_join_failed = public_join_failed_;
+        if (view.can_browse_public) {
+            switch (transport_.public_lobby_search()) {
+            case PublicLobbySearch::idle: break;
+            case PublicLobbySearch::searching: view.public_search = MenuLobbySearch::searching; break;
+            case PublicLobbySearch::ready: view.public_search = MenuLobbySearch::ready; break;
+            case PublicLobbySearch::failed: view.public_search = MenuLobbySearch::failed; break;
+            }
+            for (const auto& lobby : transport_.public_lobbies()) {
+                view.public_lobbies.push_back({lobby.id, lobby.name, lobby.players, lobby.capacity, lobby.pvp});
+            }
+        }
         view.can_manage_bans = steam_ready_ && role_ != SessionRole::guest;
         if (view.can_manage_bans) {
             for (auto& ban : transport_.banned_players()) view.bans.push_back({ban.peer, std::move(ban.display_name)});
@@ -348,6 +374,17 @@ private:
             }
             return;
         }
+        if (command.action == MenuAction::browse_public || command.action == MenuAction::join_public) {
+            if (!steam_ready_ || role_ != SessionRole::idle || joining_public_ || transport_.lobby_pending()) return;
+            public_join_failed_ = false;
+            if (command.action == MenuAction::browse_public) {
+                transport_.browse_public_lobbies();
+            } else {
+                joining_public_ = transport_.join_public_lobby(command.selection);
+                public_join_failed_ = !joining_public_;
+            }
+            return;
+        }
         if (command.action == MenuAction::unban) {
             if (steam_ready_ && role_ != SessionRole::guest) {
                 write_log(transport_.unban(command.selection) ? "Guest unbanned." : "Could not remove the ban.");
@@ -365,7 +402,8 @@ private:
             return;
         }
         if (!local || local->campaign == Campaign::unknown || restoring_ || role_ == SessionRole::guest) return;
-        if (command.action == MenuAction::new_server && steam_ready_ && !transport_.lobby_pending()) {
+        const bool public_host = command.action == MenuAction::new_public_server;
+        if ((public_host || command.action == MenuAction::new_server) && steam_ready_ && !transport_.lobby_pending()) {
             save_locations();
             const auto name = utf8_name(command.name);
             auto fresh = active_profile(local->campaign).activate_profile(name.empty() ? "New server" : name);
@@ -375,7 +413,9 @@ private:
             }
             transport_.leave();
             sync_role();
-            if (transport_.host_or_invite(false, fresh->server_name())) write_log("Creating a private Steam lobby.");
+            if (transport_.host_or_invite(false, fresh->server_name(), public_host, fresh->pvp_enabled())) {
+                write_log(public_host ? "Creating a public Steam lobby." : "Creating an invite-only Steam lobby.");
+            }
             return;
         }
         if (role_ != SessionRole::host || !positions_ || local->campaign != campaign_) return;
@@ -455,6 +495,7 @@ private:
             const bool enabled = !session_.pvp_enabled();
             if (positions_->save_pvp(enabled)) {
                 session_.set_pvp_enabled(enabled);
+                transport_.set_lobby_pvp(enabled);
                 write_log(enabled ? "PvP enabled." : "PvP disabled.");
             } else {
                 write_log("Could not save the PvP setting.");
@@ -472,8 +513,10 @@ private:
         if (campaign != Campaign::unknown) {
             positions_ = active_profile(campaign);
             refresh_slots();
-            session_.set_pvp_enabled(positions_->pvp_enabled());
-            write_log("Hosting a private Steam lobby.");
+            const bool enabled = positions_->pvp_enabled();
+            session_.set_pvp_enabled(enabled);
+            transport_.set_lobby_pvp(enabled);
+            write_log(transport_.is_public_lobby() ? "Hosting a public Steam lobby." : "Hosting an invite-only Steam lobby.");
             if (const auto checkpoint = positions_->load(transport_.local_id());
                 checkpoint && checkpoint->campaign == campaign_) {
                 protected_checkpoints_.insert(transport_.local_id());
@@ -673,6 +716,8 @@ private:
     std::uint64_t next_steam_attempt_{}; // Earliest automatic retry after a startup failure.
     std::uint64_t next_menu_refresh_{}; // Menu state needs no per-frame Steam or filesystem work.
     std::vector<MenuSlot> menu_slots_; // Changed when the local checkpoint list changes.
+    bool joining_public_{}; // The browser waits for the authenticated P2P connection.
+    bool public_join_failed_{}; // Cleared by a fresh search or another join attempt.
     bool steam_ready_{}; // Steam initialization completed.
     bool menu_down_{}; // Previous state of F6.
     bool escape_down_{}; // Previous state of Escape.

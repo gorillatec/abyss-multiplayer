@@ -432,7 +432,7 @@ inline constexpr std::size_t MaxPendingMining = MaxGuests * 2; ///< Bounds one-s
 enum class LootKind : std::uint8_t {
     ground = 1, corpse = 2, gather = 3, fish = 4, ground_skeletal = 5, gather_marker = 6,
     ground_lure = 7, fruit = 8, gather_pluck = 9, gather_take_out = 10, gather_bait = 11, ground_take_out = 12,
-    explorer_pack = 13
+    explorer_pack = 13, ore = 14
 };
 
 /// Identifies stock skeletal pickup sources cut before their items are awarded.
@@ -451,6 +451,11 @@ inline bool mesh_gather_loot(LootKind kind) {
     return gather_loot(kind) && kind != LootKind::gather_marker;
 }
 
+/// Mesh-backed gathers and ores carry authored collection emitter transforms.
+inline bool has_collection_sparkle(LootKind kind) {
+    return mesh_gather_loot(kind) || kind == LootKind::ore;
+}
+
 /// Both attached and detached stock apples use a skeletal mesh.
 inline bool skeletal_loot(LootKind kind) {
     return carve_loot(kind) || kind == LootKind::ground_skeletal || kind == LootKind::fruit;
@@ -458,7 +463,7 @@ inline bool skeletal_loot(LootKind kind) {
 
 /// These sources place their model or marker independently from the action prompt.
 inline bool separate_loot_pose(LootKind kind) {
-    return skeletal_loot(kind) || gather_loot(kind) || kind == LootKind::explorer_pack;
+    return skeletal_loot(kind) || gather_loot(kind) || kind == LootKind::explorer_pack || kind == LootKind::ore;
 }
 
 /// Cooked mesh for the stock Ottobus pickup that uses Hold M TakeOut.
@@ -520,9 +525,9 @@ inline bool valid_loot_reach(const LootReach& reach) {
            });
 }
 
-/// Authored collection emitter on a visible stock gathering mesh.
+/// Authored collection emitter on a visible stock gather or ore mesh.
 struct GatherSparkle {
-    std::uint16_t blueprint{}; ///< Authored numeric suffix of the stock BP_GM_ItemCollecting class.
+    std::uint16_t blueprint{}; ///< Stock gather class suffix, or selector 1 (ordinary) / 2 (rare) for an ore.
     std::array<float, 3> location{}; ///< Emitter offset in centimeters relative to the shared mesh.
     std::array<float, 3> rotation{}; ///< Emitter pitch, yaw and roll in degrees.
     std::array<float, 3> scale{1, 1, 1}; ///< Authored emitter scale relative to that mesh.
@@ -549,7 +554,7 @@ struct LootVisual {
     std::optional<LootBodyTransform> body{}; ///< Separate pose for a skeletal pickup or bait marker.
     std::uint16_t fade_ms{}; ///< Remaining native fade, or zero while the source can be claimed.
     LootReach reach{}; ///< The native source overlap volume, sent with its reliable description.
-    std::optional<GatherSparkle> sparkle{}; ///< Optional authored emitter on a mesh-backed gather source.
+    std::optional<GatherSparkle> sparkle{}; ///< Optional authored emitter on a mesh-backed gather or ore.
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
                fade_ms == other.fade_ms && reach == other.reach && sparkle == other.sparkle && pose.x == other.pose.x && pose.y == other.pose.y &&

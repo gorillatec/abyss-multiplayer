@@ -15,7 +15,7 @@ class SharedLootNative {
     static constexpr float ViewRange = 6000.0f; // Discover world loot up to 60 m from a same-map player.
 
     /// Keeps the separate native stock records distinct even when they share one display kind.
-    enum class SourceKind { corpse, drop, gather, placed, fish, fruit, explorer_pack };
+    enum class SourceKind { corpse, drop, gather, placed, fish, fruit, explorer_pack, ore };
 
     /// Tracks one authoritative native source and its claim state.
     struct Source {
@@ -349,9 +349,34 @@ private:
         return LootKind::gather;
     }
 
+    /// Captures the visible authored marker from the host's intact stock deposit.
+    static std::optional<GatherSparkle> ore_sparkle(AActor* actor, UObject* rock, UObject* marker) {
+        constexpr auto Template =
+            L"/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_Point_Mining.PS_Collection_Point_Mining";
+        auto* asset = object_field(marker, L"Template");
+        if (!asset || asset->GetPathName() != Template || !visible_part(marker) ||
+            gather_timeline_flag(marker, L"/Script/Engine.ActorComponent:IsActive") != true) return std::nullopt;
+        GatherSparkle sparkle;
+        sparkle.blueprint = enemy_flag(actor, L"bRareMiningPoint").value_or(false) ? 2 : 1;
+        // The guest uses the same stock rock-component scale, so the native relative pose is enough.
+        if (!component_offset(marker, rock, FName{}, sparkle)) return std::nullopt;
+        return valid_gather_sparkle(sparkle) ? std::optional(sparkle) : std::nullopt;
+    }
+
     /// Samples mesh geometry only when the source first enters the authoritative roster.
     static std::optional<LootVisual> capture_loot_visual(const Candidate& candidate) {
         constexpr auto StaticMeshComponent = L"/Script/Engine.StaticMeshComponent";
+        if (candidate.kind == SourceKind::ore) {
+            const auto node = mining_node(candidate.actor, pickup_world(candidate.actor));
+            if (!node || node->minigame || node->index != candidate.index || node->depleted) return std::nullopt;
+            auto mesh = mesh_path(node->rock, L"StaticMesh");
+            const auto body = corpse_body(candidate.actor, node->rock, StaticMeshComponent);
+            if (!body || mesh.size() > MaxLootMeshPath ||
+                !std::string_view(mesh).starts_with("/Game/MadeInAbyss/Maps/Gimmicks/005/")) return std::nullopt;
+            LootVisual visual{0, LootKind::ore, 0, std::move(mesh), candidate.pose, body};
+            visual.sparkle = ore_sparkle(candidate.actor, node->rock, node->marker);
+            return visual;
+        }
         if (candidate.kind == SourceKind::explorer_pack) {
             const auto pack = explorer_pack(candidate.actor, pickup_world(candidate.actor), false);
             if (!pack) return std::nullopt;
@@ -755,6 +780,13 @@ public:
             return entry.second.fade_until <= now && (!usable(actor) || pickup_world(static_cast<AActor*>(actor)) != world);
         });
         const auto local = actor_pose(player);
+        const auto distance_to_party = [&](const Pose& pose) {
+            auto distance = loot_distance_squared(pose, local);
+            for (const auto& peer : peers) {
+                if (peer.map == map && finite(peer.pose)) distance = std::min(distance, loot_distance_squared(pose, peer.pose));
+            }
+            return distance;
+        };
         const auto* corpse_type = find(CorpseClass);
         const auto* fish_type = find(FilletClass);
         const auto* apple_type = find(DroppedAppleClass);
@@ -777,6 +809,23 @@ public:
             const auto name = type->GetNamePrivate();
             if (name == stone_mine || name == crystal_mine || name == new_mine) {
                 if (const auto mine = mining_node(actor, world); mine && mine->index < GlassRockIndexBit) {
+                    if (!mine->minigame) {
+                        const auto prior = sources_.find(actor);
+                        const bool known = prior != sources_.end() && prior->second.actor.Get() == actor &&
+                            prior->second.kind == SourceKind::ore && prior->second.index == mine->index;
+                        const bool busy = known && object_field(actor, L"InteractingCharacter");
+                        if (mine->depleted || (!busy && !interactable(actor)) || enemy_flag(actor, L"bHidden").value_or(true) ||
+                            enemy_flag(mine->rock, L"bVisible") != true) return;
+                        const auto pose = actor_pose(actor);
+                        if (!finite(pose)) return;
+                        const auto distance = distance_to_party(pose);
+                        const bool known_reach = known && valid_loot_reach(prior->second.visual.reach);
+                        if (distance <= ViewRange * ViewRange &&
+                            (known_reach || stock_loot_reach(actor, SourceKind::ore, nullptr, pose))) {
+                            candidates.push_back({actor, nullptr, SourceKind::ore, mine->index, 0, 0, pose, distance});
+                        }
+                        return;
+                    }
                     const auto index = static_cast<std::uint16_t>(mine->index);
                     const auto found = host_mines_.find(index);
                     if (found != host_mines_.end() && usable(found->second.Get()) && found->second.Get() != actor) return;
@@ -833,10 +882,7 @@ public:
             }
             const auto pose = actor_pose(actor);
             if (!finite(pose)) return;
-            auto distance = loot_distance_squared(pose, local);
-            for (const auto& peer : peers) {
-                if (peer.map == map && finite(peer.pose)) distance = std::min(distance, loot_distance_squared(pose, peer.pose));
-            }
+            const auto distance = distance_to_party(pose);
             if (distance > ViewRange * ViewRange) return;
             if (carcass) {
                 auto* enemy = corpse_enemy(actor, world);
@@ -948,6 +994,12 @@ public:
             if (entry.kind == SourceKind::gather && cached.visual.kind != LootKind::gather_marker) {
                 refresh_gather_sparkle(entry.actor, cached, now);
             }
+            if (entry.kind == SourceKind::ore && !cached.visual.sparkle && now >= cached.next_sparkle_attempt) {
+                cached.next_sparkle_attempt = now + 1000; // The stock marker may activate after the rock is registered.
+                auto* rock = pickup_scene(entry.actor, L"RockStaticMeshLogic");
+                auto* marker = pickup_scene(entry.actor, L"PS_CollectionPoint");
+                if (rock && marker) cached.visual.sparkle = ore_sparkle(entry.actor, rock, marker);
+            }
             if (!cached.visual.enemy) cached.visual.enemy = entry.enemy; // A later identity can complete the handoff.
             const auto& old_pose = cached.visual.pose;
             const bool moved = entry.kind == SourceKind::drop && (old_pose.x != entry.pose.x || old_pose.y != entry.pose.y ||
@@ -975,7 +1027,7 @@ public:
         if (entry == host_mines_.end()) return false;
         auto* actor = static_cast<AActor*>(entry->second.Get());
         const auto node = mining_node(actor, world);
-        if (!node || node->index != completed.node.index || node->depleted ||
+        if (!node || !node->minigame || node->index != completed.node.index || node->depleted ||
             !close_to_mining(completed.claimant, actor_pose(actor)) || !commit_mining(actor, *node, completed.node.hits)) return false;
         next_host_sample_ = 0;
         return true;
@@ -1013,6 +1065,22 @@ public:
         if (!reach || !close_to_loot(claim.claimant, current_volume) ||
             (source.kind == SourceKind::corpse && !stock_corpse_reachable(player, corpse, claim.claimant))) {
             return decline("Host declined shared loot because the native source was out of reach.");
+        }
+        if (source.kind == SourceKind::ore) {
+            const auto node = mining_node(actor, world);
+            if (!node || node->minigame || node->index != source.index || node->depleted || !interactable(actor) ||
+                object_field(actor, L"InteractingCharacter") || !stock_idle(actor) ||
+                enemy_flag(actor, L"bHidden").value_or(true) || enemy_flag(node->rock, L"bVisible") != true) {
+                return decline("Host declined shared ore because its stock deposit was unavailable or busy.");
+            }
+            if (!source.rolled) source.rolled = legacy_ore_rewards(actor);
+            if (!source.rolled || source.rolled->empty() || !commit_mining(actor, *node)) {
+                return decline("Host could not finish the stock excavation.");
+            }
+            source.consumed = true;
+            next_host_sample_ = 0;
+            if (report) report("Host awarded one shared ore deposit.");
+            return LootGrant{claim.peer, claim.map, claim.id, *source.rolled};
         }
         if (source.kind == SourceKind::corpse) {
             auto* enemy = corpse_enemy(actor, world);
@@ -1121,6 +1189,10 @@ public:
         for_each_stock_actor(player, world, GimmickClass, [this, view, player](AActor* actor) {
             if (glass_rocks_.mirror(player, actor, guest_world_, view->depleted_mines)) return;
             if (const auto mine = mining_node(actor, guest_world_); mine && mine->index < GlassRockIndexBit) {
+                if (!mine->minigame) {
+                    suppress_legacy_ore(actor, *mine);
+                    return;
+                }
                 const auto index = static_cast<std::uint16_t>(mine->index);
                 const auto& spent = view->depleted_mines;
                 const bool depleted = std::binary_search(spent.begin(), spent.end(), index);
@@ -1159,7 +1231,12 @@ public:
 
     /// Stock BeginPlay may precede pickup-state registration, so the bounded census retries discovery.
     void actor_started(AActor* actor) {
-        if (guest_world_) suppress_actor(actor);
+        if (!guest_world_) return;
+        if (const auto mine = mining_node(actor, guest_world_); mine && !mine->minigame) {
+            suppress_legacy_ore(actor, *mine);
+        } else {
+            suppress_actor(actor);
+        }
     }
 
     /// Restores all temporarily hidden stock loot and clears retained host state.

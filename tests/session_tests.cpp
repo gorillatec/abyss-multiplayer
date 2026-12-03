@@ -2842,6 +2842,97 @@ void each_guest_gets_nearby_loot() {
             "walking into a different area reconciles the guest window without a map reload");
 }
 
+// A host wall ore uses the reliable loot roster and can pay only one equipped guest.
+void shares_host_ore() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    auto& unarmed = net.sessions[C];
+    auto equipped = melee_player(1, true);
+    equipped.level = 1;
+    equipped.campaign = Campaign::deep;
+    auto stowed = equipped;
+    stowed.held_item.reset();
+    auto pickel = std::make_shared<PlayerStockCheckpoint>();
+    pickel->selected_item = 4396;
+    pickel->bags[0] = {{4396, 1, 8}};
+    stowed.stock = pickel;
+    auto no_tool = stowed;
+    no_tool.stock.reset();
+    net.flush(); // The stowed tool's stock details follow the accepted reliable map visit.
+    host.update(equipped, 0);
+    first.update(equipped, 0);
+    second.update(stowed, 0);
+    unarmed.update(no_tool, 0);
+    net.flush();
+
+    const std::string leaf = "S_Gm005_A.S_Gm005_A";
+    const LootVisual ore{91, LootKind::ore, 0,
+        "/Game/MadeInAbyss/Maps/Gimmicks/005/" + leaf, equipped.pose,
+        LootBodyTransform{{1, 12, -22}, {10, 60, 0}}, 0, TestPickupReach,
+        GatherSparkle{2, {4, 5, 6}, {0, 60, 0}, {1, 2, 1}}};
+    auto other_asset = ore;
+    other_asset.id = 92;
+    other_asset.mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    LootView world{First, {ore, other_asset}};
+    host.update_loot(world);
+    const auto baseline = take(host);
+    require(baseline.reliable && baseline.peer == A, "the host publishes ore on the reliable loot roster");
+    auto wrong_mesh = baseline;
+    const auto found = std::search(wrong_mesh.bytes.begin(), wrong_mesh.bytes.end(), leaf.begin(), leaf.end());
+    require(found != wrong_mesh.bytes.end(), "the host ore encodes a canonical asset");
+    *found = 'B';
+    deliver(first, Host, wrong_mesh);
+    auto wrong_sparkle = baseline;
+    const auto selector = std::distance(wrong_mesh.bytes.begin(), found) + leaf.size() + 5 * sizeof(float);
+    require(selector < wrong_sparkle.bytes.size() && wrong_sparkle.bytes[selector] == 2,
+            "the ore roster carries the stock rare sparkle selector");
+    wrong_sparkle.bytes[selector] = 3;
+    deliver(first, Host, wrong_sparkle);
+    require(first.visible_loot().items.empty(), "noncanonical ore visuals and unknown emitters cannot change the guest roster");
+    deliver(first, Host, baseline);
+    net.flush();
+    require(first.visible_loot().items == std::vector<LootVisual>{ore} &&
+            second.visible_loot().items == first.visible_loot().items &&
+            unarmed.visible_loot().items == first.visible_loot().items,
+            "the host's ore, exact mesh transform and rare sparkle reach every viewer");
+    host.update_loot(world);
+    require(!host.next_packet(), "unchanged ore needs no reliable delta");
+    require(!unarmed.submit_loot_claim(ore.id), "empty hands with no selected backpack tool cannot mine");
+    auto wrong_tool = std::make_shared<PlayerStockCheckpoint>(*pickel);
+    wrong_tool->selected_item = 4403;
+    no_tool.stock = wrong_tool;
+    unarmed.update(no_tool, 1);
+    net.flush();
+    require(!unarmed.submit_loot_claim(ore.id) && first.submit_loot_claim(ore.id),
+            "an ore request requires a stock Pickel on the guest");
+    const auto pose = take(first);
+    const auto claim = take(first);
+    deliver(host, C, claim);
+    require(host.take_loot_claims().empty(), "a backpack Pickel cannot substitute for the wrong selected item");
+    deliver(host, A, pose);
+    deliver(host, A, claim);
+    require(second.submit_loot_claim(ore.id), "a selected backpack Pickel can contest the ore while its mesh is stowed");
+    net.flush();
+    const auto requests = host.take_loot_claims();
+    require(requests.size() == 2 && requests[0].peer == A && requests[1].peer == B,
+            "both authenticated equipped players reach the native host");
+
+    const LootGrant award{A, First, ore.id, {{3011, 1, -1}}};
+    require(host.send_loot_grant(award) && !host.send_loot_grant(award) &&
+            !host.send_loot_grant({B, First, ore.id, award.items}) &&
+            host.send_loot_grant({B, First, ore.id, {}}), "one host ore receipt wins and the other request is declined");
+    host.update_loot(world); // A stale native sample cannot recreate the already-paid ore.
+    net.flush();
+    const auto earned = first.take_loot_grants();
+    require(earned.size() == 1 && earned.front().items.size() == 1 &&
+            earned.front().items.front().item == award.items.front().item &&
+            second.take_loot_grants().empty() && unarmed.take_loot_grants().empty() &&
+            first.visible_loot().items.empty() && second.visible_loot().items.empty(),
+            "the ore disappears for all viewers and only the winning guest earns the host award");
+}
+
 // Verifies exact loot deltas, ordered delivery, and a fresh baseline after entering the world.
 void replicates_loot_deltas() {
     Network net{A, B};
@@ -4014,6 +4105,7 @@ int main() {
     shares_gather_survey_receipt();
     large_loot_window();
     each_guest_gets_nearby_loot();
+    shares_host_ore();
     replicates_loot_deltas();
     replicates_collected_plants();
     replicates_stock_gather_sparkles();

@@ -135,7 +135,8 @@ bool valid_harvested_plant(const HarvestedPlant& plant) {
 /// Limits network visuals to canonical stock item and corpse packages.
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath ||
-        (item.sparkle && (!mesh_gather_loot(item.kind) || !valid_gather_sparkle(*item.sparkle))) ||
+        (item.sparkle && (!has_collection_sparkle(item.kind) || !valid_gather_sparkle(*item.sparkle) ||
+                          (item.kind == LootKind::ore && item.sparkle->blueprint > 2))) ||
         (!(item.reach == LootReach{}) && !valid_loot_reach(item.reach)) ||
         (item.fade_ms && (!carve_loot(item.kind) ||
          item.fade_ms > (item.kind == LootKind::fish ? MaxFishFadeMs : MaxCorpseFadeMs)))) return false;
@@ -153,6 +154,16 @@ bool valid_loot_visual(const LootVisual& item) {
     const std::string_view mesh = item.mesh;
     if (item.kind == LootKind::ground_take_out) return !item.enemy && mesh == StockFecalMesh;
     if (item.kind == LootKind::explorer_pack) return !item.enemy && mesh == StockExplorerPackMesh;
+    if (item.kind == LootKind::ore) {
+        constexpr std::string_view Root = "/Game/MadeInAbyss/Maps/Gimmicks/005/";
+        if (item.enemy || !valid_stock_path(mesh) || mesh.substr(0, Root.size()) != Root) return false;
+        auto leaf = mesh.substr(Root.size());
+        constexpr std::string_view Meshes = "Meshes/";
+        if (leaf.substr(0, Meshes.size()) == Meshes) leaf.remove_prefix(Meshes.size());
+        const auto dot = leaf.find('.');
+        return leaf.find('/') == std::string_view::npos && dot != std::string_view::npos &&
+               leaf.substr(0, 8) == "S_Gm005_" && leaf.substr(0, dot) == leaf.substr(dot + 1);
+    }
     constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
     constexpr std::string_view Placeables = "/Game/MadeInAbyss/Placeables/";
     constexpr std::string_view Gimmicks = "/Game/MadeInAbyss/Maps/Gimmicks/";
@@ -260,26 +271,19 @@ bool same_action_playback(const std::shared_ptr<const ActionAnimation>& first,
            first->blend_out == second->blend_out && first->looping == second->looping);
 }
 
-/// Validates a stock Pickel or Machete swing against the authored held mesh and base offense.
-float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance* item) {
-    if (!action || !item || item->skeletal || action->looping || action->play_rate <= 0.0f) {
-        return 0.0f;
-    }
-    /// Effective retail DT_ItemInfomation, Item_4396 through Item_4409.
-    constexpr std::array<float, 14> BaseOffense{
-        30, 30, 80, 80, 140, 220, 330, // Pickel
-        25, 25, 65, 65, 115, 175, 265  // Machete
-    };
+/// Resolves a held stock melee item by its exact authored mesh identity.
+unsigned stock_melee_item_id(const HeldItemAppearance* item) {
+    if (!item || item->skeletal) return 0;
     constexpr std::string_view Items = "/Game/MadeInAbyss/Items/";
     std::string_view asset = item->mesh;
-    if (asset.substr(0, Items.size()) != Items) return 0.0f;
+    if (asset.substr(0, Items.size()) != Items) return 0;
     asset.remove_prefix(Items.size());
     const auto slash = asset.find('/');
-    if (slash == std::string_view::npos || slash <= 4) return 0.0f;
+    if (slash == std::string_view::npos || slash <= 4) return 0;
     const auto folder = asset.substr(0, slash);
     unsigned item_id = 0;
     for (const char digit : folder.substr(0, 4)) {
-        if (digit < '0' || digit > '9') return 0.0f;
+        if (digit < '0' || digit > '9') return 0;
         item_id = item_id * 10 + static_cast<unsigned>(digit - '0');
     }
     const bool pickax = item_id < 4403;
@@ -288,8 +292,22 @@ float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance
     if (item_id < 4396 || item_id > 4409 || folder.substr(4) != (pickax ? "Pickel" : "Machete") ||
         object.substr(0, 2) != "S_" || separator != folder.size() + 2 ||
         object.substr(2, folder.size()) != folder || object.substr(0, separator) != object.substr(separator + 1)) {
-        return 0.0f;
+        return 0;
     }
+    return item_id;
+}
+
+/// Validates a stock Pickel or Machete swing against the authored held mesh and base offense.
+float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance* item) {
+    if (!action || action->looping || action->play_rate <= 0.0f) return 0.0f;
+    const auto item_id = stock_melee_item_id(item);
+    if (!item_id) return 0.0f;
+    const bool pickax = item_id < 4403;
+    /// Effective retail DT_ItemInfomation, Item_4396 through Item_4409.
+    constexpr std::array<float, 14> BaseOffense{
+        30, 30, 80, 80, 140, 220, 330, // Pickel
+        25, 25, 65, 65, 115, 175, 265  // Machete
+    };
     const std::string_view path = action->asset;
     const std::string_view prefix = pickax ?
         "/Game/MadeInAbyss/Characters/Seeker/Animations/Pickel/A_Seeker_C_Pickel_Attack_" :
@@ -307,6 +325,19 @@ float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance
         return 0.0f;
     }
     return BaseOffense[item_id - 4396];
+}
+
+/// Accepts a held stock Pickel or a selected backpack Pickel when the game hides its mesh.
+bool loot_tool_ready(LootKind kind, const HeldItemAppearance* item, const PlayerStockCheckpoint* stock) {
+    if (kind != LootKind::ore) return true;
+    if (item) {
+        const auto id = stock_melee_item_id(item);
+        return id >= 4396 && id <= 4402;
+    }
+    if (!stock || stock->selected_item < 4396 || stock->selected_item > 4402) return false;
+    const auto& backpack = stock->bags[0];
+    return backpack.size() <= MaxSavedItemsPerBag && std::any_of(backpack.begin(), backpack.end(),
+        [id = stock->selected_item](const PlayerSavedItem& entry) { return entry.id == id && entry.count > 0; });
 }
 
 /// Coarse host-side admission before the native visibility and contact check.
@@ -1162,6 +1193,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         else ++shot;
     }
     latest_local_pose_.reset();
+    latest_local_stock_.reset();
     if (enemy_authority_map() && !enemy_motion_fresh()) {
         for (auto& enemy : enemies_.enemies) {
             /// A resumed pose heartbeat must not restart an old one-shot attack.
@@ -1192,6 +1224,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         return;
     }
     latest_local_pose_ = *pose;
+    if (role_ == SessionRole::guest) latest_local_stock_ = player->stock;
     if (role_ == SessionRole::host) {
         PlayerCheckpoint point{player->map, player->level, player->campaign, *pose};
         if (valid_checkpoint(point)) {
@@ -2882,7 +2915,7 @@ void Session::send_loot(PeerId peer, Guest& guest) {
             for (const auto offset : item.reach.offset) append_scalar(bytes, offset);
             append_scalar(bytes, item.reach.radius);
             append_scalar(bytes, item.reach.half_height);
-            if (mesh_gather_loot(item.kind)) {
+            if (has_collection_sparkle(item.kind)) {
                 append(bytes, item.sparkle ? item.sparkle->blueprint : std::uint16_t{0});
                 if (item.sparkle) {
                     for (const auto axis : item.sparkle->location) append_scalar(bytes, axis);
@@ -3030,7 +3063,7 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
             for (auto& offset : item.reach.offset) if (!reader.scalar(offset, MaxLootReachOffsetCm)) return;
             if (!reader.scalar(item.reach.radius, MaxLootReachSizeCm) ||
                 !reader.scalar(item.reach.half_height, MaxLootReachSizeCm)) return;
-            if (mesh_gather_loot(item.kind)) {
+            if (has_collection_sparkle(item.kind)) {
                 std::uint16_t blueprint{};
                 if (!reader.read(blueprint) || blueprint > 999) return;
                 if (blueprint) {
@@ -3164,7 +3197,8 @@ bool Session::submit_loot_claim(std::uint32_t id) {
         !loot_.map || loot_.map != local_.map || loot_requests_.size() >= MaxPendingLootPerPeer ||
         loot_requests_.count(id) || committed_loot_.count(id)) return false;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
-    if (source == loot_.items.end() || !close_to_loot(*latest_local_pose_, *source)) return false;
+    if (source == loot_.items.end() || !close_to_loot(*latest_local_pose_, *source) ||
+        !loot_tool_ready(source->kind, local_.held_item.get(), latest_local_stock_.get())) return false;
     /// A reliable current pose allows stationary players to pick up items without a movement heartbeat.
     send_local_pose(*latest_local_pose_, true);
     last_motion_ms_ = now_ms_;
@@ -3190,8 +3224,10 @@ void Session::receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* 
         !reader.read(epoch) || epoch != guest.presence.epoch || !reader.read(map) || map != loot_.map ||
         !reader.read(id) || !id || !reader.empty() || guest.loot_requests.count(id)) return;
     const auto source = std::find_if(loot_.items.begin(), loot_.items.end(), [id](const auto& item) { return item.id == id; });
+    const auto* stock = guest.checkpoint ? guest.checkpoint->stock.get() : nullptr;
     if (source == loot_.items.end() || !find_loot_source(guest.sent_loot.items, id) ||
-        committed_loot_.count(id) || !close_to_loot(guest.presence.pose, *source)) {
+        committed_loot_.count(id) || !close_to_loot(guest.presence.pose, *source) ||
+        !loot_tool_ready(source->kind, guest.presence.held_item.get(), stock)) {
         /// The current volume can change after the guest sees its prompt. Release that request for retry.
         const auto queued = std::count_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
             return pending.packet.peer == peer && pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::loot_grant);

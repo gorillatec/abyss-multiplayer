@@ -412,6 +412,7 @@ private:
     std::uint64_t enemy_received_at_{}; // Local pump time of the last complete received batch.
     std::uint64_t now_ms_{}; // Last session pump timestamp for expiration.
     std::optional<Pose> latest_local_pose_{}; // Latest valid sample, not necessarily the last pose sent.
+    std::shared_ptr<const PlayerStockCheckpoint> latest_local_stock_; // Stock selection when a tool is stowed on a wall.
     std::uint32_t submitted_enemy_attack_{}; // Prevents multiple local intents for one swing.
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
     std::uint32_t received_damage_serial_{}; // Last valid damage event from the connected host.

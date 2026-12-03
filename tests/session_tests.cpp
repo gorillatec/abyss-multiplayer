@@ -2273,6 +2273,111 @@ void replicates_enemy_actions() {
     require(!guest.enemy_authority_map(), "actual host departure releases the map's spawn authority");
 }
 
+// Exercises the stock paths and shared animation families found by the retail animal audit.
+void replicates_audited_enemy_assets() {
+    struct StockPaths {
+        const char* mesh;
+        const char* animation;
+    };
+    const StockPaths paths[] = {
+        {"/Game/MadeInAbyss/Enemies/1250Fuchiitachi/Meshes/SK_1250_body.SK_1250_Body",
+         "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/A_1180_Damage_Btm.A_1180_Damage_Btm"},
+        {"/Game/MadeInAbyss/Enemies/1430Kurage/Meshes/SK_1430_Body.SK_1430_Body",
+         "/Game/MadeInAbyss/Enemies/1450Kurage/Animations/A_1450_Attack5.A_1450_Attack5"},
+        {"/Game/MadeInAbyss/Enemies/1440Kurage/Meshes/SK_1440_Body.SK_1440_Body",
+         "/Game/MadeInAbyss/Enemies/1450Kurage/Animations/A_1450_Paralyze.A_1450_Paralyze"},
+        {"/Game/MadeInAbyss/Enemies/1450Kurage/Meshes/SK_1450_Body.SK_1450_Body",
+         "/Game/MadeInAbyss/Enemies/1450Kurage/Animations/A_1450_IDle.A_1450_Idle"},
+        {"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Meshes/SK_1110_Body.SK_1110_Body",
+         "/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Animations/Evnet/1_002_10/A_1110_1_002_10_Approach_c05-c07.A_1110_1_002_10_Approach_c05-c07"},
+        {"/Game/MadeInAbyss/Enemies/1150KasshoGashira/Meshes/1150_Body.1150_Body",
+         "/Game/MadeInAbyss/Enemies/1150KasshoGashira/Animations/Lose/A_1150_Lose_c03-04.A_1150_Lose_c03-04"},
+    };
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.sessions[B].update(sample(Second), 0);
+    net.flush();
+
+    EnemyView view{First, {}};
+    std::uint32_t id = 1;
+    for (const auto& stock : paths) {
+        auto animation = std::make_shared<ActionAnimation>();
+        animation->asset = stock.animation;
+        animation->instance = id;
+        animation->clip_end = 1;
+        view.enemies.push_back({id, stock.mesh, sample(First, 30).pose, {70, 100}, std::move(animation)});
+        ++id;
+    }
+    auto presentation = std::make_shared<EnemyPresentation>();
+    presentation->death = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/A_1180_Die.A_1180_Die";
+    presentation->death_position = 1;
+    view.enemies.front().presentation = presentation;
+    host.update_enemies(view, 0);
+
+    const auto& rare_asset = view.enemies.front().animation->asset;
+    std::optional<SessionPacket> rare_action;
+    while (host.next_packet()) {
+        auto packet = take(host);
+        require(packet.peer == A && packet.reliable, "stock asset references only reach same-map viewers reliably");
+        if (std::search(packet.bytes.begin(), packet.bytes.end(), rare_asset.begin(), rare_asset.end()) != packet.bytes.end()) {
+            rare_action = packet;
+        }
+        deliver(guest, Host, packet);
+    }
+    const auto& received = guest.visible_enemies().enemies;
+    require(received.size() == view.enemies.size() && !net.sessions[B].visible_enemies().map,
+            "all audited stock bodies reach the proper guest");
+    for (std::size_t index = 0; index < received.size(); ++index) {
+        const auto& actual = received[index];
+        const auto& expected = view.enemies[index];
+        require(actual.id == expected.id && actual.mesh == expected.mesh && actual.animation &&
+                *actual.animation == *expected.animation, "audited stock mesh and action round trip intact");
+    }
+    require(rare_action && received.front().presentation && *received.front().presentation == *presentation,
+            "rare Man-toyer retains the inherited stock death reference");
+
+    const std::string_view invalid[] = {
+        "/Game/MadeInAbyss/Enemies/1040Oryx/Animations/A_1040_Idle.A_1040_Idle",
+        "/Game/MadeInAbyss/Enemies/1180FuchiitachiExtra/Animations/A_1180_Damage_Btm.A_1180_Damage_Btm",
+        "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/A_1180_Damage_Btm.A_1180_Damage_Fwd",
+        "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/A_1180_Damage_Btm.A_1180_Damage_Btm/Extra",
+        "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Animations/../A_1180_Damage_Btm.A_1180_Damage_Btm",
+    };
+    const auto begin = std::search(rare_action->bytes.cbegin(), rare_action->bytes.cend(), rare_asset.begin(), rare_asset.end());
+    const auto offset = begin - rare_action->bytes.cbegin();
+    require(offset > 0 && rare_action->bytes[static_cast<std::size_t>(offset - 1)] == rare_asset.size(),
+            "stock action carries a bounded length-prefixed reference");
+    for (const auto path : invalid) {
+        auto malformed = *rare_action;
+        malformed.bytes[static_cast<std::size_t>(offset - 1)] = static_cast<std::uint8_t>(path.size());
+        const auto position = malformed.bytes.begin() + offset;
+        malformed.bytes.erase(position, position + static_cast<std::ptrdiff_t>(rare_asset.size()));
+        malformed.bytes.insert(malformed.bytes.begin() + offset, path.begin(), path.end());
+        deliver(guest, Host, malformed);
+        const auto& animation = guest.visible_enemies().enemies.front().animation;
+        require(animation && animation->asset == rare_asset, "guest refuses an unsafe or unrelated stock action path");
+    }
+
+    std::uint64_t now = 100;
+    for (const auto path : invalid) {
+        auto animation = std::make_shared<ActionAnimation>(*view.enemies.front().animation);
+        animation->asset = path;
+        view.enemies.front().animation = std::move(animation);
+        host.update_enemies(view, now);
+        while (host.next_packet()) {
+            const auto packet = take(host);
+            require(std::search(packet.bytes.begin(), packet.bytes.end(), path.begin(), path.end()) == packet.bytes.end(),
+                    "host never sends an invalid stock action reference");
+            deliver(net.sessions[packet.peer], Host, packet);
+        }
+        require(!guest.visible_enemies().enemies.front().animation, "host filters invalid stock action paths");
+        now += 100;
+    }
+}
+
 // Starts a stock death clip on the same actor ID and keeps it until reliable removal.
 void replicates_enemy_death() {
     Network net{A};
@@ -4093,6 +4198,7 @@ int main() {
     validates_enemy_hit_intents();
     routes_stock_pvp();
     replicates_enemy_actions();
+    replicates_audited_enemy_assets();
     replicates_enemy_presentation();
     replicates_enemy_death();
     replicates_airborne_enemy_death();

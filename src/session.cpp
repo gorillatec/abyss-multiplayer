@@ -243,8 +243,10 @@ bool valid_item(const HeldItemAppearance& item) {
 }
 
 /// Bounds playback data before queuing an action for a remote client.
-bool valid_action(const ActionAnimation& action) {
-    return action.instance && valid_stock_path(action.asset) && action.clip_start >= 0 &&
+bool valid_action(const ActionAnimation& action, std::string_view enemy_mesh = {}) {
+    const bool stock_asset = enemy_mesh.empty() ? valid_stock_path(action.asset) :
+                                                stock_enemy_animation(enemy_mesh, action.asset);
+    return action.instance && stock_asset && action.clip_start >= 0 &&
            action.clip_end > action.clip_start && action.clip_end <= 600 &&
            action.position >= action.clip_start && action.position <= action.clip_end &&
            action.play_rate >= 0 && action.play_rate <= 16 && action.blend_out >= 0 && action.blend_out <= 0.5f;
@@ -732,7 +734,7 @@ bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output
 }
 
 /// Reads one complete action state, including an explicit clear.
-bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output) {
+bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output, std::string_view enemy_mesh = {}) {
     if (reader.empty()) {
         const bool changed = static_cast<bool>(output);
         output.reset();
@@ -744,7 +746,7 @@ bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output)
         !reader.scalar(action->position, 600) || !reader.scalar(action->play_rate, 16) ||
         !reader.scalar(action->clip_start, 600) || !reader.scalar(action->clip_end, 600) ||
         !reader.scalar(action->blend_out, 0.5f) ||
-        !reader.read(looping) || looping > 1 || !reader.empty() || !valid_action(*action)) {
+        !reader.read(looping) || looping > 1 || !reader.empty() || !valid_action(*action, enemy_mesh)) {
         return false;
     }
     action->looping = looping != 0;
@@ -1834,7 +1836,7 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
             const auto variant = enemy.mesh == StockMothMesh && enemy.moth_variant <= MothVariant::strength_sucker ?
                 enemy.moth_variant : MothVariant::stock_1200;
             checked.enemies.push_back({enemy.id, enemy.mesh, *pose, enemy.health,
-                animation && valid_action(*animation) && stock_enemy_animation(enemy.mesh, animation->asset) ? animation : nullptr,
+                animation && valid_action(*animation, enemy.mesh) ? animation : nullptr,
                 aim, variant, enemy.presentation && valid_enemy_presentation(*enemy.presentation, enemy.mesh) ?
                     enemy.presentation : nullptr});
         }
@@ -2214,7 +2216,7 @@ void Session::receive_enemy_detail(const std::uint8_t* bytes, std::size_t size, 
         return;
     }
     std::shared_ptr<const ActionAnimation> animation;
-    if (read_action(reader, animation) && stock_enemy_animation(enemy->mesh, animation->asset)) {
+    if (read_action(reader, animation, enemy->mesh)) {
         enemy->animation = std::move(animation);
     }
 }

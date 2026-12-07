@@ -235,17 +235,19 @@ inline constexpr std::size_t MaxEnemyMeshPath = 128; ///< Stock enemy mesh packa
 inline constexpr std::size_t MaxSessionPayload = 4096; ///< Fits a complete reliable roster without fragmentation in the mod.
 inline constexpr std::uint8_t MaxEnemyContactCue = 5; ///< Stock impact fields in Pickel, Machete, Gun, Bow, Reg order.
 inline constexpr std::uint8_t MaxEnemyContactBlood = 1; ///< Selects the native enemy's configured particle.
+inline constexpr float MaxEnemyDrawDistance = 10'000'000.0f; ///< Upper bound for a stock mesh draw distance in centimeters.
 
-/// Cosmetic assets read from one live stock enemy. Sent separately from roster and motion.
+/// Rendering and cosmetic state read from one stock enemy, sent separately from roster and motion.
 struct EnemyPresentation {
     std::string sound_bank; ///< EnemySoundAsset used by stock sound notifies.
     std::array<std::string, MaxEnemyContactCue> impacts; ///< Stock weapon impact cues.
     std::string blood; ///< BloodyEffectParticle configured on this actor.
     std::string death; ///< Last compatible sequence authored by the native death montage.
     float death_position{}; ///< Sequence-local time at the end of the stock montage segment.
+    float max_draw_distance{}; ///< Effective maximum on the host mesh. Zero disables distance culling.
     bool operator==(const EnemyPresentation& other) const {
         return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
-            death == other.death && death_position == other.death_position;
+            death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance;
     }
 };
 

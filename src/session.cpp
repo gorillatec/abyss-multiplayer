@@ -257,7 +257,8 @@ bool valid_enemy_presentation(const EnemyPresentation& presentation, std::string
     const auto audio = [](const std::string& path) {
         return path.empty() || stock_enemy_cosmetic_path(path, EnemySoundRoot);
     };
-    return audio(presentation.sound_bank) && std::all_of(presentation.impacts.begin(), presentation.impacts.end(), audio) &&
+    return presentation.max_draw_distance >= 0.0f && valid_scalar(presentation.max_draw_distance, MaxEnemyDrawDistance) &&
+        audio(presentation.sound_bank) && std::all_of(presentation.impacts.begin(), presentation.impacts.end(), audio) &&
         (presentation.blood.empty() || stock_enemy_cosmetic_path(presentation.blood, EnemyParticleRoot)) &&
         (presentation.death.empty() ? presentation.death_position == 0.0f :
             stock_enemy_animation(mesh, presentation.death) && presentation.death_position >= 0.0f &&
@@ -2011,7 +2012,7 @@ void Session::send_enemy_action(PeerId viewer, std::uint32_t viewer_epoch, const
 }
 
 void Session::send_enemy_presentation(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy) {
-    static_assert(25 + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) <= MaxPacket);
+    static_assert(25 + sizeof(float) + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) <= MaxPacket);
     auto bytes = packet(Kind::enemy_presentation);
     append(bytes, viewer_epoch);
     append(bytes, enemy_revision_);
@@ -2023,6 +2024,7 @@ void Session::send_enemy_presentation(PeerId viewer, std::uint32_t viewer_epoch,
         append_text(bytes, assets->blood);
         append_text(bytes, assets->death);
         append_scalar(bytes, assets->death_position);
+        append_scalar(bytes, assets->max_draw_distance);
     }
     enqueue(viewer, true, std::move(bytes), 0, enemy.id);
 }
@@ -2204,7 +2206,8 @@ void Session::receive_enemy_detail(const std::uint8_t* bytes, std::size_t size, 
         EnemyPresentation assets;
         if (!reader.text(assets.sound_bank)) return;
         for (auto& cue : assets.impacts) if (!reader.text(cue)) return;
-        if (reader.text(assets.blood) && reader.text(assets.death) && reader.scalar(assets.death_position, 600.0f) && reader.empty() &&
+        if (reader.text(assets.blood) && reader.text(assets.death) && reader.scalar(assets.death_position, 600.0f) &&
+            reader.scalar(assets.max_draw_distance, MaxEnemyDrawDistance) && reader.empty() &&
             valid_enemy_presentation(assets, enemy->mesh) &&
             (!enemy->presentation || !(*enemy->presentation == assets))) {
             enemy->presentation = std::make_shared<const EnemyPresentation>(std::move(assets));

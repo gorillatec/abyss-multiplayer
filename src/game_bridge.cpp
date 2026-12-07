@@ -3484,7 +3484,7 @@ class EnemyMirror {
         std::uint32_t id{}; // Host identity survives roster and pose changes.
         AnimationSource animation; // Stock visual state for this native enemy.
         ULONGLONG death_until{}; // Keeps the verified death pose in the roster after native cleanup.
-        std::shared_ptr<const EnemyPresentation> presentation; // Cached stock cues and terminal animation.
+        std::shared_ptr<const EnemyPresentation> presentation; // Cached stock rendering, cues, and terminal animation.
         ULONGLONG next_presentation{}; // Rechecks authored assets on a slow census interval.
     };
     /// One sound cue already considered for the current enemy sequence.
@@ -3513,13 +3513,10 @@ class EnemyMirror {
         EnemyDeathAppearance death_appearance; // Local rendering of stock corpse material curves.
     };
 public:
-    /// Shares stock enemies already in the host world near any party member on that map.
+    /// Prioritizes loaded stock enemies by distance to the party. Unreal handles their render cutoff.
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
                       const std::vector<RemotePlayer>& observers, ULONGLONG now, GameBridge::Log log) {
         next_animation_sample_ = now + 50;
-        constexpr float GroundRange = 4500.0f; // Same-map interest for ordinary ground enemies, in centimeters.
-        constexpr float BirdRange = 6000.0f; // Give stock flyers room to remain visible while above the party.
-        static const FName BirdGraph(L"ABP_EnemyBird_C", FNAME_Add); // Shared stock animation class for flying species.
         /// Eligible native enemy selected during the current world census.
         struct Candidate {
             AActor* actor;
@@ -3549,9 +3546,7 @@ public:
             return source.death_until <= now && (!usable(actor) || actor->GetWorld() != world);
         });
         const bool enumerated = for_each_enemy(player, world, [&](AActor* actor) {
-            if (!available || (!ordinary_enemy(actor, world) && !shared_silkfang(actor, world))) {
-                return;
-            }
+            if (!available) return;
             const auto pose = actor_pose(actor);
             const auto distance_from = [pose](const Pose& observer) {
                 const float x = pose.x - observer.x, y = pose.y - observer.y, z = pose.z - observer.z;
@@ -3563,15 +3558,11 @@ public:
                     distance = std::min(distance, distance_from(peer.pose));
                 }
             }
-            if (!std::isfinite(distance) || distance > BirdRange * BirdRange ||
-                (nearest.size() == available && distance >= nearest.back().distance)) {
+            if (!std::isfinite(distance) || (nearest.size() == available && distance >= nearest.back().distance) ||
+                (!ordinary_enemy(actor, world) && !shared_silkfang(actor, world))) {
                 return;
             }
             auto* body = object_field(actor, L"Mesh");
-            if (distance > GroundRange * GroundRange) {
-                auto* anim = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
-                if (!anim || anim->GetClassPrivate()->GetNamePrivate() != BirdGraph) return;
-            }
             auto* asset = object_field(body, L"SkeletalMesh");
             auto mesh = asset ? item_name(asset->GetPathName()) : std::string{};
             if (!stock_enemy_mesh(mesh) || enemy_flag(actor, L"bHidden").value_or(false) || !visible_part(body)) {
@@ -3861,7 +3852,12 @@ public:
             }
             auto& replica = found->second;
             if (enemy.presentation != replica.presentation) {
+                const float prior_distance = replica.presentation ? replica.presentation->max_draw_distance : 0.0f;
+                const float next_distance = enemy.presentation ? enemy.presentation->max_draw_distance : 0.0f;
                 replica.presentation = enemy.presentation;
+                if (next_distance != prior_distance) {
+                    set_draw_distance(object_field(replica.actor.Get(), L"SkeletalMeshComponent"), next_distance);
+                }
                 if (replica.corpse_checked && replica.presentation && !replica.presentation->death.empty()) {
                     replica.corpse_checked = false; // A late detail can replace the stock fallback pose.
                     replica.corpse_animation.reset();
@@ -3939,9 +3935,14 @@ public:
     }
 
 private:
-    /// Reads the configured cues and terminal pose from the actual native actor, independent of its mesh name.
+    /// Reads render distance, cues, and terminal pose from the live actor's stock components.
     static void sample_presentation(AActor* actor, UObject* mesh, std::string_view mesh_path, Source& source) {
         EnemyPresentation assets;
+        if (auto* body = object_field(actor, L"Mesh")) {
+            const auto distance = animation_field<float>({body->GetClassPrivate(), body},
+                L"CachedMaxDrawDistance", L"FloatProperty"); // Includes any stock cull-volume override.
+            if (distance && *distance >= 0.0f && *distance <= MaxEnemyDrawDistance) assets.max_draw_distance = *distance;
+        }
         assets.sound_bank = enemy_cosmetic_asset(actor, L"EnemySoundAsset", L"/Script/Engine.SoundCue", EnemySoundRoot);
         for (std::uint8_t cue = 1; cue <= EnemyImpactFields.size(); ++cue) assets.impacts[cue - 1] = stock_contact_asset(actor, cue);
         assets.blood = stock_enemy_blood_asset(actor);
@@ -3962,6 +3963,17 @@ private:
         else if (!source.presentation || !(*source.presentation == assets)) {
             source.presentation = std::make_shared<const EnemyPresentation>(std::move(assets));
         }
+    }
+
+    /// Lets Unreal cull the movable replica from the guest's camera at the host mesh's cutoff.
+    static void set_draw_distance(UObject* body, float distance) {
+        auto* call = function(L"/Script/Engine.PrimitiveComponent:SetCullDistance", 1, 8);
+        if (!body || !call || !body->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
+        auto* value = scalar(call, L"NewCullDistance", L"FloatProperty", sizeof(float), call->GetParmsSize());
+        if (!value) return;
+        float frame[2]{};
+        *value->ContainerPtrToValuePtr<float>(frame) = distance;
+        body->ProcessEvent(call, frame);
     }
 
     /// Keeps the same NPC visual and eases it onto the dead native mesh's final transform.
@@ -4396,6 +4408,9 @@ private:
             replica.actor = actor;
             replica.presentation = enemy.presentation;
             if (replica.actor.Get() == actor) {
+                if (replica.presentation && replica.presentation->max_draw_distance > 0.0f) {
+                    set_draw_distance(body, replica.presentation->max_draw_distance);
+                }
                 const bool plant = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
                 if (!plant && !enemy.animation) bind_idle(body, mesh, enemy.mesh);
                 if (enemy.health.current > 0.0f) {

@@ -3515,7 +3515,7 @@ class EnemyMirror {
 public:
     /// Prioritizes loaded stock enemies by distance to the party. Unreal handles their render cutoff.
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
-                      const std::vector<RemotePlayer>& observers, ULONGLONG now, GameBridge::Log log) {
+                      const std::vector<RemotePlayer>& observers, ULONGLONG now, bool delegated, GameBridge::Log log) {
         next_animation_sample_ = now + 50;
         /// Eligible native enemy selected during the current world census.
         struct Candidate {
@@ -3602,10 +3602,13 @@ public:
                     ++next_id_;
                 }
                 sources_.push_back({EffectIdentity(candidate.actor), identity, next_id_, {}});
-                report_encounter(log, "Host published", candidate.mesh, next_id_, moth);
+                report_encounter(log, delegated ? "Guest map owner published" : "Host published", candidate.mesh, next_id_, moth);
                 if (log && object_field(candidate.actor, L"OwnerSpawner")) {
                     const auto enemy_id = authored_enemy_id(candidate.actor);
-                    if (enemy_id > 0) log(("Host catalogued native spawner enemy " + std::to_string(enemy_id) + ".").c_str());
+                    if (enemy_id > 0) {
+                        const auto source_name = delegated ? "Guest map owner" : "Host";
+                        log((std::string(source_name) + " catalogued native spawner enemy " + std::to_string(enemy_id) + ".").c_str());
+                    }
                 }
                 source = std::prev(sources_.end());
             }
@@ -3777,9 +3780,9 @@ public:
         return contact;
     }
 
-    /// Draws only inert stock meshes for the enemy view supplied by the host.
+    /// Draws inert stock meshes for the enemy view supplied by the remote owner.
     void show(UWorld* world, MapId map, const EnemyView& view, const LootView* loot,
-              ULONGLONG now, GameBridge::Log log) {
+              ULONGLONG now, bool delegated, GameBridge::Log log) {
         const auto& desired = view.enemies;
         const auto visible = [map, &view](const EnemyVisual& enemy) {
             return map == view.map && finite(enemy.pose);
@@ -3839,10 +3842,12 @@ public:
                     next_spawn_ = now + 150; // Spread cold asset loads across frames.
                     if (spawn(world, enemy, log)) {
                         spawn_retries_.erase(enemy.id);
-                        report_encounter(log, "Guest displayed host", enemy.mesh, enemy.id, enemy.moth_variant);
+                        report_encounter(log, delegated ? "Viewer displayed guest map owner" : "Guest displayed host",
+                                         enemy.mesh, enemy.id, enemy.moth_variant);
                         if (log && !reported_) {
                             reported_ = true;
-                            log("Host enemy visual created on the current map.");
+                            log(delegated ? "Guest map owner's enemy visual created on the current map." :
+                                            "Host enemy visual created on the current map.");
                         }
                     } else {
                         spawn_retries_[enemy.id] = now + 2000; // Let other roster entries spawn before retrying.
@@ -4484,10 +4489,10 @@ bool pin_callbacks() {
 
 /// Owns engine handles on the game thread and exports only plain snapshots.
 struct GameBridge::Impl {
-    /// Current authority role used by the native spawn admission gate.
+    /// Authenticated multiplayer role, independent of the active enemy simulator.
     enum class SpawnRole { idle, host, guest };
     std::atomic<bool> session_running{false}; // Multiplayer menus keep this shared world running.
-    std::atomic<bool> enemy_capture{false}; // The host only scans while a guest shares its map.
+    std::atomic<bool> enemy_capture{false}; // Existing native combat hooks run only for a host-owned encounter.
     std::atomic<bool> guest_triggers_host_spawns{false}; // Enabled only for the verified shipping executable.
     std::atomic<bool> guest_reports_stock_spawns{false}; // The installed gate can intercept local stock creation.
     SpawnRole spawn_role{SpawnRole::idle}; // Authenticated role, guarded by the mailbox.
@@ -4496,7 +4501,10 @@ struct GameBridge::Impl {
     std::shared_ptr<const EnemyView> local_enemy_view; // Published only when game-thread capture changes.
     std::vector<SpawnNotice> local_spawn_notices; // Native guest requests waiting for the session pump.
     std::vector<GuestSpawnRequest> pending_spawn_requests; // Authenticated requests waiting for the game thread.
-    EnemyView desired_enemies; // Snapshot from the host, published through the mailbox.
+    EnemyAuthority desired_enemy_authority; // Authenticated assignment, guarded by the mailbox.
+    EnemyAuthority applied_enemy_authority; // Game-thread assignment used to identify replica changes.
+    MapId enemy_spawn_map{}; // Current playable map included in the mailbox's spawn policy.
+    EnemyView desired_enemies; // Snapshot from the remote map owner, published through the mailbox.
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
     MapId enemy_authority_map{}; // Reliable world lease, independent of render heartbeat freshness.
     std::vector<EnemyHit> local_hits; // Contacts from the guest's live stock weapon.
@@ -5046,6 +5054,7 @@ struct GameBridge::Impl {
         native_enemy_receipts.clear();
         refill_guest_targets.clear();
         enemy_mirror.clear();
+        applied_enemy_authority = {};
         next_enemy_capture = 0;
         last_contact_attack = 0;
         last_pvp_attack = 0;
@@ -5102,6 +5111,8 @@ struct GameBridge::Impl {
         last_frame = 0;
         next_pawn_check = 0;
         std::lock_guard<std::mutex> lock(mailbox);
+        enemy_spawn_map = 0;
+        apply_spawn_role_locked();
         local.reset();
         heal_map_.store(0);
         local_enemy_view = {};
@@ -5916,6 +5927,9 @@ struct GameBridge::Impl {
             map = map_identity(world, actor, level, log);
             campaign = map ? player_campaign(world) : Campaign::unknown;
             possessed_at = now;
+            const std::lock_guard<std::mutex> lock(mailbox);
+            enemy_spawn_map = map;
+            apply_spawn_role_locked();
         }
         last_frame = now;
         const auto death = host_death();
@@ -5970,16 +5984,35 @@ struct GameBridge::Impl {
         std::vector<StockProjectileEvent> stock_projectiles;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
+        EnemyAuthority authority; // Copy the complete lease before touching native actors.
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
+            if (desired_enemy_authority.map == map) authority = desired_enemy_authority;
             spawn_requests.swap(pending_spawn_requests);
-            if (enemy_host && enemy_authority_map == map && std::any_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
-                return peer.peer == enemy_host && peer.map == map && peer.appearance == incoming_projectile_appearance;
-            })) {
+            if (!authority.generation && authority.remote && authority.remote == enemy_host && enemy_authority_map == map &&
+                std::any_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
+                    return peer.peer == enemy_host && peer.map == map && peer.appearance == incoming_projectile_appearance;
+                })) {
                 remote_projectiles.swap(incoming_projectiles);
                 remote_hits.swap(observed_hits);
                 remote_silkfang_traps.swap(incoming_silkfang_traps);
+            }
+        }
+        const bool delegated = authority.generation != 0;
+        if (authority != applied_enemy_authority) {
+            enemy_mirror.clear();
+            guest_enemy_view.clear();
+            native_enemy_receipts.clear();
+            refill_guest_targets.clear();
+            last_contact_attack = 0;
+            melee_contacts = {};
+            next_melee_contact = 0;
+            applied_enemy_authority = authority;
+            next_enemy_capture = 0;
+            if (log && delegated) {
+                log(authority.capture ? "This guest owns stock enemy simulation for the current map." :
+                                        "The current map mirrors a guest's stock enemy simulation.");
             }
         }
         if (guest_triggers_host_spawns.load()) {
@@ -5990,7 +6023,7 @@ struct GameBridge::Impl {
         } else {
             guest_spawn_authority.clear();
         }
-        const bool hosting = enemy_capture.load();
+        const bool hosting = authority.capture && !delegated && enemy_capture.load();
         update_guest_combat(actor, world, remotes, now, hosting);
         if (hosting) {
             const auto record = [&](const auto& event) {
@@ -6000,10 +6033,11 @@ struct GameBridge::Impl {
         } else {
             projectile_capture.clear();
         }
-        if (hosting && now >= next_enemy_capture) {
+        if (authority.capture && now >= next_enemy_capture) {
             next_enemy_capture = now + 200;
-            enemies_sample = enemy_mirror.capture(actor, world, map, pose, remotes, now, log);
-        } else if (hosting) {
+            enemies_sample = enemy_mirror.capture(actor, world, map, pose, remotes, now, delegated, log);
+        } else if (authority.capture && !remotes.empty()) {
+            // A solo map still sends the latest census for arrivals without sampling every motion tick.
             enemies_sample = enemy_mirror.refresh(world, now);
         }
         EnemyView enemies;
@@ -6024,24 +6058,24 @@ struct GameBridge::Impl {
                 if (log) log("The host's gameplay pawn returned after the stock death sequence.");
             }
             local_at = now;
-            if (enemies_sample) {
+            if (enemies_sample && authority == desired_enemy_authority) {
                 local_enemy_view = std::make_shared<EnemyView>(std::move(*enemies_sample));
             }
             for (const auto& event : stock_projectiles) {
                 if (outgoing_projectiles.size() >= MaxStockProjectiles * 2) break;
                 outgoing_projectiles.push_back(event);
             }
-            if (enemy_authority_map == map) {
+            if (!delegated && authority.remote == enemy_host && enemy_authority_map == map) {
                 host = enemy_host;
             }
             if (incoming_damage_map == map && host) {
                 damage_for_guest.swap(incoming_enemy_damage);
             }
             if (incoming_hit_confirmation_map == map && host) hit_confirmations.swap(incoming_hit_confirmations);
-            if (desired_enemies.map == map) {
+            if (authority.remote && authority == desired_enemy_authority && desired_enemies.map == map) {
                 enemies = desired_enemies;
             }
-            corpse_view = desired_loot;
+            if (!delegated) corpse_view = desired_loot;
             if (refresh_health_hud) {
                 party_health = desired_health;
             }
@@ -6055,7 +6089,7 @@ struct GameBridge::Impl {
         update_pvp(actor, world, remotes, attack, now);
         companion_display.show(actor, world, map, pose, remotes, now, log);
         player_reflections.update(actor, world, proxies, companion_display, now);
-        enemy_mirror.show(world, map, enemies, corpse_view.get(), now, log);
+        enemy_mirror.show(world, map, enemies, corpse_view.get(), now, delegated, log);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();
@@ -6068,7 +6102,7 @@ struct GameBridge::Impl {
         }
         projectile_display.update(actor, map, shared_world ? host : 0, shared_world ? host_player->appearance : 0,
                                   remote_projectiles, now, log);
-        update_shared_loot(actor, world, pose, remotes, now, hosting);
+        update_shared_loot(actor, world, pose, remotes, now, hosting, delegated);
         if (shared_world) {
             const auto presentation = [&](std::uint32_t id) -> const EnemyPresentation* {
                 const auto row = std::ranges::find(enemies.enemies, id, &EnemyVisual::id);
@@ -6117,7 +6151,8 @@ struct GameBridge::Impl {
         }
         const auto previous_local_enemies = guest_enemy_view.count();
         const auto previous_spawners = guest_enemy_view.spawner_count();
-        guest_enemy_view.update(actor, world, shared_world, guest_reports_stock_spawns.load(), now);
+        guest_enemy_view.update(actor, world, shared_world || static_cast<bool>(authority.remote),
+                                guest_reports_stock_spawns.load(), now);
         if (shared_world) {
             const auto notices = take_guest_spawn_notices(pose);
             if (!notices.empty()) {
@@ -6157,7 +6192,7 @@ struct GameBridge::Impl {
 
     /// Stocks and claims live on the host game thread. The guest's duplicate actors are suspended.
     void update_shared_loot(AActor* player, UWorld* world, Pose pose, const std::vector<RemotePlayer>& remotes,
-                            ULONGLONG now, bool hosting) {
+                            ULONGLONG now, bool hosting, bool delegated) {
         std::shared_ptr<const LootView> view;
         std::vector<GuestLootClaim> claims;
         std::vector<GuestMiningCompletion> excavations;
@@ -6165,7 +6200,7 @@ struct GameBridge::Impl {
         PeerId loot_host{}; // A retained roster can outlast the host's pawn during a stock retry.
         {
             const std::lock_guard<std::mutex> lock(mailbox);
-            view = desired_loot;
+            if (!delegated) view = desired_loot;
             loot_host = enemy_host;
             claims.swap(accepted_loot_claims);
             excavations.swap(accepted_mining);
@@ -6660,10 +6695,15 @@ struct GameBridge::Impl {
     /// Publishes creation authority without relying on a rendered pawn or enemy roster.
     void apply_spawn_role_locked() {
         const auto role = active.load() ? spawn_role : SpawnRole::idle;
-        const bool hosting = role == SpawnRole::host;
-        set_guest_spawn_gate(hosting, role == SpawnRole::guest, game_thread.load());
+        const bool assigned = enemy_spawn_map && enemy_spawn_map == desired_enemy_authority.map;
+        const bool viewing = role != SpawnRole::idle && assigned && desired_enemy_authority.remote;
+        const bool hosting = role == SpawnRole::host && !viewing;
+        const bool legacy_viewer = viewing && !desired_enemy_authority.generation;
+        // Delegated views use reversible stock spawner suspension without producing host-spawn requests.
+        set_guest_spawn_gate(hosting, legacy_viewer, game_thread.load());
         guest_triggers_host_spawns.store(hosting && spawn_gate_ready);
-        guest_reports_stock_spawns.store(role == SpawnRole::guest && spawn_gate_ready);
+        guest_reports_stock_spawns.store(legacy_viewer && spawn_gate_ready);
+        enemy_capture.store(hosting && assigned && !desired_enemy_authority.generation && desired_enemy_authority.capture);
     }
 
     /// Installs on a known game-thread hook and preserves stock behavior on unsupported builds.
@@ -6691,9 +6731,11 @@ struct GameBridge::Impl {
         try {
             if (active.load() && usable(mode) && bind_game_thread(GetCurrentThreadId())) {
                 auto* world = mode->GetWorld();
-                if (usable(world) && world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Title/")) {
+                if (usable(world) && world != world_hint) {
                     const std::lock_guard<std::mutex> lock(mailbox);
-                    host_loot_death.reset();
+                    if (world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Title/")) host_loot_death.reset();
+                    enemy_spawn_map = 0; // The previous map's gate must not mute stock creation in the next map.
+                    apply_spawn_role_locked();
                 }
                 prepare_spawn_gate();
             }
@@ -7078,10 +7120,11 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
     impl_->desired_health = std::move(health);
 }
 
-std::shared_ptr<const EnemyView> GameBridge::local_enemies() const {
+std::shared_ptr<const EnemyView> GameBridge::local_enemies(std::uint32_t generation) const {
     static const auto empty = std::make_shared<const EnemyView>(); // A clear remains distinct from a stalled sample.
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (!impl_->enemy_capture.load() || !impl_->local || !impl_->local_enemy_view ||
+    if (impl_->desired_enemy_authority.generation != generation) return {}; // Do not publish a prior lease's native sample.
+    if (!impl_->desired_enemy_authority.capture || !impl_->local || !impl_->local_enemy_view ||
         impl_->local->map != impl_->local_enemy_view->map) {
         return empty;
     }
@@ -7095,22 +7138,32 @@ void GameBridge::set_spawn_role(bool hosting, bool guest) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (!impl_->active.load()) return;
     const auto role = hosting == guest ? Impl::SpawnRole::idle : hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
-    if (impl_->spawn_role != role) impl_->heal_map_.store(0);
+    if (impl_->spawn_role != role) {
+        impl_->heal_map_.store(0);
+        impl_->desired_enemy_authority = {};
+        impl_->desired_enemies = {};
+        impl_->local_enemy_view.reset();
+    }
     impl_->spawn_role = role;
     if (impl_->spawn_role != Impl::SpawnRole::host) impl_->host_loot_death.reset();
     impl_->apply_spawn_role_locked();
 }
 
-void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapId authority_map,
+void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerId host, MapId host_map,
                                 const EnemyView& view) {
     if (!impl_->active.load()) {
         return;
     }
     impl_->session_running.store(connected);
-    impl_->enemy_capture.store(capture);
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (!connected || !authority.map) authority = {};
+    if (impl_->desired_enemy_authority != authority) {
+        impl_->local_enemy_view.reset();
+        impl_->desired_enemy_authority = authority;
+        impl_->apply_spawn_role_locked();
+    }
     impl_->desired_enemies = connected ? view : EnemyView{};
-    if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != authority_map) {
+    if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != host_map) {
         impl_->local_spawn_notices.clear();
         impl_->incoming_projectiles.clear();
         impl_->incoming_silkfang_traps.clear();
@@ -7118,9 +7171,15 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->incoming_projectile_appearance = 0;
     }
     impl_->enemy_host = connected ? host : 0;
-    impl_->enemy_authority_map = connected ? authority_map : 0;
-    if (!capture) {
-        impl_->local_enemy_view = {};
+    impl_->enemy_authority_map = connected ? host_map : 0;
+    if (!impl_->enemy_authority_map) {
+        impl_->local_hits.clear();
+        impl_->incoming_enemy_damage.clear();
+        impl_->incoming_hit_confirmations.clear();
+        impl_->incoming_hit_confirmation_map = 0;
+        impl_->incoming_damage_map = 0;
+    }
+    if (!impl_->enemy_capture.load()) {
         impl_->accepted_hits.clear();
         impl_->pending_spawn_requests.clear();
         impl_->outgoing_projectiles.clear();
@@ -7128,13 +7187,8 @@ void GameBridge::publish_enemies(bool connected, bool capture, PeerId host, MapI
         impl_->witnessed_hits.clear();
     }
     if (!connected) {
-        impl_->local_hits.clear();
         impl_->host_enemy_damage.clear();
-        impl_->incoming_enemy_damage.clear();
         impl_->host_hit_confirmations.clear();
-        impl_->incoming_hit_confirmations.clear();
-        impl_->incoming_hit_confirmation_map = 0;
-        impl_->incoming_damage_map = 0;
     }
 }
 

@@ -216,7 +216,7 @@ public:
         }
         game_.publish_pvp(local ? session_.pvp_rule() : 0, transport_.local_id(), role_ == SessionRole::host,
                           session_.take_pvp_strikes());
-        if (const auto enemies = game_.local_enemies()) {
+        if (const auto enemies = game_.local_enemies(session_.enemy_owner_generation())) {
             session_.update_enemies(*enemies, now);
         }
         for (const auto& row : game_.take_host_projectiles()) {
@@ -274,8 +274,11 @@ public:
         send_packets(now);
 
         auto remotes = session_.visible_remotes();
-        game_.publish_enemies(role_ != SessionRole::idle, role_ == SessionRole::host && !remotes.empty(),
-                              session_.host_id(), session_.enemy_authority_map(), session_.visible_enemies());
+        const GameBridge::EnemyAuthority authority{
+            local ? local->map : 0, session_.remote_enemy_owner(), session_.enemy_owner_generation(),
+            session_.local_enemy_owner() && (role_ != SessionRole::host || !remotes.empty())};
+        game_.publish_enemies(role_ != SessionRole::idle, authority, session_.host_id(),
+                              session_.enemy_authority_map(), session_.visible_enemies());
         game_.publish_loot(session_.visible_loot());
         if (remotes.size() != visible_count_) {
             visible_count_ = remotes.size();
@@ -584,7 +587,7 @@ private:
     void sync_role() {
         const auto role = session_role(transport_.role());
         if (role != role_) {
-            /// A host can hold spawns in an empty lobby. Guests wait for the authenticated socket.
+            /// Record the lobby role before the current map's simulation assignment is known.
             game_.set_spawn_role(role == SessionRole::host, false);
             save_locations();
             game_.cancel_restore();

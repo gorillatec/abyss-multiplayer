@@ -35,6 +35,12 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 
 After the two-player test, repeat the movement, travel, and leave cases with multiple guests. Keep the host session active as one guest travels or disconnects. For later performance checks record player count, host frame time, and send queue growth.
 
+## Guest-owned enemy map
+
+1. Host from Orth in Deep in Abyss. Have a guest enter Netherworld Gate and approach a Man-toyer encounter while the host stays in Orth. The guest should see the usual stock AI and be able to fight it. The guest log should say it owns enemy simulation and record the encounter ID. Orth should have no copy of the enemy.
+2. With the guest still there, take the host to Netherworld Gate. Check that both games show the same creature and that its movement and current health match. Compare the encounter ID from the guest's publish log with the host's display log. The host should see a single visual per roster entry.
+3. Leave the host in Netherworld Gate and have the guest travel back to Orth. Verify that the old guest-owned visuals retire. The new owner starts with the local stock encounter state.
+
 ## Group combat and lobby capacity
 
 - For Kudara (Shadow), compare the host and guest using the same weapon, combo, and hit location. Read the enemy's HP on the host before and after each strike. Record body hits and weak-point hits separately.

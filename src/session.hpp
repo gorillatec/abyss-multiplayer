@@ -61,11 +61,17 @@ public:
     /// Existing stock loot awards must leave before a returning host advertises its pawn again.
     bool host_loot_suspended() const { return suspended_loot_campaign_.has_value(); }
 
-    /// Publishes the host's bounded enemy view to guests in its current map.
+    /// Publishes the bounded enemy view from this map's simulation owner.
     void update_enemies(const EnemyView& view, std::uint64_t now_ms);
-    /// Borrows the guest's last reliable enemy roster and most recent known poses.
+    /// Borrows the current map's remote roster and most recent known poses.
     const EnemyView& visible_enemies() const;
-    /// Retains the reliable host lease across temporary gaps in the motion feed.
+    /// Reports whether the local game is responsible for native enemy simulation.
+    bool local_enemy_owner() const;
+    /// Identifies the remote owner of this map, if one has been assigned.
+    PeerId remote_enemy_owner() const;
+    /// Identifies the particular guest-owned map assignment. The host path uses zero.
+    std::uint32_t enemy_owner_generation() const;
+    /// Retains the legacy host combat scope across temporary gaps in the motion feed.
     MapId enemy_authority_map() const;
     /// Reports motion freshness independently of reliable enemy lifetime.
     bool enemy_motion_fresh() const;
@@ -206,6 +212,7 @@ private:
         bool checkpoint_blocked{}; // A failed restore must preserve the loaded disk record until rejoin.
         std::uint32_t enemy_revision{}; // Last enemy roster queued for this map visit.
         std::uint32_t first_enemy_revision{}; // Earliest roster sent in the current host world.
+        std::uint32_t enemy_owner_generation{}; // Last map assignment sent to this visit.
         std::uint32_t latest_action{}; // Monotonic stock animation instance last received.
         std::uint32_t last_enemy_attack{}; // Last accepted hit for this map visit.
         std::uint32_t last_pvp_attack{}; // One victim per authenticated stock swing.
@@ -218,6 +225,27 @@ private:
         LootView sent_loot; // The bounded view this guest uses as its reliable delta base.
         std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
         SpawnBudget spawn_budget; // Incoming natural detection limit for the authenticated guest.
+    };
+
+    using EnemyMapKey = std::pair<Campaign, MapId>; ///< Campaign and map identify one shared simulation.
+
+    /// Validated enemy roster and sequence state used by publishers, viewers, and the lobby relay.
+    struct EnemyFeed {
+        EnemyView view;
+        std::uint32_t revision{}; // Advances when reliable roster state changes.
+        std::uint16_t sequence{}; // Orders motion within the current revision.
+        std::uint64_t motion_tick{}; // Sequence expanded across 16-bit wraps.
+        std::array<std::uint64_t, MaxSharedEnemies> pose_ticks{}; // Last applied motion per roster row.
+        std::uint64_t received_at{}; // Local time of the latest accepted batch.
+    };
+
+    /// One active map's owner and the relay's cached roster when a guest simulates it.
+    struct EnemyMap {
+        PeerId owner{};
+        std::uint32_t owner_epoch{};
+        std::uint32_t generation{};
+        EnemyFeed feed;
+        std::uint16_t relay_sequence{}; // Orders accepted changes independently of the incoming sequence.
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -305,17 +333,30 @@ private:
     void publish_checkpoint_details(const LocalPlayer& player, std::uint64_t now_ms);
 
     /// Sends the whole reliable roster or only the indicated motion rows.
-    void send_enemies(PeerId viewer, std::uint32_t viewer_epoch, bool roster, std::uint32_t motion_rows = 0);
+    void send_enemies(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch, bool roster,
+                      std::uint32_t motion_rows = 0, std::uint32_t generation = 0, std::uint16_t relay_sequence = 0);
     /// Sends one enemy's animation, with an absent action clearing the previous one.
-    void send_enemy_action(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy);
+    void send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy,
+                           std::uint32_t generation = 0);
     /// Sends one enemy's SDK-authored cosmetic assets independently of its motion and animation.
-    void send_enemy_presentation(PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy);
+    void send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
+                                 const EnemyVisual& enemy, std::uint32_t generation = 0);
     /// Clears the old map's enemy authority and notifies guests that received it.
     void clear_enemies();
-    /// Validates a host-only roster or motion batch before updating the guest view.
-    void receive_enemies(const std::uint8_t* bytes, std::size_t size, bool reliable);
-    /// Applies reliable animation or stock assets to a matching authenticated host roster row.
-    void receive_enemy_detail(const std::uint8_t* bytes, std::size_t size, bool reliable);
+    /// Refreshes assignments when an authenticated presence or map visit changes.
+    void reconcile_enemy_maps();
+    /// Receives the lobby host's assignment for the current guest visit.
+    void receive_enemy_owner(const std::uint8_t* bytes, std::size_t size, bool reliable);
+    /// Validates a guest-owned stream at the host and fans it out to viewers on that map.
+    void receive_owned_enemy(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    /// Queues a guest-owned roster and only the details needed for this viewer.
+    void send_owned_enemy_baseline(PeerId peer, const Guest& viewer, const EnemyMap& map, bool entering);
+    /// Validates a roster or motion batch and returns its applied motion row mask.
+    std::optional<std::uint32_t> receive_enemies(EnemyFeed& feed, MapId expected_map, std::uint32_t epoch,
+        const std::uint8_t* bytes, std::size_t size, bool reliable, bool allow_clear = false);
+    /// Applies reliable animation or stock assets to a matching roster row.
+    const EnemyVisual* receive_enemy_detail(EnemyFeed& feed, MapId expected_map, std::uint32_t epoch,
+        const std::uint8_t* bytes, std::size_t size, bool reliable);
     /// Checks one guest request against host state before selecting damage locally.
     void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
     /// Accepts only a reliable request from a current guest with a fresh validated position.
@@ -401,15 +442,14 @@ private:
     std::uint64_t next_vitals_ms_{}; // Earliest next changed report.
     bool report_vitals_{true}; // A failed checkpoint restore preserves the host's saved gauges.
 
-    EnemyView enemies_{}; // Latest validated host sample or received guest roster.
-    std::uint32_t enemy_revision_{}; // Changes when enemy identities, health or map change.
-    std::uint16_t enemy_sequence_{}; // Orders pose batches within the current revision.
-    std::optional<std::uint64_t> enemy_publish_slot_; // The most recent 60 Hz host sample slot.
+    EnemyFeed enemy_feed_; // Current local publisher or received roster.
+    std::map<EnemyMapKey, EnemyMap> enemy_maps_; // Host only, bounded by occupied maps.
+    PeerId assigned_enemy_owner_{}; // Guest-only authority announced by the lobby host.
+    std::uint32_t assigned_enemy_generation_{}; // Rejects packets from an earlier map owner.
+    std::uint32_t enemy_owner_counter_{}; // Host allocates a fresh generation per assignment.
+    std::optional<std::uint64_t> enemy_publish_slot_; // The most recent 60 Hz owner sample slot.
     std::uint64_t next_enemy_heartbeat_{}; // Earliest empty heartbeat while every enemy is stationary.
-    std::array<std::uint8_t, MaxSharedEnemies> enemy_settle_{}; // Final-pose repeats aligned to the host roster.
-    std::uint64_t enemy_motion_tick_{}; // Receiver sequence expanded across 16-bit wraps.
-    std::array<std::uint64_t, MaxSharedEnemies> enemy_pose_ticks_{}; // Latest applied motion per reliable roster row.
-    std::uint64_t enemy_received_at_{}; // Local pump time of the last complete received batch.
+    std::array<std::uint8_t, MaxSharedEnemies> enemy_settle_{}; // Final-pose repeats aligned to the owner roster.
     std::uint64_t now_ms_{}; // Last session pump timestamp for expiration.
     std::optional<Pose> latest_local_pose_{}; // Latest valid sample, not necessarily the last pose sent.
     std::shared_ptr<const PlayerStockCheckpoint> latest_local_stock_; // Stock selection when a tool is stowed on a wall.

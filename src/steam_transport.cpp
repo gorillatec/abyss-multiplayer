@@ -28,7 +28,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "51"; // Adds the host mesh draw distance to reliable enemy presentation.
+constexpr char LobbyVersion[] = "52"; // Adds guest-owned enemy maps and assignment-scoped replication.
 constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned by the active host.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 constexpr char LobbyPublicKey[] = "abyss_multiplayer_public";

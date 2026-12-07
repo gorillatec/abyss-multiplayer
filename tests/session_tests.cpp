@@ -1739,12 +1739,12 @@ void shared_enemies() {
     net.flush();
     require(!second.visible_enemies().map && !other_map.visible_enemies().map, "host travel clears the departed map immediately");
     view.map = Second;
-    host.update_enemies(view, 900);
+    other_map.update_enemies(view, 900);
     net.flush();
-    require(first.visible_enemies().map == Second && other_map.visible_enemies().map == Second,
-            "new same-map guests receive the new world revision");
-    other_map.on_peer_left(Host);
-    require(!other_map.visible_enemies().map, "disconnect clears authoritative enemy state");
+    require(other_map.local_enemy_owner() && first.visible_enemies().map == Second && host.visible_enemies().map == Second,
+            "new same-map viewers receive the occupied map's new world revision");
+    first.on_peer_left(Host);
+    require(!first.visible_enemies().map, "disconnect clears authoritative enemy state");
 }
 
 // Exercises loss repair and out-of-order sparse batches independently of the reliable roster.
@@ -2100,17 +2100,134 @@ void validates_enemy_hit_intents() {
     deliver(host, A, too_soon);
     require(host.take_enemy_hits().empty(), "a target behind the authenticated attacker cannot be hit");
 
+    // Expire only the guest's motion cache; the host's contact window still admits a recent request.
+    guest.update(melee_player(4, true), 1'700);
+    require(guest.visible_enemies().map == First && !guest.enemy_motion_fresh() &&
+            !guest.submit_enemy_hit({7, 4}), "a retained enemy visual with stale motion cannot submit a contact");
+
     host.update(sample(Second), 870);
     host.update(sample(First), 880);
     view.enemies[0].pose.x = 100;
     host.update_enemies(view, 880);
     net.flush();
     deliver(host, A, too_soon);
-    require(host.take_enemy_hits().empty(), "a request from a previous host world cannot cross travel back to the same map");
+    require(guest.local_enemy_owner() && host.take_enemy_hits().empty(),
+            "a request from the previous host world cannot cross travel back to a guest-owned map");
+}
 
-    guest.update(melee_player(4, true), 1'700);
-    require(guest.visible_enemies().map == First && !guest.enemy_motion_fresh() &&
-            !guest.submit_enemy_hit({7, 4}), "a retained enemy visual with stale motion cannot submit a contact");
+// Exercises one stable creature simulation owner per occupied campaign and map.
+void shares_enemies_from_another_map() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto& other_campaign = net.sessions[C];
+    auto first = sample(First);
+    first.campaign = Campaign::deep;
+    auto second = sample(Second);
+    second.campaign = Campaign::deep;
+    auto hello = second;
+    hello.campaign = Campaign::hello;
+    host.update(first, 0);
+    owner.update(second, 0);
+    viewer.update(first, 0);
+    other_campaign.update(hello, 0);
+    net.flush();
+    require(host.local_enemy_owner() && owner.local_enemy_owner() && other_campaign.local_enemy_owner() &&
+            !viewer.local_enemy_owner(),
+            "host assigns one enemy owner for each occupied campaign and map");
+
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    auto appearance = std::make_shared<EnemyPresentation>();
+    appearance->max_draw_distance = 6400.0f;
+    EnemyView view{Second, {{7, mesh, sample(Second, 455).pose, {70, 100}}}};
+    view.enemies.front().presentation = appearance;
+    owner.update_enemies(view, 20);
+    require(owner.next_packet() && owner.next_packet()->peer == Host && owner.next_packet()->reliable,
+            "sole map occupant publishes a reliable roster to the off-map host");
+    net.flush();
+    require(host.visible_enemies().enemies.empty() && viewer.visible_enemies().enemies.empty() &&
+            other_campaign.visible_enemies().enemies.empty(), "remote roster stays out of other maps and campaigns");
+
+    viewer.update(second, 40);
+    net.flush();
+    const auto sees_owner_enemy = [&](const Session& peer, float x) {
+        const auto& enemies = peer.visible_enemies();
+        if (peer.remote_enemy_owner() != A || enemies.map != Second || enemies.enemies.size() != 1) return false;
+        const auto& enemy = enemies.enemies.front();
+        return enemy.id == 7 && enemy.mesh == mesh && enemy.pose.x == x && enemy.health == PlayerHealth{70, 100} &&
+               enemy.presentation && *enemy.presentation == *appearance;
+    };
+    require(owner.local_enemy_owner() && sees_owner_enemy(viewer, 455),
+            "another guest sees the cached roster while the lobby host is on another map");
+
+    host.update(second, 60);
+    net.flush();
+    require(owner.local_enemy_owner() && !host.local_enemy_owner() && sees_owner_enemy(host, 455),
+            "the host entering later sees the same creatures without taking over the map");
+    view.enemies.front().pose.x = 470;
+    owner.update_enemies(view, 61);
+    const auto older_motion = take(owner);
+    require(!older_motion.reliable, "moving guest-owned creatures use unreliable updates");
+    deliver(host, A, older_motion);
+    view.enemies.front().pose.x = 480;
+    owner.update_enemies(view, 80);
+    deliver(host, A, take(owner));
+    deliver(host, A, older_motion);
+    const auto coalesced = take(host);
+    require(coalesced.peer == B && !coalesced.reliable && !host.next_packet(),
+            "the relay coalesces pending motion per same-map viewer and rejects older samples");
+    deliver(viewer, Host, coalesced);
+    require(sees_owner_enemy(host, 480) && sees_owner_enemy(viewer, 480),
+            "both viewers receive movement from the existing map owner");
+
+    view.enemies.front().health.current = 20;
+    viewer.update_enemies(view, 100);
+    net.flush();
+    require(sees_owner_enemy(host, 480) && sees_owner_enemy(viewer, 480),
+            "a map viewer cannot publish its own creature simulation");
+
+    owner.update_enemies(view, 120);
+    std::vector<SessionPacket> delayed;
+    while (owner.next_packet()) delayed.push_back(take(owner));
+    require(!delayed.empty(), "owner has an in-flight enemy update to reject after it leaves");
+    const auto old_generation = owner.enemy_owner_generation();
+    owner.update(first, 140);
+    net.flush();
+    const bool host_replaced = host.local_enemy_owner();
+    require(host_replaced != viewer.local_enemy_owner() &&
+            (host_replaced ? viewer.remote_enemy_owner() != A : host.remote_enemy_owner() == B),
+            "owner travel promotes exactly one peer which remains on the map");
+    for (const auto& packet : delayed) deliver(host, A, packet);
+    net.flush();
+    require(host.visible_enemies().enemies.empty() && viewer.visible_enemies().enemies.empty(),
+            "a former owner's packets cannot restore its retired roster");
+
+    owner.update(hello, 160);
+    net.flush();
+    require(other_campaign.local_enemy_owner() && owner.remote_enemy_owner() == C,
+            "another campaign's owner stays in place when its first viewer arrives");
+    host.on_peer_left(C);
+    other_campaign.on_peer_left(Host);
+    net.flush();
+    require(owner.local_enemy_owner() && (host_replaced ? host : viewer).local_enemy_owner(),
+            "owner disconnect promotes a same-map viewer without disturbing other campaigns");
+
+    host.update(first, 180);
+    viewer.update(first, 180);
+    net.flush();
+    owner.update(second, 200);
+    net.flush();
+    viewer.update(second, 220);
+    net.flush();
+    view.enemies.front().health.current = 70;
+    owner.update_enemies(view, 240);
+    net.flush();
+    require(owner.local_enemy_owner() && owner.enemy_owner_generation() != old_generation && sees_owner_enemy(viewer, 480),
+            "returning to the same map assigns its old owner a fresh generation");
+    for (const auto& packet : delayed) deliver(host, A, packet);
+    net.flush();
+    require(sees_owner_enemy(viewer, 480), "a current owner cannot replay packets from a previous map assignment");
 }
 
 // Checks sparse stock presentation independently of enemy roster and motion.
@@ -4020,7 +4137,13 @@ void replicates_stock_projectiles() {
     host.update(away, 200);
     net.flush();
     require(viewer.take_projectile_events().empty(), "host travel clears unconsumed events and active effects");
-    host.update(here, 300);
+    viewer.update(std::nullopt, 220);
+    late.update(std::nullopt, 220);
+    net.flush();
+    host.update(here, 280); // The host reopens the empty Deep map before its viewers return.
+    viewer.update(here, 290);
+    late.update(here, 290);
+    net.flush();
     host.update_enemies({First, {}}, 300);
     net.flush();
     deliver(viewer, Host, old_world_packet);
@@ -4252,6 +4375,7 @@ int main() {
     vine_stopper_aim();
     stock_moth_material_variant();
     shared_enemies();
+    shares_enemies_from_another_map();
     validates_enemy_hit_intents();
     routes_stock_pvp();
     replicates_enemy_actions();

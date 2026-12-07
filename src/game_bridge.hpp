@@ -52,12 +52,20 @@ public:
     void publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health,
                          std::vector<StockProjectileEvent> projectiles, std::vector<SharedHitEffect> hits,
                          std::vector<SilkfangTrap> traps);
-    /// Copies the host roster. A missed game sample is distinct from a cleared world.
-    std::shared_ptr<const EnemyView> local_enemies() const;
-    /// Arms native spawn admission before an authenticated connection can request map travel.
+    /// Copies the local owner's roster. A missed game sample is distinct from a cleared world.
+    std::shared_ptr<const EnemyView> local_enemies(std::uint32_t generation) const;
+    /// Tracks this player's lobby role independently of per-map enemy authority.
     void set_spawn_role(bool hosting, bool guest);
-    /// Sets enemy sharing and queues any view supplied by the authenticated host.
-    void publish_enemies(bool connected, bool capture, PeerId host, MapId authority_map,
+    /// Enemy simulation assignment for the currently playable world.
+    struct EnemyAuthority {
+        MapId map{}; ///< Associates the lease with this map's native pawn.
+        PeerId remote{}; ///< Remote simulator, or zero for local or unassigned simulation.
+        std::uint32_t generation{}; ///< A new lease invalidates any prior replicas on the map.
+        bool capture{}; ///< Collects the local simulator's native enemy view.
+        bool operator==(const EnemyAuthority&) const = default;
+    };
+    /// Queues an authenticated owner assignment and view while retaining legacy host combat routing.
+    void publish_enemies(bool connected, EnemyAuthority authority, PeerId host, MapId host_map,
                          const EnemyView& view);
     /// Moves guest stock spawn requests to the session pump.
     std::vector<SpawnNotice> take_spawn_notices();

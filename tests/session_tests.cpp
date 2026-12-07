@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -2129,6 +2130,7 @@ void replicates_enemy_presentation() {
     assets->blood = "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood.PS_Hit_Blood";
     assets->death = "/Game/MadeInAbyss/Enemies/1160Onituchibashi/Animations/A_1160_Die_End.A_1160_Die_End";
     assets->death_position = 0.8f;
+    assets->max_draw_distance = 7600.0f;
     EnemyView view{First, {{7, mesh, sample(First).pose, {50, 50}}}};
     view.enemies.front().presentation = assets;
     host.update_enemies(view, 0);
@@ -2148,8 +2150,30 @@ void replicates_enemy_presentation() {
     require(!guest.visible_enemies().enemies.front().presentation,
             "untrusted, malformed and out-of-order asset records do not change presentation");
     deliver(guest, Host, prior);
-    require(*guest.visible_enemies().enemies.front().presentation == *assets,
-            "the actual authored enemy sound, impact, blood, and terminal pose arrive intact");
+    const auto presentation = [&]() { return guest.visible_enemies().enemies.front().presentation; };
+    require(presentation() && *presentation() == *assets && presentation()->max_draw_distance == 7600.0f,
+            "authored enemy assets and stock draw distance arrive intact");
+
+    // Replace only the last binary32 field while keeping the authenticated roster identity.
+    const auto with_distance = [&](float distance) {
+        auto packet = prior;
+        std::uint32_t bits{};
+        std::memcpy(&bits, &distance, sizeof(bits));
+        for (unsigned byte = 0; byte < 4; ++byte) {
+            packet.bytes[packet.bytes.size() - 4 + byte] = static_cast<std::uint8_t>(bits >> (byte * 8));
+        }
+        return packet;
+    };
+    deliver(guest, Host, with_distance(MaxEnemyDrawDistance));
+    require(presentation() && presentation()->max_draw_distance == MaxEnemyDrawDistance,
+            "the upper bound is accepted in the final presentation field");
+    for (const float invalid_distance : {-1.0f, MaxEnemyDrawDistance + 1.0f, std::numeric_limits<float>::infinity(),
+                                         std::numeric_limits<float>::quiet_NaN()}) {
+        deliver(guest, Host, with_distance(invalid_distance));
+        require(presentation() && presentation()->max_draw_distance == MaxEnemyDrawDistance,
+                "invalid received draw distance leaves the accepted presentation intact");
+    }
+    deliver(guest, Host, prior);
 
     view.enemies.front().presentation = std::make_shared<EnemyPresentation>(*assets);
     host.update_enemies(view, 20);
@@ -2174,6 +2198,39 @@ void replicates_enemy_presentation() {
     net.flush();
     require(*guest.visible_enemies().enemies.front().presentation == *updated,
             "a late or returning viewer receives the current stock assets again");
+
+    auto farther = std::make_shared<EnemyPresentation>(*updated);
+    farther->max_draw_distance = 12800.0f;
+    view.enemies.front().presentation = farther;
+    host.update_enemies(view, 120);
+    const auto change = take(host);
+    require(change.peer == A && change.reliable && !host.next_packet(),
+            "a draw-distance-only change sends one reliable same-map presentation message");
+    deliver(guest, Host, change);
+    require(presentation() && *presentation() == *farther && presentation()->max_draw_distance == 12800.0f,
+            "the guest updates stock draw distance without an enemy roster change");
+
+    view.enemies.front().pose.x += 50.0f;
+    host.update_enemies(view, 140);
+    const auto motion = take(host);
+    require(motion.peer == A && !motion.reliable && motion.bytes.size() == 40 && !host.next_packet(),
+            "unchanged draw distance stays out of the existing enemy motion row");
+    deliver(guest, Host, motion);
+
+    auto unlimited = std::make_shared<EnemyPresentation>(*farther);
+    unlimited->max_draw_distance = 0.0f;
+    view.enemies.front().presentation = unlimited;
+    host.update_enemies(view, 160);
+    net.flush();
+    require(presentation() && *presentation() == *unlimited && presentation()->max_draw_distance == 0.0f,
+            "zero clears the stock draw-distance cap while keeping the other presentation fields");
+
+    auto invalid_distance = std::make_shared<EnemyPresentation>(*unlimited);
+    invalid_distance->max_draw_distance = MaxEnemyDrawDistance + 1.0f;
+    view.enemies.front().presentation = invalid_distance;
+    host.update_enemies(view, 180);
+    net.flush();
+    require(!presentation(), "host filters invalid draw distance before sending presentation");
 }
 
 // Checks enemy action lifetime without changing roster or movement packet sizes.

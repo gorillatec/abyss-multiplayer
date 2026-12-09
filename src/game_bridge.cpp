@@ -3300,6 +3300,7 @@ void notice_existing_guest_spawn(AActor* actor);
 #include "guest_enemy_view.inc"
 #include "enemy_player_target.inc"
 #include "guest_spawn_executor.inc"
+#include "enemy_player_death.inc"
 #include "enemy_guest_target.inc"
 #include "guest_spawn_authority.inc"
 #include "enemy_projectile_capture.inc"
@@ -4704,6 +4705,8 @@ struct GameBridge::Impl {
     std::uint32_t incoming_projectile_appearance{}; // Matches the host appearance in the same party snapshot.
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
+    FWeakObjectPtr relayed_death_pawn_; ///< Local pawn whose lethal receipt can supply a stock death cause.
+    std::uint16_t relayed_death_enemy_{}; ///< Native species ID, held only through that pawn's real death.
     SilkfangTrapBridge silkfang_trap; // Mirrors only the verified stock trap on its victim.
     struct BirdPursuit {
         FWeakObjectPtr pawn; ///< Exact native incarnation of this shared bird ID.
@@ -5603,6 +5606,8 @@ struct GameBridge::Impl {
         projectile_capture.clear();
         projectile_display.clear();
         pending_proxy_hits.clear();
+        relayed_death_pawn_ = FWeakObjectPtr{};
+        relayed_death_enemy_ = 0;
         if (!retry || !retry->host_loot) loot_native.clear();
         loot_display.clear();
         loot_prompt.clear();
@@ -6702,17 +6707,25 @@ struct GameBridge::Impl {
             }
             constexpr auto health_path = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
             for (const auto& damage : damage_for_guest) {
-                const auto before = log ? native_float(actor, health_path) : std::nullopt;
-                if (apply_shared_enemy_damage(actor, enemy_mirror.visual_enemy(damage.enemy, world), damage.amount)) {
+                const auto before = native_float(actor, health_path);
+                if (!before || *before <= 0.0f) break;
+                if (damage.stock_enemy_id) {
+                    relayed_death_pawn_ = actor; // The stock death callback may run inside ApplyDamage.
+                    relayed_death_enemy_ = damage.stock_enemy_id;
+                }
+                const bool applied = apply_shared_enemy_damage(actor, enemy_mirror.visual_enemy(damage.enemy, world), damage.amount);
+                const auto after = native_float(actor, health_path);
+                if (!applied || !after || *after > 0.0f) {
+                    relayed_death_pawn_ = FWeakObjectPtr{};
+                    relayed_death_enemy_ = 0;
+                }
+                if (applied) {
                     next_health_sample = 0;
-                    if (log) {
-                        const auto after = native_float(actor, health_path);
-                        if (before && after) {
-                            char line[115]; // Actual HP may differ from the stock proxy's loss.
-                            std::snprintf(line, sizeof(line), "Guest native HP %.2f -> %.2f from a confirmed host enemy hit.",
-                                          *before, *after);
-                            log(line);
-                        }
+                    if (log && after) {
+                        char line[115]; // Actual HP may differ from the stock proxy's loss.
+                        std::snprintf(line, sizeof(line), "Guest native HP %.2f -> %.2f from a confirmed host enemy hit.",
+                                      *before, *after);
+                        log(line);
                     }
                 }
             }
@@ -7097,9 +7110,12 @@ struct GameBridge::Impl {
                 [&](const auto& identity) { return identity.Get() == target.pawn; })) {
             refill_guest_targets.push_back(enemy_identity(target.pawn));
         }
+        const auto species = usable(causer) ? animation_field<std::int32_t>(
+            {causer->GetClassPrivate(), causer}, L"EnemyId", L"IntProperty").value_or(0) : 0;
+        const auto stock_id = static_cast<std::uint16_t>(species >= 1000 && species <= 1999 ? species : 0);
         const std::lock_guard<std::mutex> lock(mailbox);
         if (host_enemy_damage.size() >= MaxPendingPartyHits) return;
-        host_enemy_damage.push_back({target.peer, target.map, enemy, amount, target.appearance});
+        host_enemy_damage.push_back({target.peer, target.map, enemy, amount, target.appearance, stock_id});
         if (log && usable(causer)) {
             char line[160]; // The class distinguishes Man-toyer and both Vine-binder variants.
             const auto name = causer->GetClassPrivate()->GetNamePrivate().ToString();
@@ -7247,6 +7263,21 @@ struct GameBridge::Impl {
             return true;
         }
         if (receiver == pawn_hint && receiver == pawn_identity.Get()) {
+            bool corrected{};
+            if (relayed_death_enemy_ && relayed_death_pawn_.Get() == receiver) {
+                try { corrected = apply_enemy_death_cause(static_cast<AActor*>(receiver), relayed_death_enemy_); }
+                catch (...) { /* The game's death event can still use its native cause. */ }
+            }
+            if (corrected) {
+                if (log) {
+                    char line[105];
+                    std::snprintf(line, sizeof(line), "Guest stock game-over source set to native enemy %u.",
+                                  static_cast<unsigned>(relayed_death_enemy_));
+                    log(line);
+                }
+                relayed_death_enemy_ = 0;
+                relayed_death_pawn_ = FWeakObjectPtr{};
+            }
             record_fallen(static_cast<AActor*>(receiver));
             stock_hud_hidden = true;
             health_hud.clear();

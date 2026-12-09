@@ -3136,9 +3136,12 @@ void replicates_enemy_damage() {
             !host.send_enemy_damage(stock_damage(host, A, First, 7, 1001)) &&
             !host.send_enemy_damage(stock_damage(host, A, First, 7, std::numeric_limits<float>::quiet_NaN())),
             "host refuses invalid damage amounts");
-    require(host.send_enemy_damage(stock_damage(host, A, First, 7, 12.5f)) &&
-            host.send_enemy_damage(stock_damage(host, A, First, 7, 6)),
-            "two separate stock hits remain separate events");
+    auto attributed = stock_damage(host, A, First, 7, 12.5f);
+    attributed.stock_enemy_id = 2000;
+    require(!host.send_enemy_damage(attributed), "host refuses species IDs outside the retail enemy range");
+    attributed.stock_enemy_id = 1180;
+    require(host.send_enemy_damage(attributed) && host.send_enemy_damage(stock_damage(host, A, First, 7, 6)),
+            "attributed and generic stock hits remain separate events");
 
     // A changed host roster may replace an earlier unsent one, but it still precedes damage.
     enemies.enemies[0].health.current = 0;
@@ -3148,8 +3151,8 @@ void replicates_enemy_damage() {
     const auto first = take(host);
     const auto second = take(host);
     require(first.peer == A && second.peer == A && first.reliable && second.reliable &&
-            first.bytes.size() == 25 && second.bytes.size() == 25 && !host.next_packet(),
-            "damage wire stays reliable and contains only map, epoch, serial, source and amount");
+            first.bytes.size() == 27 && second.bytes.size() == 25 && !host.next_packet(),
+            "damage wire stays reliable and adds only the optional stock species ID");
 
     auto invalid = first;
     invalid.bytes.push_back(0);
@@ -3162,7 +3165,14 @@ void replicates_enemy_damage() {
     deliver(guest, Host, invalid);
     invalid = first;
     const std::uint8_t ieee_nan[]{0x00, 0x00, 0xc0, 0x7f};
-    std::copy_n(ieee_nan, 4, invalid.bytes.end() - 4);
+    std::copy_n(ieee_nan, 4, invalid.bytes.end() - 6);
+    deliver(guest, Host, invalid);
+    invalid = first;
+    invalid.bytes.pop_back();
+    deliver(guest, Host, invalid);
+    invalid = first;
+    invalid.bytes[invalid.bytes.size() - 2] = 0xD0;
+    invalid.bytes.back() = 0x07; // 2000 is outside the stock range.
     deliver(guest, Host, invalid);
     deliver(guest, B, first);
     deliver(host, A, first);
@@ -3178,7 +3188,8 @@ void replicates_enemy_damage() {
     deliver(guest, Host, second);
     const auto received = guest.take_enemy_damage();
     require(received.size() == 2 && received[0].serial == 1 && received[0].enemy == 7 && received[0].amount == 12.5f &&
-            received[1].serial == 2 && received[1].enemy == 7 && received[1].amount == 6,
+            received[0].stock_enemy_id == 1180 && received[1].serial == 2 && received[1].enemy == 7 &&
+            received[1].amount == 6 && !received[1].stock_enemy_id,
             "valid native events apply once, in serial order, even if the source visual is stale or dead");
 
     require(host.send_enemy_damage(stock_damage(host, A, First, 7, 8)) &&

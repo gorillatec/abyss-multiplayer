@@ -453,6 +453,7 @@ struct EnemyDamage {
     std::uint32_t serial{}; ///< Reliable per-guest receipt identity.
     std::uint32_t enemy{}; ///< Host roster actor that caused the hit.
     float amount{}; ///< Observed health loss on the native host target.
+    std::uint16_t stock_enemy_id{}; ///< Native enemy species for the stock death sequence. Zero keeps ordinary damage.
 };
 
 /// A confirmed receipt moving from the host's game thread to its session.
@@ -462,6 +463,7 @@ struct HostEnemyDamage {
     std::uint32_t enemy{}; ///< Host roster actor that caused the damage.
     float amount{}; ///< Measured loss of native health.
     std::uint32_t appearance{}; ///< Identifies the guest's exact map visit.
+    std::uint16_t stock_enemy_id{}; ///< Validated species of the authoritative attacker.
 };
 
 inline constexpr std::uint16_t MaxSilkfangBindMs = 30000; ///< Bounded by the stock web lifetime.

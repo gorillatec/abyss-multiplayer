@@ -1,0 +1,33 @@
+route,enemy,sequence
+EG_1020_0,Tachikanata,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1020Zarigani/LS_GO_1020ZariganiMaster.LS_GO_1020ZariganiMaster
+EG_1021_0,Tachikanata (Azure),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1020Zarigani/LS_GO_1020ZariganiMaster.LS_GO_1020ZariganiMaster
+EG_1022_0,Tachikanata (Ancestor),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1020Zarigani/LS_GO_1020ZariganiMaster.LS_GO_1020ZariganiMaster
+EG_1030_0,Amakagame,/Game/MadeInAbyss/Maps/Sequence/Gimmick/64/GameOver/LS_AmakagameGO_Master.LS_AmakagameGO_Master
+EG_1040_0,Horncrier,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1040Oryx/LS_GO_1040Oryx_Master.LS_GO_1040Oryx_Master
+EG_1041_0,Horncrier (Ancestor),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1040Oryx/LS_GO_1040Oryx_Master.LS_GO_1040Oryx_Master
+EG_1042_0,Horncrier (Subspecies),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1040Oryx/LS_GO_1040Oryx_Master.LS_GO_1040Oryx_Master
+EG_1050_0,Hammerbeak,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1050Tuchibashi/LS_GO_1050TuchibashiMaster.LS_GO_1050TuchibashiMaster
+EG_1070_0,Silkfang,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1070gokouge/LS_GO_1070Goko_Master.LS_GO_1070Goko_Master
+EG_1071_0,Silkfang,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1070gokouge/LS_GO_1070Goko_Master.LS_GO_1070Goko_Master
+EG_1090_0,Ottobas,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1090Ottobus/LS_GO_PredaterM_Master_Otto.LS_GO_PredaterM_Master_Otto
+EG_1091_0,Ottobas,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1090Ottobus/LS_GO_PredaterM_Master_Otto.LS_GO_PredaterM_Master_Otto
+EG_1100_0,Corpse-weeper,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1100Nakikabane/LS_GO_1100Nakikabane_Master.LS_GO_1100Nakikabane_Master
+EG_1110_0,Crimson Splitjaw,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1110Benikuchinawa/LS_GO_1110Benikuchinawa_Master.LS_GO_1110Benikuchinawa_Master
+EG_1140_0,Orb Piercer,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1140Tamaugachi/LS_GO_1140Tamaugachi_Master.LS_GO_1140Tamaugachi_Master
+EG_1160_0,Giant-hammerbeak,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1160onituchibashi/LS_GO_1160Oni_Master.LS_GO_1160Oni_Master
+EG_1190_0,Valley Croaker,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/PredaterM/LS_GO_PredaterM_Master.LS_GO_PredaterM_Master
+EG_1190_1,Valley Croaker,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1190Frog/LS_1190Frog_Master.LS_1190Frog_Master
+EG_1191_0,Valley Croaker (Jumper),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/PredaterM/LS_GO_PredaterM_Master.LS_GO_PredaterM_Master
+EG_1191_1,Valley Croaker (Jumper),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1190Frog/LS_1190Frog_Master.LS_1190Frog_Master
+EG_1192_0,Valley Croaker (Extreme),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/PredaterM/LS_GO_PredaterM_Master.LS_GO_PredaterM_Master
+EG_1192_1,Valley Croaker (Extreme),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1190Frog/LS_1190Frog_Master.LS_1190Frog_Master
+EG_1260_0,Head-tail,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1260Morokutokage/LS_GO_1260_Master.LS_GO_1260_Master
+EG_1261_0,Head-tail (Subspecies),/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1260Morokutokage/LS_GO_1260_Master.LS_GO_1260_Master
+EG_1660_0,Bondrewd,/Game/MadeInAbyss/Maps/Sequence/49/Event/MIA_4_026_21/LS_MIA_4_026_21_Master.LS_MIA_4_026_21_Master
+EG_1670_0,Detchuanga,/Game/MadeInAbyss/Maps/Sequence/46/Event/MIA_3_004_61/LS_MIA_3_004_61_Master.LS_MIA_3_004_61_Master
+EG_1680_0,Tiare,/Game/MadeInAbyss/Maps/Sequence/50/Event/MIA_2_009_21/LS_MIA_2_009_21_Master.LS_MIA_2_009_21_Master
+EG_1690_0,Foreign Cave Raider,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1690Explorer1/LS_GO_1690_Master.LS_GO_1690_Master
+EG_1700_0,Foreign Cave Raider,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1690Explorer1/LS_GO_1690_Master.LS_GO_1690_Master
+EG_1710_0,Foreign Cave Raider,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1690Explorer1/LS_GO_1690_Master.LS_GO_1690_Master
+EG_1720_0,Foreign Cave Raider,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1690Explorer1/LS_GO_1690_Master.LS_GO_1690_Master
+EG_1730_0,Foreign Cave Raider,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1690Explorer1/LS_GO_1690_Master.LS_GO_1690_Master

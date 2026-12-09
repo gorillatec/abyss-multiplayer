@@ -49,6 +49,7 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 2. Compare the captive's Curse warning and symptoms against an ordinary ascent from the same starting height with the same whistle rank and initial gauge. Check that a player standing nearby stays unaffected. Record the vertical distance gained and any stamina, health, or fullness changes.
 3. Fire past the carrying bird, then hit it with a gun. The miss should leave the carry active. The hit should detach the captive immediately and start a stock fall from their current height. Compare a low release and a higher release with ordinary falls from similar heights onto the same terrain. Verify that landing applies damage once and movement returns afterward.
 4. Repeat with a guest owning Map 10, then with a remote guest as captive. Disconnect the owner during a carry and check that the captive regains control and old carry state does not reappear on rejoin.
+5. Check the owner and viewer logs for the same Corpse-Weeper roster ID. Position a companion in the swoop path and its player beside the path. Watch the windup, strike, lift and suspended pose on both screens. Shoot the bird and check that the companion falls and resumes following while its player retains control. Repeat with the other player's companion and with a remote player. Dismissing or replacing a captive companion must end that grip.
 
 ### Other combat checks
 

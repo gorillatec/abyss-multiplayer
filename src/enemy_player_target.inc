@@ -118,7 +118,8 @@ class PlayerZeroEnemyTargets {
         auto* owner = authoritative_spawn_source(bird, world);
         auto* base = find(L"/Script/MadeInAbyss.MIASpawnBase");
         auto* point_class = find(Checkpoint);
-        if (!ordinary_spawner(owner, world) || !usable(base) || !usable(point_class)) return false;
+        if (!owner || !usable(base) || !usable(point_class) ||
+            (!ordinary_spawner(owner, world) && !forest_corpse_weeper_spawner(owner, world))) return false;
         auto* field = scalar(owner, L"CheckPoints", L"ArrayProperty", sizeof(FScriptArray), owner->GetClassPrivate()->GetPropertiesSize());
         auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
         if (!inner || field->GetOwnerVariant().ToUObject() != base || inner->GetArrayDim() != 1 ||

@@ -354,7 +354,9 @@ private:
     /// Refreshes assignments when an authenticated presence or map visit changes.
     void reconcile_enemy_maps();
     /// Resolves a captive in the authenticated map and campaign, relative to one peer's view.
-    std::uint32_t bird_victim_visit(PeerId victim, MapId map, Campaign campaign, PeerId viewer) const;
+    std::uint32_t bird_victim_visit(const BirdCarry& carry, MapId map, Campaign campaign, PeerId viewer) const;
+    /// Drops a cached grip when its authenticated companion slot is cleared or replaced.
+    void refresh_companion_carry(PeerId subject, const Presence& presence);
     /// Checks a firearm contact, then routes it only to the live map owner.
     bool route_bird_shot(BirdShot shot, const Presence& shooter, PeerId owner, std::uint32_t generation);
     bool submit_bird_contact(const BirdShot& shot);

@@ -1,24 +1,15 @@
-/// Requires a verified ambient enemy sublevel, including Map 11's stock Deep supplement.
-bool ambient_spawner_placement(UObject* spawner) {
+/// Requires a live placed actor in a verified stock enemy sublevel.
+StockSpawnerPlacement spawner_placement(UObject* spawner) {
     constexpr auto template_flags = static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject);
-    if (!spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(template_flags)) return false;
+    if (!spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(template_flags)) return StockSpawnerPlacement::unsupported;
     const auto path = spawner->GetPathName();
     auto name = std::wstring_view(path);
-    if (!name.starts_with(MapDirectory)) return false;
+    if (!name.starts_with(MapDirectory)) return StockSpawnerPlacement::unsupported;
     name.remove_prefix(MapDirectory.size());
-    const auto digits = name.substr(0, 2);
-    if (digits.size() != 2 || digits.find_first_not_of(L"0123456789") != std::wstring_view::npos) return false;
-    name.remove_prefix(digits.size());
-    const auto consume = [&name](std::wstring_view prefix) {
-        if (!name.starts_with(prefix)) return false;
-        name.remove_prefix(prefix.size());
-        return true;
-    };
-    if (!consume(L"/Enemies/M") || !consume(digits) || !consume(L"_Enemies")) return false;
-    // DeepEvent11 loads the _D supplement alongside ordinary enemies. Encounter suffixes stay separate.
-    const std::wstring_view suffix = digits == L"11" && name.starts_with(L"_D.") ? L"_D" : L"";
-    return consume(suffix) && consume(L".M") && consume(digits) && consume(L"_Enemies") && consume(suffix) &&
-           consume(L":PersistentLevel.") && !name.empty() && name.find_first_of(L"./:") == std::wstring_view::npos;
+    const auto kind = stock_spawner_placement(name);
+    if (kind == StockSpawnerPlacement::unsupported) return kind;
+    return stock_spawner_event_flags(kind, enemy_flag(spawner, L"bInvokeEvent"), enemy_flag(spawner, L"bEventBattle")) ?
+        kind : StockSpawnerPlacement::unsupported;
 }
 
 /// A stock raid uses the native raid class, independent of the animal or map that places it.
@@ -32,15 +23,8 @@ bool ambient_raid_spawner(UObject* spawner) {
            std::wstring_view(path).starts_with(L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_");
 }
 
-/// Map08's authored plants use the stock pollen-counter subclass with a normal 1370 resident.
-bool map08_vine_stopper_spawner(UObject* spawner) {
-    constexpr std::wstring_view Placement =
-        L"/Game/MadeInAbyss/Maps/08/Enemies/M08_Enemies.M08_Enemies:PersistentLevel.Spawn_Houdai_";
-    constexpr std::wstring_view Enemy =
-        L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C";
-    const auto path = spawner->GetPathName();
-    if (!path.starts_with(Placement) || path.size() != Placement.size() + 1 ||
-        std::wstring_view(L"ABDEFG").find(path.back()) == std::wstring_view::npos) return false;
+/// Checks that the native SpawnEnemies array configures exactly one expected stock class.
+bool spawns_only(UObject* spawner, std::wstring_view enemy) {
     auto* field = scalar(spawner, L"SpawnEnemies", L"ArrayProperty", sizeof(FScriptArray),
                          spawner->GetClassPrivate()->GetPropertiesSize());
     auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
@@ -50,7 +34,18 @@ bool map08_vine_stopper_spawner(UObject* spawner) {
     const auto* classes = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
     auto* const* entries = static_cast<UClass* const*>(classes->GetData());
     return entries && classes->Num() == 1 && classes->Max() >= classes->Num() &&
-           usable(entries[0]) && entries[0]->GetPathName() == Enemy;
+           usable(entries[0]) && entries[0]->GetPathName() == enemy;
+}
+
+/// Map08's authored plants use the stock pollen-counter subclass with a normal 1370 resident.
+bool map08_vine_stopper_spawner(UObject* spawner) {
+    constexpr std::wstring_view Placement =
+        L"/Game/MadeInAbyss/Maps/08/Enemies/M08_Enemies.M08_Enemies:PersistentLevel.Spawn_Houdai_";
+    constexpr std::wstring_view Enemy =
+        L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C";
+    const auto path = spawner->GetPathName();
+    return path.starts_with(Placement) && path.size() == Placement.size() + 1 &&
+        std::wstring_view(L"ABDEFG").find(path.back()) != std::wstring_view::npos && spawns_only(spawner, Enemy);
 }
 
 /// The stock table Blueprint has an unconditional eligibility event. Its story subclasses do not.
@@ -72,12 +67,31 @@ bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view p
     return usable(rows) && rows == find(L"/Script/MadeInAbyss.SpawnTableData");
 }
 
+/// A simple spawner reserves three null supporter slots even for ordinary encounters.
+bool simple_spawner_without_qte(UObject* spawner, UObject* native_simple) {
+    const auto size = spawner->GetClassPrivate()->GetPropertiesSize();
+    for (const auto* name : {L"QTE_PlayLocation", L"QTE_PlayerLocation", L"QTE_EnemyLocation"}) {
+        auto* field = scalar(spawner, name, L"ObjectProperty", sizeof(UObject*), size);
+        if (!field || *field->ContainerPtrToValuePtr<UObject*>(spawner)) return false;
+    }
+    auto* supporters = scalar(spawner, L"QTE_SupporterLocations", L"ArrayProperty", sizeof(FScriptArray), size);
+    auto* inner = supporters ? static_cast<FArrayProperty*>(supporters)->GetInner() : nullptr;
+    if (!inner || supporters->GetOwnerVariant().ToUObject() != native_simple ||
+        inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UObject*) ||
+        inner->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
+    /// MIASpawnSimple reserves three null supporter slots even for ordinary encounters.
+    const auto* locations = supporters->ContainerPtrToValuePtr<FScriptArray>(spawner);
+    const auto count = locations->Num();
+    const auto capacity = locations->Max();
+    const auto* entries = static_cast<UObject* const*>(locations->GetData());
+    if (count < 0 || count > 16 || capacity < count || (capacity != 0) != (entries != nullptr)) return false;
+    return count == 0 || std::all_of(entries, entries + count, [](const auto* entry) { return entry == nullptr; });
+}
+
 /// Classifies the stock placement from its serialized encounter settings.
 bool ordinary_spawner_definition(UObject* spawner) {
     auto* type = spawner ? spawner->GetClassPrivate() : nullptr;
-    if (!usable(type) || !ambient_spawner_placement(spawner) ||
-        enemy_flag(spawner, L"bInvokeEvent").value_or(true) ||
-        enemy_flag(spawner, L"bEventBattle").value_or(true)) {
+    if (!usable(type) || spawner_placement(spawner) != StockSpawnerPlacement::ambient) {
         return false;
     }
     const auto path = type->GetPathName();
@@ -101,28 +115,34 @@ bool ordinary_spawner_definition(UObject* spawner) {
     if (!standard && !map08_plant) {
         return ambient_raid_spawner(spawner);
     }
-    /// All three QTE actor pointers on the simple spawner must be present and unset.
-    for (const auto* name : {L"QTE_PlayLocation", L"QTE_PlayerLocation", L"QTE_EnemyLocation"}) {
-        auto* field = scalar(spawner, name, L"ObjectProperty", sizeof(UObject*), size);
-        if (!field || *field->ContainerPtrToValuePtr<UObject*>(spawner)) return false;
-    }
-    auto* supporters = scalar(spawner, L"QTE_SupporterLocations", L"ArrayProperty", sizeof(FScriptArray), size);
-    auto* inner = supporters ? static_cast<FArrayProperty*>(supporters)->GetInner() : nullptr;
-    if (!inner || supporters->GetOwnerVariant().ToUObject() != native_simple ||
-        inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UObject*) ||
-        inner->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
-    /// MIASpawnSimple reserves three null supporter slots even for ordinary encounters.
-    const auto* locations = supporters->ContainerPtrToValuePtr<FScriptArray>(spawner);
-    const auto count = locations->Num();
-    const auto capacity = locations->Max();
-    const auto* entries = static_cast<UObject* const*>(locations->GetData());
-    if (count < 0 || count > 16 || capacity < count || (capacity != 0) != (entries != nullptr)) return false;
-    return count == 0 || std::all_of(entries, entries + count, [](const auto* entry) { return entry == nullptr; });
+    return simple_spawner_without_qte(spawner, native_simple);
 }
 
 /// Only a placement belonging to this gameplay world may join the live ambient roster.
 bool ordinary_spawner(UObject* spawner, UWorld* world) {
     return ordinary_spawner_definition(spawner) && spawner->GetWorld() == world;
+}
+
+constexpr std::wstring_view ForestCorpseWeeperClass =
+    L"/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C";
+
+/// A and B run stock random selection and event callbacks. Only their existing birds are shared.
+bool forest_corpse_weeper_spawner(UObject* spawner, UWorld* world) {
+    if (!usable(spawner) || !usable(world) || spawner->GetWorld() != world ||
+        spawner_placement(spawner) != StockSpawnerPlacement::forest_bird ||
+        world->GetPathName() != L"/Game/MadeInAbyss/Maps/10/Map10.Map10") return false;
+    auto* type = spawner->GetClassPrivate();
+    auto* native = find(L"/Script/MadeInAbyss.MIASpawnSimple");
+    return usable(native) && type->GetSuperClass() == native &&
+        type->GetPathName() == L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" &&
+        enemy_flag(spawner, L"bCheckStopRandomSpawn").value_or(false) && spawns_only(spawner, ForestCorpseWeeperClass) &&
+        simple_spawner_without_qte(spawner, native);
+}
+
+/// Verifies the resident's native source separately from permission to execute that spawner.
+bool shared_resident_source(UObject* spawner, AActor* resident, UWorld* world) {
+    return ordinary_spawner(spawner, world) ||
+        (resident->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass && forest_corpse_weeper_spawner(spawner, world));
 }
 
 constexpr std::wstring_view SilkfangClass =
@@ -281,7 +301,7 @@ AActor* placed_ordinary_spawner(AActor* candidate, UWorld* world) {
         index.refresh_at = now + 200;
         index.owners.clear();
         if (!for_each_stock_actor(candidate, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* spawner) {
-            if (!ordinary_spawner(spawner, world)) return;
+            if (!ordinary_spawner(spawner, world) && !forest_corpse_weeper_spawner(spawner, world)) return;
             const auto* spawned = stock_spawned_enemies(spawner);
             if (!spawned || !spawned->Num()) return;
             const auto identity = enemy_identity(spawner);
@@ -296,7 +316,7 @@ AActor* placed_ordinary_spawner(AActor* candidate, UWorld* world) {
     }
     const auto found = index.owners.find(candidate);
     auto* spawner = found == index.owners.end() ? nullptr : static_cast<AActor*>(found->second.Get());
-    return usable(spawner) && ordinary_spawner(spawner, world) && spawner_tracks_enemy(spawner, candidate) ? spawner : nullptr;
+    return usable(spawner) && shared_resident_source(spawner, candidate, world) && spawner_tracks_enemy(spawner, candidate) ? spawner : nullptr;
 }
 
 /// A non-ordinary explicit owner remains authoritative and cannot be replaced by a fallback.
@@ -306,7 +326,7 @@ AActor* ordinary_enemy_spawner(AActor* candidate, UWorld* world) {
     static const FName silkfang(L"BP_1070Gokouge_C", FNAME_Add);
     if (candidate->GetClassPrivate()->GetNamePrivate() == silkfang) return nullptr;
     auto* owner = object_field(candidate, L"OwnerSpawner");
-    if (owner) return ordinary_spawner(owner, world) ? static_cast<AActor*>(owner) : nullptr;
+    if (owner) return shared_resident_source(owner, candidate, world) ? static_cast<AActor*>(owner) : nullptr;
     return placed_ordinary_spawner(candidate, world);
 }
 
@@ -476,14 +496,14 @@ class GuestEnemyView {
         }
     }
 
-    /// A verified stock plant may be asleep, provided no active notify is still running.
-    static bool safe_pose(const Api& api, const wchar_t* sleep, UObject* anim) {
+    /// Permits an authored passive loop only after all active notify states have ended.
+    static bool safe_pose(const Api& api, const wchar_t* passive_montage, UObject* anim) {
         if (!api.montage(anim).value_or(true)) {
             return true;
         }
-        if (!sleep || !usable(anim)) return false;
+        if (!passive_montage || !usable(anim)) return false;
         auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-        if (!active || active->GetPathName() != sleep) return false;
+        if (!active || active->GetPathName() != passive_montage) return false;
         /// A combat notify from a preceding blended-out montage must already have ended.
         auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
                                anim->GetClassPrivate()->GetPropertiesSize());
@@ -507,7 +527,10 @@ class GuestEnemyView {
         auto* anim = animation_object(saved.components[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto collision = api.collision(actor);
-        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, sleep, anim) ||
+        // A hovering Corpse-Weeper can remain in its idle montage between attacks.
+        const auto* passive = actor->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass ?
+            L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_Idle.AM_1100_Move_Idle" : sleep;
+        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, passive, anim) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         const auto running = api.running(saved.brain);

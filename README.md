@@ -18,7 +18,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 
 You can see companions that other players bring to the same map. Each companion stays with the player who brought them.
 
-In Deep in Abyss, a Corpse-Weeper can catch a player in its talons and climb. Shoot the carrying bird to free the captive. They fall from their current height.
+In Deep in Abyss, a Corpse-Weeper can swoop down, catch a player or their companion in its talons, and climb. Shoot the carrying bird to free the captive. They fall from their current height.
 
 Legacy ore deposits, including the wall ores in Netherworld Gate, use the host's placements. Guests can excavate an in-range deposit with a stock pickaxe. The host rolls the stock reward and grants it once to the player who mines the deposit.
 

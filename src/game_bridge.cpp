@@ -2226,7 +2226,8 @@ bool valid_remote_effect(const CharacterEffect& effect) {
                 (effect.socket == "base-R-Forearm" && reg_asset == "PS_Reg_Atk5_01.PS_Reg_Atk5_01");
         }();
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
-        if (name == &effect.socket && (silkfang_root || reg_socket || uses_stock_root_socket(effect))) {
+        if (name == &effect.socket && (silkfang_root || reg_socket || uses_stock_root_socket(effect) ||
+                                       uses_stock_curse_socket(effect))) {
             continue;
         }
         if (name->size() > 64 ||
@@ -2340,8 +2341,8 @@ void detach_particle(UObject* component) {
 
 /// Instantiates only a typed stock Cascade system through the native visual API.
 bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const CharacterEffect& effect,
-                         bool detached = false, bool activate = true) {
-    auto* parent = effect_component(owner, effect.anchor);
+                         bool detached = false, bool activate = true, UObject* attachment = nullptr) {
+    auto* parent = attachment ? attachment : effect_component(owner, effect.anchor);
     if (!parent) {
         return false;
     }
@@ -2686,7 +2687,7 @@ bool valid_local_effect(const CharacterEffect& effect) {
            path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") == std::string_view::npos &&
            dot != std::string_view::npos && dot > slash + 1 && path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1) &&
-           (socket_is_safe(effect.socket) || uses_stock_root_socket(effect)) &&
+           (socket_is_safe(effect.socket) || uses_stock_root_socket(effect) || uses_stock_curse_socket(effect)) &&
            socket_is_safe(effect.trail_start) && socket_is_safe(effect.trail_end) &&
            effect.trail_start.empty() == effect.trail_end.empty() && effect.trail_width_mode <= 2 &&
            std::isfinite(effect.trail_width) && effect.trail_width > 0.0f && effect.trail_width <= 10.0f &&
@@ -4620,6 +4621,8 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
 
 #include "bird_clearance.inc"
 #include "bird_strike_ignore.inc"
+#include "bird_curse.inc"
+#include "bird_companion_curse.inc"
 #include "corpse_weeper_carry.inc"
 #include "bird_ragdoll.inc"
 #include "shared_glass_rocks.inc"
@@ -5409,7 +5412,7 @@ struct GameBridge::Impl {
             else if (bullet_hit_carrier || (shot && shot->attack && shot->enemy == carrying_bird && shot->carry == grip)) release = "shot";
             else if (shot && shot->enemy == carrying_bird && shot->carry == grip) release = "guest could not follow";
             else if (!carrier->second.flight.flight_active(now)) release = "ascent ended";
-            else if (captive && !captive_movement.follow(captive, bird, now, grip.companion_slot != 0)) release = "captive could not follow";
+            else if (captive && !captive_movement.follow(captive, bird, now, player)) release = "captive could not follow";
             if (release) {
                 if (log && bird) {
                     char line[160];
@@ -5444,7 +5447,7 @@ struct GameBridge::Impl {
                     pursuit.flight.end_flight();
                     continue;
                 }
-                if (!victim->death_serial && victim->victim == self && !captive_movement.follow(local_captive(player, *victim), bird, now, victim->companion_slot != 0)) {
+                if (!victim->death_serial && victim->victim == self && !captive_movement.follow(local_captive(player, *victim), bird, now, player)) {
                     if (log && victim->companion_slot) log("Corpse-Weeper contacted a local companion whose stock movement could not enter a carry.");
                     captive_movement.release_victim();
                     pursuit.flight.end_flight();
@@ -5504,7 +5507,7 @@ struct GameBridge::Impl {
         if (captive && guest_combat_world(player, world) && now - grip_started_ < 10000 &&
             native_float(captive, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0) {
             const bool attached = captive_movement.has_victim();
-            if (bird && captive_movement.follow(captive, bird, now, grip.companion_slot != 0)) {
+            if (bird && captive_movement.follow(captive, bird, now, player)) {
                 if (log && !attached) log("Local captive attached to the Corpse-Weeper's talons.");
                 return;
             }

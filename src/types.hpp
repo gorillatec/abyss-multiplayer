@@ -145,6 +145,10 @@ struct CharacterEffect {
 inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; ///< Shipped item particle packages.
 inline constexpr std::string_view StockAssaultParticle =
     "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Assault_01.PS_Chr0001_Assault_01"; ///< Authored pickaxe and machete movement burst.
+inline constexpr std::string_view StockCurseVomit =
+    "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting.PS_AbyssCurse_Vomiting";
+inline constexpr std::string_view StockCurseVomitDeep =
+    "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting_Level5.PS_AbyssCurse_Vomiting_Level5";
 
 /// These stock bursts are authored by attack notifies. The action owns their playback.
 inline bool authored_swing_burst(std::string_view path) {
@@ -187,6 +191,13 @@ inline bool uses_stock_root_socket(const CharacterEffect& effect) {
     if (path.substr(0, Root.size()) != Root) return false;
     const auto asset = path.substr(Root.size());
     return asset == "PS_Blood_S.PS_Blood_S" || asset == "PS_Blood_M.PS_Blood_M" || asset == "PS_Blood_L.PS_Blood_L";
+}
+
+/// Only the two stock Curse bursts can be attached to the companion's named neck bone.
+inline bool uses_stock_curse_socket(const CharacterEffect& effect) {
+    return effect.anchor == EffectAnchor::body && effect.socket == "base-Neck" &&
+           effect.trail_start.empty() && effect.trail_end.empty() &&
+           (effect.asset == StockCurseVomit || effect.asset == StockCurseVomitDeep);
 }
 
 /// The current small set of active cosmetic emitters for a player.

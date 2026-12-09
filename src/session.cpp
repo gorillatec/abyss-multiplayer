@@ -403,7 +403,8 @@ bool valid_effect(const CharacterEffect& effect) {
            path.find("//") == std::string_view::npos && dot > slash + 1 &&
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1) &&
            (effect.anchor == EffectAnchor::body || effect.anchor == EffectAnchor::held_item) &&
-           (valid_effect_socket(effect.socket) || uses_stock_root_socket(effect)) && valid_effect_socket(effect.trail_start) &&
+           (valid_effect_socket(effect.socket) || uses_stock_root_socket(effect) || uses_stock_curse_socket(effect)) &&
+           valid_effect_socket(effect.trail_start) &&
            valid_effect_socket(effect.trail_end) && effect.trail_start.empty() == effect.trail_end.empty() &&
            effect.trail_width_mode <= 2 && effect.trail_width >= 0 && effect.trail_width <= MaxTrailWidth &&
            std::all_of(effect.location.begin(), effect.location.end(), [](float n) { return valid_scalar(n, 1000); }) &&

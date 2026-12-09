@@ -27,6 +27,14 @@ inline Pose bird_closing_grip(const Pose& pickup, Pose grip, std::uint64_t elaps
     return grip;
 }
 
+/// A carry uses verified net ascent from its actual pickup height, independent of packet jitter.
+inline bool bird_reaches_curse_height(float pickup_z, float current_z, float gauge_max, float accumulation) {
+    const float gain = current_z - pickup_z;
+    return std::isfinite(gain) && std::isfinite(gauge_max) && gauge_max > 0.0f &&
+           std::isfinite(accumulation) && accumulation > 0.0f && gain > 0.0f &&
+           std::floor(gain / 100.0f) * accumulation >= gauge_max;
+}
+
 /// Limit the visible nose-up angle while preserving the underlying stock animation.
 inline float bird_attack_lean(float body_degrees, float applied_degrees, float dt) {
     if (!std::isfinite(applied_degrees)) return 0.0f;

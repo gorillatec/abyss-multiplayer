@@ -1,6 +1,6 @@
 /// Captures one local snapshot of each distinct replicated head while a map needs it.
 class PlayerMapPortraits {
-    static constexpr std::int32_t PortraitSize = 96;
+    static constexpr std::int32_t PortraitWidth = 104, PortraitHeight = 96; ///< Twice the stock stamp dimensions.
     static constexpr auto CaptureClass = L"/Script/Engine.SceneCapture2D";
     static constexpr auto CaptureComponent = L"/Script/Engine.SceneCaptureComponent2D";
     static constexpr auto RenderTarget = L"/Script/Engine.TextureRenderTarget2D";
@@ -89,8 +89,8 @@ class PlayerMapPortraits {
         if (!context || !width || !height || !format || !clear || !result) return nullptr;
         alignas(16) std::array<std::byte, 64> frame{};
         *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
-        *width->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = PortraitSize;
-        *height->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = PortraitSize;
+        *width->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = PortraitWidth;
+        *height->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = PortraitHeight;
         *format->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 6; // UE4.25 RTF_RGBA16f.
         *clear->ContainerPtrToValuePtr<std::array<float, 4>>(frame.data()) = {0, 0, 0, 1};
         library->ProcessEvent(make, frame.data());
@@ -149,7 +149,7 @@ class PlayerMapPortraits {
             !assign(capture, L"PrimitiveRenderMode", L"EnumProperty", std::uint8_t{2}) ||
             !assign(capture, L"ProjectionType", L"EnumProperty", std::uint8_t{1}) ||
             !assign(capture, L"CaptureSource", L"EnumProperty", std::uint8_t{0}) ||
-            !assign(capture, L"OrthoWidth", L"FloatProperty", 82.0f)) return nullptr;
+            !assign(capture, L"OrthoWidth", L"FloatProperty", 54.0f)) return nullptr; // Crop the unused transparent border.
         auto* render = function(L"/Script/Engine.SceneCaptureComponent2D:CaptureScene", 0, 0);
         auto* clear = function(L"/Script/Engine.SceneCaptureComponent:ClearShowOnlyComponents", 0, 0);
         auto* show = function(L"/Script/Engine.SceneCaptureComponent:ShowOnlyComponent", 1, 8);

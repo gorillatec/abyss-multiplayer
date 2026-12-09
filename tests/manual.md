@@ -7,7 +7,7 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | Invite | The guest accepts the host's Steam invite while the game is open. Both clients connect under App ID `1324340`. |
 | Same map | Both logs show the same local map key. Both players see a replica of the other player. |
 | Movement | Move and turn from both sides. The other game updates the replica's position and facing. |
-| Party map icons | Move on the same map and compare the partner's icon with stock landmarks on both minimaps. Check north-locked and rotating settings. Open the detail map, pan and zoom, and compare positions again. Change the partner's hat or head design and verify the portrait updates. Check that the icon clears on travel, death, and leaving the party. |
+| Party map icons | Place a stock stamp beside a teammate on both minimaps and compare their sizes. Check north-locked and rotating settings. Open the detail map, pan and zoom, and verify the portrait stays at least stamp size. Change the teammate's hat or head design and verify the portrait updates. Check that the icon clears on travel, death, and leaving the party. |
 | Player collision | Join with the same copied save and separate if both spawn in the same spot. Try to walk through the other player from each window. Both should block movement once separated. Leave or change maps and check the capsule disappears with the remote character. |
 | Stationary | Both players stop. The replicas settle at the latest positions. |
 | Different maps | Travel on one client only. Both clients remove the other player's replica. |
@@ -69,10 +69,11 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 
 ### Enemy ownership after death
 
-On the copied Map 10 saves, damage a shared enemy and leave both players near it. Let the map owner die. Check that the surviving player's game resumes native simulation with the same animal ID, position, and remaining health. Respawn the first player and check that both games see the same animal continuing from the survivor's simulation. Repeat with a guest as the initial map owner and with the owner alone on the map.
+On the copied Map 10 saves, damage a shared enemy and leave both players near it. Let the map owner die. Check that the surviving player's game resumes native simulation with the same animal ID, position, and remaining health. Have the lobby host respawn or travel into the guest-led map and check that enemy simulation moves to the host while the same animal stays visible. Check that a second return keeps the same ownership. Repeat with the owner alone on the map.
 
 ### Other combat checks
 
+- Apply stock player poison and compare the attached effect on the affected player and the viewer. Repeat for Blue and Red poison on a shared enemy, then watch the stock effect clear on both games. Compare the smoke and bubble sizes on differently sized enemies.
 - For Kudara (Shadow), compare the host and guest using the same weapon, combo, and hit location. Read the enemy's HP on the host before and after each strike. Record body hits and weak-point hits separately.
 - With a host and four guests on copied saves, use a map where the host has no stock companion. Spread out around several ordinary enemies, then have all guests land hits at the same time. Confirm the host sees the damage on each enemy and that each guest loses HP only when their own proxy is hit.
 - Have a guest leave the map during combat. Check that the other three guests can still fight and receive damage. When the departing guest returns, check that a fresh hit reaches that guest and damage from the previous visit does not.

@@ -5,11 +5,14 @@ struct PlayerMapPin {
     UObject* texture{}; ///< Locally generated portrait, when ready.
 };
 
+/// Painted brush size of the stock WBP_MapStampDetailMap stamp on both maps.
+constexpr std::array PlayerMapStampSize{52.0f, 48.0f};
+
 /// Owns one inert icon in an existing map canvas without modifying the game's saved stamps.
 class PlayerMapMarker {
     FWeakObjectPtr canvas_, image_, slot_, texture_;
     std::array<float, 2> center_{};
-    float size_{};
+    std::array<float, 2> size_{};
 
     /// Apply a new portrait through the stock UImage API so Slate updates its cached brush.
     static bool style(UObject* image, UObject* texture) {
@@ -40,13 +43,14 @@ public:
     void clear() {
         menu_ui::no_args(image_.Get(), L"/Script/UMG.Widget:RemoveFromParent");
         canvas_ = image_ = slot_ = texture_ = FWeakObjectPtr{};
-        size_ = 0.0f;
+        size_ = {};
     }
 
     /// Place a centered icon in the supplied stock canvas coordinates.
-    bool place(UObject* canvas, UObject* tree, std::array<float, 2> center, float size, UObject* texture) {
+    bool place(UObject* canvas, UObject* tree, std::array<float, 2> center, std::array<float, 2> size, UObject* texture) {
         if (!menu_ui::is_a(canvas, L"/Script/UMG.CanvasPanel") || !usable(tree) ||
-            !std::isfinite(center[0]) || !std::isfinite(center[1]) || !(size > 0)) return false;
+            !std::isfinite(center[0]) || !std::isfinite(center[1]) ||
+            !(size[0] > 0.0f && size[1] > 0.0f) || !std::isfinite(size[0]) || !std::isfinite(size[1])) return false;
         const std::string_view fallback =
             "/Game/MadeInAbyss/UI/Menu/Map/Textures/SPR_MapDetailPlayer.SPR_MapDetailPlayer";
         if (!usable(texture)) texture = load_typed_asset(fallback, L"/Script/Paper2D.PaperSprite", L"PaperSprite");
@@ -73,13 +77,13 @@ public:
             texture_ = texture;
         }
         if (texture_.Get() != texture && style(image, texture)) texture_ = texture;
-        if (!size_ || std::abs(center_[0] - center[0]) >= 0.25f || std::abs(center_[1] - center[1]) >= 0.25f) {
+        if (!size_[0] || std::abs(center_[0] - center[0]) >= 0.25f || std::abs(center_[1] - center[1]) >= 0.25f) {
             if (!menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetPosition", L"InPosition", L"StructProperty", center))
                 return false;
             center_ = center;
         }
         if (size_ != size) {
-            if (!menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetSize", L"InSize", L"StructProperty", std::array{size, size}))
+            if (!menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetSize", L"InSize", L"StructProperty", size))
                 return false;
             size_ = size;
         }

@@ -1233,6 +1233,28 @@ void replicates_stock_root_socket() {
     player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{slash}});
     net.sessions[A].update(player, 80);
     require(!net.sessions[A].next_packet(), "other particle systems cannot use the stock root socket");
+
+    CharacterEffect poison;
+    poison.asset = "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_Tamaugachi_Poison.PS_Tamaugachi_Poison";
+    poison.socket = "base-Head";
+    poison.instance = 5;
+    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{poison}});
+    net.sessions[A].update(player, 100);
+    require(net.sessions[A].next_packet() && net.sessions[A].next_packet()->reliable,
+            "an observed poison activation is sent reliably");
+    net.flush();
+    const auto poisoned = visible(net.sessions[B], A);
+    require(poisoned && poisoned->effects && poisoned->effects->active == std::vector<CharacterEffect>{poison},
+            "the stock poison template and head attachment follow the remote pawn");
+    poison.asset = slash.asset;
+    player.effects = std::make_shared<CharacterEffects>(CharacterEffects{{poison}});
+    net.sessions[A].update(player, 120);
+    require(!net.sessions[A].next_packet(), "unrelated particles cannot use the poison attachment exception");
+    player.effects.reset();
+    net.sessions[A].update(player, 140);
+    net.flush();
+    require(visible(net.sessions[B], A) && !visible(net.sessions[B], A)->effects,
+            "the native poison's disappearance retires the mirrored effect");
 }
 
 // Confirms that effects follow presence through reliable, change-only messages.
@@ -1741,8 +1763,9 @@ void shared_enemies() {
     view.map = Second;
     other_map.update_enemies(view, 900);
     net.flush();
-    require(other_map.local_enemy_owner() && first.visible_enemies().map == Second && host.visible_enemies().map == Second,
-            "new same-map viewers receive the occupied map's new world revision");
+    require(host.local_enemy_owner() && !other_map.local_enemy_owner() && first.visible_enemies().map == Second &&
+            host.enemy_restore_seed().map == Second && host.enemy_restore_seed().enemies.empty(),
+            "a dead-only delegated roster lets the arriving host publish a fresh world revision");
     first.on_peer_left(Host);
     require(!first.visible_enemies().map, "disconnect clears authoritative enemy state");
 }
@@ -2164,7 +2187,7 @@ void shares_enemies_from_another_map() {
     host.update(second, 60);
     net.flush();
     require(owner.local_enemy_owner() && !host.local_enemy_owner() && sees_owner_enemy(host, 455),
-            "the host entering later sees the same creatures without taking over the map");
+            "the arriving host sees the existing creatures while waiting for their native restore data");
     view.enemies.front().pose.x = 470;
     owner.update_enemies(view, 61);
     const auto older_motion = take(owner);
@@ -2228,6 +2251,118 @@ void shares_enemies_from_another_map() {
     for (const auto& packet : delayed) deliver(host, A, packet);
     net.flush();
     require(sees_owner_enemy(viewer, 480), "a current owner cannot replay packets from a previous map assignment");
+}
+
+// A live lobby host resumes a guest's world after the relay carries its final stock placement data.
+void reclaims_guest_map_on_host_arrival(bool unsupported_row) {
+    constexpr MapId Forest = 10;
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto& other = net.sessions[C];
+    auto forest = sample(Forest);
+    forest.campaign = Campaign::deep;
+    forest.health = PlayerHealth{80, 100};
+    auto away = forest;
+    away.map = Second;
+    auto other_campaign = forest;
+    other_campaign.campaign = Campaign::hello;
+    host.update(away, 0);
+    owner.update(forest, 0);
+    viewer.update(forest, 10);
+    other.update(other_campaign, 10);
+    net.flush();
+    require(owner.local_enemy_owner() && other.local_enemy_owner() && !viewer.local_enemy_owner(),
+            "the off-map host leaves one guest in charge of this campaign and map");
+
+    const auto anchor = std::make_shared<EnemySpawnAnchor>(EnemySpawnAnchor{
+        "/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Nakikabane_B",
+        "/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C",
+        {50, 12, 128, 180}, {50, 12, -12, 90}});
+    EnemyView view{Forest, {{37, std::string(StockCorpseWeeperMesh), sample(Forest, 125).pose, {41, 90}},
+                           {40, std::string(StockCorpseWeeperMesh), sample(Forest, 380).pose, {50, 90}},
+                           {42, std::string(StockCorpseWeeperMesh), sample(Forest, 450).pose, {0, 90}}}};
+    view.enemies[0].spawn_anchor = anchor;
+    view.enemies[0].carry = {B, 8};
+    owner.update_enemies(view, 20);
+    net.flush();
+    const auto old_generation = owner.enemy_owner_generation();
+    view.enemies[0].pose.x = 190;
+    owner.update_enemies(view, 50);
+    net.flush();
+    view.enemies[0].pose.x = 230;
+    owner.update_enemies(view, 70);
+    const auto delayed = take(owner);
+    view.enemies[0].pose.x = 190;
+
+    auto dead_host = forest;
+    dead_host.health = PlayerHealth{0, 100};
+    host.update(dead_host, 95);
+    net.flush();
+    require(owner.local_enemy_owner() && !host.local_enemy_owner(),
+            "a dead host presence does not take over a guest's world");
+    host.update(forest, 100);
+    net.flush();
+    require(!host.local_enemy_owner() && host.remote_enemy_owner() == A && owner.local_enemy_owner(),
+            "an incomplete roster gives the prior owner a short window to finish sending reliable details");
+    std::optional<SessionPacket> late_retry;
+    if (!unsupported_row) {
+        auto second_anchor = std::make_shared<EnemySpawnAnchor>(*anchor);
+        second_anchor->placement.back() = 'A';
+        view.enemies[1].spawn_anchor = std::move(second_anchor);
+        owner.update_enemies(view, 120);
+    } else {
+        host.update(forest, 699);
+        require(owner.local_enemy_owner() && !host.local_enemy_owner(),
+                "the host keeps waiting until the agreed restore discovery timeout");
+        owner.update(std::nullopt, 699, false, true);
+        late_retry = take(owner);
+        host.update(forest, 700);
+    }
+    net.flush();
+    if (late_retry) {
+        require(visible(host, A).has_value(), "the relay has not learned that the retired owner died");
+        deliver(host, A, *late_retry);
+        net.flush();
+        require(!visible(host, A) && host.local_enemy_owner(),
+                "a delayed death retires the guest presence without reserving the superseded owner lease");
+        owner.update(forest, 705);
+        net.flush();
+    }
+    const auto& seed = host.enemy_restore_seed();
+    require(host.local_enemy_owner() && !owner.local_enemy_owner() && owner.enemy_owner_generation() != old_generation &&
+            viewer.remote_enemy_owner() == Host && other.local_enemy_owner(),
+            "only the same-map host takes over, retiring the delegated assignment");
+    require(seed.map == Forest && seed.enemies.size() == 2 && seed.enemies[0].id == 37 &&
+            seed.enemies[0].pose.x == 190 && seed.enemies[0].health == PlayerHealth{41, 90} &&
+            seed.enemies[0].spawn_anchor && *seed.enemies[0].spawn_anchor == *anchor && !seed.enemies[0].carry.victim &&
+            seed.enemies[1].id == 40 && static_cast<bool>(seed.enemies[1].spawn_anchor) != unsupported_row,
+            "the handoff carries wounded living enemies from the latest relay pose, releases their grips and drops corpses");
+    require(owner.visible_enemies().enemies.size() == 2 && viewer.visible_enemies().enemies.size() == 2,
+            "both guests see the frozen animals before the host's native census");
+    deliver(host, A, delayed);
+    host.update_enemies(EnemyView{Second}, 715);
+    net.flush();
+    require(!host.enemy_restore_seed().enemies.empty() && host.enemy_restore_seed().enemies.front().pose.x == 190,
+            "the retired owner's motion and the host's previous map census cannot change the restore seed");
+
+    view.enemies.pop_back();
+    view.enemies[0].carry = {};
+    view.enemies[0].pose.x = 275;
+    view.enemies[0].health.current = 30;
+    host.update_enemies(view, 730);
+    net.flush();
+    require(!host.enemy_restore_seed().map && viewer.visible_enemies().enemies.size() == 2 &&
+            viewer.visible_enemies().enemies[0].pose.x == 275 &&
+            viewer.visible_enemies().enemies[0].health.current == 30,
+            "the restored host resumes updating the same native enemy IDs");
+    owner.update(away, 800);
+    net.flush();
+    owner.update(forest, 820);
+    net.flush();
+    require(host.local_enemy_owner() && !owner.local_enemy_owner() && viewer.remote_enemy_owner() == Host,
+            "the old guest's subsequent map visit does not take over the host's leases");
 }
 
 // Keep the previous owner through a stock retry when its animals have no transferable native source.
@@ -2325,8 +2460,10 @@ void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id) {
     if (owner_id != Host) host.update(away, 0);
     owner.update(here, 0);
     net.flush();
-    successor.update(here, 10);
-    if (successor_id != B) viewer.update(here, 10);
+    if (successor_id != Host) {
+        successor.update(here, 10);
+        if (successor_id != B) viewer.update(here, 10);
+    }
     other.update(away, 10);
     net.flush();
     require(owner.local_enemy_owner(), "the original owner remains in charge until death");
@@ -2351,6 +2488,12 @@ void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id) {
 
     owner.update(std::nullopt, 80, owner_id == Host, true);
     net.flush();
+    if (successor_id == Host) {
+        require(owner.local_enemy_owner(), "the isolated guest retains its map after death until the host arrives");
+        host.update(here, 85);
+        viewer.update(here, 86);
+        net.flush();
+    }
     const auto& seed = successor.enemy_restore_seed();
     require(successor.local_enemy_owner() && seed.map == Forest && seed.enemies.size() == 1,
             "a living same-map peer takes over with the complete survivor seed");
@@ -2373,16 +2516,23 @@ void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id) {
 
     owner.update(here, 100);
     net.flush();
-    require(!owner.local_enemy_owner() && owner.remote_enemy_owner() == successor_id && successor.local_enemy_owner(),
-            "the respawned owner joins as a viewer and does not take the map back");
+    if (owner_id == Host) {
+        require(owner.local_enemy_owner() && !successor.local_enemy_owner() &&
+                !owner.enemy_restore_seed().enemies.empty() &&
+                owner.enemy_restore_seed().enemies.front().pose.x == last_authoritative_x,
+                "the respawned lobby host reclaims its map from the guest's retained seed");
+    } else {
+        require(!owner.local_enemy_owner() && owner.remote_enemy_owner() == successor_id && successor.local_enemy_owner(),
+                "a respawned guest joins as a viewer while the current owner is present");
+    }
     require(owner_id == Host || successor_id == Host || successor.enemy_owner_generation() != generation,
             "guest-to-guest handoff advances the generation");
     native.enemies.front().carry = {};
     native.enemies.front().pose.x = 275;
     native.enemies.front().health.current = 30;
-    successor.update_enemies(native, 120);
+    (owner_id == Host ? owner : successor).update_enemies(native, 120);
     net.flush();
-    const auto& resumed = owner.visible_enemies();
+    const auto& resumed = (owner_id == Host ? viewer : owner).visible_enemies();
     require(resumed.enemies.size() == 1 && resumed.enemies.front().id == 37 &&
             resumed.enemies.front().pose.x == 275 && resumed.enemies.front().health.current == 30,
             "the restored owner resumes movement and damage on the same enemy");
@@ -2798,6 +2948,69 @@ void replicates_enemy_presentation() {
     host.update_enemies(view, 180);
     net.flush();
     require(!presentation(), "host filters invalid draw distance before sending presentation");
+}
+
+// Checks both stock colors, exact shader parameters, relay, and the reliable clear.
+void replicates_enemy_poison(PeerId owner) {
+    Network net{A, B};
+    auto& source = net.sessions[owner];
+    auto& viewer = net.sessions[B];
+    if (owner != Host) net.sessions[Host].update(sample(Second), 0);
+    source.update(sample(First), 0);
+    viewer.update(sample(First), 0);
+    net.flush();
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    EnemyView view{First, {{7, mesh, sample(First).pose, {50, 50}}}};
+    source.update_enemies(view, 0);
+    net.flush();
+    const auto received = [&]() { return viewer.visible_enemies().enemies.front().presentation; };
+
+    auto blue = std::make_shared<EnemyPresentation>();
+    EnemyPoisonEffect effect{};
+    effect.color = EnemyPoisonColor::blue;
+    effect.socket = "base-Spine1";
+    effect.scale = {1.0f, 0.8f, 1.2f};
+    effect.clouds[0] = {{75.0f, 20.0f, 0.0f}, {-4.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 20.0f}, 30.0f};
+    effect.clouds[1] = {{15.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 20.0f}, 25.0f};
+    effect.ring_size = {30.0f, 31.0f, 0.0f};
+    blue->poison = effect;
+    view.enemies.front().presentation = blue;
+    source.update_enemies(view, 20);
+    const auto packet = take(source);
+    require(packet.reliable && packet.peer == (owner == Host ? B : Host) && !source.next_packet(),
+            "activating blue poison sends one reliable detail without a motion or roster change");
+    if (owner == Host) {
+        auto invalid = packet;
+        invalid.bytes[invalid.bytes.size() - 26 * sizeof(float) - effect.socket.size() - 2] = 255;
+        deliver(viewer, Host, invalid);
+        invalid = packet;
+        invalid.bytes.pop_back();
+        deliver(viewer, Host, invalid);
+        invalid = packet;
+        invalid.reliable = false;
+        deliver(viewer, Host, invalid);
+        require(!received(), "bad color, truncated parameters, and unreliable poison are rejected");
+    }
+    deliver(net.sessions[packet.peer], owner, packet);
+    net.flush();
+    require(received() && received()->poison && *received()->poison == effect, "blue poison retains all observed native inputs");
+
+    auto red = std::make_shared<EnemyPresentation>(*blue);
+    red->poison->color = EnemyPoisonColor::red;
+    view.enemies.front().presentation = red;
+    source.update_enemies(view, 40);
+    net.flush();
+    require(received() && received()->poison == red->poison, "changing to red replaces the same enemy's poison");
+    view.enemies.front().presentation = std::make_shared<EnemyPresentation>(*red);
+    source.update_enemies(view, 60);
+    require(!source.next_packet(), "unchanged poison is not sent again");
+
+    auto clear = std::make_shared<EnemyPresentation>(*red);
+    clear->poison.reset();
+    view.enemies.front().presentation = clear;
+    source.update_enemies(view, 80);
+    net.flush();
+    require(received() && !received()->poison, "the native stop clears poison through the reliable presentation");
 }
 
 // Checks enemy action lifetime without changing roster or movement packet sizes.
@@ -4837,6 +5050,8 @@ int main() {
     stock_moth_material_variant();
     shared_enemies();
     shares_enemies_from_another_map();
+    reclaims_guest_map_on_host_arrival(false);
+    reclaims_guest_map_on_host_arrival(true);
     retains_enemies_during_owner_retry(Host);
     retains_enemies_during_owner_retry(A);
     migrates_enemies_on_owner_death(Host, A);
@@ -4854,6 +5069,8 @@ int main() {
     replicates_enemy_actions();
     replicates_audited_enemy_assets();
     replicates_enemy_presentation();
+    replicates_enemy_poison(Host);
+    replicates_enemy_poison(A);
     replicates_enemy_death();
     replicates_airborne_enemy_death();
     replicates_enemy_damage();

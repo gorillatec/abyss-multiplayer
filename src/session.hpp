@@ -270,6 +270,7 @@ private:
         bool retrying{}; // The authenticated owner has lost its pawn during a stock death retry.
         bool handoff{}; // The frozen roster remains authoritative until the successor publishes its first roster.
         PeerId retry_origin{}; // Retains a pending handoff while the original owner is still retrying.
+        std::uint64_t host_claim_at{}; // Bounded wait for a delegated world's reliable stock placement data.
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -369,6 +370,11 @@ private:
     void clear_enemies(bool keep_roster = false);
     /// Refreshes assignments when an authenticated presence or map visit changes.
     void reconcile_enemy_maps();
+    /// Checks the living lobby host and the completeness of a delegated map's stock restore data.
+    bool can_reclaim_enemy_map(const EnemyMapKey& key, const EnemyMap& map) const;
+    /// Reuses the same frozen roster and fresh lease for a death or the host's arrival.
+    void begin_enemy_handoff(const EnemyMapKey& key, EnemyMap& map, const EnemyFeed& source,
+                             PeerId successor, std::uint32_t successor_epoch);
     /// Reserves or releases an existing assignment on the lobby host when its owner's presence changes.
     void update_retry_owner(PeerId peer, const Presence& after, bool hold);
     /// Host-owned body announcement, expiry and release handling.

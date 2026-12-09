@@ -2229,7 +2229,7 @@ bool valid_remote_effect(const CharacterEffect& effect) {
         }();
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
         if (name == &effect.socket && (silkfang_root || reg_socket || uses_stock_root_socket(effect) ||
-                                       uses_stock_curse_socket(effect))) {
+                                       uses_stock_curse_socket(effect) || uses_stock_poison_socket(effect))) {
             continue;
         }
         if (name->size() > 64 ||
@@ -2693,7 +2693,8 @@ bool valid_local_effect(const CharacterEffect& effect) {
            path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") == std::string_view::npos &&
            dot != std::string_view::npos && dot > slash + 1 && path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1) &&
-           (socket_is_safe(effect.socket) || uses_stock_root_socket(effect) || uses_stock_curse_socket(effect)) &&
+           (socket_is_safe(effect.socket) || uses_stock_root_socket(effect) || uses_stock_curse_socket(effect) ||
+            uses_stock_poison_socket(effect)) &&
            socket_is_safe(effect.trail_start) && socket_is_safe(effect.trail_end) &&
            effect.trail_start.empty() == effect.trail_end.empty() && effect.trail_width_mode <= 2 &&
            std::isfinite(effect.trail_width) && effect.trail_width > 0.0f && effect.trail_width <= 10.0f &&
@@ -2810,6 +2811,47 @@ bool notify_particle(UObject* component, UObject* asset, const EffectCapture& pr
     return true;
 }
 
+/// Retains the actual stock component, asset and attachment, whether found below the pawn or by its ability.
+void collect_particle(UObject* component, UObject* anchor, FName socket, EffectAnchor kind,
+                      UClass* component_type, UClass* asset_type,
+                      const EffectCapture& previous, EffectCapture& captured) {
+    if (!usable(component) || !component->IsA(component_type)) return;
+    auto* active = scalar(component, L"bIsActive", L"BoolProperty", 1, component->GetClassPrivate()->GetPropertiesSize());
+    auto* asset = object_field(component, L"Template");
+    if (!active || !static_cast<FBoolProperty*>(active)->GetPropertyValueInContainer(component) ||
+        !asset || !asset->IsA(asset_type) || !visible_part(component)) return;
+    const auto matches = [&](const LocalEffect& effect) {
+        return effect.component.matches(component) && effect.particle.matches(asset);
+    };
+    if (std::any_of(captured.active.begin(), captured.active.begin() + captured.count, matches) ||
+        notify_particle(component, asset, previous, captured) || captured.count == captured.active.size()) return;
+    const auto old = std::find_if(previous.active.begin(), previous.active.begin() + previous.count,
+        [&](const LocalEffect& effect) { return effect.details->anchor == kind && matches(effect); });
+    if (old != previous.active.begin() + previous.count) {
+        captured.active[captured.count++] = *old;
+        return;
+    }
+    CharacterEffect effect{};
+    effect.asset = item_name(asset->GetPathName());
+    if (authored_swing_burst(effect.asset)) return; // The reliable stock action owns these timings.
+    effect.anchor = kind;
+    if (socket != FName{}) effect.socket = item_name(socket.ToString());
+    const bool blade_forward = effect.asset == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_1.PS_Slash_Trail_1";
+    const bool blade_reverse = effect.asset == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_2.PS_Slash_Trail_2";
+    if (blade_forward || blade_reverse) {
+        effect.trail_start = blade_forward ? "EFF_Machete_Trail_0" : "EFF_Machete_Trail_1";
+        effect.trail_end = blade_forward ? "EFF_Machete_Trail_1" : "EFF_Machete_Trail_0";
+        effect.trail_width_mode = 1;
+    }
+    if (!component_offset(component, anchor, socket, effect) || !valid_local_effect(effect)) return;
+    LocalEffect observed;
+    observed.component = EffectIdentity(component);
+    observed.particle = EffectIdentity(asset);
+    effect.instance = captured.next();
+    observed.details = std::make_shared<const CharacterEffect>(std::move(effect));
+    captured.active[captured.count++] = std::move(observed);
+}
+
 /// Observes real local Cascade components, never the separate remote proxy actors.
 void collect_effects(UObject* root, UObject* anchor, UObject* exclude, EffectAnchor kind,
                      const EffectCapture& previous, EffectCapture& captured) {
@@ -2841,56 +2883,7 @@ void collect_effects(UObject* root, UObject* anchor, UObject* exclude, EffectAnc
                 }
             }
         }
-        if (!node.component->IsA(component_type)) {
-            continue;
-        }
-        auto* active = scalar(node.component, L"bIsActive", L"BoolProperty", 1, node.component->GetClassPrivate()->GetPropertiesSize());
-        auto* asset = object_field(node.component, L"Template");
-        if (!active || !static_cast<FBoolProperty*>(active)->GetPropertyValueInContainer(node.component) ||
-            !asset || !asset->IsA(asset_type) || !visible_part(node.component)) {
-            continue;
-        }
-        const bool already_captured = std::any_of(captured.active.begin(), captured.active.begin() + captured.count,
-            [&](const LocalEffect& effect) { return effect.component.matches(node.component) && effect.particle.matches(asset); });
-        if (already_captured || notify_particle(node.component, asset, previous, captured) || captured.count == captured.active.size()) {
-            continue;
-        }
-        const auto old = std::find_if(previous.active.begin(), previous.active.begin() + previous.count,
-            [&](const LocalEffect& effect) { return effect.component.matches(node.component) && effect.particle.matches(asset) &&
-                                                    effect.details->anchor == kind; });
-        std::string new_path; // Retained effects already have a validated asset name.
-        const auto& path = old != previous.active.begin() + previous.count ? old->details->asset :
-                           (new_path = item_name(asset->GetPathName()));
-        if (authored_swing_burst(path)) {
-            continue; // The reliable action already carries this one-shot's timing.
-        }
-        const bool blade_forward = path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_1.PS_Slash_Trail_1";
-        const bool blade_reverse = path == "/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash_Trail_2.PS_Slash_Trail_2";
-        if (old != previous.active.begin() + previous.count) {
-            captured.active[captured.count++] = *old;
-            continue;
-        }
-
-        CharacterEffect effect{};
-        effect.asset = path;
-        effect.anchor = kind;
-        if (node.socket != FName{}) {
-            effect.socket = item_name(node.socket.ToString());
-        }
-        if (blade_forward || blade_reverse) {
-            effect.trail_start = blade_forward ? "EFF_Machete_Trail_0" : "EFF_Machete_Trail_1";
-            effect.trail_end = blade_forward ? "EFF_Machete_Trail_1" : "EFF_Machete_Trail_0";
-            effect.trail_width_mode = 1;
-        }
-        if (!component_offset(node.component, anchor, node.socket, effect) || !valid_local_effect(effect)) {
-            continue;
-        }
-        LocalEffect observed;
-        observed.component = EffectIdentity(node.component);
-        observed.particle = EffectIdentity(asset);
-        effect.instance = captured.next();
-        observed.details = std::make_shared<const CharacterEffect>(std::move(effect));
-        captured.active[captured.count++] = std::move(observed);
+        collect_particle(node.component, anchor, node.socket, kind, component_type, asset_type, previous, captured);
     }
 }
 
@@ -3473,6 +3466,7 @@ public:
 };
 
 #include "bird_attack_pose.inc"
+#include "enemy_poison.inc"
 
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
@@ -3540,6 +3534,7 @@ class EnemyMirror {
         ActionPlayback playback{}; // Local phase clock and notify-free sequence fallback.
         VineAimDisplay vine_aim; // Authored plant aim layer on the inert mesh only.
         std::shared_ptr<const EnemyPresentation> presentation; // Received once per native asset change.
+        EnemyPoisonDisplay poison; // Authored Blue/Red particles on this replica only.
         std::array<SoundMark, 12> sound_marks{}; // The current sequence's authored one-shots.
         std::size_t sound_count{};
         float sound_phase{-1.0f}; // Last phase considered for audio.
@@ -3719,9 +3714,14 @@ public:
                 source->last_living_at = 0; // A sequence or scripted action cannot provide a retry anchor.
                 source->spawn_anchor.reset();
             }
+            const auto poison = enemy_poison::capture(candidate.actor);
             if (now >= source->next_presentation) {
                 source->next_presentation = now + 1000;
-                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, *source);
+                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, poison, *source);
+            } else if ((source->presentation ? source->presentation->poison : std::nullopt) != poison) {
+                auto next = source->presentation ? *source->presentation : EnemyPresentation{};
+                next.poison = poison;
+                save_presentation(*source, std::move(next));
             }
             sample_animation(candidate.actor, candidate.mesh_asset, candidate.mesh, source->animation, now);
             const auto aim = stock_vine_stopper_mesh(candidate.mesh) ?
@@ -3935,6 +3935,7 @@ public:
                 it = replicas_.erase(it);
             } else {
                 if (corpse) {
+                    replica.poison.clear();
                     if (replica.health.current > 0.0f) {
                         replica.health.current = 0.0f;
                         actor->SetActorEnableCollision(false);
@@ -3986,6 +3987,11 @@ public:
                     replica.corpse_animation.reset();
                 }
             }
+            auto* actor = static_cast<AActor*>(replica.actor.Get());
+            if (!usable(actor) || actor->GetWorld() != world) continue;
+            const auto* poison = enemy.health.current > 0.0f && !replica.death_appearance.fade_started() &&
+                enemy.presentation && enemy.presentation->poison ? &*enemy.presentation->poison : nullptr;
+            replica.poison.update(actor, poison, now);
             if (replica.death_appearance.fade_started()) continue;
             const bool defeated = enemy.health.current <= 0.0f && replica.health.current > 0.0f;
             if (!(replica.health == enemy.health)) {
@@ -3998,10 +4004,6 @@ public:
                 }
             }
             replica.target = enemy.pose;
-            auto* actor = static_cast<AActor*>(replica.actor.Get());
-            if (!usable(actor) || actor->GetWorld() != world) {
-                continue;
-            }
             if (defeated) actor->SetActorEnableCollision(false);
             replica.vine_aim.update(actor, enemy.health.current > 0.0f ? enemy.vine_aim : std::array<std::int8_t, 2>{}, blend);
             if (replica.health.current <= 0.0f && loot && loot->map == map) {
@@ -4050,6 +4052,8 @@ public:
         if (!keep_replicas) {
             for (auto& [id, replica] : replicas_) retire(replica);
             replicas_.clear();
+        } else {
+            for (auto& [id, replica] : replicas_) replica.poison.clear();
         }
         spawn_retries_.clear();
         if (keep_retry && retry_map_) {
@@ -4075,9 +4079,19 @@ public:
     }
 
 private:
+    /// Reuse the existing detail identity when nothing changed on the native enemy.
+    static void save_presentation(Source& source, EnemyPresentation assets) {
+        if (assets == EnemyPresentation{}) source.presentation.reset();
+        else if (!source.presentation || !(*source.presentation == assets)) {
+            source.presentation = std::make_shared<const EnemyPresentation>(std::move(assets));
+        }
+    }
+
     /// Reads render distance, cues, and terminal pose from the live actor's stock components.
-    static void sample_presentation(AActor* actor, UObject* mesh, std::string_view mesh_path, Source& source) {
+    static void sample_presentation(AActor* actor, UObject* mesh, std::string_view mesh_path,
+                                    const std::optional<EnemyPoisonEffect>& poison, Source& source) {
         EnemyPresentation assets;
+        assets.poison = poison;
         if (auto* body = object_field(actor, L"Mesh")) {
             const auto distance = animation_field<float>({body->GetClassPrivate(), body},
                 L"CachedMaxDrawDistance", L"FloatProperty"); // Includes any stock cull-volume override.
@@ -4099,10 +4113,7 @@ private:
                 }
             }
         }
-        if (assets == EnemyPresentation{}) source.presentation.reset();
-        else if (!source.presentation || !(*source.presentation == assets)) {
-            source.presentation = std::make_shared<const EnemyPresentation>(std::move(assets));
-        }
+        save_presentation(source, std::move(assets));
     }
 
     /// Lets Unreal cull the movable replica from the guest's camera at the host mesh's cutoff.
@@ -4580,6 +4591,7 @@ private:
 
     /// Never touches actors belonging to the local game or the host's AI.
     static void retire(Replica& replica) {
+        replica.poison.clear();
         if (auto* actor = static_cast<AActor*>(replica.actor.Get()); usable(actor)) {
             actor->SetActorEnableCollision(false);
             actor->SetActorHiddenInGame(true);
@@ -4646,6 +4658,7 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
 #include "player_reflections.inc"
 #include "player_checkpoint_native.inc"
 #include "player_checkpoint_live.inc"
+#include "player_status_particles.inc"
 
 /// Protects the callback code and native spawn detour for the process lifetime.
 bool pin_callbacks() {
@@ -5165,6 +5178,7 @@ struct GameBridge::Impl {
 
         EffectCapture current;
         current.serial = observed_effects.serial;
+        collect_player_status_particles(actor, body, observed_effects, current);
         const auto trails = active_trails(body);
         collect_trails(body, held_mesh, trails, observed_effects, current);
         for (const auto& step : footsteps) {
@@ -5176,7 +5190,9 @@ struct GameBridge::Impl {
                 }
             }
         }
-        collect_effects(body, body, held_root, EffectAnchor::body, observed_effects, current);
+        auto* root = object_field(actor, L"RootComponent");
+        collect_effects(root && root->GetOuterPrivate() == actor ? root : body, body, held_root,
+                        EffectAnchor::body, observed_effects, current);
         if (held_mesh) {
             collect_effects(held_root, held_mesh, nullptr, EffectAnchor::held_item, observed_effects, current);
         }

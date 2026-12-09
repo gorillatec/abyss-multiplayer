@@ -336,7 +336,9 @@ class CompanionCapture {
             current.active[current.count++].details = contact.effect;
         }
         if (row.action_animation) collect_trails(body, tool, active_trails(body), slot.observed, current);
-        collect_effects(body, anchor, root, EffectAnchor::body, slot.observed, current);
+        auto* pawn_root = object_field(actor, L"RootComponent");
+        collect_effects(pawn_root && pawn_root->GetOuterPrivate() == actor ? pawn_root : body, anchor, root,
+                        EffectAnchor::body, slot.observed, current);
         if (tool) collect_effects(root, tool, nullptr, EffectAnchor::held_item, slot.observed, current);
         std::sort(current.active.begin(), current.active.begin() + current.count, [](const auto& a, const auto& b) {
             return a.details->instance < b.details->instance;

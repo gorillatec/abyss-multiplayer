@@ -1,5 +1,6 @@
 #include "game_bridge.hpp"
 #include "enemy_retry.hpp"
+#include "bird_flight_progress.hpp"
 #include "player_checkpoint_codec.hpp"
 #include "action_timing.hpp"
 #include "pose_buffer.hpp"
@@ -4588,6 +4589,8 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
     return {};
 }
 
+#include "bird_clearance.inc"
+#include "bird_strike_ignore.inc"
 #include "corpse_weeper_carry.inc"
 #include "bird_ragdoll.inc"
 #include "shared_glass_rocks.inc"
@@ -5268,7 +5271,8 @@ struct GameBridge::Impl {
                 } else if (companion.capsule && valid_companion_capsule(*companion.capsule)) {
                     const auto& shape = *companion.capsule;
                     const auto center = aligned(companion.pose, {shape.offset[0], shape.offset[1], shape.offset[2]});
-                    candidates.push_back({target, center, shape.radius, shape.half_height, companion_display.sight_target(*peer, i)});
+                    const auto [visual, blocker] = companion_display.swoop_target(*peer, i);
+                    candidates.push_back({target, center, shape.radius, shape.half_height, visual, nullptr, blocker});
                 }
             }
         };
@@ -5277,10 +5281,13 @@ struct GameBridge::Impl {
             if (!peer.peer || peer.map != map || !peer.appearance) continue;
             if (peer.combat_alive && finite(peer.pose)) {
                 const auto proxy = proxies.find(peer.peer);
-                auto* visual = proxy != proxies.end() && proxy->second.appearance == peer.appearance ?
-                    static_cast<AActor*>(proxy->second.actor.Get()) : nullptr;
+                const auto* display = proxy != proxies.end() && proxy->second.appearance == peer.appearance ? &proxy->second : nullptr;
+                const auto native = guest_targets.active_target(peer.peer);
+                auto* contact = native && native->map == map && native->appearance == peer.appearance ? native->pawn : nullptr;
                 candidates.push_back({{peer.peer, 0}, peer.pose, local_body ? local_body->radius : LootPlayerRadiusCm,
-                                      local_body ? local_body->half_height : LootPlayerHalfHeightCm, visual});
+                                      local_body ? local_body->half_height : LootPlayerHalfHeightCm,
+                                      display ? static_cast<AActor*>(display->actor.Get()) : nullptr,
+                                      contact, display ? display->collision.actor() : nullptr});
             }
             add_party(peer.peer, peer.companions, &peer);
         }
@@ -5331,8 +5338,9 @@ struct GameBridge::Impl {
                 auto* bird = enemy_mirror.live_enemy(world, row.id);
                 if (!bird) continue;
                 if (!candidates) candidates = bird_targets(player, self, party, peers, bodies);
-                const auto victim = bird_flight.contact(bird, *candidates, now);
-                if (!victim || !bird_flight.start_flight(bird, now)) continue;
+                const auto victim = bird_flight.contact(bird, *candidates, now, log);
+                if (!victim) continue;
+                if (!bird_flight.start_flight(bird, now)) { bird_flight.end_flight(); continue; }
                 if (!victim->death_serial && victim->victim == self && !bird_flight.follow(local_captive(player, *victim), bird, now, victim->companion_slot != 0)) {
                     bird_flight.release_victim();
                     bird_flight.end_flight();

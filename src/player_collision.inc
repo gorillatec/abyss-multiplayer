@@ -125,6 +125,9 @@ private:
     }
 
 public:
+    /// Exposes the owned movement blocker for target-specific flight clearance queries.
+    AActor* actor() const { return static_cast<AActor*>(actor_.Get()); }
+
     /// Measures the stock companion's actual capsule relative to its replicated mesh origin.
     static std::optional<CompanionCapsule> measure(AActor* actor, Pose mesh) {
         auto* shape = usable(actor) ? capsule(actor, L"CapsuleComponent") : nullptr;

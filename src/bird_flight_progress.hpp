@@ -1,0 +1,54 @@
+#pragma once
+
+#include "types.hpp"
+
+namespace abyss {
+
+/// Tests a direct run-in, the opposite entry and two flanks before asking the stock AI to dive.
+template <class Check>
+std::optional<Pose> bird_run_in(const Pose& bird, const Pose& strike, const Pose& preferred, Check clear) {
+    const float x = preferred.x - strike.x, y = preferred.y - strike.y;
+    const std::array<Pose, 4> entries{preferred, Pose{strike.x - x, strike.y - y, preferred.z},
+        Pose{strike.x - y, strike.y + x, preferred.z}, Pose{strike.x + y, strike.y - x, preferred.z}};
+    const auto passable = [&](const Pose& from, const Pose& to) {
+        return loot_distance_squared(from, to) < 0.01f || clear(from, to).value_or(false);
+    };
+    for (const auto& entry : entries) {
+        if (passable(bird, entry) && passable(entry, strike)) return entry;
+        if (x == 0.0f && y == 0.0f) break;
+    }
+    return {};
+}
+
+/// Measures actual movement along the commanded path. A moving waypoint alone cannot count as progress.
+class BirdFlightProgress {
+    Pose start_{};
+    Velocity direction_{};
+    std::optional<std::uint64_t> moving_since_, turning_since_;
+
+public:
+    void reset() { moving_since_.reset(); turning_since_.reset(); }
+
+    bool update(const Pose& at, const Pose& goal, bool turning, std::uint64_t now) {
+        const float dx = goal.x - at.x, dy = goal.y - at.y, dz = goal.z - at.z;
+        const float distance = std::hypot(dx, dy, dz);
+        if (!std::isfinite(distance)) return false;
+        if (distance <= 40.0f) { reset(); return true; }
+        if (turning) {
+            moving_since_.reset();
+            if (!turning_since_) turning_since_ = now;
+            return now - *turning_since_ < 1200;
+        }
+        turning_since_.reset();
+        const float forward = (at.x - start_.x) * direction_.x + (at.y - start_.y) * direction_.y +
+                              (at.z - start_.z) * direction_.z;
+        if (!moving_since_ || forward >= 12.0f) {
+            moving_since_ = now;
+            start_ = at;
+            direction_ = {dx / distance, dy / distance, dz / distance};
+        }
+        return now - *moving_since_ < 600;
+    }
+};
+
+} // namespace abyss

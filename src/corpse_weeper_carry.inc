@@ -7,7 +7,9 @@ public:
         BirdCarry target{};
         Pose center{};
         float radius{}, half_height{};
-        AActor* actor{};
+        AActor* actor{}; ///< Actual pawn or visible replica used by stock sight checks.
+        AActor* contact_pawn{}; ///< Genuine target pawn or its authenticated native combat proxy, if present.
+        AActor* blocker{}; ///< Separate query-only player or companion movement capsule, if present.
     };
 
 private:
@@ -74,8 +76,19 @@ private:
     FWeakObjectPtr bird_track_; ///< Only the approach or lift montage actually started here.
     Pose destination_; ///< The ordinary flight controller steers toward this world-space location.
     Pose patrol_, run_in_; ///< Pre-dive patrol point and the high end of the sloping attack path.
-    float run_length_{}, rest_pitch_{}, rest_roll_{};
-    float flight_yaw_{}, flight_pitch_{}, flight_roll_{}; ///< Smooth orientation while the map owner controls flight.
+    float run_length_{}, flight_yaw_{}; ///< The movement capsule stays upright; the stock dive animation supplies the lean.
+    BirdFlightProgress progress_;
+    BirdStrikeIgnore strike_ignore_; ///< Ignore just the struck pawn through claw closure and lift.
+    FWeakObjectPtr natural_striker_; ///< Stock may start its own talon montage before the mod selects a run-in.
+    ULONGLONG natural_close_until_{};
+    std::size_t strike_foot_{}; ///< Keep the selected talon aimed at the same target throughout the pass.
+    std::array<FWeakObjectPtr, 3> pass_actors_{}; ///< Exact target representations for native clearance queries.
+    ULONGLONG next_clearance_{}, next_diagnostic_{};
+    Pose checked_goal_{};
+    GameBridge::Log diagnostic_{};
+    struct RejectedEntry { FWeakObjectPtr bird; ULONGLONG until{}; };
+    std::array<RejectedEntry, 2> rejected_{};
+    std::size_t rejected_index_{};
     ULONGLONG steering_at_{}, returning_until_{};
     bool lining_up_{}, diving_{}, pulling_out_{};
     ULONGLONG close_until_{}, flight_end_{}, progress_at_{}, next_grab_{}; ///< Claw closure, flight, progress and rearming.
@@ -132,13 +145,44 @@ private:
     /// Captures the real patrol point and pose before taking movement control from the behavior tree.
     void begin_steering(AActor* bird, ULONGLONG now) {
         patrol_ = actor_pose(bird);
-        const auto rotation = bird->K2_GetActorRotation();
-        rest_pitch_ = static_cast<float>(rotation.GetPitch());
-        rest_roll_ = static_cast<float>(rotation.GetRoll());
         flight_yaw_ = patrol_.yaw;
-        flight_pitch_ = rest_pitch_;
-        flight_roll_ = rest_roll_;
         steering_at_ = now;
+        reset_leg();
+    }
+
+    /// A new leg requires its own clearance and forward-progress samples.
+    void reset_leg() { next_clearance_ = 0; progress_.reset(); }
+
+    static std::array<AActor*, 3> exclusions(const Candidate& c) { return {c.actor, c.contact_pawn, c.blocker}; }
+
+    void remember_target(const Candidate& c) {
+        const auto actors = exclusions(c);
+        for (std::size_t i = 0; i < actors.size(); ++i) pass_actors_[i] = actors[i];
+    }
+
+    std::array<AActor*, 3> current_exclusions() const {
+        std::array<AActor*, 3> actors{};
+        for (std::size_t i = 0; i < actors.size(); ++i) actors[i] = static_cast<AActor*>(pass_actors_[i].Get());
+        return actors;
+    }
+
+    /// Aim the chosen talon at the top of the target's capsule instead of driving the chest into its center.
+    static Pose strike_origin(Pose bird, Pose toe, const Candidate& target) {
+        return {bird.x + target.center.x - toe.x, bird.y + target.center.y - toe.y,
+                bird.z + target.center.z + target.half_height - 0.25f * target.radius - toe.z};
+    }
+
+    void note(ULONGLONG now, const char* message) {
+        if (diagnostic_ && now >= next_diagnostic_) { diagnostic_(message); next_diagnostic_ = now + 2500; }
+    }
+
+    /// Brake only the bird we are actively steering before relinquishing an obstructed pass to the stock AI.
+    bool break_off(AActor* bird, ULONGLONG now, const char* message) {
+        auto* movement = object_field(bird, L"CharacterMovement");
+        auto* stop = function(L"/Script/Engine.MovementComponent:StopMovementImmediately", 0, 1);
+        if (movement && stop && movement->IsA(static_cast<UClass*>(stop->GetOuterPrivate()))) movement->ProcessEvent(stop, nullptr);
+        note(now, message);
+        return false;
     }
 
     /// Issues the stock 3-D motion request and turns the carrier gradually along its flight path.
@@ -163,22 +207,29 @@ private:
         const float dt = static_cast<float>(std::min<ULONGLONG>(now - steering_at_, 100)) / 1000.0f;
         steering_at_ = now;
         const bool orient = dt > 0.0f && (range > 40.0f || level_out);
-        if (orient) {
-            const float turn = !level_out && horizontal > 10.0f ?
-                std::remainder(std::atan2(dy, dx) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
-            const bool turning = horizontal > 150.0f && std::abs(turn) > 55.0f;
-            if (turning || level_out) point = {at.x, at.y, at.z}; // Face the new direction before advancing.
-            const float slope = turning || level_out ? 0.0f : std::atan2(dz, horizontal) / DegreesToRadians;
-            const float target_pitch = rest_pitch_ + std::clamp(slope, -32.0f, 28.0f);
-            const float target_roll = rest_roll_ + std::clamp(-0.2f * turn, -16.0f, 16.0f);
-            flight_yaw_ = std::remainder(flight_yaw_ + std::clamp(turn, -210.0f * dt, 210.0f * dt), 360.0f);
-            flight_pitch_ += std::clamp(std::remainder(target_pitch - flight_pitch_, 360.0f), -90.0f * dt, 90.0f * dt);
-            flight_roll_ += std::clamp(std::remainder(target_roll - flight_roll_, 360.0f), -90.0f * dt, 90.0f * dt);
+        const float turn = !level_out && horizontal > 10.0f ?
+            std::remainder(std::atan2(dy, dx) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
+        const bool turning = horizontal > 150.0f && std::abs(turn) > 55.0f;
+        if (turning || level_out) point = {at.x, at.y, at.z};
+        if (!level_out && !progress_.update(at, destination_, turning, now)) {
+            return break_off(bird, now, "Corpse-Weeper broke off a stalled flight leg.");
         }
+        const float arrival = strike_until_ ? 10.0f : 40.0f;
+        if (!turning && !level_out && range > arrival &&
+            (now >= next_clearance_ || loot_distance_squared(checked_goal_, destination_) > 80.0f * 80.0f)) {
+            const auto clear = bird_flight_clear(bird, at, destination_, current_exclusions());
+            if (!clear.value_or(false)) {
+                return break_off(bird, now, clear ? "Corpse-Weeper broke off a blocked flight leg." :
+                                                    "Corpse-Weeper flight clearance unavailable.");
+            }
+            checked_goal_ = destination_;
+            next_clearance_ = now + 100;
+        }
+        if (orient) flight_yaw_ = std::remainder(flight_yaw_ + std::clamp(turn, -210.0f * dt, 210.0f * dt), 360.0f);
         std::memcpy(goal->ContainerPtrToValuePtr<void>(frame.data()), point.data(), sizeof(point));
-        *radius->ContainerPtrToValuePtr<float>(frame.data()) = 40.0f;
+        *radius->ContainerPtrToValuePtr<float>(frame.data()) = arrival;
         controller->ProcessEvent(call, frame.data());
-        if (orient) bird->K2_SetActorRotation({flight_pitch_, flight_yaw_, flight_roll_}, false);
+        if (orient) bird->K2_SetActorRotation({0.0f, flight_yaw_, 0.0f}, false);
         return true;
     }
 
@@ -239,7 +290,7 @@ public:
         std::array<float,3> point{};
         if (components(capsule, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point))
             center = {point[0], point[1], point[2]};
-        return finite(center) ? std::optional(Candidate{target, center, *radius, *height, pawn}) : std::nullopt;
+        return finite(center) ? std::optional(Candidate{target, center, *radius, *height, pawn, pawn}) : std::nullopt;
     }
 
     /// A missing target, failed steering, or missed strike releases the AI lease.
@@ -248,6 +299,9 @@ public:
     }
 
     void expire_approach(ULONGLONG now) {
+        if (natural_close_until_ && (!natural_striker_.Get() || now >= natural_close_until_)) {
+            end_flight();
+        }
         if (returning_until_) {
             auto* bird = static_cast<AActor*>(flight_logic_.pawn.Get());
             if (!usable(bird) || now >= returning_until_ ||
@@ -262,8 +316,7 @@ public:
                 if (!action || action->montage == bird_track_.Get()) bird_montage(bird, Pullout);
                 pulling_out_ = true;
             }
-            if (remaining <= 120.0f * 120.0f && std::abs(flight_pitch_ - rest_pitch_) < 1.0f &&
-                std::abs(flight_roll_ - rest_roll_) < 1.0f) end_flight();
+            if (remaining <= 120.0f * 120.0f) end_flight();
             return;
         }
         if (approach_target_.victim && (!flight_logic_.pawn.Get() || now >= approach_until_ ||
@@ -271,29 +324,51 @@ public:
     }
 
     /// Drives one ordinary sighted swoop, then requires genuine talon contact during its stock strike clip.
-    std::optional<BirdCarry> contact(AActor* bird, std::span<const Candidate> targets, ULONGLONG now) {
+    std::optional<BirdCarry> contact(AActor* bird, std::span<const Candidate> targets, ULONGLONG now, GameBridge::Log log) {
+        diagnostic_ = log;
         if (!usable(bird) || targets.empty() || now < next_grab_ || bird->GetClassPrivate()->GetPathName() != BirdClass ||
+            (natural_close_until_ && natural_striker_.Get() != bird) ||
             (flight_logic_.pawn.Get() && (!approach_target_.victim || flight_logic_.pawn.Get() != bird))) return {};
         const auto action = capture_action(bird);
         const auto montage = action && action->montage ? action->montage->GetPathName() : std::wstring{};
         const bool striking = montage == Strike && action->sequence && action->sequence->GetPathName() == StrikeClip;
+        if (!striking && natural_close_until_) { end_flight(); return {}; }
         std::array<Pose, 2> feet{};
         if (!talons(bird, feet)) return {};
         const Candidate* touched{};
+        const Candidate* closing_target{};
+        std::size_t closing_toe{};
+        float nearest_closing = std::numeric_limits<float>::max();
         float nearest = std::numeric_limits<float>::max();
         for (const auto& target : targets) {
             if (!target.target.victim || !finite(target.center) || !(target.radius > 0 && target.radius <= target.half_height &&
                 target.half_height <= 200)) continue;
-            for (const auto& claw : feet) {
+            if (approach_target_.victim && !(target.target == approach_target_)) continue;
+            for (std::size_t i = 0; i < feet.size(); ++i) {
+                const auto& claw = feet[i];
                 const float gap = bird_talon_gap_squared(claw, target.center, target.radius, target.half_height);
                 const float reach = target.radius + 18.0f;
                 if (striking && gap <= reach * reach && gap < nearest) { nearest = gap; touched = &target; }
+                const float closing = target.radius + 300.0f;
+                if (striking && !approach_target_.victim && target.contact_pawn && gap < closing * closing && gap < nearest_closing) {
+                    nearest_closing = gap; closing_target = &target; closing_toe = i;
+                }
             }
         }
-        if (touched) return touched->target;
-        if (striking && !approach_target_.victim) return {};
-
+        if (touched && (!approach_target_.victim || touched->target == approach_target_)) {
+            remember_target(*touched);
+            if (strike_ignore_.acquire(bird, touched->contact_pawn)) return touched->target;
+        }
         const auto at = actor_pose(bird);
+        if (striking && !approach_target_.victim) {
+            if (closing_target && !natural_close_until_ && can_see(bird, *closing_target) &&
+                bird_flight_clear(bird, at, strike_origin(at, feet[closing_toe], *closing_target), exclusions(*closing_target)).value_or(false) &&
+                strike_ignore_.acquire(bird, closing_target->contact_pawn)) {
+                natural_striker_ = bird;
+                natural_close_until_ = now + 450;
+            }
+            return {};
+        }
         const Candidate* target{};
         if (approach_target_.victim) {
             const auto found = std::ranges::find(targets, approach_target_, &Candidate::target);
@@ -310,6 +385,7 @@ public:
             }
         } else {
             if (!flight_montage(montage)) return {};
+            for (const auto& recent : rejected_) if (recent.bird.Get() == bird && now < recent.until) return {};
             auto* source = authoritative_spawn_source(bird, bird->GetWorld());
             if (!source) return {};
             float best = std::numeric_limits<float>::infinity();
@@ -323,11 +399,9 @@ public:
                     target = &candidate;
                 }
             }
-            if (!target || !flight_logic_.acquire(bird)) return {};
-            begin_steering(bird, now);
-            approach_target_ = target->target;
-            approach_until_ = now + ApproachMs;
-            next_sight_ = now + 200;
+            if (!target) return {};
+            strike_foot_ = loot_distance_squared(feet[1], target->center) < loot_distance_squared(feet[0], target->center) ? 1 : 0;
+            const auto strike = strike_origin(at, feet[strike_foot_], *target);
             const float dx = target->center.x - at.x, dy = target->center.y - at.y;
             run_length_ = std::hypot(dx, dy);
             run_in_ = at;
@@ -342,8 +416,31 @@ public:
                 run_in_.z = std::min(at.z, target->center.z + 0.7f * standoff + 125.0f);
                 run_length_ = standoff;
             }
+            const auto ignored = exclusions(*target);
+            bool unavailable = false;
+            const auto entry = bird_run_in(at, strike, run_in_, [&](const Pose& from, const Pose& to) {
+                const auto clear = bird_flight_clear(bird, from, to, ignored);
+                unavailable |= !clear.has_value();
+                return clear;
+            });
+            if (!entry) {
+                auto& recent = rejected_[rejected_index_++ % rejected_.size()];
+                recent.bird = bird;
+                recent.until = now + 500;
+                note(now, unavailable ? "Corpse-Weeper flight clearance unavailable." : "Corpse-Weeper skipped obstructed swoop lanes.");
+                return {};
+            }
+            run_in_ = *entry;
+            lining_up_ = loot_distance_squared(at, run_in_) > 100.0f * 100.0f;
+            run_length_ = std::hypot(strike.x - run_in_.x, strike.y - run_in_.y);
+            if (!flight_logic_.acquire(bird)) return {};
+            begin_steering(bird, now);
+            approach_target_ = target->target;
+            approach_until_ = now + ApproachMs;
+            next_sight_ = now + 200;
             if (!bird_montage(bird, Windup)) { cancel_approach(); return {}; }
         }
+        remember_target(*target);
         if (lining_up_) {
             destination_ = run_in_;
             if (loot_distance_squared(at, run_in_) > 100.0f * 100.0f) {
@@ -351,12 +448,11 @@ public:
                 return {};
             }
             lining_up_ = false;
+            reset_leg();
         }
         // Lead the native controller along a descent that flattens as the real toes reach the capsule.
-        const Pose claw{(feet[0].x + feet[1].x) * 0.5f, (feet[0].y + feet[1].y) * 0.5f,
-                       (feet[0].z + feet[1].z) * 0.5f};
-        destination_ = {at.x + target->center.x - claw.x, at.y + target->center.y - claw.y,
-                        at.z + target->center.z + 0.6f * target->half_height - claw.z};
+        const Pose claw = feet[strike_foot_];
+        destination_ = strike_origin(at, claw, *target);
         const auto dx = destination_.x - at.x, dy = destination_.y - at.y;
         const float horizontal = std::hypot(dx, dy);
         constexpr float Lead = 260.0f;
@@ -370,16 +466,25 @@ public:
                 diving_ = true;
             }
         }
-        if (!steer(bird, now)) { cancel_approach(); return {}; }
-        if (!strike_until_ && loot_distance_squared(claw, target->center) < 220.0f * 220.0f) {
+        const float toe_gap = bird_talon_gap_squared(claw, target->center, target->radius, target->half_height);
+        // The stock movement capsule is wider than the talons. Open the target pair before they touch.
+        const float closing = 300.0f + target->radius;
+        if (toe_gap <= closing * closing && !strike_ignore_.acquire(bird, target->contact_pawn)) {
+            cancel_approach(); return {};
+        }
+        if (!strike_until_ && toe_gap < 220.0f * 220.0f) {
             if (!bird_montage(bird, Strike)) { cancel_approach(); return {}; }
             strike_until_ = now + 1300;
+            reset_leg();
         }
+        if (!steer(bird, now)) { cancel_approach(); return {}; }
         return {};
     }
 
     /// Locks only the bird's running combat logic while its stock flight controller climbs.
     bool start_flight(AActor* bird, ULONGLONG now) {
+        natural_striker_ = FWeakObjectPtr{};
+        natural_close_until_ = 0;
         if (!usable(bird) || bird->GetClassPrivate()->GetPathName() != BirdClass) return false;
         const auto start = actor_pose(bird);
         if (!finite(start)) return false;
@@ -395,10 +500,19 @@ public:
         }
         approach_target_ = {};
         approach_until_ = strike_until_ = 0;
+        reset_leg();
         destination_ = start; // The normal strike can finish closing its talons before ascent begins.
         if (!steer(bird, now)) { end_flight(); return false; }
         destination_ = {start.x + 600 * std::cos(start.yaw * DegreesToRadians),
                         start.y + 600 * std::sin(start.yaw * DegreesToRadians), start.z + 1600};
+        if (!bird_flight_clear(bird, start, destination_, current_exclusions()).value_or(false)) {
+            destination_.x = start.x;
+            destination_.y = start.y;
+            if (!bird_flight_clear(bird, start, destination_, current_exclusions()).value_or(false)) {
+                note(now, "Corpse-Weeper abandoned a pickup under an obstruction.");
+                return false;
+            }
+        }
         progress_z_ = start.z;
         close_until_ = progress_at_ = now + 250;
         flight_end_ = now + 8000;
@@ -423,6 +537,9 @@ public:
 
     /// After dropping the victim, fly back into normal swoop range before resuming stock patrol.
     void finish_carry(ULONGLONG now) {
+        strike_ignore_.clear();
+        pass_actors_ = {};
+        reset_leg();
         auto* bird = static_cast<AActor*>(flight_logic_.pawn.Get());
         if (!usable(bird) || !finite(patrol_) ||
             native_float(bird, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f) <= 0.0f) {
@@ -441,12 +558,14 @@ public:
 
     /// Returns the bird's stock behavior tree to its original control.
     void end_flight() {
+        natural_striker_ = FWeakObjectPtr{};
+        natural_close_until_ = 0;
+        strike_ignore_.clear();
+        pass_actors_ = {};
+        reset_leg();
         close_until_ = approach_until_ = strike_until_ = returning_until_ = 0;
         diving_ = lining_up_ = pulling_out_ = false;
         approach_target_ = {};
-        auto* bird = static_cast<AActor*>(flight_logic_.pawn.Get());
-        if (usable(bird) && steering_at_ && native_float(bird, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f) > 0.0f)
-            bird->K2_SetActorRotation({rest_pitch_, actor_pose(bird).yaw, rest_roll_}, false);
         steering_at_ = 0;
         stop_montage(flight_logic_.anim.Get(), bird_track_.Get());
         bird_track_ = FWeakObjectPtr{};

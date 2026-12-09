@@ -323,13 +323,14 @@ class CompanionDisplay {
     }
 
 public:
-    /// Returns the matching visible supporter for stock sight checks on an incoming swoop.
-    AActor* sight_target(const RemotePlayer& peer, std::size_t slot) const {
+    /// Returns the exact visual and movement blocker for a matching remote supporter.
+    std::pair<AActor*, AActor*> swoop_target(const RemotePlayer& peer, std::size_t slot) const {
         const auto owner = owners_.find(peer.peer);
         if (owner == owners_.end() || map_ != peer.map || owner->second.appearance != peer.appearance ||
-            slot >= peer.companions.size()) return nullptr;
+            slot >= peer.companions.size()) return {};
         const auto& replica = owner->second.slots[slot];
-        return replica.instance == peer.companions[slot].instance ? static_cast<AActor*>(replica.actor.Get()) : nullptr;
+        if (replica.instance != peer.companions[slot].instance) return {};
+        return {static_cast<AActor*>(replica.actor.Get()), replica.collision.actor()};
     }
 
     /// Exposes the transient mesh owners for scene captures that already show the local player.

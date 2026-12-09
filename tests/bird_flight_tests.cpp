@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 using namespace abyss;
 
@@ -85,9 +86,46 @@ void bounded_progress() {
     require(progress.update({875, 0, 0}, goal, false, 8600), "holding a reached waypoint does not count as a stall");
 }
 
+/// Exercise the measured stock talon pose and the original forward-flight pose at both update rates.
+void limits_attack_lean() {
+    for (const int rate : {30, 60}) {
+        const float dt = 1.0f / rate;
+        float lean = 0.0f;
+        for (int frame = 0; frame < rate; ++frame) {
+            const float next = bird_attack_lean(89.0f + lean, lean, dt);
+            require(next <= lean && lean - next <= 360.0f * dt + 0.001f, "pitch correction eases into the talon strike");
+            lean = next;
+        }
+        require(std::abs(89.0f + lean - 25.0f) < 0.001f, "a near-vertical strike settles at the same angle at 30 and 60 FPS");
+        require(std::abs(bird_attack_lean(25.0f, lean, dt) - lean) < 0.001f, "sampling the corrected pose does not add more tilt");
+        for (int frame = 0; frame < rate; ++frame) {
+            const float next = bird_attack_lean(8.0f + lean, lean, dt);
+            require(next >= lean && next - lean <= 360.0f * dt + 0.001f, "the authored forward-flight angle returns smoothly");
+            lean = next;
+        }
+        require(std::abs(lean) < 0.001f, "forward flight fully restores the mesh angle");
+    }
+    require(bird_attack_lean(-38.0f, 0.0f, 0.1f) == 0.0f, "an already descending bird keeps its stock pose");
+    require(std::abs(bird_attack_lean(25.7f, -70.0f, 0.1f) + 70.7f) < 0.001f,
+            "the stock strike frame that leans behind vertical still settles at 25 degrees");
+    require(bird_attack_lean(85.0f, -75.0f, 0.1f) == -75.0f, "the correction cannot rotate the mesh past its limit");
+    const auto invalid = std::numeric_limits<float>::quiet_NaN();
+    require(bird_attack_lean(invalid, -12.0f, 0.01f) == -12.0f && bird_attack_lean(86.0f, -12.0f, invalid) == -12.0f,
+            "an invalid pose or timestep preserves the last valid correction");
+    require(bird_attack_lean(86.0f, invalid, 0.01f) == 0.0f, "an invalid previous correction safely resets");
+}
+
 } // namespace
 
 int main() {
+    // The stock pelvis-mounted attack shape leads the bird and can still hit while the movement capsule clears the ground.
+    const BirdTalonVolume strike{{175, 10, 420}, 80};
+    const Pose bird{100, 0, 500}, player{700, 50, 80};
+    const Pose aim = strike.strike_origin(bird, 200, player, 80);
+    require(aim.x == 625 && aim.y == 40 && aim.z == 280, "the stock hit shape aims half a radius above the target's head");
+    const Pose floor = BirdTalonVolume{{175, 10, 550}, 80}.strike_origin(bird, 200, player, 80);
+    require(floor.z > 200, "the commanded movement capsule clears the target's ground plane despite animation offsets");
     selects_clear_approach();
     bounded_progress();
+    limits_attack_lean();
 }

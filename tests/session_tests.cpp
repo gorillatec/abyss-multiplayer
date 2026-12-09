@@ -2375,18 +2375,18 @@ void carries_a_death_snapshot(PeerId owner_id, bool supporter) {
     require(!victim.carry_dead_enabled() && owner.bird_bodies().empty(), "turning off the host option clears cosmetic bodies");
 }
 
-// A stock talon with 18 cm reach can touch the capsule's sides and rounded ends.
+// The stock 80 cm talons attack sphere can touch a capsule's sides and rounded ends.
 void checks_corpse_weeper_talon_contact() {
     const Pose center{100, 200, 300};
     constexpr float radius = 30, half_height = 90;
-    constexpr float contact_squared = (radius + 18) * (radius + 18);
+    constexpr float contact_squared = (radius + 80) * (radius + 80);
     const auto touches = [&](float x, float z) {
         const Pose talon{center.x + x, center.y, center.z + z};
         return bird_talon_gap_squared(talon, center, radius, half_height) <= contact_squared;
     };
-    require(touches(47, 0) && touches(48, 0) && !touches(49, 0), "talon contact uses the capsule's side radius");
-    require(touches(0, 108) && !touches(0, 109), "a talon passing above the rounded capsule end misses");
-    require(!touches(36, 96), "a diagonal pass outside the rounded end cannot grab the player");
+    require(touches(109, 0) && touches(110, 0) && !touches(111, 0), "talon contact uses the capsule's side radius");
+    require(touches(0, 170) && !touches(0, 171), "a talon passing above the rounded capsule end misses");
+    require(!touches(80, 140), "a diagonal pass outside the rounded end cannot grab the player");
 }
 
 // Runs the same grab, late arrival, firearm rescue, and teardown through both ownership paths.

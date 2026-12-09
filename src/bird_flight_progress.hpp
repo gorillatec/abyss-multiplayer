@@ -4,6 +4,29 @@
 
 namespace abyss {
 
+/// Limit the visible nose-up angle while preserving the underlying stock animation.
+inline float bird_attack_lean(float body_degrees, float applied_degrees, float dt) {
+    if (!std::isfinite(applied_degrees)) return 0.0f;
+    if (!std::isfinite(body_degrees) || !std::isfinite(dt) || dt <= 0) return applied_degrees;
+    const float wanted = std::clamp(applied_degrees + 25.0f - body_degrees, -75.0f, 0.0f);
+    const float step = 360.0f * std::min(dt, 0.1f);
+    return applied_degrees + std::clamp(wanted - applied_degrees, -step, step);
+}
+
+/// Animated centre and scaled radius of the stock TalonsAttackCapsule, which is spherical on this bird.
+struct BirdTalonVolume {
+    Pose center{};
+    float radius{};
+
+    /// Keep the attack sphere touching the target from above and the bird's movement capsule above its feet.
+    Pose strike_origin(const Pose& bird, float root_half_height, const Pose& target, float target_half_height) const {
+        const float top = target.z + target_half_height;
+        const float ground_clearance = target.z - target_half_height + root_half_height + 2.0f;
+        return {bird.x + target.x - center.x, bird.y + target.y - center.y,
+                std::max(ground_clearance, bird.z + top + radius * 0.5f - center.z)};
+    }
+};
+
 /// Tests a direct run-in, the opposite entry and two flanks before asking the stock AI to dive.
 template <class Check>
 std::optional<Pose> bird_run_in(const Pose& bird, const Pose& strike, const Pose& preferred, Check clear) {

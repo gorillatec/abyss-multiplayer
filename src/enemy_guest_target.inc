@@ -178,6 +178,7 @@ std::optional<float> stock_kill_z(UWorld* world) {
 class EnemyGuestTargetLease {
     friend class EnemyGuestTargets;
     friend class CorpseWeeperCarry; // Reuse the checked movement ignore for the carrying bird only.
+    friend class BirdStrikeIgnore; // The closing talon strike temporarily ignores only its chosen pawn.
     static constexpr auto SequenceClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
     static constexpr ULONGLONG MoveInterval = 50; // The independent cosmetic proxy handles rendering at frame rate.
     static constexpr ULONGLONG CensusInterval = 500; // Limits native scans for threat discovery and safe retirement.

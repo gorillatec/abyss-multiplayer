@@ -2588,6 +2588,10 @@ struct EffectIdentity {
 
 #include "multiplayer_menu_widgets.inc"
 #include "multiplayer_menu.inc"
+#include "player_map_widgets.inc"
+#include "player_map_portraits.inc"
+#include "player_minimap.inc"
+#include "player_detail_map.inc"
 
 /// Retains the initial grip for the lifetime of one attached particle activation.
 struct LocalEffect {
@@ -4899,6 +4903,10 @@ struct GameBridge::Impl {
     ULONGLONG last_error{};
     std::unordered_map<PeerId, Proxy> proxies;
     PlayerReflections player_reflections; // Owns the remote mesh entries in scoped reflections.
+    PlayerMapPortraits player_map_portraits_; ///< Locally rendered head icons shared by both maps.
+    PlayerMinimap player_minimap_; ///< Same-map icons on the stock HUD.
+    PlayerDetailMap player_detail_map_; ///< Same-map icons on the stock detail map.
+    ULONGLONG next_player_map_{}; ///< Keeps map widget updates off the frame-rate replication path.
     CompanionCapture companion_capture; // Only the local player's stock party can publish companions.
     CompanionDisplay companion_display; // Remote companions are visual actors owned by this bridge.
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
@@ -5639,6 +5647,10 @@ struct GameBridge::Impl {
         next_stock_sample = next_live_sample = 0;
         next_health_sample = next_health_hud = 0;
         player_reflections.clear();
+        player_minimap_.clear();
+        player_detail_map_.clear();
+        player_map_portraits_.clear();
+        next_player_map_ = 0;
         for (auto& [peer, proxy] : proxies) {
             retire(proxy);
         }
@@ -6086,6 +6098,27 @@ struct GameBridge::Impl {
                           static_cast<int>(count), backpack ? "yes" : "no");
             log(text);
         }
+    }
+
+    /// Show only authenticated same-map peers using their existing pose and stock appearance.
+    void update_player_map(AActor* local_player, const std::vector<RemotePlayer>& peers, ULONGLONG now) {
+        if (now < next_player_map_) return;
+        next_player_map_ = now + 50;
+        player_map_portraits_.prune(peers);
+        std::array<PlayerMapPin, MaxGuests> pins{};
+        std::size_t count{};
+        for (const auto& peer : peers) {
+            if (count == pins.size()) break;
+            if (!peer.peer || peer.map != map || !peer.combat_alive || !finite(peer.pose)) continue;
+            const auto replica = proxies.find(peer.peer);
+            const bool current = replica != proxies.end() && replica->second.appearance == peer.appearance &&
+                                 usable(replica->second.actor.Get());
+            pins[count++] = {peer.peer, current ? replica->second.pose : peer.pose,
+                current ? player_map_portraits_.texture(local_player, peer, replica->second, now) : nullptr};
+        }
+        const auto visible = std::span<const PlayerMapPin>(pins).first(count);
+        player_minimap_.update(local_player, map, visible);
+        player_detail_map_.update(local_player, map, visible);
     }
 
     /// Interpolates the last received transform and expires invisible peers.
@@ -6659,6 +6692,7 @@ struct GameBridge::Impl {
             name_roster = std::move(party_health);
         }
         present(actor, world, pose, remotes, now);
+        update_player_map(actor, remotes, now);
         update_pvp(actor, world, remotes, attack, now);
         companion_display.show(actor, world, map, pose, remotes, now, log);
         player_reflections.update(actor, world, proxies, companion_display, now);

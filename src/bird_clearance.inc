@@ -3,7 +3,8 @@ enum class BirdSweep { body, talon_sight };
 /// Sweeps the bird's movement capsule for flight, or a 1 cm probe between touching combat shapes.
 /// True is a clear route, false is a blocking hit, and an unavailable stock query yields no result.
 std::optional<bool> bird_flight_clear(AActor* bird, const Pose& start, const Pose& end,
-                                      const std::array<AActor*, 3>& targets = {}, BirdSweep sweep = BirdSweep::body) {
+                                      const std::array<AActor*, 3>& targets = {}, BirdSweep sweep = BirdSweep::body,
+                                      std::span<AActor* const> bystanders = {}) {
     if (!usable(bird) || !usable(bird->GetWorld()) || !finite(start) || !finite(end)) return {};
     auto* capsule = object_field(bird, L"CapsuleComponent");
     if (!capsule || capsule != object_field(bird, L"RootComponent") || capsule->GetOuterPrivate() != bird) return {};
@@ -72,11 +73,13 @@ std::optional<bool> bird_flight_clear(AActor* bird, const Pose& start, const Pos
         std::destroy_at(used);
     };
     const std::unique_ptr<FScriptArray, decltype(recycle)> cleanup{list, recycle};
-    for (auto* target : targets) {
-        if (!usable(target) || target == bird || target->GetWorld() != bird->GetWorld()) continue;
+    const auto ignore = [&](AActor* target) {
+        if (!usable(target) || target == bird || target->GetWorld() != bird->GetWorld()) return;
         const int index = list->Add(1, sizeof(AActor*), alignof(AActor*));
         static_cast<AActor**>(list->GetData())[index] = target;
-    }
+    };
+    for (auto* target : targets) ignore(target);
+    for (auto* actor : bystanders) ignore(actor);
     library->ProcessEvent(query, frame.data());
     return !static_cast<FBoolProperty*>(blocking)->GetPropertyValueInContainer(frame.data());
 }

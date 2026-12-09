@@ -1,5 +1,6 @@
 #include "game_bridge.hpp"
 #include "enemy_retry.hpp"
+#include "bird_animal_contact.hpp"
 #include "bird_flight_progress.hpp"
 #include "player_checkpoint_codec.hpp"
 #include "action_timing.hpp"
@@ -3340,7 +3341,7 @@ std::optional<StockMeleeSphere> stock_melee_sphere(AActor* player) {
 
 /// Tests the retail Visibility channel between two world positions, ignoring only the named participants.
 bool stock_visibility(AActor* observer, const std::array<float, 3>& origin, const std::array<float, 3>& contact,
-                      std::span<AActor* const> exclusions) {
+                      std::span<AActor* const> exclusions, std::span<AActor* const> bystanders = {}) {
     auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
     auto* query = function(L"/Script/Engine.KismetSystemLibrary:LineTraceSingle", 13, 512, true);
     if (!query || !usable(library) || query->GetOuterPrivate() != library->GetClassPrivate()) return false;
@@ -3366,10 +3367,13 @@ bool stock_visibility(AActor* observer, const std::array<float, 3>& origin, cons
     const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
     const std::unique_ptr<FScriptArray, decltype(destroy)> list{
         ::new (ignored->ContainerPtrToValuePtr<void*>(frame.data())) FScriptArray{}, destroy};
-    for (auto* excluded : exclusions) if (usable(excluded)) {
+    const auto ignore = [&](AActor* excluded) {
+        if (!usable(excluded) || excluded->GetWorld() != observer->GetWorld()) return;
         const int index = list->Add(1, sizeof(AActor*), alignof(AActor*));
         static_cast<AActor**>(list->GetData())[index] = excluded;
-    }
+    };
+    for (auto* actor : exclusions) ignore(actor);
+    for (auto* actor : bystanders) ignore(actor);
     library->ProcessEvent(query, frame.data());
     return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
@@ -4443,7 +4447,7 @@ private:
         }
     }
 
-    /// Uses stock physics shapes for pawn collision and Corpse-Weeper projectile hits.
+    /// Uses stock physics shapes for ordinary enemy movement collision and to receive shots on the Corpse-Weeper.
     static bool bind_enemy_pawn_collision(AActor* actor, UObject* body, UObject* mesh, bool bird) {
         auto* physics = object_field(mesh, L"PhysicsAsset");
         auto* physics_type = static_cast<UClass*>(find(L"/Script/Engine.PhysicsAsset"));
@@ -4482,13 +4486,14 @@ private:
 
         auto* response = function(L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel", 2, 8);
         auto* channel = response && body->IsA(static_cast<UClass*>(response->GetOuterPrivate())) ?
-            field(response, L"Channel") : nullptr; // Affects player movement, leaving other queries ignored.
+            field(response, L"Channel") : nullptr;
         auto* change = channel ? field(response, L"NewResponse") : nullptr;
         if (!change) return false;
-        for (const auto pawn_channel : {Pawn, PawnPlayer, PawnCharacter, DynamicItem}) {
-            if (pawn_channel == DynamicItem && !bird) continue;
+        for (const auto collision_channel : {Pawn, PawnPlayer, PawnCharacter, DynamicItem}) {
+            // The bird follows the owner's pose unswept and needs a block only for the projectile query channel.
+            if (bird ? collision_channel != DynamicItem : collision_channel == DynamicItem) continue;
             frame.fill(std::byte{});
-            *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = pawn_channel;
+            *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = collision_channel;
             *change->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Block;
             body->ProcessEvent(response, frame.data());
         }
@@ -4621,6 +4626,7 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
 
 #include "bird_clearance.inc"
 #include "bird_strike_ignore.inc"
+#include "bird_animal_contact.inc"
 #include "bird_curse.inc"
 #include "bird_companion_curse.inc"
 #include "corpse_weeper_carry.inc"
@@ -4702,8 +4708,12 @@ struct GameBridge::Impl {
     struct BirdPursuit {
         FWeakObjectPtr pawn; ///< Exact native incarnation of this shared bird ID.
         CorpseWeeperCarry flight; ///< Owns only this bird's pursuit, steering and strike collision.
+        BirdActorCollision collision; ///< Known moving actors the body can pass through.
+        BirdAnimalContact animal_contact; ///< Last actual flight sample for native animal contact.
     };
     std::map<std::uint32_t, BirdPursuit> bird_pursuits; ///< Only living native birds in the current owner's roster.
+    std::vector<FWeakObjectPtr> bird_wildlife_; ///< Stock enemies near an active bird, including outside the display roster.
+    ULONGLONG next_bird_wildlife_{}; ///< Throttles the stock wildlife census.
     CorpseWeeperCarry captive_movement; ///< Only the locally owned captive's movement and animation lease.
     bool updating_birds{}, bird_cleanup_pending{}; ///< A stock death callback can run inside a native move.
     std::map<std::pair<PeerId, std::uint32_t>, BirdRagdoll> fallen_allies; // Private physics actors, keyed by death rather than the living pawn.
@@ -5236,8 +5246,13 @@ struct GameBridge::Impl {
         if (updating_birds) { bird_cleanup_pending = true; return; }
         const auto carrier = carrying_bird;
         release_bird();
-        for (auto& [id, pursuit] : bird_pursuits) if (id != carrier) pursuit.flight.end_flight();
+        for (auto& [id, pursuit] : bird_pursuits) {
+            if (id != carrier) pursuit.flight.end_flight();
+            pursuit.collision.clear();
+        }
         bird_pursuits.clear();
+        bird_wildlife_.clear();
+        next_bird_wildlife_ = 0;
     }
 
     /// Resolves the actual local party member whose movement this client can change.
@@ -5378,18 +5393,72 @@ struct GameBridge::Impl {
                            std::optional<EnemyView>& sample) {
         const auto previous = grip;
         const auto& roster = enemy_mirror.roster();
+        const bool playable_map = self && roster.map == map && campaign == Campaign::deep && guest_combat_world(player, world);
+        std::vector<std::pair<std::uint32_t, AActor*>> birds;
+        if (playable_map) {
+            for (const auto& row : roster.enemies) {
+                if (row.mesh != StockCorpseWeeperMesh || row.health.current <= 0.0f) continue;
+                if (auto* bird = enemy_mirror.live_enemy(world, row.id)) birds.emplace_back(row.id, bird);
+            }
+        }
+        if (birds.empty()) {
+            if (!bird_pursuits.empty()) clear_bird_pursuits();
+            if (!sample && previous.victim) sample = roster;
+            return;
+        }
+        auto candidates = bird_targets(player, self, party, peers, bodies);
+        std::vector<AActor*> bystanders;
+        bystanders.reserve(candidates.size() * 3 + bird_wildlife_.size());
+        for (const auto& candidate : candidates) {
+            if (candidate.target.death_serial) continue;
+            for (auto* actor : {candidate.actor, candidate.contact_pawn, candidate.blocker}) {
+                if (usable(actor) && actor->GetWorld() == world) bystanders.push_back(actor);
+            }
+        }
+        if (now >= next_bird_wildlife_) {
+            next_bird_wildlife_ = now + 250;
+            std::vector<Pose> origins;
+            for (const auto& [id, bird] : birds) origins.push_back(actor_pose(bird));
+            bird_wildlife_.clear();
+            for_each_enemy(player, world, [&](AActor* enemy) {
+                constexpr float Range = 3000.0f;
+                if (bird_wildlife_.size() >= MaxSharedEnemies * 2) return;
+                const auto pose = actor_pose(enemy);
+                if (std::ranges::any_of(origins, [&](const Pose& origin) {
+                    return loot_distance_squared(pose, origin) < Range * Range;
+                }) && ordinary_enemy(enemy, world)) bird_wildlife_.emplace_back(enemy);
+            });
+        }
+        std::vector<AActor*> animals;
+        animals.reserve(bird_wildlife_.size());
+        for (const auto& identity : bird_wildlife_) {
+            auto* animal = static_cast<AActor*>(identity.Get());
+            if (!usable(animal) || animal->GetWorld() != world) continue;
+            animals.push_back(animal);
+            bystanders.push_back(animal);
+        }
         updating_birds = true;
         for (auto it = bird_pursuits.begin(); it != bird_pursuits.end();) {
-            const auto row = std::ranges::find(roster.enemies, it->first, &EnemyVisual::id);
-            auto* live = row != roster.enemies.end() && row->health.current > 0 && row->mesh == StockCorpseWeeperMesh
-                ? enemy_mirror.live_enemy(world, it->first) : nullptr;
+            const auto row = std::ranges::find_if(birds, [&](const auto& live) { return live.first == it->first; });
+            auto* live = row != birds.end() ? row->second : nullptr;
             if (!live || live != it->second.pawn.Get()) {
                 if (carrying_bird == it->first) release_bird();
                 else it->second.flight.end_flight();
+                it->second.collision.clear();
                 it = bird_pursuits.erase(it);
             } else {
-                it->second.flight.expire_approach(now);
                 ++it;
+            }
+        }
+        for (const auto& [id, bird] : birds) {
+            if (bird_cleanup_pending) break;
+            auto& pursuit = bird_pursuits.try_emplace(id).first->second;
+            pursuit.pawn = bird;
+            pursuit.collision.update(bird, bystanders);
+            pursuit.flight.expire_approach(now, bystanders);
+            if (pursuit.animal_contact.update(bird, animals, now, bystanders)) {
+                next_enemy_capture = 0;
+                if (log) log("Corpse-Weeper body contact killed native wildlife.");
             }
         }
         if (carrying_bird) {
@@ -5411,7 +5480,7 @@ struct GameBridge::Impl {
             if (!playable || !captive_present) release = "bird or captive left play";
             else if (bullet_hit_carrier || (shot && shot->attack && shot->enemy == carrying_bird && shot->carry == grip)) release = "shot";
             else if (shot && shot->enemy == carrying_bird && shot->carry == grip) release = "guest could not follow";
-            else if (!carrier->second.flight.flight_active(now)) release = "ascent ended";
+            else if (!carrier->second.flight.flight_active(now, bystanders)) release = "ascent ended";
             else if (captive && !captive_movement.follow(captive, bird, now, player)) release = "captive could not follow";
             if (release) {
                 if (log && bird) {
@@ -5423,26 +5492,21 @@ struct GameBridge::Impl {
                 release_bird(playable);
             }
         }
-        if (self && now >= next_grab_check && roster.map == map && campaign == Campaign::deep && guest_combat_world(player, world)) {
+        if (now >= next_grab_check) {
             next_grab_check = now + 33;
-            std::optional<std::vector<CorpseWeeperCarry::Candidate>> candidates;
-            for (const auto& row : roster.enemies) {
+            auto held = grip;
+            held.serial = 0;
+            if (held.victim) std::erase_if(candidates, [&](const auto& c) { return c.target == held; });
+            for (const auto& [id, bird] : birds) {
                 if (bird_cleanup_pending) break;
-                if (row.id == carrying_bird || row.health.current <= 0 || row.mesh != StockCorpseWeeperMesh) continue;
-                auto* bird = enemy_mirror.live_enemy(world, row.id);
-                if (!bird) continue;
-                auto& pursuit = bird_pursuits.try_emplace(row.id).first->second;
-                pursuit.pawn = bird;
-                if (!candidates) {
-                    candidates = bird_targets(player, self, party, peers, bodies);
-                    auto held = grip;
-                    held.serial = 0;
-                    if (held.victim) std::erase_if(*candidates, [&](const auto& c) { return c.target == held; });
-                }
-                if (candidates->empty()) { pursuit.flight.cancel_approach(); continue; }
-                const auto victim = pursuit.flight.contact(bird, *candidates, now, log, !carrying_bird);
+                if (id == carrying_bird) continue;
+                const auto existing = bird_pursuits.find(id);
+                if (existing == bird_pursuits.end()) continue;
+                auto& pursuit = existing->second;
+                if (candidates.empty()) { pursuit.flight.cancel_approach(); continue; }
+                const auto victim = pursuit.flight.contact(bird, candidates, now, log, !carrying_bird, bystanders);
                 if (!victim) continue;
-                if (!pursuit.flight.start_flight(bird, now)) {
+                if (!pursuit.flight.start_flight(bird, now, bystanders)) {
                     if (log && victim->companion_slot) log("Corpse-Weeper touched a companion but could not begin the lift.");
                     pursuit.flight.end_flight();
                     continue;
@@ -5454,7 +5518,7 @@ struct GameBridge::Impl {
                     continue;
                 }
                 if (++grab_serial == 0) ++grab_serial;
-                carrying_bird = row.id;
+                carrying_bird = id;
                 grip_started_ = now;
                 bird_pickup_z_ = actor_pose(bird).z;
                 grip = *victim;
@@ -5468,7 +5532,7 @@ struct GameBridge::Impl {
                                   grip.victim == self ? "local" : "remote", static_cast<unsigned>(grip.companion_slot));
                     log(line);
                 }
-                std::erase_if(*candidates, [&](const auto& c) { return c.target == *victim; });
+                std::erase_if(candidates, [&](const auto& c) { return c.target == *victim; });
             }
         }
         updating_birds = false;

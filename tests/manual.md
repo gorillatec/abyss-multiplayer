@@ -63,6 +63,7 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 10. Use open ground on Map 10 to let a distant Corpse-Weeper spot a player outside its spawn area. Compare the distance in the owner's pursuit message with the bird's approach on the guest. Break the sight line behind a cliff, then step back into view. When two birds are present, check that both can pursue and only one can carry a captive at a time.
 11. Watch a bird hovering above Reg in a clearing. Leave Reg exposed and move Lily a few steps away. Check that the bird can switch to its talon attack and lift Reg. Repeat in the other player's party and after ownership changes. If a trunk blocks the swoop, verify the bird never grabs through it.
 12. Let the bird lift a companion through the layer's ascent threshold. Compare the stock symptom particle on both screens and check that it starts once. Interrupt another carry below the threshold and check that the companion has no Curse reaction. In Layers 4 and 5, compare the companion's HP against the authored Curse damage and health floor.
+13. Have a second player stand in the lane of a swoop at the selected target. The bird should pass through the bystander and still reach the selected target. Repeat near an ordinary animal. Only actual body contact should trigger the animal's stock death, and both views should see the result. Compare a near miss and an animal just behind a trunk. On the viewer, check that walking through the bird still leaves its body hittable by a shot.
 
 ### Enemy ownership after death
 

@@ -48,6 +48,17 @@ struct BirdTalonVolume {
         return {bird.x + target.x - center.x, bird.y + target.y - center.y,
                 std::max(ground_clearance, bird.z + top + radius * 0.5f - center.z)};
     }
+
+    /// Face the prey on approach. Once the prey lies below the claws, preserve heading through contact.
+    Pose facing_point(const Pose& bird, const Pose& target) const {
+        const float claw_offset = std::hypot(center.x - bird.x, center.y - bird.y);
+        return std::hypot(target.x - bird.x, target.y - bird.y) <= claw_offset + radius ? bird : target;
+    }
+
+    /// At ground clearance, a pre-strike pose can hold the claws above a short companion until the attack plays.
+    bool can_begin_strike(const Pose& bird, const Pose& goal, float gap_squared) const {
+        return gap_squared < 220.0f * 220.0f || loot_distance_squared(bird, goal) <= radius * radius;
+    }
 };
 
 /// Tests a direct run-in, the opposite entry and two flanks before asking the stock AI to dive.
@@ -63,6 +74,8 @@ std::optional<Pose> bird_run_in(const Pose& bird, const Pose& strike, const Pose
         if (passable(bird, entry) && passable(entry, strike)) return entry;
         if (x == 0.0f && y == 0.0f) break;
     }
+    // A bird above a clearing can descend directly even if none of the side run-ins fit.
+    if (loot_distance_squared(bird, preferred) >= 0.01f && passable(bird, strike)) return bird;
     return {};
 }
 

@@ -39,7 +39,11 @@ void selects_clear_approach() {
         ++probes;
         return std::optional<bool>{!(to.x == strike.x && to.y == strike.y && to.z == strike.z)};
     });
-    require(!blocked && probes <= 8, "a blocked final leg on every candidate cancels the pass within four two-leg checks");
+    require(!blocked && probes <= 9, "four alternate entries and one direct probe still reject an obstructed final leg");
+    const auto vertical = bird_run_in(bird, strike, preferred, [&](const Pose& from, const Pose& to) {
+        return std::optional<bool>{loot_distance_squared(from, bird) == 0 && loot_distance_squared(to, strike) == 0};
+    });
+    require(vertical && loot_distance_squared(*vertical, bird) == 0, "when the side routes are blocked a clear direct descent remains available");
     require(!bird_run_in(bird, strike, preferred, [](const Pose&, const Pose&) { return std::optional<bool>{}; }),
             "an unavailable world collision query cannot authorize a path");
     const auto direct = bird_run_in(preferred, strike, preferred, [&](const Pose& from, const Pose& to) -> std::optional<bool> {
@@ -155,6 +159,16 @@ int main() {
     require(aim.x == 625 && aim.y == 40 && aim.z == 280, "the stock hit shape aims half a radius above the target's head");
     const Pose floor = BirdTalonVolume{{175, 10, 550}, 80}.strike_origin(bird, 200, player, 80);
     require(floor.z > 200, "the commanded movement capsule clears the target's ground plane despite animation offsets");
+    const Pose perched{0, 0, 205}, companion{0, 0, 45};
+    const BirdTalonVolume tucked{{150, 0, 285}, 80};
+    const auto closing = tucked.strike_origin(perched, 200, companion, 45);
+    require(closing.x < 0 && tucked.facing_point(perched, companion).x == perched.x,
+            "above a short companion the root may need to slide backward without turning the bird away");
+    require(tucked.facing_point(perched, {500, -300, 45}).y == -300,
+            "the bird tracks the prey's actual heading on the incoming flight");
+    require(!tucked.can_begin_strike(perched, closing, 250 * 250) &&
+             tucked.can_begin_strike({closing.x, closing.y, closing.z + 9}, closing, 250 * 250),
+            "standing over the correct floor-limited point can trigger the strike from a tucked pose");
     selects_clear_approach();
     bounded_progress();
     limits_attack_lean();

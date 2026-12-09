@@ -1,48 +1,70 @@
-/// Lets the stock talons reach the nominated live pawn during the closing portion of a swoop.
+/// Owns the movement-ignore entries between one bird and one actor. Strike and bystander leases can overlap.
 class BirdStrikeIgnore {
-    /// One directional UE movement-ignore entry, with weak identities for cleanup after travel.
+    friend class BirdActorCollision;
+
+    /// One native directional ignore. The last holder restores the state it originally observed.
     struct Entry {
         FWeakObjectPtr capsule, other;
         bool added{};
 
-        bool acquire(UObject* component, AActor* actor) {
-            const auto ignored = EnemyGuestTargetLease::ignores_target(component, actor);
-            if (!ignored) return false;
-            capsule = component;
-            other = actor;
-            if (capsule.Get() != component || other.Get() != actor) return false;
-            added = !*ignored;
-            return !added || EnemyGuestTargetLease::move_ignore(component, actor, true);
-        }
-
-        void clear() {
+        ~Entry() {
             auto* component = capsule.Get();
             auto* actor = static_cast<AActor*>(other.Get());
             if (added && usable(component) && usable(actor)) EnemyGuestTargetLease::move_ignore(component, actor, false);
-            *this = {};
         }
     };
-    Entry bird_, target_;
+    using Link = std::shared_ptr<Entry>;
+    Link forward_, reverse_;
+
+    /// Reuse a directional entry for simultaneous birds or a strike passing through its own bystander.
+    static Link retain(UObject* capsule, AActor* actor) {
+        using Key = std::pair<UObject*, AActor*>;
+        static thread_local std::map<Key, std::weak_ptr<Entry>> known;
+        static thread_local unsigned inserted{};
+        const Key key{capsule, actor};
+        if (const auto it = known.find(key); it != known.end()) {
+            if (auto link = it->second.lock(); link && link->capsule.Get() == capsule && link->other.Get() == actor) return link;
+        }
+        const auto ignored = EnemyGuestTargetLease::ignores_target(capsule, actor);
+        if (!ignored) return {};
+        auto link = std::make_shared<Entry>();
+        link->capsule = capsule;
+        link->other = actor;
+        if (link->capsule.Get() != capsule || link->other.Get() != actor) return {};
+        link->added = !*ignored;
+        if (link->added && !EnemyGuestTargetLease::move_ignore(capsule, actor, true)) return {};
+        if (++inserted % 64 == 0) std::erase_if(known, [](const auto& slot) { return slot.second.expired(); });
+        known[key] = link;
+        return link;
+    }
+
+    /// The incoming direction has a native moving capsule for pawns and replica blockers.
+    bool bind(UObject* bird_root, AActor* bird, AActor* target, UObject* target_root) {
+        if (forward_ && forward_->capsule.Get() == bird_root && forward_->other.Get() == target &&
+            (target_root ? reverse_ && reverse_->capsule.Get() == target_root && reverse_->other.Get() == bird : !reverse_)) return true;
+        clear();
+        if (!bird_root) return false;
+        auto forward = retain(bird_root, target);
+        if (!forward) return false;
+        auto reverse = target_root ? retain(target_root, bird) : Link{};
+        if (target_root && !reverse) return false;
+        forward_ = std::move(forward);
+        reverse_ = std::move(reverse);
+        return true;
+    }
 
 public:
-    /// Acquires both directions as a pair. A mesh-only replica has no native target pawn to ignore.
+    /// An authenticated native strike target must provide its actual character capsule.
     bool acquire(AActor* bird, AActor* target) {
         if (!target) { clear(); return true; }
         auto* world = usable(bird) ? bird->GetWorld() : nullptr;
-        if (!usable(world) || !usable(target) || bird == target || world != target->GetWorld()) {
-            clear();
-            return false;
-        }
-        auto* bird_capsule = EnemyGuestTargetLease::stock_capsule(bird);
-        auto* target_capsule = EnemyGuestTargetLease::stock_capsule(target);
-        if (bird_capsule && target_capsule && bird_.capsule.Get() == bird_capsule && bird_.other.Get() == target &&
-            target_.capsule.Get() == target_capsule && target_.other.Get() == bird) return true;
-        clear();
-        if (bird_capsule && target_capsule && bird_.acquire(bird_capsule, target) && target_.acquire(target_capsule, bird)) return true;
-        clear(); // Roll back a partial acquire, including a native write whose readback failed.
-        return false;
+        auto* root = usable(target) && bird != target && usable(world) && target->GetWorld() == world ?
+            EnemyGuestTargetLease::stock_capsule(target) : nullptr;
+        if (!root) { clear(); return false; }
+        return bind(EnemyGuestTargetLease::stock_capsule(bird), bird, target, root);
     }
 
-    /// Restore the prior movement behavior without removing entries present before the swoop.
-    void clear() { bird_.clear(); target_.clear(); }
+    void clear() { reverse_.reset(); forward_.reset(); }
 };
+
+#include "bird_actor_collision.inc"

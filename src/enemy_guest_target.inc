@@ -664,7 +664,9 @@ class EnemyGuestTargetLease {
         auto* list = field->ContainerPtrToValuePtr<FScriptArray>(capsule);
         if (list->Num() == 0) return false;
         const auto* data = static_cast<UObject**>(list->GetData());
-        if (!data || list->Num() < 0 || list->Num() > 128) return std::nullopt;
+        // A bird may temporarily ignore both visual and physical representations of the full party.
+        constexpr int MaxMoveIgnores = 128 + MaxPlayers * (3 + 2 * MaxStockCompanions) + 2 * MaxSharedEnemies;
+        if (!data || list->Num() < 0 || list->Num() > MaxMoveIgnores) return std::nullopt;
         return std::find(data, data + list->Num(), target) != data + list->Num();
     }
 

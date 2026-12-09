@@ -115,6 +115,36 @@ void limits_attack_lean() {
     require(bird_attack_lean(86.0f, invalid, 0.01f) == 0.0f, "an invalid previous correction safely resets");
 }
 
+/// Check when pursuit hands back to the swoop and how far a single flight clearance query can reach.
+void pursues_distant_targets() {
+    const Pose target{120, -250, 100};
+    const Pose entry{target.x, target.y, target.z + 450};
+    require(!bird_needs_pursuit({target.x + 600, target.y, target.z + 450}, target),
+            "a nearby bird above the player can start the ordinary attack");
+    require(bird_needs_pursuit({target.x + 1000, target.y - 1000, entry.z}, target),
+            "the horizontal pursuit threshold uses radial distance across both axes");
+    require(bird_needs_pursuit({target.x, target.y, target.z + 50}, target),
+            "a low bird climbs to a safe approach height");
+    for (const auto& bird : std::array{Pose{-50000, 60000, -9000}, Pose{45000, -75000, 18000},
+                                       Pose{target.x, target.y, target.z + 3000}, Pose{target.x, target.y, target.z - 3000}}) {
+        require(bird_needs_pursuit(bird, target), "an out-of-range bird must close on the player");
+        const auto next = bird_pursuit_waypoint(bird, target);
+        const float distance = std::sqrt(loot_distance_squared(bird, entry));
+        const float step = std::sqrt(loot_distance_squared(bird, next));
+        require(std::isfinite(step) && std::abs(step - 1200.0f) < 0.01f, "a distant pursuit uses a bounded 3-D segment");
+        const float fraction = step / distance;
+        require(std::abs(next.x - (bird.x + (entry.x - bird.x) * fraction)) < 0.01f &&
+                std::abs(next.y - (bird.y + (entry.y - bird.y) * fraction)) < 0.01f &&
+                std::abs(next.z - (bird.z + (entry.z - bird.z) * fraction)) < 0.01f,
+                "the waypoint advances toward the overhead entry from any direction, including directly above or below");
+    }
+    for (const auto& bird : std::array{entry, Pose{entry.x - 10, entry.y + 60, entry.z - 100}}) {
+        const auto next = bird_pursuit_waypoint(bird, target);
+        require(loot_distance_squared(next, entry) < 0.001f,
+                "the last pursuit segment stops at the entry point, even if the bird already reached it");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -128,4 +158,5 @@ int main() {
     selects_clear_approach();
     bounded_progress();
     limits_attack_lean();
+    pursues_distant_targets();
 }

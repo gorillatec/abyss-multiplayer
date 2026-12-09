@@ -68,6 +68,8 @@ public:
     void update_enemies(const EnemyView& view, std::uint64_t now_ms);
     /// Borrows the current map's remote roster and most recent known poses.
     const EnemyView& visible_enemies() const;
+    /// Borrows the complete retained roster while the new owner restores its stock enemies.
+    const EnemyView& enemy_restore_seed() const { return enemy_restore_seed_; }
     /// Reports whether the local game is responsible for native enemy simulation.
     bool local_enemy_owner() const;
     /// Identifies the remote owner of this map, if one has been assigned.
@@ -266,6 +268,8 @@ private:
         std::uint16_t relay_sequence{}; // Orders accepted changes independently of the incoming sequence.
         std::uint32_t dropping_enemy{}, dropping_carry{}; // One owner notification per active grip.
         bool retrying{}; // The authenticated owner has lost its pawn during a stock death retry.
+        bool handoff{}; // The frozen roster remains authoritative until the successor publishes its first roster.
+        PeerId retry_origin{}; // Retains a pending handoff while the original owner is still retrying.
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -391,6 +395,11 @@ private:
     void receive_owned_enemy(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
     /// Queues a guest-owned roster and only the details needed for this viewer.
     void send_owned_enemy_baseline(PeerId peer, const Guest& viewer, const EnemyMap& map, bool entering);
+    /// Caches the native source with the current reliable enemy row.
+    void send_enemy_anchor(const EnemyFeed& feed, PeerId peer, std::uint32_t epoch,
+                           const EnemyVisual& enemy, std::uint32_t generation);
+    /// Completes the ordered seed so local simulation can start only after all source records arrive.
+    void receive_enemy_handoff_ready(const std::uint8_t* bytes, std::size_t size, bool reliable);
     /// Validates a roster or motion batch and returns its applied motion row mask.
     std::optional<std::uint32_t> receive_enemies(EnemyFeed& feed, MapId expected_map, std::uint32_t epoch,
         const std::uint8_t* bytes, std::size_t size, bool reliable, bool allow_clear = false);
@@ -483,6 +492,8 @@ private:
     bool report_vitals_{true}; // A failed checkpoint restore preserves the host's saved gauges.
 
     EnemyFeed enemy_feed_; // Current local publisher or received roster.
+    EnemyView enemy_restore_seed_; // Reliable handoff state consumed by the first restored local publication.
+    bool awaiting_enemy_seed_{}; // Incomplete successor assignment must never enable native simulation.
     std::map<EnemyMapKey, EnemyMap> enemy_maps_; // Host only, bounded by occupied maps.
     std::optional<EnemyMapKey> retry_enemy_map_; // Owner's world while the local pawn is absent.
     bool awaiting_enemy_census_{}; // A missing bridge sample cannot clear the returned owner's survivors.

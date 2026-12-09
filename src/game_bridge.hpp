@@ -71,7 +71,7 @@ public:
     };
     /// Queues an authenticated owner assignment and view while retaining legacy host combat routing.
     void publish_enemies(bool connected, EnemyAuthority authority, PeerId host, MapId host_map,
-                         const EnemyView& view);
+                         const EnemyView& view, const EnemyView& restore_seed = {});
     /// Exchanges real local bullet hits and victim interruptions with the current enemy simulator.
     std::optional<BirdShot> exchange_bird_shots(MapId map, std::uint32_t generation, std::vector<BirdShot> accepted);
     /// Drains genuine local player and Party deaths before the network pump changes their map presence.

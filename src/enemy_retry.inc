@@ -1,10 +1,47 @@
     MapId retry_map_{}; ///< The retry checkpoint belongs to one map and its current ownership assignment.
     std::vector<EnemyRetryRecord> survivors_; ///< Unmatched animals, bounded by the published roster.
     bool retry_held_{}; ///< Set at owner death until a replacement pawn starts its first census.
+    bool imported_retry_{}; ///< An authenticated handoff has no original native pawns on this computer.
     ULONGLONG retry_show_until_{}, next_retry_spawn_{};
     std::size_t retry_cursor_{}; ///< Rotate queued stock spawn attempts among missing residents.
 
 public:
+    /// Stages the prior generation's survivors for a local stock census without loading remote asset paths.
+    void import_retry(const EnemyView& seed) {
+        retry_map_ = seed.map;
+        retry_held_ = imported_retry_ = true;
+        for (const auto& row : seed.enemies) {
+            const auto* anchor = row.spawn_anchor.get();
+            if (!anchor || !row.id || !(row.health.current > 0.0f) || survivors_.size() >= MaxSharedEnemies ||
+                !anchor->placement.starts_with("/Game/MadeInAbyss/Maps/") ||
+                !anchor->enemy_class.starts_with("/Game/MadeInAbyss/Enemies/") ||
+                !stock_enemy_mesh(row.mesh) || !finite(anchor->actor_pose) || !finite(anchor->mesh_pose) ||
+                loot_distance_squared(anchor->actor_pose, anchor->mesh_pose) > 1000.0f * 1000.0f ||
+                std::ranges::any_of(survivors_, [&](const auto& saved) { return saved.enemy.id == row.id; })) continue;
+            const auto position = enemy_retry_origin(anchor->actor_pose, anchor->mesh_pose, row.pose);
+            if (!finite(position)) continue;
+            auto paused = row;
+            paused.carry = {};
+            paused.carry_visit = 0;
+            paused.animation.reset();
+            paused.pose.velocity = {};
+            survivors_.push_back({std::move(paused), position,
+                std::wstring(anchor->placement.begin(), anchor->placement.end()),
+                std::wstring(anchor->enemy_class.begin(), anchor->enemy_class.end())});
+            next_id_ = std::max(next_id_, row.id);
+        }
+    }
+
+    /// A new owner can render unmatched animals while the real stock spawner finishes loading.
+    bool show_pending_retry(UWorld* world, MapId map, ULONGLONG now, GameBridge::Log log) {
+        if (!imported_retry_ || survivors_.empty() || now >= retry_show_until_) return false;
+        EnemyView pending{retry_map_, {}};
+        pending.enemies.reserve(survivors_.size());
+        for (const auto& row : survivors_) pending.enemies.push_back(row.enemy);
+        show(world, map, pending, nullptr, now, true, log);
+        return true;
+    }
+
     /// Save real, living residents before the engine tears down a dead owner's world.
     void hold_retry(UWorld* world, MapId map) {
         if (retry_held_ || !map || captured_.map != map) return;
@@ -48,6 +85,7 @@ private:
             survivors_.clear();
             retry_held_ = false;
             retry_map_ = 0;
+            imported_retry_ = false;
         }
         if (retry_held_) {
             retry_held_ = false;
@@ -83,7 +121,7 @@ private:
 
     /// Binds at most one saved identity. A surviving native actor retains its current AI, pose and HP.
     bool rebind_retry(AActor* player, AActor* actor, AActor* spawner, UWorld* world, const Pose& position,
-                      PlayerHealth& health, bool& rebound) {
+                      std::string_view mesh, PlayerHealth& health, bool& rebound) {
         if (survivors_.empty()) return true;
         const auto known = live_enemy_id(actor);
         if (known) {
@@ -100,7 +138,8 @@ private:
         const auto placement = spawner->GetPathName();
         auto index = nearest_retry_enemy(survivors_, placement, type, position);
         bool move = true;
-        if (!index && forest_corpse_weeper_spawner(spawner, world) && forest_lottery_retry(survivors_, placement, type, 1)) {
+        if (!index && forest_corpse_weeper_spawner(spawner, world) &&
+            forest_lottery_retry(survivors_, placement, type, 1)) {
             std::size_t living{}; // An eligible original at either source always takes priority over a reroll.
             const bool enumerated = for_each_enemy(player, world, [&](AActor* other) {
                 if (living > 1 || other->GetClassPrivate() != actor->GetClassPrivate()) return;
@@ -109,10 +148,20 @@ private:
                 if (!hp || *hp > 0.0f) ++living; // An unreadable native row cannot establish uniqueness.
             });
             if (enumerated) index = forest_lottery_retry(survivors_, placement, type, living);
-            if (index) move = stock_spawn_territory_contains(spawner, survivors_[*index].actor_pose);
+            if (index) {
+                const auto& saved = survivors_[*index];
+                move = stock_spawn_territory_contains(spawner, saved.actor_pose);
+                if (!move && imported_retry_) {
+                    auto* prior = find(saved.placement.c_str()); // Resolve only a loaded, exact stock lottery placement.
+                    move = usable(prior) && forest_corpse_weeper_spawner(prior, world) &&
+                           stock_spawn_territory_contains(static_cast<AActor*>(prior), saved.actor_pose);
+                }
+            }
         }
         if (!index) return true;
         const auto& saved = survivors_[*index];
+        // The mate must exist in this live stock spawner's registry and expose the same exact mesh and variant.
+        if (imported_retry_ && (saved.enemy.mesh != mesh || saved.enemy.moth_variant != capture_moth_variant(actor, mesh))) return true;
         const auto weak = enemy_identity(actor);
         if (weak.Get() != actor || !restore_retry_actor(actor, saved, health.current, health.maximum, move)) return false;
         sources_.push_back({EffectIdentity(actor), weak, saved.enemy.id, {}});
@@ -120,6 +169,18 @@ private:
         survivors_.erase(survivors_.begin() + static_cast<std::ptrdiff_t>(*index));
         rebound = true;
         return true;
+    }
+
+    /// Reports each unmatched stock placement once, after the renderer's bounded handoff interval.
+    void report_import_expiry(ULONGLONG now, GameBridge::Log log) {
+        if (!imported_retry_ || !retry_show_until_ || now < retry_show_until_) return;
+        retry_show_until_ = 0;
+        if (!log) return;
+        for (const auto& row : survivors_) {
+            if (!row.enemy.spawn_anchor) continue;
+            log(("Map handoff could not yet restore enemy " + std::to_string(row.enemy.id) + " at " +
+                 row.enemy.spawn_anchor->placement + ".").c_str());
+        }
     }
 
     /// Consume only an existing single-species ordinary stock queue when its source has no unclaimed residents.
@@ -130,7 +191,9 @@ private:
             const auto& saved = survivors_[retry_cursor_++ % survivors_.size()];
             if (saved.original_present) continue;
             auto* source = find(saved.placement.c_str());
-            if (!usable(source) || !ordinary_spawner(source, world) || !spawns_only(source, saved.enemy_class)) continue;
+            if (!usable(source) ||
+                (!ordinary_spawner(source, world) && !(imported_retry_ && forest_corpse_weeper_spawner(source, world))) ||
+                !spawns_only(source, saved.enemy_class)) continue;
             auto* spawner = static_cast<AActor*>(source);
             const auto* residents = stock_spawned_enemies(source);
             if (!residents || !has_queued_guest_spawn(spawner)) continue;
@@ -140,7 +203,8 @@ private:
                 if (usable(actors[i]) && !live_enemy_id(actors[i])) { unclaimed = true; break; }
             }
             if (unclaimed) continue;
-            activate_guest_spawn(spawner); // The native owner initializes and registers its pawn normally.
+            // The native queue retains its exact configured class and, for handoffs, its own readiness.
+            activate_guest_spawn(spawner, false, imported_retry_ ? std::wstring_view(saved.enemy_class) : std::wstring_view{});
             break;
         }
     }

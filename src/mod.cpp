@@ -284,7 +284,7 @@ public:
             local ? local->map : retry.enemy_map, session_.remote_enemy_owner(), session_.enemy_owner_generation(),
             session_.local_enemy_owner()};
         game_.publish_enemies(role_ != SessionRole::idle, authority, session_.host_id(),
-                              session_.enemy_authority_map(), session_.visible_enemies());
+                              session_.enemy_authority_map(), session_.visible_enemies(), session_.enemy_restore_seed());
         game_.publish_bird_bodies(session_.carry_dead_enabled(), session_.bird_bodies());
         game_.publish_loot(session_.visible_loot());
         if (remotes.size() != visible_count_) {

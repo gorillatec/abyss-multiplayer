@@ -28,6 +28,11 @@ void require(bool ok, const char* description) {
 
 /// Reconciles two identical species without binding the wrong placement, variant, or dead resident.
 int main() {
+    const Pose original_mesh{100, 200, 30, 0};
+    const Pose original_pawn{120, 210, 170, 90};
+    const auto turned = enemy_retry_origin(original_pawn, original_mesh, {400, 500, 80, 90});
+    require(loot_distance_squared(turned, {390, 520, 220}) < 0.001f && turned.yaw == 180,
+            "owner handoff restores the native capsule rather than the rotated mesh origin");
     const auto placement = L"/Game/Map10:PersistentLevel.Spawner_A";
     const auto species = L"/Game/Enemies/BP_1100Nakikabane_C";
     std::vector<EnemyRetryRecord> remaining{

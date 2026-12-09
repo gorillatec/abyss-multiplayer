@@ -2,6 +2,7 @@
 #include "enemy_retry.hpp"
 #include "bird_animal_contact.hpp"
 #include "bird_flight_progress.hpp"
+#include "bird_retry.hpp"
 #include "player_checkpoint_codec.hpp"
 #include "action_timing.hpp"
 #include "pose_buffer.hpp"
@@ -5510,16 +5511,19 @@ struct GameBridge::Impl {
                 const auto victim = pursuit.flight.contact(bird, candidates, now, log, !carrying_bird, bystanders);
                 if (!victim) continue;
                 if (!pursuit.flight.start_flight(bird, now, bystanders)) {
+                    pursuit.flight.record_pickup(*victim, now, false);
                     if (log && victim->companion_slot) log("Corpse-Weeper touched a companion but could not begin the lift.");
                     pursuit.flight.end_flight();
                     continue;
                 }
                 if (!victim->death_serial && victim->victim == self && !captive_movement.follow(local_captive(player, *victim), bird, now, player)) {
+                    pursuit.flight.record_pickup(*victim, now, false);
                     if (log && victim->companion_slot) log("Corpse-Weeper contacted a local companion whose stock movement could not enter a carry.");
                     captive_movement.release_victim();
                     pursuit.flight.end_flight();
                     continue;
                 }
+                pursuit.flight.record_pickup(*victim, now, true);
                 if (++grab_serial == 0) ++grab_serial;
                 carrying_bird = id;
                 grip_started_ = now;

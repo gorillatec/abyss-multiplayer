@@ -1,4 +1,5 @@
 #include "bird_flight_progress.hpp"
+#include "bird_retry.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,83 @@ void selects_clear_approach() {
             "a bird already at the approach entry needs a sweep only for the moving leg");
 }
 
+/// Consecutive swoops enter from different lanes, even when the bird and target start in the same place.
+void cycles_swoop_lanes() {
+    const Pose bird{100, 100, 400}, strike{800, 200, 150}, preferred{530, 150, 340};
+    const std::array<Pose, 4> lanes{preferred, Pose{1070, 250, 340}, Pose{850, -70, 340}, Pose{750, 470, 340}};
+    const auto same_position = [](const Pose& a, const Pose& b) { return loot_distance_squared(a, b) < 0.01f; };
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        unsigned sweeps{};
+        const auto chosen = bird_run_in(bird, strike, preferred, [&](const Pose& from, const Pose& to) {
+            const auto& lane = lanes[attempt % lanes.size()];
+            ++sweeps;
+            return std::optional<bool>{sweeps == 1 ? same_position(from, bird) && same_position(to, lane)
+                                                  : same_position(from, lane) && same_position(to, strike)};
+        }, attempt);
+        require(chosen && same_position(*chosen, lanes[attempt % lanes.size()]) && sweeps == 2,
+                "each repeated swoop starts with the next lane and validates both legs");
+    }
+
+    const auto alternate = bird_run_in(bird, strike, preferred, [&](const Pose& from, const Pose& to) {
+        return std::optional<bool>{!(same_position(from, lanes[1]) && same_position(to, strike))};
+    }, 1);
+    require(alternate && same_position(*alternate, lanes[2]),
+            "a blocked final leg skips the selected lane and tries the next one");
+
+    unsigned probes{};
+    const auto direct = bird_run_in(bird, strike, preferred, [&](const Pose& from, const Pose& to) {
+        ++probes;
+        return std::optional<bool>{same_position(from, bird) && same_position(to, strike)};
+    }, 3);
+    require(direct && same_position(*direct, bird) && probes == 5,
+            "a verified direct descent is tried only after all rotated entry lanes fail");
+}
+
+/// A rejected target can move or be passed over without preventing a different target's swoop.
+void retries_current_targets() {
+    BirdRetryHistory history;
+    const BirdCarry player{65}, other_player{66}, companion{65, 0, 1, 8}, replacement{65, 0, 1, 9};
+    const Pose initial{0, 0, 100}, jitter{240, 180, 100}, relocated{241, 180, 100};
+    require(history.ready(player, initial, 100) && !history.attempts(player, initial, 100),
+            "a fresh target starts without failures or backoff");
+    history.fail(player, initial, 100);
+    require(history.attempts(player, initial, 100) == 1 && !history.ready(player, initial, 699) &&
+            history.ready(player, initial, 700), "the first failure cools down for 600 milliseconds");
+    require(history.ready(other_player, initial, 200) && history.ready(companion, initial, 200),
+            "a blocked player does not exclude another player or their companion at the same position");
+    require(!history.ready(player, jitter, 200) && history.ready(player, relocated, 200) &&
+            !history.attempts(player, relocated, 200), "actual movement beyond the same area permits an immediate retry");
+
+    history.fail(companion, initial, 200);
+    auto held_companion = companion;
+    held_companion.serial = 27;
+    require(!history.ready(held_companion, initial, 201) && history.ready(replacement, initial, 201),
+            "changing a grab serial keeps the cooldown while a different occupant of the slot is eligible");
+    history.succeeded(held_companion);
+    require(history.ready(companion, initial, 201) && !history.ready(player, initial, 201),
+            "a successful pass resets only the winning target's history");
+    history.fail(player, relocated, 202);
+    require(history.attempts(player, relocated, 203) == 1 && history.ready(player, relocated, 802),
+            "a failed pass at a new location starts its own short cooldown");
+
+    BirdRetryHistory repeated;
+    for (const auto& [failed_at, wait] : std::array<std::pair<std::uint64_t, std::uint64_t>, 5>{
+             std::pair{100ull, 600ull}, {700, 1200}, {1900, 2400}, {4300, 4000}, {8300, 4000}}) {
+        repeated.fail(player, initial, failed_at);
+        require(!repeated.ready(player, initial, failed_at + wait - 1) &&
+                repeated.ready(player, initial, failed_at + wait),
+                "repeated failures increase the cooldown without exceeding its cap");
+    }
+    require(repeated.attempts(player, initial, 23299) > 0 && !repeated.attempts(player, initial, 23300),
+            "old failures expire at the retention deadline");
+
+    BirdRetryHistory full;
+    for (unsigned witness = 1; witness <= 9; ++witness)
+        full.fail(BirdCarry{witness}, initial, 100 + witness);
+    require(full.ready(BirdCarry{1}, initial, 200) && !full.ready(BirdCarry{9}, initial, 200),
+            "the fixed history evicts its oldest failure and keeps its latest one");
+}
+
 /// A blocked capsule and repeated lateral motion cannot hold the movement lease indefinitely.
 void bounded_progress() {
     BirdFlightProgress progress;
@@ -88,6 +166,29 @@ void bounded_progress() {
     require(progress.update(start, goal, false, 7300), "movement gets time to accelerate after turning");
     require(progress.update({875, 0, 0}, goal, false, 7800), "reaching the waypoint satisfies the current leg");
     require(progress.update({875, 0, 0}, goal, false, 8600), "holding a reached waypoint does not count as a stall");
+
+    progress.reset();
+    const Pose flank{0, 900, 0}, turn_progress{0, 24, 0};
+    require(progress.update(start, goal, false, 9000) &&
+            progress.update(turn_progress, flank, false, 9450) &&
+            progress.update(turn_progress, flank, false, 9720),
+            "actual progress toward a new bearing refreshes the timer after the previous leg's deadline");
+    require(!progress.update(turn_progress, flank, false, 10051),
+            "the watchdog resumes normally after advancing toward a new bearing");
+}
+
+/// The movement watchdog uses each maneuver's arrival radius when deciding whether a stop is legitimate.
+void honors_contact_tolerance() {
+    const Pose start{100, 0, 0}, goal{130, 0, 0}, contact{120, 0, 0};
+    BirdFlightProgress progress;
+    require(progress.update(start, goal, false, 100) && progress.update(start, goal, false, 900),
+            "a stock waypoint can settle inside the ordinary arrival radius");
+    require(progress.update(start, goal, false, 1000, 10) && !progress.update(start, goal, false, 1650, 10),
+            "a strike that stops outside its tighter contact radius is still stalled");
+    progress.reset();
+    require(progress.update(start, goal, false, 2000, 10) && progress.update(contact, goal, false, 2700, 10) &&
+             progress.update(contact, goal, false, 3400, 10),
+            "actual arrival at the strike radius clears the timer and can hold contact");
 }
 
 /// Exercise the measured stock talon pose and the original forward-flight pose at both update rates.
@@ -170,7 +271,10 @@ int main() {
              tucked.can_begin_strike({closing.x, closing.y, closing.z + 9}, closing, 250 * 250),
             "standing over the correct floor-limited point can trigger the strike from a tucked pose");
     selects_clear_approach();
+    cycles_swoop_lanes();
+    retries_current_targets();
     bounded_progress();
+    honors_contact_tolerance();
     limits_attack_lean();
     pursues_distant_targets();
     const Pose pickup{0, 100, 80}, toes{100, 300, 180};

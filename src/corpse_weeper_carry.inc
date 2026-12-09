@@ -144,8 +144,8 @@ private:
     bool ignore_bird_{}, ignore_victim_{}; ///< Only movement-ignore entries actually added by this carry.
     bool locked_movement_{}; ///< The mod successfully put this particular captive into MOVE_None.
     float half_height_{}; ///< Captive's scaled stock capsule half-height.
-    float pickup_z_{}; ///< The initial claw closure cannot push a grounded captive into the floor.
-    Pose pickup_offset_{}; ///< Initial capsule-to-grip displacement blended out as the talons close.
+    Pose pickup_pose_{}; ///< Capsule position at contact, before the stock hit reaction moves the feet.
+    bool relocked_{}; ///< A stock hit reaction can restore walking once during claw closure.
     FWeakObjectPtr pose_graph_, pose_montage_; ///< The airborne reaction owned by this carry.
     ULONGLONG pickup_at_{}, victim_end_{}; ///< Duration of the closure blend and the local release watchdog.
     ULONGLONG blocked_since_{}; ///< First frame the captive's swept capsule lagged behind the moving grip.
@@ -783,7 +783,7 @@ public:
             if (!finite(grip) || loot_distance_squared(grip, prior) > 350.0f * 350.0f) return false;
             const auto ignores = EnemyGuestTargetLease::ignores_target(capsule, bird);
             if (!ignores) return false;
-            pickup_z_ = prior.z;
+            pickup_pose_ = prior;
             captive_ = victim;
             carried_by_ = bird;
             held_movement_ = movement;
@@ -806,17 +806,16 @@ public:
             }
             locked_movement_ = movement_mode(movement, std::uint8_t{0}) == 0;
             if (!locked_movement_) return false;
-            pickup_offset_ = {prior.x - grip.x, prior.y - grip.y, prior.z - grip.z};
             start_victim_pose(victim);
         } else if (captive_.Get() != victim || carried_by_.Get() != bird || held_movement_.Get() != movement ||
-                   *mode != 0 || now >= victim_end_) {
+                   now >= victim_end_) {
             return false;
+        } else if (*mode != 0) {
+            if (relocked_ || !locked_movement_ || *mode > 3 || now - pickup_at_ > 300 ||
+                movement_mode(movement, std::uint8_t{0}) != 0) return false;
+            relocked_ = true;
         }
-        const float settle = 1.0f - std::min(1.0f, static_cast<float>(now - pickup_at_) / 250.0f);
-        grip.x += pickup_offset_.x * settle;
-        grip.y += pickup_offset_.y * settle;
-        grip.z += pickup_offset_.z * settle;
-        grip.z = std::max(grip.z, pickup_z_);
+        grip = bird_closing_grip(pickup_pose_, grip, now - pickup_at_);
         if (!finite(grip) || loot_distance_squared(grip, prior) > 350.0f * 350.0f) return false;
         if (loot_distance_squared(grip, prior) >= 0.25f) {
             FHitResult hit{};
@@ -837,6 +836,7 @@ public:
         auto* bird = static_cast<AActor*>(carried_by_.Get());
         captive_ = carried_by_ = FWeakObjectPtr{};
         victim_end_ = blocked_since_ = 0;
+        relocked_ = false;
         stop_montage(pose_graph_.Get(), pose_montage_.Get());
         pose_graph_ = pose_montage_ = FWeakObjectPtr{};
         const bool ignored_bird = std::exchange(ignore_bird_, false);

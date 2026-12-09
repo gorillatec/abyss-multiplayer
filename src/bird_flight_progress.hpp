@@ -17,6 +17,16 @@ inline Pose bird_pursuit_waypoint(const Pose& bird, const Pose& target) {
     return {bird.x + dx * fraction, bird.y + dy * fraction, bird.z + dz * fraction};
 }
 
+/// Blend from the actual pickup position as the animated talons move through their first quarter second.
+inline Pose bird_closing_grip(const Pose& pickup, Pose grip, std::uint64_t elapsed_ms) {
+    const auto t = static_cast<float>(std::min<std::uint64_t>(elapsed_ms, 250)) / 250.0f;
+    const auto blend = [t](float start, float end) { return (1.0f - t) * start + t * end; };
+    grip.x = blend(pickup.x, grip.x);
+    grip.y = blend(pickup.y, grip.y);
+    grip.z = std::max(pickup.z, blend(pickup.z, grip.z));
+    return grip;
+}
+
 /// Limit the visible nose-up angle while preserving the underlying stock animation.
 inline float bird_attack_lean(float body_degrees, float applied_degrees, float dt) {
     if (!std::isfinite(applied_degrees)) return 0.0f;

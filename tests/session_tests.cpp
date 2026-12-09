@@ -2230,6 +2230,134 @@ void shares_enemies_from_another_map() {
     require(sees_owner_enemy(viewer, 480), "a current owner cannot replay packets from a previous map assignment");
 }
 
+// A stock talon with 18 cm reach can touch the capsule's sides and rounded ends.
+void checks_corpse_weeper_talon_contact() {
+    const Pose center{100, 200, 300};
+    constexpr float radius = 30, half_height = 90;
+    constexpr float contact_squared = (radius + 18) * (radius + 18);
+    const auto touches = [&](float x, float z) {
+        const Pose talon{center.x + x, center.y, center.z + z};
+        return bird_talon_gap_squared(talon, center, radius, half_height) <= contact_squared;
+    };
+    require(touches(47, 0) && touches(48, 0) && !touches(49, 0), "talon contact uses the capsule's side radius");
+    require(touches(0, 108) && !touches(0, 109), "a talon passing above the rounded capsule end misses");
+    require(!touches(36, 96), "a diagonal pass outside the rounded end cannot grab the player");
+}
+
+// Runs the same grab, late arrival, firearm rescue, and teardown through both ownership paths.
+void shares_corpse_weeper_carry(PeerId owner_id) {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[owner_id];
+    auto& captive = net.sessions[B];
+    auto& rescuer = net.sessions[C];
+    auto here = sample(First, 60);
+    here.campaign = Campaign::deep;
+    here.health = PlayerHealth{100, 100};
+    auto away = here;
+    away.map = Second;
+    host.update(owner_id == Host ? here : away, 0);
+    net.sessions[A].update(here, 0);
+    captive.update(here, 0);
+    rescuer.update(away, 0);
+    net.flush();
+
+    const BirdCarry grip{B, 5};
+    EnemyView view{First, {{7, std::string(StockCorpseWeeperMesh), sample(First, 120).pose, {65, 80}}}};
+    view.enemies.front().carry = grip;
+    auto other_bird = view;
+    other_bird.enemies.front().mesh = "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
+    owner.update_enemies(other_bird, 1);
+    net.flush();
+    const auto& unrelated = captive.visible_enemies().enemies;
+    require(unrelated.empty() || !unrelated.front().carry.victim, "a Hammerbeak cannot claim a Corpse-Weeper carry");
+    owner.update_enemies(view, 20);
+    net.flush();
+    const auto sees = [](const Session& participant, BirdCarry expected) {
+        const auto& rows = participant.visible_enemies().enemies;
+        return rows.size() == 1 && rows.front().id == 7 && rows.front().carry == expected;
+    };
+    require(sees(captive, grip) && rescuer.visible_enemies().enemies.empty(),
+            "a carry names the correct victim on the bird's map");
+    auto shooter = melee_player(1);
+    shooter.campaign = here.campaign;
+    shooter.health = here.health;
+    rescuer.update(shooter, 40);
+    net.flush();
+    owner.update_enemies(view, 60);
+    net.flush();
+    require(sees(rescuer, grip), "a late viewer receives the bird's current captive");
+    rescuer.report_bird_shot(7, grip, 1);
+    net.flush();
+    require(owner.take_bird_shots().empty(), "a melee weapon cannot release the captive as a firearm hit");
+
+    auto gun = std::make_shared<HeldItemAppearance>();
+    gun->mesh = "/Game/MadeInAbyss/Items/3021Handgun/SK_3021Handgun.SK_3021Handgun";
+    gun->socket = "R_Weapon";
+    gun->skeletal = true;
+    shooter.held_item = gun;
+    auto shot = std::make_shared<ActionAnimation>();
+    shot->asset = "/Game/MadeInAbyss/Characters/Seeker/Animations/Gun/A_Seeker_C_Gun_Aim_Shot.A_Seeker_C_Gun_Aim_Shot";
+    shot->instance = 2;
+    shot->clip_end = 1;
+    shooter.action_animation = shot;
+    rescuer.update(shooter, 80);
+    net.flush();
+    require(!rescuer.report_bird_shot(8, grip, 2) && !rescuer.report_bird_shot(7, {A, grip.serial}, 2),
+            "a firearm hit must identify the carrying bird and its current captive");
+    require(rescuer.report_bird_shot(7, grip, 2), "a same-map gun contact can reach the simulation owner");
+    const auto contact = take(rescuer);
+    require(contact.reliable && contact.peer == Host, "the shooter reports one reliable contact to the host");
+    deliver(host, B, contact);
+    auto unreliable = contact;
+    unreliable.reliable = false;
+    deliver(host, C, unreliable);
+    net.flush();
+    require(owner.take_bird_shots().empty(), "the relay checks the transport sender and reliable delivery");
+    deliver(host, C, contact);
+    net.flush();
+    const auto impacts = owner.take_bird_shots();
+    require(impacts.size() == 1 && impacts.front().enemy == 7 && impacts.front().carry == grip &&
+            impacts.front().shooter == C, "only the owner receives the gun contact for the active grab");
+    deliver(host, C, contact);
+    net.flush();
+    require(owner.take_bird_shots().empty(), "a repeated projectile cannot produce a second rescue");
+    view.enemies.front().carry = {};
+    owner.update_enemies(view, 100);
+    net.flush();
+    require(sees(captive, {}) && sees(rescuer, {}), "the owner releases the same captive for every viewer");
+
+    view.enemies.front().carry = {B, 6};
+    owner.update_enemies(view, 120);
+    net.flush();
+    require(sees(captive, {B, 6}), "a later swoop gets its own grab identity");
+    require(!rescuer.report_bird_shot(7, grip, 3), "an old grab cannot release a later swoop on the same player");
+    require(!rescuer.abort_bird_carry(7, {B, 6}) && captive.abort_bird_carry(7, {B, 6}),
+            "only the captive can report that its local carry movement failed");
+    net.flush();
+    const auto stopped = owner.take_bird_shots();
+    require(stopped.size() == 1 && stopped.front().attack == 0 && stopped.front().shooter == B &&
+            stopped.front().carry == BirdCarry{B, 6}, "a failed physical carry is addressed to the map owner");
+    captive.update(away, 140);
+    net.flush();
+    require(captive.visible_enemies().enemies.empty(), "travel releases the former map's captive locally");
+    captive.update(here, 160);
+    net.flush();
+    owner.update_enemies(view, 160); // The game thread still holds the preceding visit's capture.
+    net.flush();
+    require(sees(captive, {}), "a rejoining player cannot be recaptured by the preceding visit's grab");
+    view.enemies.front().carry = {owner_id, 7};
+    owner.update_enemies(view, 180);
+    net.flush();
+    require(sees(rescuer, {owner_id, 7}), "the map owner's own player can also be the captive");
+    if (owner_id != Host) {
+        host.on_peer_left(owner_id);
+        owner.on_peer_left(Host);
+        net.flush();
+        require(rescuer.visible_enemies().enemies.empty(), "an owner disconnect clears its old carry roster");
+    }
+}
+
 // Checks sparse stock presentation independently of enemy roster and motion.
 void replicates_enemy_presentation() {
     Network net{A, B};
@@ -4376,6 +4504,9 @@ int main() {
     stock_moth_material_variant();
     shared_enemies();
     shares_enemies_from_another_map();
+    checks_corpse_weeper_talon_contact();
+    shares_corpse_weeper_carry(Host);
+    shares_corpse_weeper_carry(A);
     validates_enemy_hit_intents();
     routes_stock_pvp();
     replicates_enemy_actions();

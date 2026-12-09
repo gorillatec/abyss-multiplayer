@@ -324,6 +324,7 @@ AActor* authoritative_spawn_source(AActor* enemy, UWorld* world) {
 
 /// Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
 class GuestEnemyView {
+    friend class CorpseWeeperCarry; // Share the stock AI lock while the bird follows its carry flight.
     /// A bound bool function uses Unreal's reflected parameter layout for both reads and writes.
     struct BoolCall {
         UFunction* call{}; // Checked native function.

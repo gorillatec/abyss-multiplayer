@@ -3701,7 +3701,10 @@ public:
         return ordinary_enemy(target, world) && found->actor.matches(target) ? target : nullptr;
     }
 
-    /// Visits the bounded host roster without running a second native world census.
+    /// Borrows the bounded roster without running a second native world census.
+    const EnemyView& roster() const { return captured_; }
+
+    /// Visits living native actors in the owner's current roster.
     template<class Visit>
     void visit_living(UWorld* world, Visit visit) const {
         for (const auto& row : captured_.enemies) {
@@ -4316,13 +4319,14 @@ private:
         }
     }
 
-    /// Uses the exact stock model's physics shapes to block pawn movement queries only.
-    static bool bind_enemy_pawn_collision(AActor* actor, UObject* body, UObject* mesh) {
+    /// Uses stock physics shapes for pawn collision and Corpse-Weeper projectile hits.
+    static bool bind_enemy_pawn_collision(AActor* actor, UObject* body, UObject* mesh, bool bird) {
         auto* physics = object_field(mesh, L"PhysicsAsset");
         auto* physics_type = static_cast<UClass*>(find(L"/Script/Engine.PhysicsAsset"));
         if (!physics || !usable(physics_type) || !physics->IsA(physics_type)) return false;
         constexpr std::uint8_t Pawn = 2; // Stock MIA_EnemyCapsule object type.
         constexpr std::uint8_t PawnPlayer = 29, PawnCharacter = 30; // Stock GameTraceChannel16 and 17.
+        constexpr std::uint8_t EnemyBody = 20, DynamicItem = 23; // Stock MIA_EnemyMesh and firearm round channels.
         constexpr std::uint8_t Ignore = 0, Block = 2; // UE4.25 ECollisionResponse.
         constexpr std::uint8_t QueryOnly = 1; // UE4.25 ECollisionEnabled, no simulated body.
 
@@ -4342,7 +4346,7 @@ private:
             return true;
         };
         if (!set(L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels", L"NewResponse", Ignore) ||
-            !set(L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", Pawn)) return false;
+            !set(L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", bird ? EnemyBody : Pawn)) return false;
 
         auto* overlap = function(L"/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents", 1, 8);
         if (!overlap || !body->IsA(static_cast<UClass*>(overlap->GetOuterPrivate()))) return false;
@@ -4357,7 +4361,8 @@ private:
             field(response, L"Channel") : nullptr; // Affects player movement, leaving other queries ignored.
         auto* change = channel ? field(response, L"NewResponse") : nullptr;
         if (!change) return false;
-        for (const auto pawn_channel : {Pawn, PawnPlayer, PawnCharacter}) {
+        for (const auto pawn_channel : {Pawn, PawnPlayer, PawnCharacter, DynamicItem}) {
+            if (pawn_channel == DynamicItem && !bird) continue;
             frame.fill(std::byte{});
             *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = pawn_channel;
             *change->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Block;
@@ -4419,7 +4424,7 @@ private:
                 const bool plant = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
                 if (!plant && !enemy.animation) bind_idle(body, mesh, enemy.mesh);
                 if (enemy.health.current > 0.0f) {
-                    const bool collision = bind_enemy_pawn_collision(actor, body, mesh);
+                    const bool collision = bind_enemy_pawn_collision(actor, body, mesh, enemy.mesh == StockCorpseWeeperMesh);
                     if (log && stock_silkfang_mesh(enemy.mesh)) {
                         log(collision ? "Guest Silkfang stock movement collision enabled." :
                                         "Guest Silkfang stock movement collision unavailable.");
@@ -4468,6 +4473,7 @@ private:
     std::array<float, 3> prior_melee_center_{};
 };
 
+#include "corpse_weeper_carry.inc"
 #include "shared_glass_rocks.inc"
 #include "shared_loot_native.inc"
 #include "shared_loot_guest.inc"
@@ -4540,6 +4546,15 @@ struct GameBridge::Impl {
     std::vector<HostEnemyDamage> host_enemy_damage; // Confirmed stock attacks for the session pump.
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
     SilkfangTrapBridge silkfang_trap; // Mirrors only the verified stock trap on its victim.
+    CorpseWeeperCarry bird_flight; // Native flight and the local captive's movement lease, game thread only.
+    std::uint32_t carrying_bird{}, grab_serial{}, shot_serial{}; // Current roster ID and lifetime counters.
+    BirdCarry grip{}, abandoned_grip{}; // The latter prevents a blocked captive from reattaching to a stale grip.
+    FWeakObjectPtr last_bullet; // Ignore parent and child callbacks for the same impact.
+    ULONGLONG next_grab_check{}, local_grip_deadline{};
+    std::uint32_t captive_appearance{}; // Peer visit to which this native grab belongs.
+    bool bullet_hit_carrier{}; // Owner's own verified contact, consumed on the next native tick.
+    std::optional<BirdShot> outgoing_bird_shot; // One interruption is sufficient for the active grip.
+    std::optional<BirdShot> accepted_bird_shot; // Validated by the session before reaching the game thread.
     std::vector<HostSilkfangTrap> outgoing_silkfang_traps; // Host's game-thread receipts for the pump.
     std::vector<SilkfangTrap> incoming_silkfang_traps; // Guest's authenticated same-map binds and releases.
     std::vector<HostEnemyHitConfirmation> host_hit_confirmations; // Approved local guest impact cues.
@@ -5030,8 +5045,95 @@ struct GameBridge::Impl {
         loot_action.reset();
     }
 
+    /// Releases only the native flight and movement resources held for this particular encounter.
+    void release_bird() {
+        bird_flight.release_victim();
+        if (carrying_bird && applied_enemy_authority.capture) bird_flight.end_flight();
+        carrying_bird = 0;
+        grip = abandoned_grip = {};
+        bullet_hit_carrier = false;
+        local_grip_deadline = 0;
+        captive_appearance = 0;
+    }
+
+    /// Runs native talon contact and flight on the map owner. A grip transition forces a roster update.
+    void update_owner_bird(AActor* player, UWorld* world, PeerId self, const std::vector<RemotePlayer>& peers,
+                           const std::optional<BirdShot>& shot, ULONGLONG now, std::optional<EnemyView>& sample) {
+        const auto previous = grip;
+        const auto& roster = enemy_mirror.roster();
+        if (carrying_bird) {
+            const auto present = std::ranges::find(roster.enemies, carrying_bird, &EnemyVisual::id);
+            auto* bird = present != roster.enemies.end() && present->health.current > 0 ?
+                enemy_mirror.live_enemy(world, carrying_bird) : nullptr;
+            const bool captive_present = grip.victim == self ?
+                native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 :
+                std::any_of(peers.begin(), peers.end(), [&](const RemotePlayer& peer) {
+                    return peer.peer == grip.victim && peer.appearance == captive_appearance && peer.map == map && peer.combat_alive;
+                });
+            if (!bird || !captive_present || !guest_combat_world(player, world) || bullet_hit_carrier ||
+                (shot && shot->enemy == carrying_bird && shot->carry == grip) ||
+                !bird_flight.flight_active(now) || (grip.victim == self && !bird_flight.follow(player, bird, now))) {
+                release_bird();
+                if (log) log("Corpse-Weeper released its captive.");
+            }
+        } else if (self && now >= next_grab_check && roster.map == map && campaign == Campaign::deep) {
+            next_grab_check = now + 33;
+            for (const auto& row : roster.enemies) {
+                if (row.health.current <= 0 || row.mesh != StockCorpseWeeperMesh || !guest_combat_world(player, world)) continue;
+                auto* bird = enemy_mirror.live_enemy(world, row.id);
+                const auto victim = bird_flight.contact(bird, player, self, peers);
+                if (!victim || !bird_flight.start_flight(bird, now)) continue;
+                if (*victim == self && !bird_flight.follow(player, bird, now)) {
+                    bird_flight.release_victim();
+                    bird_flight.end_flight();
+                    break;
+                }
+                if (++grab_serial == 0) ++grab_serial;
+                carrying_bird = row.id;
+                grip = {*victim, grab_serial};
+                const auto remote = std::ranges::find(peers, *victim, &RemotePlayer::peer);
+                captive_appearance = remote == peers.end() ? 0 : remote->appearance;
+                if (log) log("Corpse-Weeper caught a player and began climbing.");
+                break;
+            }
+        }
+        if (!sample && !(previous == grip)) sample = roster;
+        if (sample && carrying_bird) {
+            const auto row = std::ranges::find(sample->enemies, carrying_bird, &EnemyVisual::id);
+            if (row != sample->enemies.end()) row->carry = grip;
+        }
+    }
+
+    /// The captive drives their real capsule. Other viewers already receive the player's pose stream.
+    void update_viewer_bird(AActor* player, UWorld* world, PeerId self, const EnemyView& view, ULONGLONG now) {
+        const auto row = std::find_if(view.enemies.begin(), view.enemies.end(), [](const EnemyVisual& enemy) {
+            return enemy.carry.victim && enemy.health.current > 0 && enemy.mesh == StockCorpseWeeperMesh;
+        });
+        if (row == view.enemies.end()) {
+            if (carrying_bird) release_bird();
+            return;
+        }
+        if (carrying_bird != row->id || !(grip == row->carry)) {
+            release_bird();
+            carrying_bird = row->id;
+            grip = row->carry;
+            local_grip_deadline = now + 10000;
+        }
+        if (grip.victim != self || grip == abandoned_grip) return;
+        auto* bird = enemy_mirror.visual_enemy(carrying_bird, world);
+        if (now < local_grip_deadline && guest_combat_world(player, world) &&
+            native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 &&
+            (bird ? bird_flight.follow(player, bird, now) : !bird_flight.has_victim())) return;
+        bird_flight.release_victim();
+        abandoned_grip = grip;
+        const std::lock_guard<std::mutex> lock(mailbox);
+        outgoing_bird_shot = BirdShot{carrying_bird, grip, 0, self}; // The captive's capsule could not follow.
+    }
+
     /// Clears the previous map even if a network frame is still in flight.
     void clear_world(bool retrying_host = false) {
+        release_bird();
+        next_grab_check = 0;
         multiplayer_menu.close();
         menu_is_open.store(false);
         menu_session_running = false;
@@ -5112,6 +5214,8 @@ struct GameBridge::Impl {
         next_pawn_check = 0;
         std::lock_guard<std::mutex> lock(mailbox);
         enemy_spawn_map = 0;
+        outgoing_bird_shot.reset();
+        accepted_bird_shot.reset();
         apply_spawn_role_locked();
         local.reset();
         heal_map_.store(0);
@@ -5945,6 +6049,7 @@ struct GameBridge::Impl {
         }
         if (map) tick_multiplayer_menu(controller);
         if (!map || restore_player(actor, world, now)) {
+            if (carrying_bird) { release_bird(); next_enemy_capture = 0; }
             cancel_loot_action();
             guest_enemy_view.clear();
             return;
@@ -5985,10 +6090,14 @@ struct GameBridge::Impl {
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
         EnemyAuthority authority; // Copy the complete lease before touching native actors.
+        PeerId local_peer{};
+        std::optional<BirdShot> shot;
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
             if (desired_enemy_authority.map == map) authority = desired_enemy_authority;
+            local_peer = pvp_local_id;
+            shot = std::exchange(accepted_bird_shot, std::nullopt);
             spawn_requests.swap(pending_spawn_requests);
             if (!authority.generation && authority.remote && authority.remote == enemy_host && enemy_authority_map == map &&
                 std::any_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
@@ -6001,6 +6110,7 @@ struct GameBridge::Impl {
         }
         const bool delegated = authority.generation != 0;
         if (authority != applied_enemy_authority) {
+            release_bird();
             enemy_mirror.clear();
             guest_enemy_view.clear();
             native_enemy_receipts.clear();
@@ -6024,7 +6134,7 @@ struct GameBridge::Impl {
             guest_spawn_authority.clear();
         }
         const bool hosting = authority.capture && !delegated && enemy_capture.load();
-        update_guest_combat(actor, world, remotes, now, hosting);
+        update_guest_combat(actor, world, remotes, now, hosting, delegated && authority.capture);
         if (hosting) {
             const auto record = [&](const auto& event) {
                 if (stock_projectiles.size() < MaxStockProjectiles * 2) stock_projectiles.push_back({map, event});
@@ -6040,6 +6150,7 @@ struct GameBridge::Impl {
             // A solo map still sends the latest census for arrivals without sampling every motion tick.
             enemies_sample = enemy_mirror.refresh(world, now);
         }
+        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, shot, now, enemies_sample);
         EnemyView enemies;
         std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;
@@ -6090,6 +6201,7 @@ struct GameBridge::Impl {
         companion_display.show(actor, world, map, pose, remotes, now, log);
         player_reflections.update(actor, world, proxies, companion_display, now);
         enemy_mirror.show(world, map, enemies, corpse_view.get(), now, delegated, log);
+        if (authority.remote) update_viewer_bird(actor, world, local_peer, enemies, now);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();
@@ -6375,16 +6487,38 @@ struct GameBridge::Impl {
 
     /// Prefers the native combat pawn and allows audited normal Man-toyer damage while admission is blocked.
     void update_guest_combat(AActor* host, UWorld* world, const std::vector<RemotePlayer>& remotes,
-                             ULONGLONG now, bool hosting) {
+                             ULONGLONG now, bool hosting, bool delegated_owner) {
         if (!hosting || !proxy_death_guard) {
             pending_proxy_hits.clear();
-            player_zero_targets.clear();
             if (silkfang_trap.host_bound()) {
                 for (const auto& release : silkfang_trap.update_host(EnemyGuestTargetList{}, map, now)) {
                     send_silkfang_trap(release);
                 }
             }
-            guest_targets.update(host, world, map, {}, now, log);
+            // On a delegated map, lend only nearby Corpse-Weepers stock targets for their swoop.
+            const auto& roster = enemy_mirror.roster();
+            std::vector<RemotePlayer> nearby;
+            if (delegated_owner && proxy_death_guard && roster.map == map && campaign == Campaign::deep) {
+                for (const auto& peer : remotes) {
+                    if (peer.map != map || !peer.combat_alive) continue;
+                    const bool in_range = std::any_of(roster.enemies.begin(), roster.enemies.end(), [&](const EnemyVisual& row) {
+                        return row.mesh == StockCorpseWeeperMesh && row.health.current > 0 &&
+                               loot_distance_squared(row.pose, peer.pose) <= GuestThreatRadius * GuestThreatRadius;
+                    });
+                    if (in_range) nearby.push_back({peer.peer, map, peer.pose, peer.appearance});
+                }
+            }
+            guest_targets.update(host, world, map, nearby, now, log);
+            if (nearby.empty()) player_zero_targets.clear();
+            else if (player_zero_targets.needs_scan(now)) {
+                player_zero_targets.update(host, world, guest_targets.active_targets(), now, log, [&](auto visit) {
+                    for (const auto& row : roster.enemies) {
+                        if (row.mesh == StockCorpseWeeperMesh && row.health.current > 0) {
+                            if (auto* bird = enemy_mirror.live_enemy(world, row.id)) visit(bird);
+                        }
+                    }
+                });
+            }
             return;
         }
 
@@ -6703,7 +6837,8 @@ struct GameBridge::Impl {
         set_guest_spawn_gate(hosting, legacy_viewer, game_thread.load());
         guest_triggers_host_spawns.store(hosting && spawn_gate_ready);
         guest_reports_stock_spawns.store(legacy_viewer && spawn_gate_ready);
-        enemy_capture.store(hosting && assigned && !desired_enemy_authority.generation && desired_enemy_authority.capture);
+        enemy_capture.store(hosting && assigned && !desired_enemy_authority.generation &&
+                            desired_enemy_authority.capture && !desired.empty());
     }
 
     /// Installs on a known game-thread hook and preserves stock behavior on unsupported builds.
@@ -6785,6 +6920,35 @@ struct GameBridge::Impl {
             }
         } catch (...) {
             // Keep stock destruction independent of the shared visual.
+        }
+    }
+
+    /// A blocking hit must come from this player's stock gun round and touch this exact carrier.
+    void on_bird_shot(UObject* projectile, UFunction* event, void* frame) {
+        if (!active.load() || game_thread.load() != GetCurrentThreadId() || !carrying_bird || !event || !frame) return;
+        static const FName hit(L"ReceiveHit", FNAME_Add);
+        if (event->GetNamePrivate() != hit || !usable(projectile) || projectile == last_bullet.Get() ||
+            projectile->GetFunctionByNameInChain(L"ReceiveHit") != event || projectile->GetWorld() != world_hint) return;
+        auto* bullets = static_cast<UClass*>(find(L"/Game/MadeInAbyss/Core/Items/Projectile/BP_Projectile_BulletBase.BP_Projectile_BulletBase_C"));
+        auto* rifle = find(L"/Game/MadeInAbyss/Core/Items/Projectile/BP_RifleBullet.BP_RifleBullet_C");
+        if (projectile->GetClassPrivate() != rifle && (!usable(bullets) || !projectile->IsA(bullets))) return;
+        auto* player = pawn_identity.Get();
+        auto* owner = object_field(projectile, L"Owner");
+        auto* instigator = object_field(projectile, L"Instigator");
+        if (!player || (instigator && instigator != player) ||
+            (instigator != player && owner != player && object_field(owner, L"Owner") != player)) return;
+        auto* other = scalar(event, L"Other", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
+        auto* target = other ? *other->ContainerPtrToValuePtr<UObject*>(frame) : nullptr;
+        auto* carrier = applied_enemy_authority.capture ? enemy_mirror.live_enemy(world_hint, carrying_bird) :
+                                                        enemy_mirror.visual_enemy(carrying_bird, world_hint);
+        if (!carrier || target != carrier) return;
+        last_bullet = projectile;
+        if (applied_enemy_authority.capture) bullet_hit_carrier = true;
+        else {
+            if (++shot_serial == 0) ++shot_serial;
+            const std::lock_guard<std::mutex> lock(mailbox);
+            if (desired_enemy_authority == applied_enemy_authority && !outgoing_bird_shot)
+                outgoing_bird_shot = BirdShot{carrying_bird, grip, shot_serial, pvp_local_id};
         }
     }
 
@@ -6920,6 +7084,7 @@ void GameBridge::start() {
             }
             shared->on_footstep(notify, frame, false);
             shared->on_stock_hit(receiver, notify, frame);
+            try { shared->on_bird_shot(receiver, notify, frame); } catch (...) { /* Continue native bullet handling. */ }
             shared->on_companion_damage(receiver, notify, frame);
             try { shared->watch_guest_target_damage(receiver, notify, frame, false); }
             catch (...) { shared->native_enemy_receipts.clear(); }
@@ -6962,6 +7127,7 @@ void GameBridge::stop() {
         impl_->multiplayer_menu.close();
         impl_->cancel_loot_action();
         impl_->silkfang_trap.clear();
+        impl_->release_bird();
         impl_->player_reflections.clear();
         impl_->companion_display.clear();
     }
@@ -7116,7 +7282,9 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
             if (trap.map == host->map) impl_->incoming_silkfang_traps.push_back(trap);
         }
     }
+    const bool occupancy_changed = players.empty() != impl_->desired.empty();
     impl_->desired = std::move(players);
+    if (occupancy_changed) impl_->apply_spawn_role_locked();
     impl_->desired_health = std::move(health);
 }
 
@@ -7159,6 +7327,8 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
     if (!connected || !authority.map) authority = {};
     if (impl_->desired_enemy_authority != authority) {
         impl_->local_enemy_view.reset();
+        impl_->outgoing_bird_shot.reset();
+        impl_->accepted_bird_shot.reset();
         impl_->desired_enemy_authority = authority;
         impl_->apply_spawn_role_locked();
     }
@@ -7195,6 +7365,14 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
 std::vector<GameBridge::SpawnNotice> GameBridge::take_spawn_notices() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     return std::exchange(impl_->local_spawn_notices, {});
+}
+
+std::optional<BirdShot> GameBridge::exchange_bird_shots(MapId map, std::uint32_t generation,
+                                                        std::vector<BirdShot> accepted) {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (!map || map != impl_->desired_enemy_authority.map || generation != impl_->desired_enemy_authority.generation) return {};
+    if (!accepted.empty()) impl_->accepted_bird_shot = accepted.back();
+    return std::exchange(impl_->outgoing_bird_shot, std::nullopt);
 }
 
 void GameBridge::queue_spawn_requests(std::vector<GuestSpawnRequest> requests) {

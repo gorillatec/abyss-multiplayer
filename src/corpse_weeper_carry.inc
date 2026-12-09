@@ -118,12 +118,16 @@ private:
     };
     FlightSpeed flight_speed_;
     BirdCarry approach_target_{}; ///< Target of the active run-in before talon contact.
-    ULONGLONG approach_until_{}, strike_until_{}; ///< A missed swoop always returns control to the stock tree.
+    ULONGLONG pursuit_until_{}, approach_until_{}, strike_until_{}; ///< Bound each attempt before returning control to stock AI.
     ULONGLONG next_sight_{}, next_search_{}, next_course_{}; ///< Bound sight scans and pursuit course updates.
     bool pursuing_{}; ///< Closing the distance before the short talon run-in.
+    bool lane_ready_{}, replanned_{}; ///< One alternate route is allowed within the same attempt.
+    unsigned first_lane_{}; ///< Failed attempts start with a different checked entry.
     FWeakObjectPtr bird_track_; ///< Only the approach or lift montage actually started here.
     Pose destination_; ///< The ordinary flight controller steers toward this world-space location.
     Pose patrol_, run_in_; ///< Pre-dive patrol point and the high end of the sloping attack path.
+    Pose course_target_, strike_aim_, target_center_; ///< Committed waypoints and the last tracked target.
+    ULONGLONG strike_aim_until_{}; ///< Holds the aim briefly while the stock talons animate.
     float run_length_{}, flight_yaw_{}; ///< The movement capsule stays upright; the stock dive animation supplies the lean.
     BirdFlightProgress progress_;
     BirdStrikeIgnore strike_ignore_; ///< Ignore just the struck pawn through claw closure and lift.
@@ -133,9 +137,7 @@ private:
     ULONGLONG next_clearance_{}, next_diagnostic_{};
     Pose checked_goal_{};
     GameBridge::Log diagnostic_{};
-    struct RejectedEntry { FWeakObjectPtr bird; BirdCarry target; ULONGLONG at{}; };
-    std::array<RejectedEntry, 8> rejected_{}; ///< Temporarily skip an obstructed bird-target pair.
-    std::size_t rejected_index_{};
+    BirdRetryHistory retry_history_; ///< Progressively yields failed targets to other eligible party members.
     ULONGLONG steering_at_{}, returning_until_{};
     bool lining_up_{}, diving_{}, pulling_out_{};
     ULONGLONG close_until_{}, flight_end_{}, progress_at_{}, next_grab_{}; ///< Claw closure, flight, progress and rearming.
@@ -207,6 +209,7 @@ private:
     static std::array<AActor*, 3> exclusions(const Candidate& c) { return {c.actor, c.contact_pawn, c.blocker}; }
 
     void remember_target(const Candidate& c) {
+        target_center_ = c.center;
         const auto actors = exclusions(c);
         for (std::size_t i = 0; i < actors.size(); ++i) pass_actors_[i] = actors[i];
     }
@@ -234,21 +237,59 @@ private:
         if (diagnostic_ && now >= next_diagnostic_) { diagnostic_(message); next_diagnostic_ = now + 2500; }
     }
 
-    /// Give other exposed party members a turn when the closest captive has no clear entry.
-    void reject_target(AActor* bird, const BirdCarry& target, ULONGLONG now) {
-        auto& recent = rejected_[rejected_index_++ % rejected_.size()];
-        recent.bird = bird;
-        recent.target = target;
-        recent.at = now;
+    /// After a blocked or stalled leg, try one new checked entry before punting to stock AI.
+    void retry_approach(ULONGLONG now) {
+        if (!strike_until_ && !replanned_) {
+            replanned_ = true;
+            ++first_lane_;
+            lane_ready_ = lining_up_ = diving_ = false;
+            next_course_ = strike_aim_until_ = 0;
+            reset_leg();
+            return;
+        }
+        abandon_approach(now);
+    }
+
+    /// Only a failed attack on this target affects its next opportunity.
+    void abandon_approach(ULONGLONG now) {
+        if (approach_target_.victim) retry_history_.fail(approach_target_, target_center_, now);
+        cancel_approach();
+        next_grab_ = now + 250; // An exposed alternate can enter before the failed target's cooldown ends.
+    }
+
+    /// Remove residual flying velocity when the bird reaches its goal or pauses to pivot.
+    static void brake_bird(AActor* bird) {
+        std::array<float, 3> velocity{};
+        if (!components(bird, L"/Script/Engine.Actor:GetVelocity", velocity) ||
+            !(std::hypot(velocity[0], velocity[1], velocity[2]) > 1.0f)) return;
+        auto* movement = object_field(bird, L"CharacterMovement");
+        auto* stop = function(L"/Script/Engine.MovementComponent:StopMovementImmediately", 0, 1);
+        if (movement && stop && movement->IsA(static_cast<UClass*>(stop->GetOuterPrivate()))) movement->ProcessEvent(stop, nullptr);
+    }
+
+    /// Feed the stock movement component analog input near the waypoint to reduce final overshoot.
+    static bool slow_approach(AActor* bird, const std::array<float, 3>& direction, float strength) {
+        auto* input = function(L"/Script/Engine.Pawn:AddMovementInput", 3, 32);
+        if (!input || !bird->IsA(static_cast<UClass*>(input->GetOuterPrivate()))) return false;
+        const auto size = input->GetParmsSize();
+        auto* world_direction = scalar(input, L"WorldDirection", L"StructProperty", sizeof(direction), size);
+        auto* scale = scalar(input, L"ScaleValue", L"FloatProperty", sizeof(float), size);
+        if (!world_direction || !scale || !scalar(input, L"bForce", L"BoolProperty", 1, size)) return false;
+        alignas(16) std::array<std::byte, 32> frame{};
+        *world_direction->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = direction;
+        *scale->ContainerPtrToValuePtr<float>(frame.data()) = strength;
+        bird->ProcessEvent(input, frame.data());
+        return true;
     }
 
     /// Brake only the bird we are actively steering before relinquishing an obstructed pass to the stock AI.
     bool break_off(AActor* bird, ULONGLONG now, const char* message) {
-        if (approach_target_.victim) reject_target(bird, approach_target_, now);
-        auto* movement = object_field(bird, L"CharacterMovement");
-        auto* stop = function(L"/Script/Engine.MovementComponent:StopMovementImmediately", 0, 1);
-        if (movement && stop && movement->IsA(static_cast<UClass*>(stop->GetOuterPrivate()))) movement->ProcessEvent(stop, nullptr);
-        note(now, message);
+        brake_bird(bird);
+        const char* phase = returning_until_ ? "return" : !approach_target_.victim ? "lift" :
+            pursuing_ ? "pursuit" : lining_up_ ? "lineup" : strike_until_ ? "strike" : "dive";
+        char line[128];
+        std::snprintf(line, sizeof(line), "Corpse-Weeper %s during %s.", message, phase);
+        note(now, line);
         return false;
     }
 
@@ -264,7 +305,7 @@ private:
         if (!goal || !radius || !scalar(call, L"bMove2D", L"BoolProperty", 1, size) ||
             !scalar(call, L"ReturnValue", L"BoolProperty", 1, size)) return false;
         alignas(16) std::array<std::byte, 32> frame{};
-        std::array point{destination_.x, destination_.y, destination_.z};
+        const std::array point{destination_.x, destination_.y, destination_.z};
         const auto at = actor_pose(bird);
         if (!finite(at) || !finite(destination_)) return false;
         const float dx = destination_.x - at.x, dy = destination_.y - at.y, dz = destination_.z - at.z;
@@ -280,25 +321,35 @@ private:
         const float turn = !level_out && bearing_range > 10.0f ?
             std::remainder(std::atan2(look_y, look_x) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
         const bool turning = bearing_range > 150.0f && std::abs(turn) > 55.0f;
-        if (turning || level_out) point = {at.x, at.y, at.z};
-        if (!level_out && !progress_.update(at, destination_, turning, now)) {
-            return break_off(bird, now, "Corpse-Weeper broke off a stalled flight leg.");
+        const float arrival = strike_until_ ? 45.0f : 40.0f;
+        const bool arrived = level_out || range <= arrival;
+        if (arrived) progress_.reset();
+        else if (!progress_.update(at, destination_, turning, now, arrival)) {
+            return break_off(bird, now, turning ? "could not complete its turn" : "stalled");
         }
-        const float arrival = strike_until_ ? 10.0f : 40.0f;
-        if (!turning && !level_out && range > arrival &&
+        if (!turning && !arrived &&
             (now >= next_clearance_ || loot_distance_squared(checked_goal_, destination_) > 80.0f * 80.0f)) {
             const auto clear = bird_flight_clear(bird, at, destination_, current_exclusions(), BirdSweep::body, bystanders);
             if (!clear.value_or(false)) {
-                return break_off(bird, now, clear ? "Corpse-Weeper broke off a blocked flight leg." :
-                                                    "Corpse-Weeper flight clearance unavailable.");
+                return break_off(bird, now, clear ? "found a blocked lane" : "could not verify clearance");
             }
             checked_goal_ = destination_;
             next_clearance_ = now + 100;
         }
         if (orient) flight_yaw_ = std::remainder(flight_yaw_ + std::clamp(turn, -210.0f * dt, 210.0f * dt), 360.0f);
-        std::memcpy(goal->ContainerPtrToValuePtr<void>(frame.data()), point.data(), sizeof(point));
-        *radius->ContainerPtrToValuePtr<float>(frame.data()) = arrival;
-        controller->ProcessEvent(call, frame.data());
+        if (turning || arrived) {
+            brake_bird(bird);
+        } else {
+            constexpr float SlowRange = 160.0f;
+            const bool final_approach = approach_target_.victim && (diving_ || strike_until_);
+            const bool slowed = final_approach && range < SlowRange &&
+                slow_approach(bird, {dx / range, dy / range, dz / range}, std::max(0.25f, range / SlowRange));
+            if (!slowed) {
+                std::memcpy(goal->ContainerPtrToValuePtr<void>(frame.data()), point.data(), sizeof(point));
+                *radius->ContainerPtrToValuePtr<float>(frame.data()) = arrival;
+                controller->ProcessEvent(call, frame.data());
+            }
+        }
         if (orient) bird->K2_SetActorRotation({0.0f, flight_yaw_, 0.0f}, false);
         return true;
     }
@@ -346,16 +397,23 @@ private:
 
     /// Keep a short checked course until it needs refreshing. Try rising or skirting a narrow obstacle.
     bool pursue(AActor* bird, const Pose& at, const Candidate& target, ULONGLONG now, std::span<AActor* const> bystanders) {
-        if (now >= next_course_ || loot_distance_squared(at, destination_) < 100.0f * 100.0f) {
+        if (!next_course_ || loot_distance_squared(at, destination_) < 100.0f * 100.0f ||
+            (now >= next_course_ && loot_distance_squared(course_target_, target.center) > 300.0f * 300.0f)) {
             const auto next = bird_pursuit_waypoint(at, target.center);
             const auto dx = (next.x - at.x) * 0.5f, dy = (next.y - at.y) * 0.5f, dz = (next.z - at.z) * 0.5f;
             const std::array<Pose, 4> options{next, Pose{at.x + dx, at.y + dy, at.z + dz + 340.0f},
                 Pose{at.x + dx - dy, at.y + dy + dx, at.z + dz}, Pose{at.x + dx + dy, at.y + dy - dx, at.z + dz}};
-            const auto open = std::ranges::find_if(options, [&](const Pose& p) {
-                return bird_flight_clear(bird, at, p, exclusions(target), BirdSweep::body, bystanders).value_or(false);
-            });
-            if (open == options.end()) return break_off(bird, now, "Corpse-Weeper lost its flight path to the target.");
+            std::optional<Pose> open;
+            for (std::size_t lane = 0; lane < options.size(); ++lane) {
+                const auto& point = options[(first_lane_ + lane) % options.size()];
+                if (bird_flight_clear(bird, at, point, exclusions(target), BirdSweep::body, bystanders).value_or(false)) {
+                    open = point;
+                    break;
+                }
+            }
+            if (!open) return break_off(bird, now, "lost its flight path");
             destination_ = *open;
+            course_target_ = target.center;
             next_course_ = now + 350;
         }
         return steer(bird, now, bystanders);
@@ -363,6 +421,12 @@ private:
 
 public:
     bool has_victim() const { return victim_end_ != 0; }
+
+    /// A clear lift earns a fresh route history. A contact with no room to lift backs off the same target.
+    void record_pickup(BirdCarry target, ULONGLONG now, bool lifted) {
+        if (lifted) retry_history_.succeeded(target);
+        else retry_history_.fail(target, target_center_, now);
+    }
 
     /// Resolves the scaled collision capsule of the local player or an actual owned stock Party member.
     static std::optional<Candidate> capsule_target(AActor* pawn, BirdCarry target) {
@@ -404,8 +468,10 @@ public:
             if (remaining <= 120.0f * 120.0f) end_flight();
             return;
         }
-        if (approach_target_.victim && (!flight_logic_.pawn.Get() || (!pursuing_ && now >= approach_until_) ||
-            (strike_until_ && now >= strike_until_))) cancel_approach();
+        if (!approach_target_.victim) return;
+        if (!flight_logic_.pawn.Get()) cancel_approach();
+        else if (now >= pursuit_until_ || (approach_until_ && now >= approach_until_) ||
+                 (strike_until_ && now >= strike_until_)) abandon_approach(now);
     }
 
     /// Drives one ordinary sighted swoop, then requires genuine talon contact during its stock strike clip.
@@ -473,12 +539,12 @@ public:
         if (approach_target_.victim) {
             const auto found = std::ranges::find(targets, approach_target_, &Candidate::target);
             if (found == targets.end() || (montage != Strike && montage != Dive &&
-                !flight_montage(montage))) { cancel_approach(); return {}; }
+                !flight_montage(montage))) { abandon_approach(now); return {}; }
             target = &*found;
             if (now >= next_sight_) {
                 next_sight_ = now + 200;
                 if (!can_see(bird, *target, bystanders)) {
-                    cancel_approach();
+                    abandon_approach(now);
                     return {};
                 }
             }
@@ -488,7 +554,6 @@ public:
             const bool hovering = montage == HoverAttack;
             if ((!flight_montage(montage) && montage != Dive && !hovering) || now < next_search_) return {};
             next_search_ = now + 300;
-            for (const auto& recent : rejected_) if (recent.bird.Get() == bird && now - recent.at < 150) return {};
             auto* source = authoritative_spawn_source(bird, bird->GetWorld());
             if (!source) return {};
             float best = std::numeric_limits<float>::infinity();
@@ -498,10 +563,7 @@ public:
                     (hovering && (!candidate.target.companion_slot || candidate.target.death_serial))) continue;
                 if (target && (target->target.death_serial != 0) == (candidate.target.death_serial != 0) && gap >= best) continue;
                 if (target && !target->target.death_serial && candidate.target.death_serial) continue;
-                const bool blocked = std::ranges::any_of(rejected_, [&](const RejectedEntry& recent) {
-                    return recent.target == candidate.target && now - recent.at < 3000 && recent.bird.Get() == bird;
-                });
-                if (blocked || !can_see(bird, candidate, bystanders)) continue;
+                if (!retry_history_.ready(candidate.target, candidate.center, now) || !can_see(bird, candidate, bystanders)) continue;
                 best = gap;
                 target = &candidate;
             }
@@ -511,7 +573,9 @@ public:
             if (!flight_logic_.acquire(bird)) return {};
             begin_steering(bird, now);
             approach_target_ = target->target;
+            pursuit_until_ = now + 25000;
             next_sight_ = now + 200;
+            first_lane_ = retry_history_.attempts(target->target, target->center, now);
             pursuing_ = bird_needs_pursuit(at, target->center);
             if (pursuing_) {
                 if (!bird_montage(bird, Forward)) { cancel_approach(); return {}; }
@@ -525,10 +589,10 @@ public:
         }
         remember_target(*target);
         if (pursuing_ && bird_needs_pursuit(at, target->center)) {
-            if (!pursue(bird, at, *target, now, bystanders)) { reject_target(bird, target->target, now); cancel_approach(); }
+            if (!pursue(bird, at, *target, now, bystanders)) retry_approach(now);
             return {};
         }
-        if (!approach_until_) {
+        if (!lane_ready_) {
             pursuing_ = false;
             patrol_ = at; // Recover near the strike, even after crossing the map to reach it.
             reset_leg();
@@ -553,30 +617,34 @@ public:
                 const auto clear = bird_flight_clear(bird, from, to, ignored, BirdSweep::body, bystanders);
                 unavailable |= !clear.has_value();
                 return clear;
-            });
+            }, first_lane_);
             if (!entry) {
-                reject_target(bird, target->target, now);
                 note(now, unavailable ? "Corpse-Weeper flight clearance unavailable." : "Corpse-Weeper skipped obstructed swoop lanes.");
-                cancel_approach();
+                abandon_approach(now);
                 return {};
             }
             run_in_ = *entry;
             lining_up_ = loot_distance_squared(at, run_in_) > 100.0f * 100.0f;
             run_length_ = std::hypot(strike.x - run_in_.x, strike.y - run_in_.y);
-            approach_until_ = now + ApproachMs;
+            lane_ready_ = true;
+            if (!approach_until_) approach_until_ = now + ApproachMs;
             if (lining_up_ && bird_track_.Get() != find(Forward) && !bird_montage(bird, Forward)) { cancel_approach(); return {}; }
         }
         if (lining_up_) {
             destination_ = run_in_;
             if (loot_distance_squared(at, run_in_) > 100.0f * 100.0f) {
-                if (!steer(bird, now, bystanders)) cancel_approach();
+                if (!steer(bird, now, bystanders)) retry_approach(now);
                 return {};
             }
             lining_up_ = false;
             reset_leg();
         }
         // Lead the native controller along a descent that flattens as the real toes reach the capsule.
-        const Pose strike_goal = strike_origin(*target);
+        if (now >= strike_aim_until_) {
+            strike_aim_ = strike_origin(*target);
+            strike_aim_until_ = now + 125;
+        }
+        const Pose strike_goal = strike_aim_;
         destination_ = strike_goal;
         const auto dx = destination_.x - at.x, dy = destination_.y - at.y;
         const float horizontal = std::hypot(dx, dy);
@@ -593,9 +661,10 @@ public:
         if (toe_gap <= closing * closing && !strike_ignore_.acquire(bird, target->contact_pawn)) {
             cancel_approach(); return {};
         }
-        if (!strike_until_ && volume->can_begin_strike(at, strike_goal, toe_gap)) {
+        if (!strike_until_ && volume->can_begin_strike(at, strike_origin(*target), toe_gap)) {
             if (!bird_montage(bird, Strike)) { cancel_approach(); return {}; }
             strike_until_ = now + 1300;
+            strike_aim_until_ = 0; // The stock strike changes the talon's offset for the committed pass.
             reset_leg();
         } else if (!strike_until_ && !diving_) {
             // Even a short descent uses the authored flight pose until the claws are in range.
@@ -603,7 +672,7 @@ public:
             diving_ = true;
         }
         const Pose facing = volume->facing_point(at, target->center);
-        if (!steer(bird, now, bystanders, &facing)) { cancel_approach(); return {}; }
+        if (!steer(bird, now, bystanders, &facing)) retry_approach(now);
         return {};
     }
 
@@ -625,7 +694,7 @@ public:
             patrol_.z += 350.0f;
         }
         approach_target_ = {};
-        approach_until_ = strike_until_ = 0;
+        pursuit_until_ = approach_until_ = strike_until_ = 0;
         reset_leg();
         destination_ = start; // The normal strike can finish closing its talons before ascent begins.
         if (!steer(bird, now, bystanders)) { end_flight(); return false; }
@@ -697,9 +766,10 @@ public:
         strike_ignore_.clear();
         pass_actors_ = {};
         reset_leg();
-        close_until_ = approach_until_ = strike_until_ = returning_until_ = 0;
+        close_until_ = pursuit_until_ = approach_until_ = strike_until_ = returning_until_ = 0;
         diving_ = lining_up_ = pulling_out_ = pursuing_ = false;
-        next_course_ = 0;
+        lane_ready_ = replanned_ = false;
+        next_course_ = strike_aim_until_ = 0;
         approach_target_ = {};
         steering_at_ = 0;
         flight_speed_.release();

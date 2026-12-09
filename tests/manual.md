@@ -64,6 +64,7 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 11. Watch a bird hovering above Reg in a clearing. Leave Reg exposed and move Lily a few steps away. Check that the bird can switch to its talon attack and lift Reg. Repeat in the other player's party and after ownership changes. If a trunk blocks the swoop, verify the bird never grabs through it.
 12. Let the bird lift a companion through the layer's ascent threshold. Compare the stock symptom particle on both screens and check that it starts once. Interrupt another carry below the threshold and check that the companion has no Curse reaction. In Layers 4 and 5, compare the companion's HP against the authored Curse damage and health floor.
 13. Have a second player stand in the lane of a swoop at the selected target. The bird should pass through the bystander and still reach the selected target. Repeat near an ordinary animal. Only actual body contact should trigger the animal's stock death, and both views should see the result. Compare a near miss and an animal just behind a trunk. On the viewer, check that walking through the bird still leaves its body hittable by a shot.
+14. Stand beside a tree with another player in an open lane. Check that a failed dive gets one alternate route, then gives the exposed player a turn. Step into the clearing to make the original target eligible again. Repeat while running across the approach and check that the bird can land its strike without repeatedly overshooting.
 
 ### Enemy ownership after death
 

@@ -4,6 +4,19 @@
 
 namespace abyss {
 
+/// Close to normal swoop height before lining up the talons, including when the target is uphill.
+inline bool bird_needs_pursuit(const Pose& bird, const Pose& target) {
+    const float height = bird.z - target.z;
+    return std::hypot(bird.x - target.x, bird.y - target.y) > 1200.0f || height > 1200.0f || height < 80.0f;
+}
+
+/// Fly one checked leg toward a point above the target so long chases can follow its movement.
+inline Pose bird_pursuit_waypoint(const Pose& bird, const Pose& target) {
+    const float dx = target.x - bird.x, dy = target.y - bird.y, dz = target.z + 450.0f - bird.z;
+    const float fraction = 1200.0f / std::max(1200.0f, std::hypot(dx, dy, dz));
+    return {bird.x + dx * fraction, bird.y + dy * fraction, bird.z + dz * fraction};
+}
+
 /// Limit the visible nose-up angle while preserving the underlying stock animation.
 inline float bird_attack_lean(float body_degrees, float applied_degrees, float dt) {
     if (!std::isfinite(applied_degrees)) return 0.0f;

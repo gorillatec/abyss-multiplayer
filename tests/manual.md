@@ -61,6 +61,7 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 8. Step into open ground and repeat with the host and guest taking turns as the target. The talons should reach the target without the bird pushing against their capsule. Move aside before the talons arrive on another pass and confirm a miss. After a rescue or miss, check normal collision on the bird's next low pass and walk against the trunk to verify it still blocks the player. Compare the captive's landing with the stock fall in step 3.
 9. Watch a swoop side-on on both screens. The bird should face forward during lineup, dive toward the target, then briefly extend its legs. Repeat with a guest and an owned companion. Look for the captive's feet actually leaving the ground. Compare the grip number on the guest with the duration and height in the host's release message.
 10. Use open ground on Map 10 to let a distant Corpse-Weeper spot a player outside its spawn area. Compare the distance in the owner's pursuit message with the bird's approach on the guest. Break the sight line behind a cliff, then step back into view. When two birds are present, check that both can pursue and only one can carry a captive at a time.
+11. Watch a bird hovering above Reg in a clearing. Leave Reg exposed and move Lily a few steps away. Check that the bird can switch to its talon attack and lift Reg. Repeat in the other player's party and after ownership changes. If a trunk blocks the swoop, verify the bird never grabs through it.
 
 ### Enemy ownership after death
 

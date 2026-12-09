@@ -501,7 +501,8 @@ public:
                 continue;
             }
             row.pose = *pose;
-            if (!actor->GetActorEnableCollision()) row.capsule.reset();
+            // Keep the stock death animation visible while withdrawing its movement and grab target.
+            if (!actor->GetActorEnableCollision() || !PeerHealthHud::living(actor)) row.capsule.reset();
             else if (!row.capsule) row.capsule = RemotePlayerCollision::measure(actor, row.pose);
             sample_action(actor, slot, row, now);
             sample_tool(actor, slot, row, now);

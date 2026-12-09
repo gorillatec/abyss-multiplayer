@@ -4713,6 +4713,8 @@ struct GameBridge::Impl {
     BirdCarry grip{}, abandoned_grip{}; // The latter prevents a blocked captive from reattaching to a stale grip.
     FWeakObjectPtr last_bullet; // Ignore parent and child callbacks for the same impact.
     ULONGLONG next_grab_check{}, grip_started_{}; ///< Local time this grip began or arrived from the map owner.
+    ULONGLONG next_bird_target_report_{}; ///< Rate-limits changes to companion target availability.
+    std::array<unsigned, 3> bird_supporter_counts{}; ///< Last counts recorded by the map owner's bird scan.
     float bird_pickup_z_{}; ///< Owner's bird height at contact, used to report the actual lift.
     std::uint32_t captive_appearance{}; // Peer visit to which this native grab belongs.
     bool bullet_hit_carrier{}; // Owner's own verified contact, consumed on the next native tick.
@@ -5305,8 +5307,9 @@ struct GameBridge::Impl {
 
     /// Assemble one bounded list from the genuine local party and the most recent same-map peer samples.
     std::vector<CorpseWeeperCarry::Candidate> bird_targets(AActor* player, PeerId self, const CompanionRoster& party,
-                                                           const std::vector<RemotePlayer>& peers, const std::vector<BirdBody>& bodies) const {
+                                                           const std::vector<RemotePlayer>& peers, const std::vector<BirdBody>& bodies) {
         std::vector<CorpseWeeperCarry::Candidate> candidates;
+        std::array<unsigned, 3> supporter_counts{}; // Native Party, authenticated remote Party, and slots without a live capsule.
         const auto local_body = CorpseWeeperCarry::capsule_target(player, {self, 0});
         if (local_body) candidates.push_back(*local_body);
         const auto add_party = [&](PeerId owner, const CompanionRoster& companions, const RemotePlayer* peer) {
@@ -5315,20 +5318,26 @@ struct GameBridge::Impl {
                 if (!companion.stock_id || !companion.instance) continue;
                 const BirdCarry target{owner, 0, static_cast<std::uint8_t>(i + 1), companion.instance};
                 if (!peer) {
-                    const auto body = CorpseWeeperCarry::capsule_target(local_captive(player, target), target);
-                    if (body) candidates.push_back(*body);
-                } else if (companion.capsule && valid_companion_capsule(*companion.capsule)) {
+                    auto* pawn = local_captive(player, target);
+                    const auto body = pawn && pawn->GetActorEnableCollision() ?
+                        CorpseWeeperCarry::capsule_target(pawn, target) : std::nullopt;
+                    if (body) {
+                        candidates.push_back(*body);
+                        ++supporter_counts[0];
+                    } else ++supporter_counts[2];
+                } else if (companion.capsule && valid_companion_capsule(*companion.capsule) && finite(companion.pose)) {
                     const auto& shape = *companion.capsule;
                     const auto center = aligned(companion.pose, {shape.offset[0], shape.offset[1], shape.offset[2]});
                     const auto [visual, blocker] = companion_display.swoop_target(*peer, i);
                     candidates.push_back({target, center, shape.radius, shape.half_height, visual, nullptr, blocker});
-                }
+                    ++supporter_counts[1];
+                } else ++supporter_counts[2];
             }
         };
         add_party(self, party, nullptr);
         for (const auto& peer : peers) {
-            if (!peer.peer || peer.map != map || !peer.appearance) continue;
-            if (peer.combat_alive && finite(peer.pose)) {
+            if (!peer.peer || peer.map != map || !peer.appearance || !peer.combat_alive) continue;
+            if (finite(peer.pose)) {
                 const auto proxy = proxies.find(peer.peer);
                 const auto* display = proxy != proxies.end() && proxy->second.appearance == peer.appearance ? &proxy->second : nullptr;
                 const auto native = guest_targets.active_target(peer.peer);
@@ -5347,6 +5356,15 @@ struct GameBridge::Impl {
             const auto center = found->second.center();
             if (center && finite(*center)) candidates.push_back({{body.owner, 0, body.companion_slot, body.companion_instance,
                 body.death_serial}, *center, 36.0f, 40.0f, found->second.actor()});
+        }
+        const auto now = game_time_ms();
+        if (log && supporter_counts != bird_supporter_counts && now >= next_bird_target_report_) {
+            next_bird_target_report_ = now + 2000;
+            bird_supporter_counts = supporter_counts;
+            char line[124];
+            std::snprintf(line, sizeof(line), "Corpse-Weeper companion targets: %u local, %u remote, %u without a live capsule.",
+                          supporter_counts[0], supporter_counts[1], supporter_counts[2]);
+            log(line);
         }
         return candidates;
     }
@@ -5421,8 +5439,13 @@ struct GameBridge::Impl {
                 if (candidates->empty()) { pursuit.flight.cancel_approach(); continue; }
                 const auto victim = pursuit.flight.contact(bird, *candidates, now, log, !carrying_bird);
                 if (!victim) continue;
-                if (!pursuit.flight.start_flight(bird, now)) { pursuit.flight.end_flight(); continue; }
+                if (!pursuit.flight.start_flight(bird, now)) {
+                    if (log && victim->companion_slot) log("Corpse-Weeper touched a companion but could not begin the lift.");
+                    pursuit.flight.end_flight();
+                    continue;
+                }
                 if (!victim->death_serial && victim->victim == self && !captive_movement.follow(local_captive(player, *victim), bird, now, victim->companion_slot != 0)) {
+                    if (log && victim->companion_slot) log("Corpse-Weeper contacted a local companion whose stock movement could not enter a carry.");
                     captive_movement.release_victim();
                     pursuit.flight.end_flight();
                     continue;
@@ -5436,9 +5459,10 @@ struct GameBridge::Impl {
                 const auto remote = std::ranges::find(peers, grip.victim, &RemotePlayer::peer);
                 captive_appearance = remote == peers.end() ? 0 : remote->appearance;
                 if (log) {
-                    char line[128];
-                    std::snprintf(line, sizeof(line), "Corpse-Weeper %u caught %s (grip %u) and began climbing.",
-                                  carrying_bird, grip.companion_slot ? "a companion" : "a player", grip.serial);
+                    char line[150];
+                    std::snprintf(line, sizeof(line), "Corpse-Weeper %u caught %s (grip %u) and began climbing. %s party slot %u.",
+                                  carrying_bird, grip.companion_slot ? "a companion" : "a player", grip.serial,
+                                  grip.victim == self ? "local" : "remote", static_cast<unsigned>(grip.companion_slot));
                     log(line);
                 }
                 std::erase_if(*candidates, [&](const auto& c) { return c.target == *victim; });
@@ -5497,6 +5521,8 @@ struct GameBridge::Impl {
         clear_bird_pursuits();
         for (auto& entry : fallen_allies) entry.second.clear();
         fallen_allies.clear();
+        bird_supporter_counts = {};
+        next_bird_target_report_ = 0;
         next_grab_check = 0;
         multiplayer_menu.close();
         menu_is_open.store(false);

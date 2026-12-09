@@ -19,6 +19,8 @@ private:
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Talons_Attack.AM_1100_Talons_Attack";
     static constexpr auto Forward =
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_Fwd.AM_1100_Move_Fwd";
+    static constexpr auto HoverAttack =
+        L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Hover_Attack.AM_1100_Hover_Attack";
     static constexpr auto StrikeClip =
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Animations/A_1100_Attack_Talons_Attack.A_1100_Attack_Talons_Attack";
     static constexpr auto Ascent =
@@ -249,7 +251,7 @@ private:
     }
 
     /// Issues the stock 3-D motion request and turns the carrier gradually along its flight path.
-    bool steer(AActor* bird, ULONGLONG now) {
+    bool steer(AActor* bird, ULONGLONG now, const Pose* facing = nullptr) {
         auto* controller = object_field(bird, L"Controller");
         auto* call = function(L"/Script/MadeInAbyss.MIAAIControllerBase:FlyMoveTo", 4, 32);
         if (!call || !controller || !controller->IsA(static_cast<UClass*>(call->GetOuterPrivate())) ||
@@ -269,10 +271,13 @@ private:
         const bool level_out = returning_until_ && range <= 120.0f;
         const float dt = static_cast<float>(std::min<ULONGLONG>(now - steering_at_, 100)) / 1000.0f;
         steering_at_ = now;
-        const bool orient = dt > 0.0f && (range > 40.0f || level_out);
-        const float turn = !level_out && horizontal > 10.0f ?
-            std::remainder(std::atan2(dy, dx) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
-        const bool turning = horizontal > 150.0f && std::abs(turn) > 55.0f;
+        const bool orient = dt > 0.0f && (range > 40.0f || level_out || facing);
+        const Pose& look = facing ? *facing : destination_;
+        const float look_x = look.x - at.x, look_y = look.y - at.y;
+        const float bearing_range = std::hypot(look_x, look_y);
+        const float turn = !level_out && bearing_range > 10.0f ?
+            std::remainder(std::atan2(look_y, look_x) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
+        const bool turning = bearing_range > 150.0f && std::abs(turn) > 55.0f;
         if (turning || level_out) point = {at.x, at.y, at.z};
         if (!level_out && !progress_.update(at, destination_, turning, now)) {
             return break_off(bird, now, "Corpse-Weeper broke off a stalled flight leg.");
@@ -475,7 +480,10 @@ public:
                 }
             }
         } else {
-            if ((!flight_montage(montage) && montage != Dive) || now < next_search_) return {};
+            // The stock hover can keep the bird stationary for a full attack. Companions below it
+            // can draw a new talon pass if the same sight and flight checks still allow it.
+            const bool hovering = montage == HoverAttack;
+            if ((!flight_montage(montage) && montage != Dive && !hovering) || now < next_search_) return {};
             next_search_ = now + 300;
             for (const auto& recent : rejected_) if (recent.bird.Get() == bird && now - recent.at < 150) return {};
             auto* source = authoritative_spawn_source(bird, bird->GetWorld());
@@ -483,7 +491,8 @@ public:
             float best = std::numeric_limits<float>::infinity();
             for (const auto& candidate : targets) {
                 const float gap = loot_distance_squared(at, candidate.center);
-                if (!candidate.target.victim || !std::isfinite(gap)) continue;
+                if (!candidate.target.victim || !std::isfinite(gap) ||
+                    (hovering && (!candidate.target.companion_slot || candidate.target.death_serial))) continue;
                 if (target && (target->target.death_serial != 0) == (candidate.target.death_serial != 0) && gap >= best) continue;
                 if (target && !target->target.death_serial && candidate.target.death_serial) continue;
                 const bool blocked = std::ranges::any_of(rejected_, [&](const RejectedEntry& recent) {
@@ -564,7 +573,8 @@ public:
             reset_leg();
         }
         // Lead the native controller along a descent that flattens as the real toes reach the capsule.
-        destination_ = strike_origin(*target);
+        const Pose strike_goal = strike_origin(*target);
+        destination_ = strike_goal;
         const auto dx = destination_.x - at.x, dy = destination_.y - at.y;
         const float horizontal = std::hypot(dx, dy);
         constexpr float Lead = 260.0f;
@@ -580,7 +590,7 @@ public:
         if (toe_gap <= closing * closing && !strike_ignore_.acquire(bird, target->contact_pawn)) {
             cancel_approach(); return {};
         }
-        if (!strike_until_ && toe_gap < 220.0f * 220.0f) {
+        if (!strike_until_ && volume->can_begin_strike(at, strike_goal, toe_gap)) {
             if (!bird_montage(bird, Strike)) { cancel_approach(); return {}; }
             strike_until_ = now + 1300;
             reset_leg();
@@ -589,7 +599,8 @@ public:
             if (!bird_montage(bird, Dive)) { cancel_approach(); return {}; }
             diving_ = true;
         }
-        if (!steer(bird, now)) { cancel_approach(); return {}; }
+        const Pose facing = volume->facing_point(at, target->center);
+        if (!steer(bird, now, &facing)) { cancel_approach(); return {}; }
         return {};
     }
 

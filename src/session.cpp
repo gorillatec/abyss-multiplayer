@@ -46,6 +46,10 @@ constexpr std::uint64_t LootClaimPoseAgeMs = 500; // Require the companion's rec
 constexpr std::uint64_t SpawnFreshnessMs = 500; // Age limit for both the validated position and its queued detection.
 constexpr std::uint64_t SpawnWindowMs = 1000; // Groups near-simultaneous detections and filters repeated native notifications.
 constexpr float MaxEnemyDamage = 1'000.0f; // Bounds one native hit notification.
+/// Retail animal IDs fit this range. Zero leaves the game's generic damage attribution.
+constexpr bool valid_damage_enemy_id(std::uint16_t id) {
+    return !id || (id >= 1000 && id <= 1999);
+}
 constexpr float MaxPvpDamage = 330.0f; // Highest validated stock Pickel offense.
 constexpr float PvpReach = 250.0f; // Maximum distance between player capsules.
 constexpr std::size_t MaxPendingPvp = MaxGuests + 1; // At most one pending swing per party member.
@@ -3453,9 +3457,10 @@ std::vector<SharedHitEffect> Session::take_shared_hit_effects() {
 }
 
 bool Session::send_enemy_damage(const HostEnemyDamage& hit) {
-    const auto& [peer, map, enemy, amount, appearance] = hit;
+    const auto& [peer, map, enemy, amount, appearance, stock_enemy_id] = hit;
     if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit || !map || !enemy || !appearance ||
-        map != local_.map || map != enemy_feed_.view.map || amount <= 0.0f || !valid_scalar(amount, MaxEnemyDamage)) {
+        map != local_.map || map != enemy_feed_.view.map || amount <= 0.0f || !valid_scalar(amount, MaxEnemyDamage) ||
+        !valid_damage_enemy_id(stock_enemy_id)) {
         return false;
     }
     const auto found = guests_.find(peer);
@@ -3479,6 +3484,7 @@ bool Session::send_enemy_damage(const HostEnemyDamage& hit) {
     append(bytes, advance(guest.damage_serial));
     append(bytes, enemy);
     append_scalar(bytes, amount);
+    if (stock_enemy_id) append(bytes, stock_enemy_id);
     enqueue(peer, true, std::move(bytes));
     return true;
 }
@@ -4628,7 +4634,8 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             viewer_epoch == local_.epoch && reader.read(map) && map == local_.map &&
             reader.read(damage.serial) && newer_epoch(damage.serial, received_damage_serial_) &&
             reader.read(damage.enemy) && damage.enemy && reader.scalar(damage.amount, MaxEnemyDamage) &&
-            damage.amount > 0.0f && reader.empty()) {
+            damage.amount > 0.0f &&
+            (reader.empty() || (reader.read(damage.stock_enemy_id) && valid_damage_enemy_id(damage.stock_enemy_id) && reader.empty()))) {
             received_damage_serial_ = damage.serial;
             if (enemy_damage_.size() < MaxPendingEnemyDamage) {
                 enemy_damage_.push_back(damage);

@@ -634,17 +634,22 @@ RequestedSpawnStatus requested_guest_spawn_status(AActor* spawner, bool require_
 }
 
 /// Executes one original spawn record and confirms that the stock owner accepted the live enemy.
-bool activate_guest_spawn(AActor* spawner, bool silkfang = false) {
+bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_view retry_class = {}) {
     using namespace guest_spawn_native;
     const auto& executor = verified_executor();
     const auto host_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole;
-    if (running_spawner || gate_policy.load() != host_policy || !guest_spawn_executor_ready()) return false;
+    const auto policy = gate_policy.load();
+    // A delegated owner can resume an existing exact-stock queue while its ordinary gate is inactive.
+    if (running_spawner || (policy != host_policy && (retry_class.empty() || policy != 0)) ||
+        !guest_spawn_executor_ready()) return false;
     const auto before = state(spawner);
     if (!before.queue || !before.queue->Num() || before.spawned->Num() >= QueueLimit) return false;
+    if (!retry_class.empty() && !spawns_only(spawner, retry_class)) return false;
     if (silkfang) {
         if (before.spawned->Num() != 0 || !shared_silkfang_spawner(spawner, before.world) ||
             silkfang_qte_in_progress(spawner)) return false;
-    } else if (!ordinary_spawner(spawner, before.world)) return false;
+    } else if (!ordinary_spawner(spawner, before.world) &&
+               (retry_class.empty() || !forest_corpse_weeper_spawner(spawner, before.world))) return false;
     auto* destroying = function(L"/Script/Engine.Actor:IsActorBeingDestroyed", 1, 8);
     auto* out = destroying ? scalar(destroying, L"ReturnValue", L"BoolProperty", 1, destroying->GetParmsSize()) : nullptr;
     if (!out) return false;
@@ -658,19 +663,22 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false) {
     if (identity.Get() != spawner || !item || spawner->GetWorld() != before.world ||
         VirtualQuery(readiness, &field_page, sizeof(field_page)) != sizeof(field_page) ||
         field_page.State != MEM_COMMIT || (field_page.Protect & PAGE_GUARD) ||
-        (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1 || (silkfang && !*readiness)) return false;
+        (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1 ||
+        ((silkfang || !retry_class.empty()) && !*readiness) || gate_policy.load() != policy) return false;
     const auto queued = before.queue->Num();
     const auto live = before.spawned->Num();
     {
-        const ReadyLease restore{spawner, identity, item, silkfang ? nullptr : readiness, *readiness};
+        const bool stock_ready = silkfang || !retry_class.empty();
+        const ReadyLease restore{spawner, identity, item, stock_ready ? nullptr : readiness, *readiness};
         running_spawner = spawner;
         allow_one_spawn = true;
-        if (!silkfang) *readiness = 1; // Stock Silkfang readiness and quest selection keep full authority.
+        if (!stock_ready) *readiness = 1; // Handoffs and Silkfang keep the authored readiness checks.
         const auto execute = reinterpret_cast<Execute>(executor.entry);
         if (!execute(spawner, false)) return false;
     }
     if (identity.Get() != spawner || !usable(spawner) || spawner->GetWorld() != before.world ||
         before.queue->Num() != queued - 1 || before.spawned->Num() != live + 1 || !before.spawned->GetData()) return false;
     auto* actor = static_cast<AActor**>(before.spawned->GetData())[live];
-    return usable(actor) && actor->GetWorld() == before.world && authoritative_spawn_source(actor, before.world) == spawner;
+    return usable(actor) && actor->GetWorld() == before.world && authoritative_spawn_source(actor, before.world) == spawner &&
+        (retry_class.empty() || actor->GetClassPrivate()->GetPathName() == retry_class);
 }

@@ -3509,6 +3509,7 @@ class EnemyMirror {
         std::wstring last_placement, last_class;
         Pose last_origin{}; // Pawn origin at that census, separate from the displayed mesh transform.
         ULONGLONG last_living_at{};
+        std::shared_ptr<const EnemySpawnAnchor> spawn_anchor; // Native origin and mesh basis sent once per stock placement.
     };
     /// One sound cue already considered for the current enemy sequence.
     struct SoundMark {
@@ -3561,6 +3562,7 @@ public:
         EnemyView view{map, {}};
         view.enemies.reserve(MaxSharedEnemies);
         prepare_retry(world, map, now);
+        report_import_expiry(now, log);
         if (captured_.map == map) {
             for (auto& previous : captured_.enemies) {
                 const auto source = std::find_if(sources_.begin(), sources_.end(),
@@ -3614,13 +3616,13 @@ public:
             if (!health || !maximum || *health <= 0.0f || *maximum <= 0.0f) return;
             PlayerHealth observed{std::min(*health, *maximum), *maximum};
             bool rebound{};
-            if (!rebind_retry(player, actor, retry_spawner, world, pose, observed, rebound)) return;
+            if (!rebind_retry(player, actor, retry_spawner, world, pose, mesh, observed, rebound)) return;
             if (rebound) {
                 distance = -1; // Publish the restored ID before newly discovered stock enemies.
                 if (log) {
                     char line[112];
-                    std::snprintf(line, sizeof(line), "Map owner recovered animal ID %u at %.1f / %.1f HP after respawn.",
-                                  live_enemy_id(actor), observed.current, observed.maximum);
+                    std::snprintf(line, sizeof(line), "Map owner recovered animal ID %u at %.1f / %.1f HP after %s.",
+                                  live_enemy_id(actor), observed.current, observed.maximum, imported_retry_ ? "handoff" : "respawn");
                     log(line);
                 }
             }
@@ -3669,9 +3671,10 @@ public:
                 if (identity.Get() != candidate.actor) {
                     continue;
                 }
-                if (++next_id_ == 0) {
-                    ++next_id_;
-                }
+                do {
+                    if (++next_id_ == 0) ++next_id_;
+                } while (std::ranges::find(sources_, next_id_, &Source::id) != sources_.end() ||
+                    std::ranges::any_of(survivors_, [&](const auto& row) { return row.enemy.id == next_id_; }));
                 sources_.push_back({EffectIdentity(candidate.actor), identity, next_id_, {}});
                 report_encounter(log, delegated ? "Guest map owner published" : "Host published", candidate.mesh, next_id_, moth);
                 if (log && object_field(candidate.actor, L"OwnerSpawner")) {
@@ -3686,14 +3689,25 @@ public:
             if (source->death_until > now) continue;
             source->death_until = 0;
             if (usable(candidate.retry_spawner)) {
-                if (source->last_spawner.Get() != candidate.retry_spawner) {
+                if (!source->spawn_anchor || source->last_spawner.Get() != candidate.retry_spawner) {
                     source->last_spawner = candidate.retry_spawner;
                     source->last_placement = candidate.retry_spawner->GetPathName();
                     source->last_class = candidate.actor->GetClassPrivate()->GetPathName();
+                    const auto placement = item_name(source->last_placement);
+                    const auto enemy_class = item_name(source->last_class);
+                    if (!placement.empty() && !enemy_class.empty()) {
+                        source->spawn_anchor = std::make_shared<const EnemySpawnAnchor>(EnemySpawnAnchor{
+                            placement, enemy_class, candidate.origin, candidate.pose});
+                    } else {
+                        source->spawn_anchor.reset();
+                    }
                 }
                 source->last_origin = candidate.origin;
                 source->last_living_at = now;
-            } else source->last_living_at = 0; // A sequence or scripted action cannot provide a retry anchor.
+            } else {
+                source->last_living_at = 0; // A sequence or scripted action cannot provide a retry anchor.
+                source->spawn_anchor.reset();
+            }
             if (now >= source->next_presentation) {
                 source->next_presentation = now + 1000;
                 sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, *source);
@@ -3704,6 +3718,7 @@ public:
             view.enemies.push_back({source->id, std::move(candidate.mesh), candidate.pose,
                                     candidate.health, source->animation.descriptor, aim, moth, source->presentation});
             view.enemies.back().flight_angles = candidate.angles;
+            view.enemies.back().spawn_anchor = source->spawn_anchor;
         }
         std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         captured_ = view;
@@ -4019,12 +4034,12 @@ public:
     }
 
     /// A verified retry retains weak source identities. Ordinary travel and session teardown discard them.
-    void clear(bool keep_retry = false) {
+    void clear(bool keep_retry = false, bool keep_replicas = false) {
         bird_poses_.tick(nullptr, game_time_ms());
-        for (auto& [id, replica] : replicas_) {
-            retire(replica);
+        if (!keep_replicas) {
+            for (auto& [id, replica] : replicas_) retire(replica);
+            replicas_.clear();
         }
-        replicas_.clear();
         spawn_retries_.clear();
         if (keep_retry && retry_map_) {
             std::erase_if(sources_, [&](const Source& source) {
@@ -4035,6 +4050,7 @@ public:
             survivors_.clear();
             retry_map_ = 0;
             retry_held_ = false;
+            imported_retry_ = false;
             retry_show_until_ = 0;
         }
         captured_ = {};
@@ -4643,6 +4659,8 @@ struct GameBridge::Impl {
     EnemyAuthority applied_enemy_authority; // Game-thread assignment used to identify replica changes.
     MapId enemy_spawn_map{}; // Current playable map included in the mailbox's spawn policy.
     EnemyView desired_enemies; // Snapshot from the remote map owner, published through the mailbox.
+    std::optional<EnemyView> pending_enemy_restore; // Retained roster for the next local capture tick after a handoff.
+    bool accepted_enemy_restore{}; // A repeated publication must not restore the same generation again.
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
     MapId enemy_authority_map{}; // Reliable world lease, independent of render heartbeat freshness.
     std::vector<EnemyHit> local_hits; // Contacts from the guest's live stock weapon.
@@ -6368,7 +6386,7 @@ struct GameBridge::Impl {
             (retry_pawn && map == death->map && campaign == death->campaign && now - possessed_at < RestorePawnReady))) {
             return; // Ignore stock game-over pawns and wait for the replacement's world to initialize.
         }
-        const bool same_retry = death && death->owner_enemies && map == death->map && campaign == death->campaign;
+        const bool same_retry = death && map == death->map && campaign == death->campaign;
         if (same_retry && (now - death->observed_at < RestorePawnReady || !PeerHealthHud::living(actor))) return;
         const auto shared_menu_world = session_running.load();
         if (menu_session_running != shared_menu_world) {
@@ -6419,6 +6437,7 @@ struct GameBridge::Impl {
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
         EnemyAuthority authority; // Copy the complete lease before touching native actors.
+        std::optional<EnemyView> restore_seed;
         std::vector<BirdBody> bodies;
         PeerId local_peer{};
         std::optional<BirdShot> shot;
@@ -6426,7 +6445,10 @@ struct GameBridge::Impl {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
             if (carry_fallen_enabled) bodies = desired_bodies;
-            if (desired_enemy_authority.map == map) authority = desired_enemy_authority;
+            if (desired_enemy_authority.map == map) {
+                authority = desired_enemy_authority;
+                if (authority.capture) restore_seed = std::exchange(pending_enemy_restore, std::nullopt);
+            }
             local_peer = pvp_local_id;
             shot = std::exchange(accepted_bird_shot, std::nullopt);
             spawn_requests.swap(pending_spawn_requests);
@@ -6442,7 +6464,7 @@ struct GameBridge::Impl {
         const bool delegated = authority.generation != 0;
         if (authority != applied_enemy_authority) {
             clear_bird_pursuits();
-            enemy_mirror.clear();
+            enemy_mirror.clear(false, applied_enemy_authority.map == map && (authority.remote || restore_seed.has_value()));
             guest_enemy_view.clear();
             native_enemy_receipts.clear();
             refill_guest_targets.clear();
@@ -6455,6 +6477,11 @@ struct GameBridge::Impl {
                 log(authority.capture ? "This guest owns stock enemy simulation for the current map." :
                                         "The current map mirrors a guest's stock enemy simulation.");
             }
+        }
+        if (restore_seed) {
+            enemy_mirror.import_retry(*restore_seed);
+            next_enemy_capture = 0;
+            if (log) log("Restoring the previous map owner's enemies from their stock placements.");
         }
         if (guest_triggers_host_spawns.load()) {
             if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests, log)) {
@@ -6498,7 +6525,7 @@ struct GameBridge::Impl {
                                 std::move(companions), sampled_stock, sampled_live};
             if (retry_pawn || same_retry || (death && (map != death->map || campaign != death->campaign))) {
                 player_death.reset();
-                if (log) log(same_retry ? "Map owner respawned on the retained enemy map." :
+                if (log) log(same_retry && death->owner_enemies ? "Map owner respawned on the retained enemy map." :
                                          "The gameplay pawn returned after the stock death sequence.");
             }
             local_at = now;
@@ -6533,7 +6560,9 @@ struct GameBridge::Impl {
         update_pvp(actor, world, remotes, attack, now);
         companion_display.show(actor, world, map, pose, remotes, now, log);
         player_reflections.update(actor, world, proxies, companion_display, now);
-        enemy_mirror.show(world, map, enemies, corpse_view.get(), now, delegated, log);
+        if (!authority.capture || !enemy_mirror.show_pending_retry(world, map, now, log)) {
+            enemy_mirror.show(world, map, enemies, corpse_view.get(), now, delegated, log);
+        }
         if (authority.remote) update_viewer_bird(actor, world, local_peer, enemies, now);
         if (!bodies.empty() || !fallen_allies.empty()) sync_fallen_bodies(world, bodies);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
@@ -7135,7 +7164,6 @@ struct GameBridge::Impl {
                 const bool hold_loot = spawn_role == SpawnRole::host;
                 hold_enemies = applied_enemy_authority.map == map && applied_enemy_authority.capture &&
                                desired_enemy_authority == applied_enemy_authority;
-                if (!hold_loot && !hold_enemies) return false;
                 player_death = PlayerDeath{map, campaign, EffectIdentity(receiver), game_time_ms(), hold_loot,
                                            hold_enemies, applied_enemy_authority.generation};
             }
@@ -7499,6 +7527,8 @@ void GameBridge::stop() {
     impl_->menu_commands.clear();
     impl_->menu_is_open.store(false);
     impl_->desired_enemies = {};
+    impl_->pending_enemy_restore.reset();
+    impl_->accepted_enemy_restore = false;
     impl_->local_enemy_view = {};
     impl_->local_spawn_notices.clear();
     impl_->pending_spawn_requests.clear();
@@ -7535,7 +7565,7 @@ std::optional<LocalPlayer> GameBridge::local_player(RetryHold* retry) const {
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (const auto& death = impl_->player_death) {
         if (retry) *retry = {death->host_loot, death->owner_enemies ? death->map : 0};
-        if (death->owner_enemies) return std::nullopt;
+        return std::nullopt;
     }
     auto player = impl_->local;
     if (player && game_time_ms() - impl_->local_at >= PawnTickGap) {
@@ -7670,6 +7700,8 @@ void GameBridge::set_spawn_role(bool hosting, bool guest) {
         impl_->heal_map_.store(0);
         impl_->desired_enemy_authority = {};
         impl_->desired_enemies = {};
+        impl_->pending_enemy_restore.reset();
+        impl_->accepted_enemy_restore = false;
         impl_->local_enemy_view.reset();
         impl_->player_death.reset();
     }
@@ -7678,7 +7710,7 @@ void GameBridge::set_spawn_role(bool hosting, bool guest) {
 }
 
 void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerId host, MapId host_map,
-                                const EnemyView& view) {
+                                const EnemyView& view, const EnemyView& restore_seed) {
     if (!impl_->active.load()) {
         return;
     }
@@ -7689,14 +7721,20 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
         (!connected || (authority.map && (authority.map != death->map || !authority.capture ||
                                           authority.generation != death->generation)))) {
         death->owner_enemies = false;
-        if (!death->host_loot || !connected) death.reset();
+        if (!connected) death.reset();
     }
     if (impl_->desired_enemy_authority != authority) {
         impl_->local_enemy_view.reset();
         impl_->outgoing_bird_shot.reset();
         impl_->accepted_bird_shot.reset();
         impl_->desired_enemy_authority = authority;
+        impl_->pending_enemy_restore.reset();
+        impl_->accepted_enemy_restore = false;
         impl_->apply_spawn_role_locked();
+    }
+    if (authority.capture && restore_seed.map == authority.map && authority.map && !impl_->accepted_enemy_restore) {
+        impl_->pending_enemy_restore = restore_seed;
+        impl_->accepted_enemy_restore = true;
     }
     impl_->desired_enemies = connected ? view : EnemyView{};
     if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != host_map) {

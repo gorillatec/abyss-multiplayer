@@ -2230,7 +2230,7 @@ void shares_enemies_from_another_map() {
     require(sees_owner_enemy(viewer, 480), "a current owner cannot replay packets from a previous map assignment");
 }
 
-// A verified death suspends the current simulator through the gap in pawn possession.
+// Keep the previous owner through a stock retry when its animals have no transferable native source.
 void retains_enemies_during_owner_retry(PeerId owner_id) {
     Network net{A, B, C};
     auto& host = net.sessions[Host];
@@ -2306,6 +2306,86 @@ void retains_enemies_during_owner_retry(PeerId owner_id) {
     require(!viewer.visible_enemies().map && !arrival.visible_enemies().map &&
             viewer.local_enemy_owner() != arrival.local_enemy_owner(),
             "a genuine departure during retry releases the old roster and assigns a new simulator");
+}
+
+// The stock placement and current injured state survive either direction of a same-map handoff.
+void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id) {
+    constexpr MapId Forest = 10;
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[owner_id];
+    auto& successor = net.sessions[successor_id];
+    auto& viewer = net.sessions[B];
+    auto& other = net.sessions[C];
+    auto here = sample(Forest);
+    here.campaign = Campaign::deep;
+    here.health = PlayerHealth{80, 100};
+    auto away = here;
+    away.map = Second;
+    if (owner_id != Host) host.update(away, 0);
+    owner.update(here, 0);
+    net.flush();
+    successor.update(here, 10);
+    if (successor_id != B) viewer.update(here, 10);
+    other.update(away, 10);
+    net.flush();
+    require(owner.local_enemy_owner(), "the original owner remains in charge until death");
+    const auto generation = owner.enemy_owner_generation();
+
+    const auto anchor = std::make_shared<EnemySpawnAnchor>(EnemySpawnAnchor{
+        "/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Nakikabane_B",
+        "/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C",
+        {50, 12, 128, 180}, {50, 12, -12, 90}});
+    EnemyView native{Forest, {{37, std::string(StockCorpseWeeperMesh), sample(Forest, 125).pose, {41, 90}}}};
+    native.enemies.front().spawn_anchor = anchor;
+    native.enemies.front().carry = {B, 8};
+    owner.update_enemies(native, 20);
+    net.flush();
+    native.enemies.front().pose.x = 190;
+    owner.update_enemies(native, 50);
+    net.flush();
+    native.enemies.front().pose.x = 240;
+    owner.update_enemies(native, 70);
+    std::vector<SessionPacket> late;
+    while (owner.next_packet()) late.push_back(take(owner));
+
+    owner.update(std::nullopt, 80, owner_id == Host, true);
+    net.flush();
+    const auto& seed = successor.enemy_restore_seed();
+    require(successor.local_enemy_owner() && seed.map == Forest && seed.enemies.size() == 1,
+            "a living same-map peer takes over with the complete survivor seed");
+    const auto& saved = seed.enemies.front();
+    // The lobby host already knows its local update, while a guest's held packet has never reached the relay.
+    const float last_authoritative_x = owner_id == Host ? 240.0f : 190.0f;
+    require(saved.id == 37 && saved.health == PlayerHealth{41, 90} && saved.pose.x == last_authoritative_x &&
+            saved.spawn_anchor && *saved.spawn_anchor == *anchor && !saved.carry.victim,
+            "handoff keeps the same enemy, preserves latest pose and HP, and releases the old grip");
+    require(other.visible_enemies().enemies.empty(), "the handoff remains scoped to the occupied map");
+    if (successor_id != B) {
+        require(viewer.visible_enemies().enemies.size() == 1 &&
+                viewer.visible_enemies().enemies.front().pose.x == last_authoritative_x &&
+                viewer.remote_enemy_owner() == successor_id, "the passive viewer keeps the frozen survivor during handoff");
+    }
+    for (const auto& packet : late) deliver(net.sessions[packet.peer], owner_id, packet);
+    net.flush();
+    require(successor.enemy_restore_seed().enemies.front().pose.x == last_authoritative_x,
+            "a late movement packet from the old owner cannot change the handoff snapshot");
+
+    owner.update(here, 100);
+    net.flush();
+    require(!owner.local_enemy_owner() && owner.remote_enemy_owner() == successor_id && successor.local_enemy_owner(),
+            "the respawned owner joins as a viewer and does not take the map back");
+    require(owner_id == Host || successor_id == Host || successor.enemy_owner_generation() != generation,
+            "guest-to-guest handoff advances the generation");
+    native.enemies.front().carry = {};
+    native.enemies.front().pose.x = 275;
+    native.enemies.front().health.current = 30;
+    successor.update_enemies(native, 120);
+    net.flush();
+    const auto& resumed = owner.visible_enemies();
+    require(resumed.enemies.size() == 1 && resumed.enemies.front().id == 37 &&
+            resumed.enemies.front().pose.x == 275 && resumed.enemies.front().health.current == 30,
+            "the restored owner resumes movement and damage on the same enemy");
 }
 
 // A death snapshot stays on its own map and the bird never confuses it with the replacement pawn or supporter.
@@ -4748,6 +4828,9 @@ int main() {
     shares_enemies_from_another_map();
     retains_enemies_during_owner_retry(Host);
     retains_enemies_during_owner_retry(A);
+    migrates_enemies_on_owner_death(Host, A);
+    migrates_enemies_on_owner_death(A, B);
+    migrates_enemies_on_owner_death(A, Host);
     carries_a_death_snapshot(Host, false);
     carries_a_death_snapshot(A, true);
     checks_corpse_weeper_talon_contact();

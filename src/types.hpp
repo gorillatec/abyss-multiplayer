@@ -31,6 +31,7 @@ struct Velocity {
     float x{}; ///< Speed along the world X axis.
     float y{}; ///< Speed along the world Y axis.
     float z{}; ///< Speed along the world Z axis.
+    bool operator==(const Velocity& other) const { return x == other.x && y == other.y && z == other.z; }
 };
 
 /// Unreal world coordinates in centimeters, with facing in degrees.
@@ -40,6 +41,9 @@ struct Pose {
     float z{}; ///< Height along the world Z axis.
     float yaw{}; ///< Heading around the world Z axis.
     Velocity velocity{}; ///< Velocity at the time of this authoritative sample.
+    bool operator==(const Pose& other) const {
+        return x == other.x && y == other.y && z == other.z && yaw == other.yaw && velocity == other.velocity;
+    }
 };
 
 /// Stock mesh slots replicated only when entering view or changing equipment.
@@ -343,7 +347,19 @@ struct BirdShot {
     PeerId shooter{};
 };
 
-/// A display snapshot of an enemy simulated by the host.
+/// Identifies the native actor and its mesh offset for restoring a living enemy after a map-owner change.
+struct EnemySpawnAnchor {
+    std::string placement; ///< Exact cooked placement of the native spawner.
+    std::string enemy_class; ///< Exact cooked Blueprint class, including its variant.
+    Pose actor_pose; ///< Native pawn origin at the anchor sample.
+    Pose mesh_pose; ///< Visible mesh at the same sample.
+    bool operator==(const EnemySpawnAnchor& other) const {
+        return placement == other.placement && enemy_class == other.enemy_class &&
+               actor_pose == other.actor_pose && mesh_pose == other.mesh_pose;
+    }
+};
+
+/// A display snapshot of an enemy simulated by its map owner.
 struct EnemyVisual {
     std::uint32_t id{}; ///< Lifetime identity allocated by the host.
     std::string mesh; ///< Exact cooked SkeletalMesh object path.
@@ -356,6 +372,7 @@ struct EnemyVisual {
     BirdCarry carry{}; ///< Only a living Corpse-Weeper can hold a player.
     std::uint32_t carry_visit{}; ///< Session-supplied lifetime of the captive's map presence.
     std::array<std::uint8_t, 2> flight_angles{}; ///< Stock Corpse-Weeper mesh pitch and roll, in 1/256 turns.
+    std::shared_ptr<const EnemySpawnAnchor> spawn_anchor{}; ///< Reliable restore data sent when the native source changes.
 };
 
 /// A roster applies only to one playable map. Zero clears the roster.

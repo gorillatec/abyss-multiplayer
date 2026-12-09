@@ -62,6 +62,10 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 9. Watch a swoop side-on on both screens. The bird should face forward during lineup, dive toward the target, then briefly extend its legs. Repeat with a guest and an owned companion. Look for the captive's feet actually leaving the ground. Compare the grip number on the guest with the duration and height in the host's release message.
 10. Use open ground on Map 10 to let a distant Corpse-Weeper spot a player outside its spawn area. Compare the distance in the owner's pursuit message with the bird's approach on the guest. Break the sight line behind a cliff, then step back into view. When two birds are present, check that both can pursue and only one can carry a captive at a time.
 
+### Enemy ownership after death
+
+On the copied Map 10 saves, damage a shared enemy and leave both players near it. Let the map owner die. Check that the surviving player's game resumes native simulation with the same animal ID, position, and remaining health. Respawn the first player and check that both games see the same animal continuing from the survivor's simulation. Repeat with a guest as the initial map owner and with the owner alone on the map.
+
 ### Other combat checks
 
 - For Kudara (Shadow), compare the host and guest using the same weapon, combo, and hit location. Read the enemy's HP on the host before and after each strike. Record body hits and weak-point hits separately.

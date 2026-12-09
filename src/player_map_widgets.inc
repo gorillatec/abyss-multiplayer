@@ -1,0 +1,88 @@
+/// One same-map presence projected by the stock map widgets.
+struct PlayerMapPin {
+    PeerId peer{};
+    Pose pose{};
+    UObject* texture{}; ///< Locally generated portrait, when ready.
+};
+
+/// Owns one inert icon in an existing map canvas without modifying the game's saved stamps.
+class PlayerMapMarker {
+    FWeakObjectPtr canvas_, image_, slot_, texture_;
+    std::array<float, 2> center_{};
+    float size_{};
+
+    /// Apply a new portrait through the stock UImage API so Slate updates its cached brush.
+    static bool style(UObject* image, UObject* texture) {
+        if (!menu_ui::set(image, L"/Script/UMG.Image:SetBrushResourceObject", L"ResourceObject",
+                          L"ObjectProperty", texture)) {
+            auto* set_brush = function(L"/Script/UMG.Image:SetBrush", 1, 512);
+            const auto current = menu_ui::image_brush(image);
+            if (!set_brush || !current.type) return false;
+            alignas(16) std::array<std::byte, 512> frame{};
+            const auto brush = menu_ui::struct_storage(set_brush, frame.data(), set_brush->GetParmsSize(),
+                                                        L"InBrush", L"/Script/SlateCore.SlateBrush");
+            const auto* resource = brush.type == current.type ? scalar(brush.type, L"ResourceObject", L"ObjectProperty",
+                sizeof(UObject*), brush.type->GetStructureSize()) : nullptr;
+            if (!resource) return false;
+            brush.field->InitializeValue_InContainer(frame.data());
+            brush.field->CopyCompleteValue(brush.data, current.data);
+            *resource->ContainerPtrToValuePtr<UObject*>(brush.data) = texture;
+            image->ProcessEvent(set_brush, frame.data());
+            brush.field->DestroyValue_InContainer(frame.data());
+        }
+        const std::array<float, 4> color = menu_ui::is_a(texture, L"/Script/Paper2D.PaperSprite") ?
+            std::array{0.44f, 0.82f, 1.0f, 1.0f} : std::array{1.0f, 1.0f, 1.0f, 1.0f};
+        return menu_ui::set(image, L"/Script/UMG.Image:SetColorAndOpacity", L"InColorAndOpacity", L"StructProperty", color);
+    }
+
+public:
+    /// Remove only the widget created by this marker.
+    void clear() {
+        menu_ui::no_args(image_.Get(), L"/Script/UMG.Widget:RemoveFromParent");
+        canvas_ = image_ = slot_ = texture_ = FWeakObjectPtr{};
+        size_ = 0.0f;
+    }
+
+    /// Place a centered icon in the supplied stock canvas coordinates.
+    bool place(UObject* canvas, UObject* tree, std::array<float, 2> center, float size, UObject* texture) {
+        if (!menu_ui::is_a(canvas, L"/Script/UMG.CanvasPanel") || !usable(tree) ||
+            !std::isfinite(center[0]) || !std::isfinite(center[1]) || !(size > 0)) return false;
+        const std::string_view fallback =
+            "/Game/MadeInAbyss/UI/Menu/Map/Textures/SPR_MapDetailPlayer.SPR_MapDetailPlayer";
+        if (!usable(texture)) texture = load_typed_asset(fallback, L"/Script/Paper2D.PaperSprite", L"PaperSprite");
+        if (!usable(texture)) return false;
+        auto* image = image_.Get();
+        auto* slot = slot_.Get();
+        if (canvas_.Get() != canvas || !usable(image) || !usable(slot)) {
+            clear();
+            image = menu_ui::make_widget(tree, L"/Script/UMG.Image");
+            if (!image || !menu_ui::stock_brush(menu_ui::image_brush(image), fallback, {}, false) || !style(image, texture) ||
+                !menu_ui::set(image, L"/Script/UMG.Widget:SetVisibility", L"InVisibility", L"EnumProperty",
+                              std::uint8_t{3})) return false; // ESlateVisibility::HitTestInvisible.
+            slot = menu_ui::add(canvas, image);
+            image_ = image;
+            if (!menu_ui::is_a(slot, L"/Script/UMG.CanvasPanelSlot") ||
+                !menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetAlignment", L"InAlignment", L"StructProperty",
+                              std::array{0.5f, 0.5f}) ||
+                !menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetZOrder", L"InZOrder", L"IntProperty", 5)) {
+                clear();
+                return false;
+            }
+            canvas_ = canvas;
+            slot_ = slot;
+            texture_ = texture;
+        }
+        if (texture_.Get() != texture && style(image, texture)) texture_ = texture;
+        if (!size_ || std::abs(center_[0] - center[0]) >= 0.25f || std::abs(center_[1] - center[1]) >= 0.25f) {
+            if (!menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetPosition", L"InPosition", L"StructProperty", center))
+                return false;
+            center_ = center;
+        }
+        if (size_ != size) {
+            if (!menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetSize", L"InSize", L"StructProperty", std::array{size, size}))
+                return false;
+            size_ = size;
+        }
+        return true;
+    }
+};

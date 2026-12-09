@@ -7,6 +7,7 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | Invite | The guest accepts the host's Steam invite while the game is open. Both clients connect under App ID `1324340`. |
 | Same map | Both logs show the same local map key. Both players see a replica of the other player. |
 | Movement | Move and turn from both sides. The other game updates the replica's position and facing. |
+| Party map icons | Move on the same map and compare the partner's icon with stock landmarks on both minimaps. Check north-locked and rotating settings. Open the detail map, pan and zoom, and compare positions again. Change the partner's hat or head design and verify the portrait updates. Check that the icon clears on travel, death, and leaving the party. |
 | Player collision | Join with the same copied save and separate if both spawn in the same spot. Try to walk through the other player from each window. Both should block movement once separated. Leave or change maps and check the capsule disappears with the remote character. |
 | Stationary | Both players stop. The replicas settle at the latest positions. |
 | Different maps | Travel on one client only. Both clients remove the other player's replica. |

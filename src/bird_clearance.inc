@@ -1,7 +1,9 @@
-/// Sweeps the native bird's upright movement capsule between two proposed root positions.
+enum class BirdSweep { body, talon_sight };
+
+/// Sweeps the bird's movement capsule for flight, or a 1 cm probe between touching combat shapes.
 /// True is a clear route, false is a blocking hit, and an unavailable stock query yields no result.
 std::optional<bool> bird_flight_clear(AActor* bird, const Pose& start, const Pose& end,
-                                      const std::array<AActor*, 3>& targets = {}) {
+                                      const std::array<AActor*, 3>& targets = {}, BirdSweep sweep = BirdSweep::body) {
     if (!usable(bird) || !usable(bird->GetWorld()) || !finite(start) || !finite(end)) return {};
     auto* capsule = object_field(bird, L"CapsuleComponent");
     if (!capsule || capsule != object_field(bird, L"RootComponent") || capsule->GetOuterPrivate() != bird) return {};
@@ -54,8 +56,8 @@ std::optional<bool> bird_flight_clear(AActor* bird, const Pose& start, const Pos
     *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = bird;
     *from->ContainerPtrToValuePtr<Point>(frame.data()) = {start.x, start.y, start.z};
     *to->ContainerPtrToValuePtr<Point>(frame.data()) = {end.x, end.y, end.z};
-    *radius_arg->ContainerPtrToValuePtr<float>(frame.data()) = radius;
-    *height_arg->ContainerPtrToValuePtr<float>(frame.data()) = height;
+    *radius_arg->ContainerPtrToValuePtr<float>(frame.data()) = sweep == BirdSweep::body ? radius : 1.0f;
+    *height_arg->ContainerPtrToValuePtr<float>(frame.data()) = sweep == BirdSweep::body ? height : 1.0f;
     *filter->ContainerPtrToValuePtr<FName>(frame.data()) = profile;
     static_cast<FBoolProperty*>(complex_arg)->SetPropertyValueInContainer(frame.data(), *trace_complex);
     static_cast<FBoolProperty*>(ignore_self)->SetPropertyValueInContainer(frame.data(), true);

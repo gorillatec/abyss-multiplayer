@@ -1,5 +1,6 @@
 /// Drives one ordinary Corpse-Weeper and the locally possessed captive using their stock components.
 class CorpseWeeperCarry {
+    friend class BirdRagdoll; // The cosmetic constraint uses the same two stock talon bones.
 public:
     /// One validated same-map target, with its real or replicated capsule and local visual actor.
     struct Candidate {
@@ -20,6 +21,13 @@ private:
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Animations/A_1100_Attack_Talons_Attack.A_1100_Attack_Talons_Attack";
     static constexpr auto Ascent =
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_GoUp.AM_1100_Move_GoUp";
+    static constexpr auto Dive =
+        L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Dive_Start.AM_1100_Dive_Start";
+    static constexpr auto Pullout =
+        L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Dive_End.AM_1100_Dive_End";
+    static constexpr auto Glide =
+        L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_Glide.AM_1100_Move_Glide";
+    static constexpr ULONGLONG ApproachMs = 8000, WindupMs = 250;
     /// Leases a stock pawn's AI logic without changing its navigation resource or resetting its tree.
     struct LogicLock {
         FWeakObjectPtr pawn, brain, anim;
@@ -65,8 +73,14 @@ private:
     ULONGLONG next_sight_{}; ///< Rechecks native sight and territory as a moving target leaves cover.
     FWeakObjectPtr bird_track_; ///< Only the approach or lift montage actually started here.
     Pose destination_; ///< The ordinary flight controller steers toward this world-space location.
+    Pose patrol_, run_in_; ///< Pre-dive patrol point and the high end of the sloping attack path.
+    float run_length_{}, rest_pitch_{}, rest_roll_{};
+    float flight_yaw_{}, flight_pitch_{}, flight_roll_{}; ///< Smooth orientation while the map owner controls flight.
+    ULONGLONG steering_at_{}, returning_until_{};
+    bool lining_up_{}, diving_{}, pulling_out_{};
     ULONGLONG close_until_{}, flight_end_{}, progress_at_{}, next_grab_{}; ///< Claw closure, flight, progress and rearming.
     float progress_z_{}; ///< Last verified ascent on the real enemy pawn.
+    float return_range_{}; ///< Best remaining path length seen during the current return pass.
     FWeakObjectPtr captive_, carried_by_; ///< Actors participating in the local movement override.
     FWeakObjectPtr held_movement_, victim_capsule_, bird_capsule_; ///< Exact native components whose state we own.
     bool ignore_bird_{}, ignore_victim_{}; ///< Only movement-ignore entries actually added by this carry.
@@ -115,8 +129,20 @@ private:
         return *current->ContainerPtrToValuePtr<std::uint8_t>(movement);
     }
 
-    /// Issues the same three-dimensional motion request as the stock BTTask_FlyingMoveTo tick.
-    bool steer(AActor* bird) const {
+    /// Captures the real patrol point and pose before taking movement control from the behavior tree.
+    void begin_steering(AActor* bird, ULONGLONG now) {
+        patrol_ = actor_pose(bird);
+        const auto rotation = bird->K2_GetActorRotation();
+        rest_pitch_ = static_cast<float>(rotation.GetPitch());
+        rest_roll_ = static_cast<float>(rotation.GetRoll());
+        flight_yaw_ = patrol_.yaw;
+        flight_pitch_ = rest_pitch_;
+        flight_roll_ = rest_roll_;
+        steering_at_ = now;
+    }
+
+    /// Issues the stock 3-D motion request and turns the carrier gradually along its flight path.
+    bool steer(AActor* bird, ULONGLONG now) {
         auto* controller = object_field(bird, L"Controller");
         auto* call = function(L"/Script/MadeInAbyss.MIAAIControllerBase:FlyMoveTo", 4, 32);
         if (!call || !controller || !controller->IsA(static_cast<UClass*>(call->GetOuterPrivate())) ||
@@ -127,11 +153,43 @@ private:
         if (!goal || !radius || !scalar(call, L"bMove2D", L"BoolProperty", 1, size) ||
             !scalar(call, L"ReturnValue", L"BoolProperty", 1, size)) return false;
         alignas(16) std::array<std::byte, 32> frame{};
-        const std::array point{destination_.x, destination_.y, destination_.z};
+        std::array point{destination_.x, destination_.y, destination_.z};
+        const auto at = actor_pose(bird);
+        if (!finite(at) || !finite(destination_)) return false;
+        const float dx = destination_.x - at.x, dy = destination_.y - at.y, dz = destination_.z - at.z;
+        const float horizontal = std::hypot(dx, dy);
+        const float range = std::hypot(horizontal, dz);
+        const bool level_out = returning_until_ && range <= 120.0f;
+        const float dt = static_cast<float>(std::min<ULONGLONG>(now - steering_at_, 100)) / 1000.0f;
+        steering_at_ = now;
+        const bool orient = dt > 0.0f && (range > 40.0f || level_out);
+        if (orient) {
+            const float turn = !level_out && horizontal > 10.0f ?
+                std::remainder(std::atan2(dy, dx) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
+            const bool turning = horizontal > 150.0f && std::abs(turn) > 55.0f;
+            if (turning || level_out) point = {at.x, at.y, at.z}; // Face the new direction before advancing.
+            const float slope = turning || level_out ? 0.0f : std::atan2(dz, horizontal) / DegreesToRadians;
+            const float target_pitch = rest_pitch_ + std::clamp(slope, -32.0f, 28.0f);
+            const float target_roll = rest_roll_ + std::clamp(-0.2f * turn, -16.0f, 16.0f);
+            flight_yaw_ = std::remainder(flight_yaw_ + std::clamp(turn, -210.0f * dt, 210.0f * dt), 360.0f);
+            flight_pitch_ += std::clamp(std::remainder(target_pitch - flight_pitch_, 360.0f), -90.0f * dt, 90.0f * dt);
+            flight_roll_ += std::clamp(std::remainder(target_roll - flight_roll_, 360.0f), -90.0f * dt, 90.0f * dt);
+        }
         std::memcpy(goal->ContainerPtrToValuePtr<void>(frame.data()), point.data(), sizeof(point));
         *radius->ContainerPtrToValuePtr<float>(frame.data()) = 40.0f;
         controller->ProcessEvent(call, frame.data());
+        if (orient) bird->K2_SetActorRotation({flight_pitch_, flight_yaw_, flight_roll_}, false);
         return true;
+    }
+
+    /// Stock hover turns and the end of a dive may yield to a new pass once the previous grip is released.
+    static bool flight_montage(std::wstring_view path) {
+        constexpr std::wstring_view prefix = L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_";
+        if (path.empty()) return true;
+        if (!path.starts_with(prefix)) return false;
+        const auto name = path.substr(prefix.size());
+        return name.starts_with(L"Move_") || name == L"Hover_Start.AM_1100_Hover_Start" ||
+               name == L"Hover_Lt.AM_1100_Hover_Lt" || name == L"Hover_Rt.AM_1100_Hover_Rt" || path == Pullout;
     }
 
     /// Uses the normal bird montage so Unreal samples its real animation, slots and attack notifies.
@@ -186,10 +244,28 @@ public:
 
     /// A missing target, failed steering, or missed strike releases the AI lease.
     void cancel_approach() {
-        if (approach_target_.victim) end_flight();
+        if (approach_target_.victim || returning_until_) end_flight();
     }
 
     void expire_approach(ULONGLONG now) {
+        if (returning_until_) {
+            auto* bird = static_cast<AActor*>(flight_logic_.pawn.Get());
+            if (!usable(bird) || now >= returning_until_ ||
+                native_float(bird, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f) <= 0.0f ||
+                !steer(bird, now)) { end_flight(); return; }
+            const float remaining = loot_distance_squared(actor_pose(bird), patrol_);
+            const float range = std::sqrt(remaining);
+            if (range + 20.0f < return_range_) { return_range_ = range; progress_at_ = now; }
+            if (range > 120.0f && now - progress_at_ > 2500) { end_flight(); return; }
+            if (!pulling_out_ && remaining <= 350.0f * 350.0f) {
+                const auto action = capture_action(bird);
+                if (!action || action->montage == bird_track_.Get()) bird_montage(bird, Pullout);
+                pulling_out_ = true;
+            }
+            if (remaining <= 120.0f * 120.0f && std::abs(flight_pitch_ - rest_pitch_) < 1.0f &&
+                std::abs(flight_roll_ - rest_roll_) < 1.0f) end_flight();
+            return;
+        }
         if (approach_target_.victim && (!flight_logic_.pawn.Get() || now >= approach_until_ ||
             (strike_until_ && now >= strike_until_))) cancel_approach();
     }
@@ -218,12 +294,11 @@ public:
         if (striking && !approach_target_.victim) return {};
 
         const auto at = actor_pose(bird);
-        constexpr auto Move = L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_";
         const Candidate* target{};
         if (approach_target_.victim) {
             const auto found = std::ranges::find(targets, approach_target_, &Candidate::target);
-            if (found == targets.end() || (!montage.empty() && montage != Windup && montage != Strike &&
-                !montage.starts_with(Move))) { cancel_approach(); return {}; }
+            if (found == targets.end() || (montage != Windup && montage != Strike && montage != Dive &&
+                !flight_montage(montage))) { cancel_approach(); return {}; }
             target = &*found;
             if (now >= next_sight_) {
                 next_sight_ = now + 200;
@@ -234,30 +309,68 @@ public:
                 }
             }
         } else {
-            if (!montage.empty() && !montage.starts_with(Move)) return {};
+            if (!flight_montage(montage)) return {};
             auto* source = authoritative_spawn_source(bird, bird->GetWorld());
             if (!source) return {};
-            float best = 1600.0f * 1600.0f;
+            float best = std::numeric_limits<float>::infinity();
             for (const auto& candidate : targets) {
-                const auto gap = loot_distance_squared(at, candidate.center);
-                if (candidate.target.victim && candidate.center.z < at.z && gap < best &&
+                const float height = at.z - candidate.center.z;
+                const float horizontal = std::hypot(at.x - candidate.center.x, at.y - candidate.center.y);
+                const float gap = horizontal * horizontal + height * height;
+                if (candidate.target.victim && height > 0.0f && height <= 3000.0f && horizontal <= 1600.0f && gap < best &&
                     stock_spawn_territory_contains(source, candidate.center) && can_see(bird, candidate)) {
                     best = gap;
                     target = &candidate;
                 }
             }
             if (!target || !flight_logic_.acquire(bird)) return {};
+            begin_steering(bird, now);
             approach_target_ = target->target;
-            approach_until_ = now + 3500;
+            approach_until_ = now + ApproachMs;
             next_sight_ = now + 200;
+            const float dx = target->center.x - at.x, dy = target->center.y - at.y;
+            run_length_ = std::hypot(dx, dy);
+            run_in_ = at;
+            // Gain horizontal separation before diving when a target is nearly directly below the bird.
+            const float height = at.z - target->center.z;
+            const float standoff = std::clamp(0.9f * height, 280.0f, 1400.0f);
+            lining_up_ = height > 275.0f && (run_length_ < standoff * 0.65f || height > run_length_ + 200.0f);
+            if (lining_up_) {
+                const auto yaw = run_length_ > 1.0f ? std::atan2(dy, dx) : at.yaw * DegreesToRadians;
+                run_in_.x = target->center.x - std::cos(yaw) * standoff;
+                run_in_.y = target->center.y - std::sin(yaw) * standoff;
+                run_in_.z = std::min(at.z, target->center.z + 0.7f * standoff + 125.0f);
+                run_length_ = standoff;
+            }
             if (!bird_montage(bird, Windup)) { cancel_approach(); return {}; }
         }
-        // Steer the toes to the target's upper capsule. Native bird movement retains terrain collision.
+        if (lining_up_) {
+            destination_ = run_in_;
+            if (loot_distance_squared(at, run_in_) > 100.0f * 100.0f) {
+                if (!steer(bird, now)) cancel_approach();
+                return {};
+            }
+            lining_up_ = false;
+        }
+        // Lead the native controller along a descent that flattens as the real toes reach the capsule.
         const Pose claw{(feet[0].x + feet[1].x) * 0.5f, (feet[0].y + feet[1].y) * 0.5f,
                        (feet[0].z + feet[1].z) * 0.5f};
         destination_ = {at.x + target->center.x - claw.x, at.y + target->center.y - claw.y,
                         at.z + target->center.z + 0.6f * target->half_height - claw.z};
-        if (!steer(bird)) { cancel_approach(); return {}; }
+        const auto dx = destination_.x - at.x, dy = destination_.y - at.y;
+        const float horizontal = std::hypot(dx, dy);
+        constexpr float Lead = 260.0f;
+        if (horizontal > Lead && run_length_ > Lead && !strike_until_) {
+            const float remaining = std::clamp((horizontal - Lead) / run_length_, 0.0f, 1.0f);
+            destination_.x = at.x + Lead * dx / horizontal;
+            destination_.y = at.y + Lead * dy / horizontal;
+            destination_.z += std::max(0.0f, run_in_.z - destination_.z) * remaining * remaining;
+            if (!diving_ && now >= approach_until_ - ApproachMs + WindupMs) {
+                bird_montage(bird, Dive);
+                diving_ = true;
+            }
+        }
+        if (!steer(bird, now)) { cancel_approach(); return {}; }
         if (!strike_until_ && loot_distance_squared(claw, target->center) < 220.0f * 220.0f) {
             if (!bird_montage(bird, Strike)) { cancel_approach(); return {}; }
             strike_until_ = now + 1300;
@@ -270,11 +383,20 @@ public:
         if (!usable(bird) || bird->GetClassPrivate()->GetPathName() != BirdClass) return false;
         const auto start = actor_pose(bird);
         if (!finite(start)) return false;
-        if (approach_target_.victim ? flight_logic_.pawn.Get() != bird : !flight_logic_.acquire(bird)) return false;
+        if (approach_target_.victim) {
+            if (flight_logic_.pawn.Get() != bird) return false;
+        } else {
+            if (!flight_logic_.acquire(bird)) return false;
+            begin_steering(bird, now);
+            // A natural stock strike has no mod-owned run-in point; regain a short aerial run-up.
+            patrol_.x -= 400.0f * std::cos(start.yaw * DegreesToRadians);
+            patrol_.y -= 400.0f * std::sin(start.yaw * DegreesToRadians);
+            patrol_.z += 350.0f;
+        }
         approach_target_ = {};
         approach_until_ = strike_until_ = 0;
         destination_ = start; // The normal strike can finish closing its talons before ascent begins.
-        if (!steer(bird)) { end_flight(); return false; }
+        if (!steer(bird, now)) { end_flight(); return false; }
         destination_ = {start.x + 600 * std::cos(start.yaw * DegreesToRadians),
                         start.y + 600 * std::sin(start.yaw * DegreesToRadians), start.z + 1600};
         progress_z_ = start.z;
@@ -296,13 +418,36 @@ public:
         const auto at = actor_pose(bird);
         if (!finite(at) || at.z >= destination_.z - 50.0f) return false;
         if (at.z > progress_z_ + 10.0f) { progress_z_ = at.z; progress_at_ = now; }
-        return now < progress_at_ + 1200 && steer(bird);
+        return now < progress_at_ + 1200 && steer(bird, now);
+    }
+
+    /// After dropping the victim, fly back into normal swoop range before resuming stock patrol.
+    void finish_carry(ULONGLONG now) {
+        auto* bird = static_cast<AActor*>(flight_logic_.pawn.Get());
+        if (!usable(bird) || !finite(patrol_) ||
+            native_float(bird, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f) <= 0.0f) {
+            end_flight();
+            return;
+        }
+        close_until_ = 0;
+        destination_ = patrol_;
+        returning_until_ = now + 12000;
+        return_range_ = std::sqrt(loot_distance_squared(actor_pose(bird), patrol_));
+        progress_at_ = now;
+        const auto action = capture_action(bird);
+        if (!action || (action->montage && (action->montage == bird_track_.Get() ||
+            flight_montage(action->montage->GetPathName())))) bird_montage(bird, Glide);
     }
 
     /// Returns the bird's stock behavior tree to its original control.
     void end_flight() {
-        close_until_ = approach_until_ = strike_until_ = 0;
+        close_until_ = approach_until_ = strike_until_ = returning_until_ = 0;
+        diving_ = lining_up_ = pulling_out_ = false;
         approach_target_ = {};
+        auto* bird = static_cast<AActor*>(flight_logic_.pawn.Get());
+        if (usable(bird) && steering_at_ && native_float(bird, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.0f) > 0.0f)
+            bird->K2_SetActorRotation({rest_pitch_, actor_pose(bird).yaw, rest_roll_}, false);
+        steering_at_ = 0;
         stop_montage(flight_logic_.anim.Get(), bird_track_.Get());
         bird_track_ = FWeakObjectPtr{};
         flight_logic_.release();

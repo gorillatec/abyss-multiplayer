@@ -67,7 +67,17 @@ public:
     /// Stores the host preference before changing the running session.
     bool save_pvp(bool enabled) const noexcept;
 
+    /// Loads the host's preference for carrying dead players and companions.
+    bool carry_dead_enabled() const noexcept;
+
+    /// Persists the Corpse-Weeper rule independently of PvP and the selected autosave.
+    bool save_carry_dead(bool enabled) const noexcept;
+
 private:
+    /// Reads an enabled flag from this host's account directory.
+    bool host_rule_enabled(const wchar_t* filename) const noexcept;
+    /// Atomically replaces one host rule before updating the lobby.
+    bool save_host_rule(const wchar_t* filename, bool enabled) const noexcept;
     std::filesystem::path directory_; // Local directory owned by the authenticated host.
     std::filesystem::path root_; // Campaign directory shared by all the host's profiles.
     std::string server_name_{"Abyss Multiplayer"}; // Default label for the original profile.

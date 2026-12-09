@@ -2,6 +2,7 @@ std::optional<float> native_float(UObject* object, const wchar_t* path);
 
 /// Keeps one query-only player capsule at the remote pawn's raw network position.
 struct RemotePlayerCollision {
+    friend class BirdRagdoll; // The cosmetic corpse uses the same checked native collision setters.
 private:
     static constexpr std::uint8_t PawnPlayer = 29; // Retail ECC_GameTraceChannel16.
     static constexpr std::uint8_t Ignore = 0, Block = 2, QueryOnly = 1;

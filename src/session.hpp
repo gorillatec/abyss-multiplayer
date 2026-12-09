@@ -56,7 +56,10 @@ public:
     void on_message(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
 
     /// Samples the local player at a monotonic millisecond timestamp.
-    void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false);
+    void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false,
+                bool retain_owner_enemies = false);
+    /// Enemy identity survives a confirmed owner retry, independently of the pawn's visibility.
+    bool owner_enemies_suspended() const { return retry_enemy_map_.has_value(); }
 
     /// Existing stock loot awards must leave before a returning host advertises its pawn again.
     bool host_loot_suspended() const { return suspended_loot_campaign_.has_value(); }
@@ -77,6 +80,13 @@ public:
     bool abort_bird_carry(std::uint32_t enemy, BirdCarry carry);
     /// Consumes confirmed shots awaiting release by this map's simulation owner.
     std::vector<BirdShot> take_bird_shots();
+    /// Allows the lobby host to enable temporary dead player and companion targets.
+    void set_carry_dead(bool enabled);
+    bool carry_dead_enabled() const { return carry_dead_; }
+    /// Reports one stock death for the local player or their current stock supporter.
+    bool report_bird_body(const BirdBody& body);
+    /// Returns the current map's bounded body snapshots for local presentation and bird selection.
+    std::vector<BirdBody> bird_bodies() const;
     /// Retains the legacy host combat scope across temporary gaps in the motion feed.
     MapId enemy_authority_map() const;
     /// Reports motion freshness independently of reliable enemy lifetime.
@@ -222,6 +232,7 @@ private:
         std::uint32_t latest_action{}; // Monotonic stock animation instance last received.
         std::uint32_t last_enemy_attack{}; // Last accepted hit for this map visit.
         std::uint32_t last_bird_shot{}; // Latest firearm contact accepted in this map visit.
+        std::uint32_t last_body_serial{}; // Monotonic stock death receipt from this connection.
         std::uint32_t last_pvp_attack{}; // One victim per authenticated stock swing.
         std::optional<std::uint64_t> pvp_attack_at{};
         std::uint64_t pose_at{}; // Arrival time of the latest authenticated position.
@@ -254,6 +265,7 @@ private:
         EnemyFeed feed;
         std::uint16_t relay_sequence{}; // Orders accepted changes independently of the incoming sequence.
         std::uint32_t dropping_enemy{}, dropping_carry{}; // One owner notification per active grip.
+        bool retrying{}; // The authenticated owner has lost its pawn during a stock death retry.
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -277,7 +289,7 @@ private:
 
     /// Handles the controlled pawn entering a different map or leaving gameplay.
     void change_map(MapId map, const Pose& pose, std::uint32_t level = 0,
-                    Campaign campaign = Campaign::unknown, bool retain_host_loot = false);
+                    Campaign campaign = Campaign::unknown, bool retain_host_loot = false, bool retain_owner_enemies = false);
 
     /// Sends the guest's current map and initial pose to the host reliably.
     void send_map();
@@ -350,9 +362,20 @@ private:
     void send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
                                  const EnemyVisual& enemy, std::uint32_t generation = 0);
     /// Clears the old map's enemy authority and notifies guests that received it.
-    void clear_enemies();
+    void clear_enemies(bool keep_roster = false);
     /// Refreshes assignments when an authenticated presence or map visit changes.
     void reconcile_enemy_maps();
+    /// Reserves or releases an existing assignment on the lobby host when its owner's presence changes.
+    void update_retry_owner(PeerId peer, const Presence& after, bool hold);
+    /// Host-owned body announcement, expiry and release handling.
+    bool record_bird_body(BirdBody body, const Presence& source, std::uint32_t appearance);
+    void send_bird_body(PeerId peer, std::uint32_t epoch, const BirdBody& body, std::uint32_t remaining_ms);
+    void receive_bird_body(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    void settle_bird_body(BirdCarry prior, const Pose& pose, const EnemyView& after, Campaign campaign);
+    void clear_missing_body_grips();
+    void send_body_rule(PeerId viewer);
+    /// Drops transient combat state from a retained roster and starts a fresh reliable revision.
+    static void freeze_survivors(EnemyFeed& feed, MapId map);
     /// Resolves a captive in the authenticated map and campaign, relative to one peer's view.
     std::uint32_t bird_victim_visit(const BirdCarry& carry, MapId map, Campaign campaign, PeerId viewer) const;
     /// Drops a cached grip when its authenticated companion slot is cleared or replaced.
@@ -461,6 +484,8 @@ private:
 
     EnemyFeed enemy_feed_; // Current local publisher or received roster.
     std::map<EnemyMapKey, EnemyMap> enemy_maps_; // Host only, bounded by occupied maps.
+    std::optional<EnemyMapKey> retry_enemy_map_; // Owner's world while the local pawn is absent.
+    bool awaiting_enemy_census_{}; // A missing bridge sample cannot clear the returned owner's survivors.
     PeerId assigned_enemy_owner_{}; // Guest-only authority announced by the lobby host.
     std::uint32_t assigned_enemy_generation_{}; // Rejects packets from an earlier map owner.
     std::uint32_t enemy_owner_counter_{}; // Host allocates a fresh generation per assignment.
@@ -473,6 +498,10 @@ private:
     std::uint32_t submitted_enemy_attack_{}; // Prevents multiple local intents for one swing.
     std::uint32_t submitted_bird_shot_{}; // Deduplicates local stock projectile contacts.
     std::vector<BirdShot> bird_shots_; // Bounded owner inbox for the active grab.
+    struct BodyRecord { BirdBody body; std::uint64_t expires{}; };
+    std::vector<BodyRecord> bodies_; // Host tracks occupied maps; guests retain only their own map.
+    bool carry_dead_{}; // Defaults off and follows the host's setting.
+    std::uint32_t body_rule_revision_{}, local_body_serial_{};
     BirdCarry last_native_carry_{}; // Pins a grab to the victim's original visit through map travel.
     std::uint32_t last_carry_enemy_{}, last_carry_visit_{};
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.

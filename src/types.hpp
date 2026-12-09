@@ -314,10 +314,25 @@ struct BirdCarry {
     std::uint32_t serial{}; ///< Advances for each grab.
     std::uint8_t companion_slot{}; ///< Zero selects the player. Stock companion slots start at one.
     std::uint32_t companion_instance{}; ///< Exact companion occupying the slot when caught.
+    std::uint32_t death_serial{}; ///< A nonzero serial selects the recorded body from that death.
     bool operator==(const BirdCarry& other) const {
         return victim == other.victim && serial == other.serial && companion_slot == other.companion_slot &&
-               companion_instance == other.companion_instance;
+               companion_instance == other.companion_instance && death_serial == other.death_serial;
     }
+};
+
+/// A short-lived cosmetic player or companion body, independent of its owner's next playable pawn.
+struct BirdBody {
+    PeerId owner{};
+    std::uint32_t death_serial{};
+    std::uint8_t companion_slot{};
+    std::uint32_t companion_instance{};
+    MapId map{};
+    Campaign campaign{};
+    std::uint32_t visit{}; ///< Host-issued appearance that reported the death.
+    Pose pose{};
+    std::shared_ptr<const CharacterAppearance> assets;
+    bool spent{}; ///< A dropped body can finish its local physics without starting a second grab.
 };
 
 /// A confirmed local firearm projectile touched this particular carry on a viewer.
@@ -340,6 +355,7 @@ struct EnemyVisual {
     std::shared_ptr<const EnemyPresentation> presentation{}; ///< Cached native cosmetic assets.
     BirdCarry carry{}; ///< Only a living Corpse-Weeper can hold a player.
     std::uint32_t carry_visit{}; ///< Session-supplied lifetime of the captive's map presence.
+    std::array<std::uint8_t, 2> flight_angles{}; ///< Stock Corpse-Weeper mesh pitch and roll, in 1/256 turns.
 };
 
 /// A roster applies only to one playable map. Zero clears the roster.

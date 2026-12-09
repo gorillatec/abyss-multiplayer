@@ -1,0 +1,70 @@
+#include "enemy_retry.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+using namespace abyss;
+
+namespace {
+
+/// Builds a saved native actor at a known placement, separate from its displayed mesh offset.
+EnemyRetryRecord survivor(std::uint32_t id, float x, float hp, const wchar_t* placement, const wchar_t* type) {
+    EnemyVisual animal{};
+    animal.id = id;
+    animal.health = {hp, 100};
+    return {animal, {x, 0, 0}, placement, type};
+}
+
+/// Keeps these regression checks active for Release builds.
+void require(bool ok, const char* description) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", description);
+        std::exit(1);
+    }
+}
+
+} // namespace
+
+/// Reconciles two identical species without binding the wrong placement, variant, or dead resident.
+int main() {
+    const auto placement = L"/Game/Map10:PersistentLevel.Spawner_A";
+    const auto species = L"/Game/Enemies/BP_1100Nakikabane_C";
+    std::vector<EnemyRetryRecord> remaining{
+        survivor(40, 49, 0, placement, species),
+        survivor(41, 49, 75, L"/Game/Map10:PersistentLevel.Spawner_B", species),
+        survivor(42, 49, 75, placement, L"/Game/Enemies/OtherVariant_C"),
+        survivor(45, 60, 75, placement, species),
+        survivor(44, 40, 30, placement, species),
+    };
+    const auto match = [&](float x) { return nearest_retry_enemy(remaining, placement, species, {x, 0, 0}); };
+    require(!match(std::numeric_limits<float>::quiet_NaN()), "invalid actor position is never rebound");
+    remaining[3].original_present = true;
+    require(match(60) == std::size_t{4}, "a surviving native actor keeps its original ID even while hidden");
+    remaining[3].original_present = false;
+    require(match(59) == std::size_t{3}, "the nearest surviving animal wins among matching placements and classes");
+    const auto first = match(50);
+    require(first == std::size_t{4}, "equal distances choose the lower persistent ID independently of insertion order");
+    remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(*first));
+    const auto second = match(49);
+    require(second == std::size_t{3} && remaining[*second].enemy.id == 45, "a second replacement receives the remaining survivor");
+    remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(*second));
+    require(!match(49), "dead residents and animals from other placements or classes cannot fill a missing survivor");
+
+    const auto a = L"/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Nakikabane_A";
+    const auto b = L"/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Nakikabane_B";
+    const auto bird = L"/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C";
+    auto saved = survivor(50, 100, 25, a, bird);
+    saved.enemy.mesh = StockCorpseWeeperMesh;
+    std::vector<EnemyRetryRecord> forest{saved};
+    require(nearest_retry_enemy(forest, a, bird, {}) == 0 && !forest_lottery_retry(forest, a, bird, 1),
+            "the exact Forest source always uses normal reconciliation");
+    require(forest_lottery_retry(forest, b, bird, 1) == 0, "one living Forest bird can retain its ID across the A/B lottery");
+    require(!forest_lottery_retry(forest, b, bird, 2) && !forest_lottery_retry(forest, b, species, 1) &&
+            !forest_lottery_retry(forest, placement, bird, 1), "ambiguous, wrong-class and other map candidates are refused");
+    forest.front().original_present = true;
+    require(!forest_lottery_retry(forest, b, bird, 1), "a surviving original cannot be replaced by a reroll");
+    forest.front().original_present = false;
+    forest.push_back(saved);
+    require(!forest_lottery_retry(forest, b, bird, 1), "two saved Forest birds cannot claim one new resident");
+}

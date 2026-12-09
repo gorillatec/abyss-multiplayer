@@ -20,6 +20,10 @@ You can see companions that other players bring to the same map. Each companion 
 
 In Deep in Abyss, a Corpse-Weeper can swoop down, catch a player or their companion in its talons, and climb. Shoot the carrying bird to free the captive. They fall from their current height.
 
+The host can enable **Carry fallen allies** in F6. A bird can then take a recently fallen player or companion. The body swings from the talons using its stock physics, and the player can respawn independently.
+
+If the player simulating a map dies, the party keeps the shared enemy roster through a same-map retry. The mod retains living animals’ IDs and matches returning stock encounters to restore their health and position.
+
 Legacy ore deposits, including the wall ores in Netherworld Gate, use the host's placements. Guests can excavate an in-range deposit with a stock pickaxe. The host rolls the stock reward and grants it once to the player who mines the deposit.
 
 The host saves player checkpoints by Steam account. They include location, facing, health, hunger, stamina, money, backpack contents, storage and key items, item durability, equipment, the selected weapon or tool, and hired companions. Poison, numbness, and limb injuries include their remaining duration. Rejoin the same host in the same campaign to restore your checkpoint.

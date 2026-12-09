@@ -171,7 +171,7 @@ class MultiplayerMenu {
     enum class Control { pick_slot, pick_empty, pick_player, invite, leave, save, new_slot, load, duplicate, delete_slot,
                          new_server, host_invite_only, host_public, browse_public, refresh_public, close_public,
                          join_public, teleport, teleport_all, heal, kick, ban, dismiss_actions,
-                         banned_list, close_bans, unban, pvp, confirm, cancel, close };
+                         banned_list, close_bans, unban, pvp, carry_dead, confirm, cancel, close };
 
     /// Chooses the stock brush and text alignment for a control.
     enum class Art { action, slot, orange, red };
@@ -315,6 +315,7 @@ public:
         case Control::unban: send(MenuAction::unban, found->second.id); return;
         case Control::teleport_all: confirm(object, MenuAction::teleport_all); return;
         case Control::pvp: send(MenuAction::pvp); return;
+        case Control::carry_dead: send(MenuAction::carry_dead); return;
         }
     }
 
@@ -556,9 +557,14 @@ private:
             !menu_ui::set_text(entry_, L"/Script/UMG.EditableTextBox:SetHintText", L"InText", L"Slot or server name (optional)")) return false;
         ban_toggle_ = button(Control::banned_list, L"Banned list", 0, Art::slot);
         public_toggle_ = button(Control::browse_public, L"Browse Public Servers");
+        auto* carry_dead = button(Control::carry_dead, L"Carry fallen allies off");
+        if (!carry_dead) return false;
+        menu_ui::set_text(carry_dead, L"/Script/UMG.Widget:SetToolTipText", L"InToolTipText",
+                          L"Allow Corpse-Weepers to pick up dead players and companions.");
         return place(button(Control::close, L"Close"), 824, 83, 132, 46) &&
                place(button(Control::invite, L"Invite Friends"), 764, 159, 192, 46) &&
                place(button(Control::new_slot, L"New save"), 64, 432, 148, 48) &&
+               place(carry_dead, 224, 432, 266, 48) &&
                place(button(Control::teleport_all, L"Teleport everyone"), 526, 432, 430, 48) &&
                build_pvp() &&
                place(button(Control::new_server, L"New server"), 723, 495, 233, 45) &&
@@ -841,6 +847,10 @@ private:
             case Control::pvp:
                 enabled &= host;
                 caption = view.pvp_enabled ? L"PvP on" : L"PvP off";
+                break;
+            case Control::carry_dead:
+                enabled &= host;
+                caption = view.carry_dead_enabled ? L"Carry fallen allies on" : L"Carry fallen allies off";
                 break;
             case Control::pick_slot:
             case Control::pick_empty:

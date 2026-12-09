@@ -30,8 +30,13 @@ public:
     void start();
     /// Stops publication and schedules retirement of the bridge's visual actors.
     void stop();
-    /// Returns the latest playable map and pose while the snapshot is fresh.
-    std::optional<LocalPlayer> local_player(bool* retain_host_loot = nullptr) const;
+    /// Authority retained while the stock game replaces its dead player pawn.
+    struct RetryHold {
+        bool host_loot{}; ///< Keeps the lobby host's existing loot on a retry.
+        MapId enemy_map{}; ///< A confirmed death of the local enemy simulator on this map.
+    };
+    /// Reads the pawn and its retry hold from the same game-thread snapshot.
+    std::optional<LocalPlayer> local_player(RetryHold* retry = nullptr) const;
     /// Queues an authoritative checkpoint to apply to the local pawn on the game thread.
     void request_restore(PlayerCheckpoint checkpoint, bool same_map_only = false);
     /// Queues an authenticated host heal or the host's own heal in its current map.
@@ -69,6 +74,10 @@ public:
                          const EnemyView& view);
     /// Exchanges real local bullet hits and victim interruptions with the current enemy simulator.
     std::optional<BirdShot> exchange_bird_shots(MapId map, std::uint32_t generation, std::vector<BirdShot> accepted);
+    /// Drains genuine local player and Party deaths before the network pump changes their map presence.
+    std::vector<BirdBody> take_bird_bodies();
+    /// Supplies only bodies accepted by the lobby host for this client's current map.
+    void publish_bird_bodies(bool enabled, std::vector<BirdBody> bodies);
     /// Moves guest stock spawn requests to the session pump.
     std::vector<SpawnNotice> take_spawn_notices();
     /// Hands authenticated guest requests to the host's stock spawner owner.

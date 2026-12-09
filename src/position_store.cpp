@@ -528,22 +528,38 @@ std::optional<PositionStore> PositionStore::activate_profile(std::string_view na
 }
 
 bool PositionStore::pvp_enabled() const noexcept {
+    return host_rule_enabled(L"pvp-enabled.dat");
+}
+
+bool PositionStore::save_pvp(bool enabled) const noexcept {
+    return save_host_rule(L"pvp-enabled.dat", enabled);
+}
+
+bool PositionStore::carry_dead_enabled() const noexcept {
+    return host_rule_enabled(L"carry-dead-enabled.dat");
+}
+
+bool PositionStore::save_carry_dead(bool enabled) const noexcept {
+    return save_host_rule(L"carry-dead-enabled.dat", enabled);
+}
+
+bool PositionStore::host_rule_enabled(const wchar_t* filename) const noexcept {
     try {
         const auto account = root_.parent_path();
         if (account.empty()) return false;
-        std::ifstream setting(account / L"pvp-enabled.dat", std::ios::binary);
+        std::ifstream setting(account / filename, std::ios::binary);
         return read_line(setting) == "1" && setting.peek() == std::char_traits<char>::eof() && !setting.bad();
     } catch (...) {
         return false;
     }
 }
 
-bool PositionStore::save_pvp(bool enabled) const noexcept {
+bool PositionStore::save_host_rule(const wchar_t* filename, bool enabled) const noexcept {
     try {
         const auto account = root_.parent_path();
         if (account.empty()) return false;
         fs::create_directories(account);
-        return commit(account / L"pvp-enabled.dat", enabled ? "1\n" : "0\n");
+        return commit(account / filename, enabled ? "1\n" : "0\n");
     } catch (...) {
         return false;
     }

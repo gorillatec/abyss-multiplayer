@@ -387,6 +387,16 @@ public:
     /// Matches a previously discovered genuine native local supporter still in its assigned Party slot.
     bool owns(const UObject* actor) const { return owned_slot(actor).has_value(); }
 
+    /// Copies the native Party slot identity before the stock companion finishes its death event.
+    bool describe_death(const UObject* actor, BirdBody& body) const {
+        const auto slot = owned_slot(actor);
+        if (!slot || !roster_[*slot].instance || !roster_[*slot].assets) return false;
+        body.companion_slot = static_cast<std::uint8_t>(*slot + 1);
+        body.companion_instance = roster_[*slot].instance;
+        body.assets = roster_[*slot].assets;
+        return true;
+    }
+
     /// Resolves only a living roster identity that still occupies its original native Party slot.
     AActor* party_pawn(std::uint8_t slot, std::uint32_t instance) const {
         if (!slot || slot > slots_.size() || !instance || roster_[slot - 1].instance != instance) return nullptr;

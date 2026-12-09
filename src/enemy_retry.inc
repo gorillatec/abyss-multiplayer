@@ -1,0 +1,146 @@
+    MapId retry_map_{}; ///< The retry checkpoint belongs to one map and its current ownership assignment.
+    std::vector<EnemyRetryRecord> survivors_; ///< Unmatched animals, bounded by the published roster.
+    bool retry_held_{}; ///< Set at owner death until a replacement pawn starts its first census.
+    ULONGLONG retry_show_until_{}, next_retry_spawn_{};
+    std::size_t retry_cursor_{}; ///< Rotate queued stock spawn attempts among missing residents.
+
+public:
+    /// Save real, living residents before the engine tears down a dead owner's world.
+    void hold_retry(UWorld* world, MapId map) {
+        if (retry_held_ || !map || captured_.map != map) return;
+        if (retry_map_ != map) survivors_.clear();
+        retry_map_ = map;
+        retry_held_ = true;
+        const auto now = game_time_ms();
+        for (auto row : captured_.enemies) {
+            if (survivors_.size() >= MaxSharedEnemies) break;
+            if (!(row.health.current > 0) || std::ranges::any_of(survivors_, [&](const auto& saved) {
+                return saved.enemy.id == row.id;
+            })) continue;
+            const auto source = std::ranges::find(sources_, row.id, &Source::id);
+            if (source == sources_.end() || !source->last_living_at || source->death_until) continue;
+            auto position = source->last_origin;
+            auto placement = source->last_placement;
+            auto* actor = static_cast<AActor*>(source->live.Get());
+            if (usable(actor)) {
+                if (!usable(world) || actor->GetWorld() != world) continue;
+                auto* spawner = authoritative_spawn_source(actor, world);
+                const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+                if (!spawner || !hp || *hp <= 0) continue;
+                position = actor_pose(actor);
+                placement = spawner->GetPathName();
+                row.health.current = std::min(*hp, row.health.maximum);
+            } else if (now - source->last_living_at > 1000) continue; // Cleanup can precede the local death callback.
+            if (placement.empty() || source->last_class.empty() || !finite(position)) continue;
+            row.pose.velocity = {};
+            row.carry = {};
+            row.carry_visit = 0;
+            row.animation.reset(); // An interrupted attack must not restart on retry.
+            survivors_.push_back({std::move(row), position, std::move(placement), source->last_class});
+        }
+    }
+
+private:
+    /// Reserve surviving UE weak identities before matching any replacement of the same species.
+    void prepare_retry(UWorld* world, MapId map, ULONGLONG now) {
+        if (!retry_map_) return;
+        if (retry_map_ != map) {
+            survivors_.clear();
+            retry_held_ = false;
+            retry_map_ = 0;
+        }
+        if (retry_held_) {
+            retry_held_ = false;
+            retry_show_until_ = now + 5000; // Allow stock streaming and the native spawn queue to settle.
+            next_retry_spawn_ = now + 1000;
+        }
+        for (auto it = survivors_.begin(); it != survivors_.end();) {
+            auto& saved = *it;
+            const auto source = std::ranges::find(sources_, saved.enemy.id, &Source::id);
+            auto* original = source == sources_.end() ? nullptr : static_cast<AActor*>(source->live.Get());
+            saved.original_present = usable(original) && original->GetWorld() == world;
+            const auto hp = saved.original_present ? native_float(original, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth") : std::nullopt;
+            if (hp && *hp <= 0) it = survivors_.erase(it); // The original died while the owner was absent.
+            else ++it;
+        }
+    }
+
+    /// Restore the native pawn origin and current HP once a replacement's stock components are ready.
+    static bool restore_retry_actor(AActor* actor, const EnemyRetryRecord& saved, float hp, float maximum, bool move) {
+        const float target = std::min(saved.enemy.health.current, maximum);
+        auto* call = function(L"/Script/MadeInAbyss.MIACharacterBase:SetHealth", 1, sizeof(float));
+        auto* value = call ? scalar(call, L"NewHealth", L"FloatProperty", sizeof(float), call->GetParmsSize()) : nullptr;
+        if (!value || !actor->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+        const auto before = actor_pose(actor);
+        if (move && (loot_distance_squared(before, saved.actor_pose) > 1.0f ||
+             std::abs(std::remainder(before.yaw - saved.actor_pose.yaw, 360.0f)) > 0.1f) && !set_pose(actor, saved.actor_pose)) return false;
+        if (std::abs(hp - target) <= 0.01f) return true;
+        float frame{};
+        *value->ContainerPtrToValuePtr<float>(&frame) = target;
+        actor->ProcessEvent(call, &frame);
+        return std::abs(native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(-1) - target) <= 0.01f;
+    }
+
+    /// Binds at most one saved identity. A surviving native actor retains its current AI, pose and HP.
+    bool rebind_retry(AActor* player, AActor* actor, AActor* spawner, UWorld* world, const Pose& position,
+                      PlayerHealth& health, bool& rebound) {
+        if (survivors_.empty()) return true;
+        const auto known = live_enemy_id(actor);
+        if (known) {
+            const auto existing = std::ranges::find_if(survivors_, [known](const auto& row) { return row.enemy.id == known; });
+            if (existing != survivors_.end()) {
+                survivors_.erase(existing);
+                rebound = true;
+            }
+            return true;
+        }
+        const auto type = actor->GetClassPrivate()->GetPathName();
+        if (std::ranges::none_of(survivors_, [&](const auto& row) { return !row.original_present && row.enemy_class == type; })) return true;
+        if (!spawner) return true;
+        const auto placement = spawner->GetPathName();
+        auto index = nearest_retry_enemy(survivors_, placement, type, position);
+        bool move = true;
+        if (!index && forest_corpse_weeper_spawner(spawner, world) && forest_lottery_retry(survivors_, placement, type, 1)) {
+            std::size_t living{}; // An eligible original at either source always takes priority over a reroll.
+            const bool enumerated = for_each_enemy(player, world, [&](AActor* other) {
+                if (living > 1 || other->GetClassPrivate() != actor->GetClassPrivate()) return;
+                if (!forest_corpse_weeper_spawner(ordinary_enemy_spawner(other, world), world)) return;
+                const auto hp = native_float(other, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+                if (!hp || *hp > 0.0f) ++living; // An unreadable native row cannot establish uniqueness.
+            });
+            if (enumerated) index = forest_lottery_retry(survivors_, placement, type, living);
+            if (index) move = stock_spawn_territory_contains(spawner, survivors_[*index].actor_pose);
+        }
+        if (!index) return true;
+        const auto& saved = survivors_[*index];
+        const auto weak = enemy_identity(actor);
+        if (weak.Get() != actor || !restore_retry_actor(actor, saved, health.current, health.maximum, move)) return false;
+        sources_.push_back({EffectIdentity(actor), weak, saved.enemy.id, {}});
+        health.current = std::min(saved.enemy.health.current, health.maximum);
+        survivors_.erase(survivors_.begin() + static_cast<std::ptrdiff_t>(*index));
+        rebound = true;
+        return true;
+    }
+
+    /// Consume only an existing single-species ordinary stock queue when its source has no unclaimed residents.
+    void retry_stock_spawn(UWorld* world, ULONGLONG now) {
+        if (survivors_.empty() || now < next_retry_spawn_) return;
+        next_retry_spawn_ = now + 1000;
+        for (std::size_t n = 0; n < survivors_.size(); ++n) {
+            const auto& saved = survivors_[retry_cursor_++ % survivors_.size()];
+            if (saved.original_present) continue;
+            auto* source = find(saved.placement.c_str());
+            if (!usable(source) || !ordinary_spawner(source, world) || !spawns_only(source, saved.enemy_class)) continue;
+            auto* spawner = static_cast<AActor*>(source);
+            const auto* residents = stock_spawned_enemies(source);
+            if (!residents || !has_queued_guest_spawn(spawner)) continue;
+            const auto* actors = static_cast<AActor* const*>(residents->GetData());
+            bool unclaimed{};
+            for (int i = 0; i < residents->Num(); ++i) {
+                if (usable(actors[i]) && !live_enemy_id(actors[i])) { unclaimed = true; break; }
+            }
+            if (unclaimed) continue;
+            activate_guest_spawn(spawner); // The native owner initializes and registers its pawn normally.
+            break;
+        }
+    }

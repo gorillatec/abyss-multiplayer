@@ -145,6 +145,7 @@ int main() {
     const PositionStore legacy(base);
     require(legacy.save(FirstPlayer, second) && legacy.save(SecondPlayer, second), "could not seed legacy autosave");
     require(!legacy.pvp_enabled(), "PvP must start off");
+    require(!legacy.carry_dead_enabled(), "dead-target pickup must start off");
     const CheckpointRecords playing{{FirstPlayer, first}};
     const auto id = legacy.save_slot(0, R"(A "named" save\Deep)", FirstPlayer, playing);
     require(id && *id == 1, "failed to create a named slot");
@@ -158,13 +159,18 @@ int main() {
             "snapshot lost the host's latest point or offline player's checkpoint");
 
     require(legacy.save_pvp(true), "failed to persist PvP enable");
+    require(!legacy.carry_dead_enabled() && legacy.save_carry_dead(true), "dead-target pickup is an independent opt-in");
     const auto other_campaign = scratch.path / L"host" / L"hello" / L"players";
     const auto fresh = legacy.activate_profile("New relay lobby");
     require(fresh && fresh->server_name() == "New relay lobby" && !fresh->load(FirstPlayer) &&
             matches(*legacy.load(FirstPlayer), second), "fresh server inherited or changed default checkpoints");
     require(fresh->pvp_enabled() && PositionStore(other_campaign).pvp_enabled(), "PvP did not follow the host across profiles/campaigns");
+    require(fresh->carry_dead_enabled() && PositionStore(other_campaign).carry_dead_enabled(),
+            "dead-target pickup preference did not follow the host across profiles/campaigns");
     require(!PositionStore(scratch.path / L"other-host" / L"deep" / L"players").pvp_enabled(),
             "PvP settings leaked across host accounts");
+    require(!PositionStore(scratch.path / L"other-host" / L"deep" / L"players").carry_dead_enabled(),
+            "dead-target pickup setting leaked across host accounts");
     require(PositionStore::open_active(base).server_name() == "New relay lobby", "active profile was not persisted");
     require(!fresh->activate_profile("Broken save", {{FirstPlayer, invalid}}),
             "activated a partially seeded profile");
@@ -179,6 +185,8 @@ int main() {
     const auto prior = loaded->load_slot(*id);
     require(prior && matches((*prior)[0].second, first), "autosave mutated the named snapshot");
     require(loaded->save_pvp(false) && !PositionStore::open_active(base).pvp_enabled(), "PvP disable did not persist");
+    require(loaded->carry_dead_enabled() && loaded->save_carry_dead(false) && !PositionStore::open_active(base).carry_dead_enabled(),
+            "disabling dead-target pickup did not persist independently of PvP");
     require(loaded->save_slot(*id, {}, FirstPlayer, {{FirstPlayer, second}}) == id &&
             loaded->slots()[0].name == slots[0].name, "overwrite replaced the existing name");
     const std::string escaped_label(120, '\\');

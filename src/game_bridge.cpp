@@ -3410,6 +3410,7 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
                       MothVariant moth = MothVariant::stock_1200) {
     if (!log) return;
     const char* species = moth == MothVariant::strength_sucker ? "Strength-sucker" : stock_silkfang_mesh(mesh) ? "Silkfang" :
+        mesh == StockCorpseWeeperMesh ? "Corpse-Weeper" :
         mesh.starts_with("/Game/MadeInAbyss/Enemies/1180Fuchiitachi/") ? "Man-toyer" :
         mesh.starts_with("/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/") ? "Vine-stopper" : nullptr;
     if (!species) return;
@@ -5047,6 +5048,7 @@ struct GameBridge::Impl {
 
     /// Releases only the native flight and movement resources held for this particular encounter.
     void release_bird() {
+        bird_flight.cancel_approach();
         bird_flight.release_victim();
         if (carrying_bird && applied_enemy_authority.capture) bird_flight.end_flight();
         carrying_bird = 0;
@@ -5056,44 +5058,100 @@ struct GameBridge::Impl {
         captive_appearance = 0;
     }
 
+    /// Resolves the actual local party member whose movement this client can change.
+    AActor* local_captive(AActor* player, BirdCarry target) const {
+        return target.companion_slot ? companion_capture.party_pawn(target.companion_slot, target.companion_instance) : player;
+    }
+
+    /// Assemble one bounded list from the genuine local party and the most recent same-map peer samples.
+    std::vector<CorpseWeeperCarry::Candidate> bird_targets(AActor* player, PeerId self, const CompanionRoster& party,
+                                                           const std::vector<RemotePlayer>& peers) const {
+        std::vector<CorpseWeeperCarry::Candidate> candidates;
+        const auto local_body = CorpseWeeperCarry::capsule_target(player, {self, 0});
+        if (local_body) candidates.push_back(*local_body);
+        const auto add_party = [&](PeerId owner, const CompanionRoster& companions, const RemotePlayer* peer) {
+            for (std::size_t i = 0; i < companions.size(); ++i) {
+                const auto& companion = companions[i];
+                if (!companion.stock_id || !companion.instance) continue;
+                const BirdCarry target{owner, 0, static_cast<std::uint8_t>(i + 1), companion.instance};
+                if (!peer) {
+                    const auto body = CorpseWeeperCarry::capsule_target(local_captive(player, target), target);
+                    if (body) candidates.push_back(*body);
+                } else if (companion.capsule && valid_companion_capsule(*companion.capsule)) {
+                    const auto& shape = *companion.capsule;
+                    const auto center = aligned(companion.pose, {shape.offset[0], shape.offset[1], shape.offset[2]});
+                    candidates.push_back({target, center, shape.radius, shape.half_height, companion_display.sight_target(*peer, i)});
+                }
+            }
+        };
+        add_party(self, party, nullptr);
+        for (const auto& peer : peers) {
+            if (!peer.peer || peer.map != map || !peer.appearance) continue;
+            if (peer.combat_alive && finite(peer.pose)) {
+                const auto proxy = proxies.find(peer.peer);
+                auto* visual = proxy != proxies.end() && proxy->second.appearance == peer.appearance ?
+                    static_cast<AActor*>(proxy->second.actor.Get()) : nullptr;
+                candidates.push_back({{peer.peer, 0}, peer.pose, local_body ? local_body->radius : LootPlayerRadiusCm,
+                                      local_body ? local_body->half_height : LootPlayerHalfHeightCm, visual});
+            }
+            add_party(peer.peer, peer.companions, &peer);
+        }
+        return candidates;
+    }
+
     /// Runs native talon contact and flight on the map owner. A grip transition forces a roster update.
     void update_owner_bird(AActor* player, UWorld* world, PeerId self, const std::vector<RemotePlayer>& peers,
-                           const std::optional<BirdShot>& shot, ULONGLONG now, std::optional<EnemyView>& sample) {
+                           const CompanionRoster& party, const std::optional<BirdShot>& shot, ULONGLONG now,
+                           std::optional<EnemyView>& sample) {
         const auto previous = grip;
         const auto& roster = enemy_mirror.roster();
+        bird_flight.expire_approach(now);
         if (carrying_bird) {
             const auto present = std::ranges::find(roster.enemies, carrying_bird, &EnemyVisual::id);
             auto* bird = present != roster.enemies.end() && present->health.current > 0 ?
                 enemy_mirror.live_enemy(world, carrying_bird) : nullptr;
+            auto* captive = grip.victim == self ? local_captive(player, grip) : nullptr;
             const bool captive_present = grip.victim == self ?
-                native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 :
+                captive && native_float(captive, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 :
                 std::any_of(peers.begin(), peers.end(), [&](const RemotePlayer& peer) {
-                    return peer.peer == grip.victim && peer.appearance == captive_appearance && peer.map == map && peer.combat_alive;
+                    if (peer.peer != grip.victim || peer.appearance != captive_appearance || peer.map != map) return false;
+                    if (!grip.companion_slot) return peer.combat_alive;
+                    return grip.companion_slot <= peer.companions.size() &&
+                           peer.companions[grip.companion_slot - 1].instance == grip.companion_instance;
                 });
             if (!bird || !captive_present || !guest_combat_world(player, world) || bullet_hit_carrier ||
                 (shot && shot->enemy == carrying_bird && shot->carry == grip) ||
-                !bird_flight.flight_active(now) || (grip.victim == self && !bird_flight.follow(player, bird, now))) {
+                !bird_flight.flight_active(now) || (captive && !bird_flight.follow(captive, bird, now, grip.companion_slot != 0))) {
                 release_bird();
                 if (log) log("Corpse-Weeper released its captive.");
             }
         } else if (self && now >= next_grab_check && roster.map == map && campaign == Campaign::deep) {
             next_grab_check = now + 33;
+            std::optional<std::vector<CorpseWeeperCarry::Candidate>> candidates;
             for (const auto& row : roster.enemies) {
                 if (row.health.current <= 0 || row.mesh != StockCorpseWeeperMesh || !guest_combat_world(player, world)) continue;
                 auto* bird = enemy_mirror.live_enemy(world, row.id);
-                const auto victim = bird_flight.contact(bird, player, self, peers);
+                if (!bird) continue;
+                if (!candidates) candidates = bird_targets(player, self, party, peers);
+                const auto victim = bird_flight.contact(bird, *candidates, now);
                 if (!victim || !bird_flight.start_flight(bird, now)) continue;
-                if (*victim == self && !bird_flight.follow(player, bird, now)) {
+                if (victim->victim == self && !bird_flight.follow(local_captive(player, *victim), bird, now, victim->companion_slot != 0)) {
                     bird_flight.release_victim();
                     bird_flight.end_flight();
                     break;
                 }
                 if (++grab_serial == 0) ++grab_serial;
                 carrying_bird = row.id;
-                grip = {*victim, grab_serial};
-                const auto remote = std::ranges::find(peers, *victim, &RemotePlayer::peer);
+                grip = *victim;
+                grip.serial = grab_serial;
+                const auto remote = std::ranges::find(peers, grip.victim, &RemotePlayer::peer);
                 captive_appearance = remote == peers.end() ? 0 : remote->appearance;
-                if (log) log("Corpse-Weeper caught a player and began climbing.");
+                if (log) {
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "Corpse-Weeper %u caught %s (grip %u) and began climbing.",
+                                  carrying_bird, grip.companion_slot ? "a companion" : "a player", grip.serial);
+                    log(line);
+                }
                 break;
             }
         }
@@ -5118,12 +5176,19 @@ struct GameBridge::Impl {
             carrying_bird = row->id;
             grip = row->carry;
             local_grip_deadline = now + 10000;
+            if (log) {
+                char line[128];
+                std::snprintf(line, sizeof(line), "Received Corpse-Weeper %u carrying %s (grip %u).", carrying_bird,
+                              grip.companion_slot ? "a companion" : "a player", grip.serial);
+                log(line);
+            }
         }
         if (grip.victim != self || grip == abandoned_grip) return;
         auto* bird = enemy_mirror.visual_enemy(carrying_bird, world);
-        if (now < local_grip_deadline && guest_combat_world(player, world) &&
-            native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 &&
-            (bird ? bird_flight.follow(player, bird, now) : !bird_flight.has_victim())) return;
+        auto* captive = local_captive(player, grip);
+        if (now < local_grip_deadline && captive && guest_combat_world(player, world) &&
+            native_float(captive, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 &&
+            (bird ? bird_flight.follow(captive, bird, now, grip.companion_slot != 0) : !bird_flight.has_victim())) return;
         bird_flight.release_victim();
         abandoned_grip = grip;
         const std::lock_guard<std::mutex> lock(mailbox);
@@ -6150,7 +6215,7 @@ struct GameBridge::Impl {
             // A solo map still sends the latest census for arrivals without sampling every motion tick.
             enemies_sample = enemy_mirror.refresh(world, now);
         }
-        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, shot, now, enemies_sample);
+        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, companions, shot, now, enemies_sample);
         EnemyView enemies;
         std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;

@@ -387,6 +387,13 @@ public:
     /// Matches a previously discovered genuine native local supporter still in its assigned Party slot.
     bool owns(const UObject* actor) const { return owned_slot(actor).has_value(); }
 
+    /// Resolves only a living roster identity that still occupies its original native Party slot.
+    AActor* party_pawn(std::uint8_t slot, std::uint32_t instance) const {
+        if (!slot || slot > slots_.size() || !instance || roster_[slot - 1].instance != instance) return nullptr;
+        auto* actor = static_cast<AActor*>(slots_[slot - 1].actor.Get());
+        return usable(actor) && owned_slot(actor) == static_cast<std::size_t>(slot - 1) ? actor : nullptr;
+    }
+
     /// Retains a verified stock hit at the actual contact, expressed relative to the local mesh origin.
     void observe_damage(AActor* victim, const std::array<float, 3>& point, const std::array<float, 3>& normal,
                         ULONGLONG now) {

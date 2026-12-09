@@ -560,8 +560,9 @@ void notice_existing_guest_spawn(AActor* actor) {
     using namespace guest_spawn_native;
     const auto guest_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | GuestRole;
     if (gate_policy.load() != guest_policy || !usable(actor)) return;
-    auto* source = authoritative_spawn_source(actor, actor->GetWorld());
-    if (source) record_spawn_notice(source);
+    auto* world = actor->GetWorld();
+    auto* source = authoritative_spawn_source(actor, world);
+    if (source && !forest_corpse_weeper_spawner(source, world)) record_spawn_notice(source);
 }
 
 /// Reports a pending stock attempt once the possessed guest actually enters its native territory.

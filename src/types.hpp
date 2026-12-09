@@ -269,6 +269,38 @@ enum class MothVariant : std::uint8_t { stock_1200, stock_1201, strength_sucker 
 inline constexpr std::string_view StockMothMesh = "/Game/MadeInAbyss/Enemies/1200Chou/Meshes/SK_1200_Body.SK_1200_Body";
 inline constexpr std::string_view StockCorpseWeeperMesh = "/Game/MadeInAbyss/Enemies/1100Nakikabane/Meshes/SK_1100_Body.SK_1100_Body";
 
+/// Forest bird placements notify stock story logic and can only supply existing residents.
+enum class StockSpawnerPlacement { unsupported, ambient, forest_bird };
+
+/// Matches the native event flags for the placement. Missing SDK fields leave the encounter local.
+inline bool stock_spawner_event_flags(StockSpawnerPlacement kind, std::optional<bool> invoke_event,
+                                      std::optional<bool> event_battle) {
+    return kind != StockSpawnerPlacement::unsupported && event_battle == false &&
+           invoke_event == (kind == StockSpawnerPlacement::forest_bird);
+}
+
+/// Classifies an authored enemy spawner path relative to the stock Maps directory.
+inline StockSpawnerPlacement stock_spawner_placement(std::wstring_view name) {
+    const auto digits = name.substr(0, 2);
+    if (digits.size() != 2 || digits.find_first_not_of(L"0123456789") != name.npos) return StockSpawnerPlacement::unsupported;
+    name.remove_prefix(digits.size());
+    const auto consume = [&name](std::wstring_view prefix) {
+        if (name.substr(0, prefix.size()) != prefix) return false;
+        name.remove_prefix(prefix.size());
+        return true;
+    };
+    if (!consume(L"/Enemies/M") || !consume(digits) || !consume(L"_Enemies")) return StockSpawnerPlacement::unsupported;
+    const bool deep = (digits == L"10" || digits == L"11") && consume(L"_D");
+    if (!consume(L".M") || !consume(digits) || !consume(L"_Enemies") || (deep && !consume(L"_D")) ||
+        !consume(L":PersistentLevel.") || name.empty() || name.find_first_of(L"./:") != name.npos) return StockSpawnerPlacement::unsupported;
+    // The Forest of Temptation's Deep supplement contains two stock Corpse-Weeper spawners.
+    if (deep && digits == L"10") {
+        return name == L"Spawn_Nakikabane_A" || name == L"Spawn_Nakikabane_B" ?
+            StockSpawnerPlacement::forest_bird : StockSpawnerPlacement::unsupported;
+    }
+    return StockSpawnerPlacement::ambient;
+}
+
 /// Squared distance in cm from a talon to the center segment of the vertical player capsule.
 inline float bird_talon_gap_squared(const Pose& talon, const Pose& center, float radius, float half_height) {
     const float dx = talon.x - center.x, dy = talon.y - center.y;
@@ -276,11 +308,16 @@ inline float bird_talon_gap_squared(const Pose& talon, const Pose& center, float
     return dx * dx + dy * dy + dz * dz;
 }
 
-/// Identifies the playable victim and one grab by the current map owner.
+/// Identifies a captive in one player's current stock party and a particular grab by the map owner.
 struct BirdCarry {
-    PeerId victim{};
-    std::uint32_t serial{};
-    bool operator==(const BirdCarry& other) const { return victim == other.victim && serial == other.serial; }
+    PeerId victim{}; ///< Player whose game controls the captive.
+    std::uint32_t serial{}; ///< Advances for each grab.
+    std::uint8_t companion_slot{}; ///< Zero selects the player. Stock companion slots start at one.
+    std::uint32_t companion_instance{}; ///< Exact companion occupying the slot when caught.
+    bool operator==(const BirdCarry& other) const {
+        return victim == other.victim && serial == other.serial && companion_slot == other.companion_slot &&
+               companion_instance == other.companion_instance;
+    }
 };
 
 /// A confirmed local firearm projectile touched this particular carry on a viewer.

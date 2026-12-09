@@ -2358,6 +2358,94 @@ void shares_corpse_weeper_carry(PeerId owner_id) {
     }
 }
 
+// Exercises the same carrier against a remote party slot on host- and guest-simulated maps.
+void shares_companion_carry(PeerId owner_id) {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& simulator = net.sessions[owner_id];
+    auto& party = net.sessions[B];
+    auto& rescuer = net.sessions[C];
+    auto here = sample(First, 60);
+    here.campaign = Campaign::deep;
+    auto away = here;
+    away.map = Second;
+    auto with_reg = here;
+    with_reg.companions[1] = companion(2, 17, 80);
+    host.update(owner_id == Host ? here : away, 0);
+    net.sessions[A].update(here, 0);
+    party.update(with_reg, 0);
+    rescuer.update(away, 0);
+    net.flush();
+
+    const BirdCarry reg{B, 8, 2, 17};
+    EnemyView view{First, {{7, std::string(StockCorpseWeeperMesh), here.pose, {65, 80}}}};
+    const auto publish = [&](BirdCarry target, std::uint64_t now) {
+        view.enemies.front().carry = target;
+        simulator.update_enemies(view, now);
+        net.flush();
+    };
+    const auto sees = [](const Session& peer, BirdCarry target) {
+        const auto& rows = peer.visible_enemies().enemies;
+        return rows.size() == 1 && rows.front().carry == target;
+    };
+    publish({B, 5, 1, 17}, 20);
+    require(sees(party, {}), "a companion instance must occupy the exact requested party slot");
+    publish({B, 6, 2, 999}, 40);
+    require(sees(party, {}), "an unknown instance cannot be grabbed");
+    publish({B, 7, 0, 17}, 60);
+    require(sees(party, {}), "a companion cannot be addressed as the player");
+
+    // Deliver an otherwise authentic roster whose companion was substituted after encoding.
+    auto tampered = net;
+    auto& sender = tampered.sessions[owner_id];
+    view.enemies.front().carry = reg;
+    sender.update_enemies(view, 80);
+    bool replaced_instance = false;
+    while (sender.next_packet()) {
+        auto packet = take(sender);
+        if (packet.peer == (owner_id == Host ? B : Host)) {
+            require(packet.reliable && packet.bytes.size() >= 8 && packet.bytes[packet.bytes.size() - 8] == 17,
+                    "active bird roster includes the four-byte companion instance before the visit");
+            packet.bytes[packet.bytes.size() - 8] = 18;
+            replaced_instance = true;
+        }
+        deliver(tampered.sessions[packet.peer], owner_id, packet);
+    }
+    tampered.flush();
+    require(replaced_instance && sees(tampered.sessions[B], {}), "the receiver validates the transmitted companion against its party");
+    publish(reg, 80);
+    require(sees(party, reg), "the party owner receives the companion's identity instead of being held");
+    auto gun = std::make_shared<HeldItemAppearance>();
+    gun->mesh = "/Game/MadeInAbyss/Items/3021Handgun/SK_3021Handgun.SK_3021Handgun";
+    gun->socket = "R_Weapon";
+    gun->skeletal = true;
+    auto shooter = here;
+    shooter.held_item = gun;
+    rescuer.update(shooter, 100);
+    net.flush();
+    publish(reg, 120);
+    require(sees(rescuer, reg), "a late arrival receives the carried party slot and its original occupant");
+    require(!rescuer.report_bird_shot(7, {B, 8}, 1) && !rescuer.abort_bird_carry(7, reg) &&
+            !party.abort_bird_carry(7, {B, 8, 1, 17}), "rescues and victim aborts require the same companion");
+    require(rescuer.report_bird_shot(7, reg, 1), "a third player's gun can release a carried companion");
+    net.flush();
+    const auto contacts = simulator.take_bird_shots();
+    require(contacts.size() == 1 && contacts.front().carry == reg, "rescue receipt preserves the companion identity");
+    publish({}, 140);
+    require(sees(party, {}) && sees(rescuer, {}), "companion release clears the grip for every viewer");
+    const BirdCarry next{B, 9, 2, 17};
+    publish(next, 160);
+    auto replacement = with_reg;
+    replacement.companions[1] = companion(2, 18, 80);
+    party.update(replacement, 180);
+    net.flush();
+    require(sees(party, {}) && sees(rescuer, {}), "replacing a companion releases it on viewers before the next enemy census");
+    publish(next, 200);
+    require(sees(party, {}) && !party.abort_bird_carry(7, next), "old grip cannot remove or claim the replacement");
+    publish({B, 10, 2, 18}, 220);
+    require(sees(party, {B, 10, 2, 18}), "a subsequent attack can catch the new companion");
+}
+
 // Checks sparse stock presentation independently of enemy roster and motion.
 void replicates_enemy_presentation() {
     Network net{A, B};
@@ -4507,6 +4595,8 @@ int main() {
     checks_corpse_weeper_talon_contact();
     shares_corpse_weeper_carry(Host);
     shares_corpse_weeper_carry(A);
+    shares_companion_carry(Host);
+    shares_companion_carry(A);
     validates_enemy_hit_intents();
     routes_stock_pvp();
     replicates_enemy_actions();

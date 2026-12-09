@@ -1,4 +1,5 @@
 #include "game_bridge.hpp"
+#include "enemy_retry.hpp"
 #include "player_checkpoint_codec.hpp"
 #include "action_timing.hpp"
 #include "pose_buffer.hpp"
@@ -327,10 +328,10 @@ bool finite(Pose pose) {
 }
 
 /// Moves an inert proxy without querying physics or performing a sweep.
-bool set_pose(AActor* proxy, Pose pose) {
+bool set_pose(AActor* proxy, Pose pose, float pitch = 0, float roll = 0) {
     FHitResult hit{};
     return proxy->K2_SetActorLocationAndRotation(
-        {pose.x, pose.y, pose.z}, {0.0, pose.yaw, 0.0}, false, hit, true);
+        {pose.x, pose.y, pose.z}, {pitch, pose.yaw, roll}, false, hit, true);
 }
 
 /// Controls the bounded lifespan of an owned visual actor through the engine timer.
@@ -3045,7 +3046,8 @@ class PeerHealthHud {
         }
     }
 
-    /// Keeps the peer rows off a possessed pawn that has already entered stock death.
+public:
+    /// Reads the native death state independently of whether a pawn is still possessed.
     static bool living(AActor* player) {
         auto* query = function(L"/Script/MadeInAbyss.MIACharacterBase:GetIsDead", 1, 8);
         auto* result = query ? scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize()) : nullptr;
@@ -3055,7 +3057,6 @@ class PeerHealthHud {
         return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
     }
 
-public:
     /// Reconciles the display with the latest authenticated peer health on the game thread.
     void sync(AActor* player, const std::vector<PeerHealth>& peers, ULONGLONG now, bool hidden) {
         if (hidden || peers.empty()) {
@@ -3455,6 +3456,13 @@ public:
 
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
+    /// Preserve Unreal's world-space pitch and roll on the stock bird mesh.
+    static std::array<std::uint8_t, 2> flight_angles(const std::array<float, 3>& rotation) {
+        const auto byte = [](float degrees) {
+            return static_cast<std::uint8_t>(std::lround(std::remainder(degrees, 360.0f) * (256.0f / 360.0f)));
+        };
+        return {byte(rotation[0]), byte(rotation[2])};
+    }
     /// Asks the stock class resolver once when an enemy gets a new host identity.
     static std::int32_t authored_enemy_id(AActor* actor) {
         auto* call = function(L"/Script/MadeInAbyss.MIAEnemyBase:SubclassToEnemyID", 2, 16, true);
@@ -3487,6 +3495,10 @@ class EnemyMirror {
         ULONGLONG death_until{}; // Keeps the verified death pose in the roster after native cleanup.
         std::shared_ptr<const EnemyPresentation> presentation; // Cached stock rendering, cues, and terminal animation.
         ULONGLONG next_presentation{}; // Rechecks authored assets on a slow census interval.
+        FWeakObjectPtr last_spawner{}; // Guards the placement path cached at a living publication.
+        std::wstring last_placement, last_class;
+        Pose last_origin{}; // Pawn origin at that census, separate from the displayed mesh transform.
+        ULONGLONG last_living_at{};
     };
     /// One sound cue already considered for the current enemy sequence.
     struct SoundMark {
@@ -3512,7 +3524,11 @@ class EnemyMirror {
         std::shared_ptr<const ActionAnimation> corpse_animation; // Terminal pose if the death used multiple clips.
         bool corpse_checked{}; // Resolve the terminal clip once when ownership passes to loot.
         EnemyDeathAppearance death_appearance; // Local rendering of stock corpse material curves.
+        float pitch{}, roll{}; // Interpolated orientation of a flying Corpse-Weeper.
     };
+
+#include "enemy_retry.inc"
+
 public:
     /// Prioritizes loaded stock enemies by distance to the party. Unreal handles their render cutoff.
     EnemyView capture(AActor* player, UWorld* world, MapId map, Pose origin,
@@ -3526,9 +3542,13 @@ public:
             std::string mesh;
             Pose pose;
             PlayerHealth health;
+            std::array<std::uint8_t, 2> angles;
+            AActor* retry_spawner;
+            Pose origin;
         };
         EnemyView view{map, {}};
         view.enemies.reserve(MaxSharedEnemies);
+        prepare_retry(world, map, now);
         if (captured_.map == map) {
             for (auto& previous : captured_.enemies) {
                 const auto source = std::find_if(sources_.begin(), sources_.end(),
@@ -3559,9 +3579,17 @@ public:
                     distance = std::min(distance, distance_from(peer.pose));
                 }
             }
-            if (!std::isfinite(distance) || (nearest.size() == available && distance >= nearest.back().distance) ||
-                (!ordinary_enemy(actor, world) && !shared_silkfang(actor, world))) {
-                return;
+            if (!std::isfinite(distance)) return;
+            if (nearest.size() == available && distance >= nearest.back().distance) {
+                if (survivors_.empty()) return;
+                const auto type = actor->GetClassPrivate()->GetPathName();
+                if (std::ranges::none_of(survivors_, [&](const auto& saved) { return saved.enemy_class == type; })) return;
+            }
+            auto* retry_spawner = ordinary_enemy_spawner(actor, world);
+            if (!retry_spawner) {
+                auto* silkfang = silkfang_enemy_spawner(actor, world);
+                if (!silkfang) return;
+                if (silkfang_has_no_qte(actor)) retry_spawner = silkfang;
             }
             auto* body = object_field(actor, L"Mesh");
             auto* asset = object_field(body, L"SkeletalMesh");
@@ -3571,25 +3599,55 @@ public:
             }
             const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
             const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+            if (!health || !maximum || *health <= 0.0f || *maximum <= 0.0f) return;
+            PlayerHealth observed{std::min(*health, *maximum), *maximum};
+            bool rebound{};
+            if (!rebind_retry(player, actor, retry_spawner, world, pose, observed, rebound)) return;
+            if (rebound) {
+                distance = -1; // Publish the restored ID before newly discovered stock enemies.
+                if (log) {
+                    char line[112];
+                    std::snprintf(line, sizeof(line), "Map owner recovered animal ID %u at %.1f / %.1f HP after respawn.",
+                                  live_enemy_id(actor), observed.current, observed.maximum);
+                    log(line);
+                }
+            }
             std::array<float, 3> point{}, rotation{};
-            if (!health || !maximum || *health <= 0.0f || *maximum <= 0.0f ||
-                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
+            if (!components(body, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
                 !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) {
                 return;
             }
             const auto position = std::lower_bound(nearest.begin(), nearest.end(), distance,
                 [](const Candidate& prior, float value) { return prior.distance < value; });
+            const auto angles = mesh == StockCorpseWeeperMesh ? flight_angles(rotation) : std::array<std::uint8_t, 2>{};
             nearest.insert(position, {actor, distance, asset, std::move(mesh),
-                                      {point[0], point[1], point[2], rotation[1]}, {std::min(*health, *maximum), *maximum}});
+                                      {point[0], point[1], point[2], rotation[1]}, observed, angles,
+                                      retry_spawner, rebound ? actor_pose(actor) : pose});
             if (nearest.size() > available) {
                 nearest.pop_back();
             }
         });
         if (!enumerated) {
+            if (!survivors_.empty()) {
+                view.enemies.clear();
+                if (now < retry_show_until_) {
+                    for (const auto& row : survivors_) view.enemies.push_back(row.enemy);
+                }
+                captured_ = view;
+                return view; // Retain the original weak bindings while the native world is initializing.
+            }
             sources_.clear();
             captured_ = {};
             return {};
         }
+        if (now < retry_show_until_) {
+            for (const auto& saved : survivors_) {
+                if (view.enemies.size() == MaxSharedEnemies) break;
+                view.enemies.push_back(saved.enemy);
+            }
+            if (nearest.size() > MaxSharedEnemies - view.enemies.size()) nearest.resize(MaxSharedEnemies - view.enemies.size());
+        }
+        retry_stock_spawn(world, now);
         for (auto& candidate : nearest) {
             const auto moth = capture_moth_variant(candidate.actor, candidate.mesh);
             auto source = std::find_if(sources_.begin(), sources_.end(),
@@ -3615,6 +3673,15 @@ public:
             }
             if (source->death_until > now) continue;
             source->death_until = 0;
+            if (usable(candidate.retry_spawner)) {
+                if (source->last_spawner.Get() != candidate.retry_spawner) {
+                    source->last_spawner = candidate.retry_spawner;
+                    source->last_placement = candidate.retry_spawner->GetPathName();
+                    source->last_class = candidate.actor->GetClassPrivate()->GetPathName();
+                }
+                source->last_origin = candidate.origin;
+                source->last_living_at = now;
+            } else source->last_living_at = 0; // A sequence or scripted action cannot provide a retry anchor.
             if (now >= source->next_presentation) {
                 source->next_presentation = now + 1000;
                 sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, *source);
@@ -3624,6 +3691,7 @@ public:
                 capture_vine_aim(object_field(candidate.actor, L"Mesh")) : std::array<std::int8_t, 2>{};
             view.enemies.push_back({source->id, std::move(candidate.mesh), candidate.pose,
                                     candidate.health, source->animation.descriptor, aim, moth, source->presentation});
+            view.enemies.back().flight_angles = candidate.angles;
         }
         std::sort(view.enemies.begin(), view.enemies.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         captured_ = view;
@@ -3674,6 +3742,14 @@ public:
                 }
             }
             if (sample_action && !falling) {
+                if (enemy.mesh == StockCorpseWeeperMesh && body) {
+                    std::array<float, 3> rotation{};
+                    if (components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) {
+                        const auto angles = flight_angles(rotation);
+                        changed |= enemy.flight_angles != angles;
+                        enemy.flight_angles = angles;
+                    }
+                }
                 if (stock_vine_stopper_mesh(enemy.mesh)) {
                     const auto aim = capture_vine_aim(body);
                     if (enemy.vine_aim != aim) {
@@ -3905,14 +3981,19 @@ public:
             const auto& current = replica.pose;
             const auto& target = replica.target;
             const auto yaw = std::remainder(target.yaw - current.yaw, 360.0f);
+            const float pitch_delta = std::remainder(enemy.flight_angles[0] * (360.0f / 256.0f) - replica.pitch, 360.0f);
+            const float roll_delta = std::remainder(enemy.flight_angles[1] * (360.0f / 256.0f) - replica.roll, 360.0f);
             if (std::hypot(target.x - current.x, target.y - current.y, target.z - current.z) < 0.1f &&
-                std::abs(yaw) < 0.1f) {
+                std::abs(yaw) < 0.1f && std::abs(pitch_delta) < 0.1f && std::abs(roll_delta) < 0.1f) {
                 continue;
             }
             const Pose pose{std::lerp(current.x, target.x, blend), std::lerp(current.y, target.y, blend),
                             std::lerp(current.z, target.z, blend), current.yaw + yaw * blend};
-            if (set_pose(actor, pose)) {
+            const float pitch = replica.pitch + pitch_delta * blend, roll = replica.roll + roll_delta * blend;
+            if (set_pose(actor, pose, pitch, roll)) {
                 replica.pose = pose;
+                replica.pitch = pitch;
+                replica.roll = roll;
             }
         }
         if (now >= next_renew_) {
@@ -3925,14 +4006,24 @@ public:
         }
     }
 
-    /// Retires only our actors and releases source identities on travel or session end.
-    void clear() {
+    /// A verified retry retains weak source identities. Ordinary travel and session teardown discard them.
+    void clear(bool keep_retry = false) {
         for (auto& [id, replica] : replicas_) {
             retire(replica);
         }
         replicas_.clear();
         spawn_retries_.clear();
-        sources_.clear();
+        if (keep_retry && retry_map_) {
+            std::erase_if(sources_, [&](const Source& source) {
+                return std::ranges::none_of(survivors_, [&](const auto& saved) { return saved.enemy.id == source.id; });
+            });
+        } else {
+            sources_.clear();
+            survivors_.clear();
+            retry_map_ = 0;
+            retry_held_ = false;
+            retry_show_until_ = 0;
+        }
         captured_ = {};
         next_animation_sample_ = 0;
         last_pose_slot_ = 0;
@@ -4112,6 +4203,7 @@ private:
         if (!usable(actor) || actor->GetWorld() != world) return;
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!health || *health > 0.0f) return;
+        source.last_living_at = 0; // A missing death animation must not make the teardown cache look alive.
 
         auto* montage = animation_object(actor, L"/Script/MadeInAbyss.MIAEnemyBase:GetDeadMontage");
         const bool bird_fall = hammerbeak && usable(montage) && montage->GetPathName() ==
@@ -4474,7 +4566,30 @@ private:
     std::array<float, 3> prior_melee_center_{};
 };
 
+/// Adds one transient modular part and ties it to the body's transform or pose.
+FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose, const CosmeticPart& part) {
+    auto* child = spawn_actor(world, type, pose);
+    FWeakObjectPtr identity;
+    if (!usable(child)) {
+        return identity;
+    }
+    child->SetActorEnableCollision(false);
+    child->SetActorTickEnabled(false);
+    auto* component = object_field(child, L"SkeletalMeshComponent");
+    if (component && bind_mesh(component, part.asset) &&
+        attach_part(component, body, part.socket) &&
+        (!part.follow_pose || use_body_pose(component, body)) && renew(child)) {
+        identity = child;
+        if (identity.Get() == child) {
+            return identity;
+        }
+    }
+    child->K2_DestroyActor();
+    return {};
+}
+
 #include "corpse_weeper_carry.inc"
+#include "bird_ragdoll.inc"
 #include "shared_glass_rocks.inc"
 #include "shared_loot_native.inc"
 #include "shared_loot_guest.inc"
@@ -4548,6 +4663,12 @@ struct GameBridge::Impl {
     std::vector<EnemyDamage> incoming_enemy_damage; // Authenticated hits for the local native pawn.
     SilkfangTrapBridge silkfang_trap; // Mirrors only the verified stock trap on its victim.
     CorpseWeeperCarry bird_flight; // Native flight and the local captive's movement lease, game thread only.
+    std::map<std::pair<PeerId, std::uint32_t>, BirdRagdoll> fallen_allies; // Private physics actors, keyed by death rather than the living pawn.
+    std::atomic<bool> carry_fallen_enabled{};
+    std::vector<BirdBody> desired_bodies, reported_bodies; // Network snapshots and pending local witnesses, guarded by mailbox.
+    std::array<FWeakObjectPtr, MaxStockCompanions + 1> reported_dead_pawns{}; // One report per native life, including duplicate death callbacks.
+    std::uint32_t next_death_serial{};
+    ULONGLONG next_party_life_check_{};
     std::uint32_t carrying_bird{}, grab_serial{}, shot_serial{}; // Current roster ID and lifetime counters.
     BirdCarry grip{}, abandoned_grip{}; // The latter prevents a blocked captive from reattaching to a stale grip.
     FWeakObjectPtr last_bullet; // Ignore parent and child callbacks for the same impact.
@@ -4630,13 +4751,17 @@ struct GameBridge::Impl {
     std::atomic<bool> menu_escape{false}; // Escape dismisses a confirmation before the menu itself.
     std::atomic<bool> menu_is_open{false}; // Shared input ownership status.
     ULONGLONG local_at{};
-    /// The exact stock death that allows the host to keep presenting its last shared loot.
-    struct HostLootDeath {
+    /// The exact player death and native simulation assignment that are allowed to survive a retry.
+    struct PlayerDeath {
         MapId map{}; // The shared gameplay map before the death.
-        Campaign campaign{}; // A retry must return to the same campaign to retain native loot.
-        EffectIdentity pawn; // The dead local pawn cannot consume its own retry hold.
+        Campaign campaign{};
+        EffectIdentity pawn;
+        ULONGLONG observed_at{};
+        bool host_loot{};
+        bool owner_enemies{};
+        std::uint32_t generation{}; // Distinguishes successive guest owners on the same map.
     };
-    std::optional<HostLootDeath> host_loot_death; // Guarded by the network mailbox.
+    std::optional<PlayerDeath> player_death; // Guarded by the network mailbox.
     std::optional<RestoreRequest> restore_request; // Pending local game-thread work.
     std::optional<bool> restore_result; // Consumed once by the network pump.
     std::uint64_t restore_generation{}; // Increasing request identity.
@@ -5047,10 +5172,10 @@ struct GameBridge::Impl {
     }
 
     /// Releases only the native flight and movement resources held for this particular encounter.
-    void release_bird() {
-        bird_flight.cancel_approach();
+    void release_bird(bool recover = false) {
         bird_flight.release_victim();
-        if (carrying_bird && applied_enemy_authority.capture) bird_flight.end_flight();
+        if (recover && carrying_bird && applied_enemy_authority.capture) bird_flight.finish_carry(game_time_ms());
+        else bird_flight.end_flight();
         carrying_bird = 0;
         grip = abandoned_grip = {};
         bullet_hit_carrier = false;
@@ -5060,12 +5185,75 @@ struct GameBridge::Impl {
 
     /// Resolves the actual local party member whose movement this client can change.
     AActor* local_captive(AActor* player, BirdCarry target) const {
+        if (target.death_serial) return nullptr;
         return target.companion_slot ? companion_capture.party_pawn(target.companion_slot, target.companion_instance) : player;
+    }
+
+    /// Bodies have separate skeletal actors. Respawning or reviving never lends the bird a live pawn.
+    void sync_fallen_bodies(UWorld* world, const std::vector<BirdBody>& bodies) {
+        for (auto it = fallen_allies.begin(); it != fallen_allies.end();) {
+            const bool present = std::any_of(bodies.begin(), bodies.end(), [&](const BirdBody& body) {
+                return body.map == map && body.campaign == campaign && body.owner == it->first.first &&
+                       body.death_serial == it->first.second;
+            });
+            if (present) ++it;
+            else { it->second.clear(); it = fallen_allies.erase(it); }
+        }
+        for (const auto& body : bodies) {
+            if (!body.death_serial || !body.owner || body.map != map || body.campaign != campaign) continue;
+            auto& ragdoll = fallen_allies.try_emplace({body.owner, body.death_serial}).first->second;
+            const bool held = !body.spent && carrying_bird && grip.victim == body.owner && grip.death_serial == body.death_serial;
+            auto* bird = !held ? nullptr : applied_enemy_authority.capture ? enemy_mirror.live_enemy(world, carrying_bird) :
+                                                                            enemy_mirror.visual_enemy(carrying_bird, world);
+            const bool was_held = ragdoll.held();
+            ragdoll.update(world, body, bird, game_time_ms());
+            if (log && was_held != ragdoll.held()) log(ragdoll.held() ? "Attached the fallen ally to the stock talons." :
+                                                                       "Released the fallen ally into its stock physics fall.");
+        }
+    }
+
+    /// Observes only the locally controlled character or a verified native Party supporter.
+    void record_fallen(AActor* pawn) {
+        if (!carry_fallen_enabled.load() || !usable(pawn) || !map || campaign != Campaign::deep || pawn->GetWorld() != world_hint) return;
+        BirdBody body{};
+        if (pawn != pawn_identity.Get() && !companion_capture.describe_death(pawn, body)) return;
+        auto& seen = reported_dead_pawns[body.companion_slot];
+        if (seen.Get() == pawn) return;
+        auto* mesh = object_field(pawn, L"Mesh");
+        std::array<float, 3> position{}, rotation{};
+        if (!mesh || !components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", position) ||
+            !components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) return;
+        body.map = map;
+        body.campaign = campaign;
+        body.pose = {position[0], position[1], position[2], rotation[1]};
+        const std::lock_guard<std::mutex> lock(mailbox);
+        if (!pvp_local_id || !carry_fallen_enabled || reported_bodies.size() >= MaxStockCompanions + 1) return;
+        body.owner = pvp_local_id;
+        if (!body.assets && local && local->map == map) body.assets = local->appearance_assets;
+        if (!body.assets) return;
+        if (++next_death_serial == 0) ++next_death_serial;
+        body.death_serial = next_death_serial;
+        reported_bodies.push_back(std::move(body));
+        seen = pawn;
+    }
+
+    /// Catches companion deaths reported by HP before their stock AI clears the Party slot.
+    void check_party_lives(AActor* player, const CompanionRoster& party, ULONGLONG now) {
+        if (!carry_fallen_enabled || now < next_party_life_check_) return;
+        next_party_life_check_ = now + 200;
+        for (std::size_t i = 0; i < reported_dead_pawns.size(); ++i) {
+            auto* actor = i ? companion_capture.party_pawn(static_cast<std::uint8_t>(i), party[i-1].instance) : player;
+            if (!usable(actor)) continue;
+            const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+            if (!hp) continue;
+            if (*hp <= 0) record_fallen(actor);
+            else if (reported_dead_pawns[i].Get() == actor && PeerHealthHud::living(actor)) reported_dead_pawns[i] = FWeakObjectPtr{};
+        }
     }
 
     /// Assemble one bounded list from the genuine local party and the most recent same-map peer samples.
     std::vector<CorpseWeeperCarry::Candidate> bird_targets(AActor* player, PeerId self, const CompanionRoster& party,
-                                                           const std::vector<RemotePlayer>& peers) const {
+                                                           const std::vector<RemotePlayer>& peers, const std::vector<BirdBody>& bodies) const {
         std::vector<CorpseWeeperCarry::Candidate> candidates;
         const auto local_body = CorpseWeeperCarry::capsule_target(player, {self, 0});
         if (local_body) candidates.push_back(*local_body);
@@ -5096,12 +5284,20 @@ struct GameBridge::Impl {
             }
             add_party(peer.peer, peer.companions, &peer);
         }
+        for (const auto& body : bodies) {
+            if (body.spent || body.map != map || body.campaign != campaign) continue;
+            const auto found = fallen_allies.find({body.owner, body.death_serial});
+            if (found == fallen_allies.end()) continue;
+            const auto center = found->second.center();
+            if (center && finite(*center)) candidates.push_back({{body.owner, 0, body.companion_slot, body.companion_instance,
+                body.death_serial}, *center, 36.0f, 40.0f, found->second.actor()});
+        }
         return candidates;
     }
 
     /// Runs native talon contact and flight on the map owner. A grip transition forces a roster update.
     void update_owner_bird(AActor* player, UWorld* world, PeerId self, const std::vector<RemotePlayer>& peers,
-                           const CompanionRoster& party, const std::optional<BirdShot>& shot, ULONGLONG now,
+                           const CompanionRoster& party, const std::vector<BirdBody>& bodies, const std::optional<BirdShot>& shot, ULONGLONG now,
                            std::optional<EnemyView>& sample) {
         const auto previous = grip;
         const auto& roster = enemy_mirror.roster();
@@ -5111,7 +5307,9 @@ struct GameBridge::Impl {
             auto* bird = present != roster.enemies.end() && present->health.current > 0 ?
                 enemy_mirror.live_enemy(world, carrying_bird) : nullptr;
             auto* captive = grip.victim == self ? local_captive(player, grip) : nullptr;
-            const bool captive_present = grip.victim == self ?
+            const bool captive_present = grip.death_serial ? std::any_of(bodies.begin(), bodies.end(), [&](const BirdBody& body) {
+                return body.owner == grip.victim && body.death_serial == grip.death_serial && !body.spent;
+            }) : grip.victim == self ?
                 captive && native_float(captive, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 :
                 std::any_of(peers.begin(), peers.end(), [&](const RemotePlayer& peer) {
                     if (peer.peer != grip.victim || peer.appearance != captive_appearance || peer.map != map) return false;
@@ -5122,7 +5320,7 @@ struct GameBridge::Impl {
             if (!bird || !captive_present || !guest_combat_world(player, world) || bullet_hit_carrier ||
                 (shot && shot->enemy == carrying_bird && shot->carry == grip) ||
                 !bird_flight.flight_active(now) || (captive && !bird_flight.follow(captive, bird, now, grip.companion_slot != 0))) {
-                release_bird();
+                release_bird(bird && guest_combat_world(player, world));
                 if (log) log("Corpse-Weeper released its captive.");
             }
         } else if (self && now >= next_grab_check && roster.map == map && campaign == Campaign::deep) {
@@ -5132,10 +5330,10 @@ struct GameBridge::Impl {
                 if (row.health.current <= 0 || row.mesh != StockCorpseWeeperMesh || !guest_combat_world(player, world)) continue;
                 auto* bird = enemy_mirror.live_enemy(world, row.id);
                 if (!bird) continue;
-                if (!candidates) candidates = bird_targets(player, self, party, peers);
+                if (!candidates) candidates = bird_targets(player, self, party, peers, bodies);
                 const auto victim = bird_flight.contact(bird, *candidates, now);
                 if (!victim || !bird_flight.start_flight(bird, now)) continue;
-                if (victim->victim == self && !bird_flight.follow(local_captive(player, *victim), bird, now, victim->companion_slot != 0)) {
+                if (!victim->death_serial && victim->victim == self && !bird_flight.follow(local_captive(player, *victim), bird, now, victim->companion_slot != 0)) {
                     bird_flight.release_victim();
                     bird_flight.end_flight();
                     break;
@@ -5183,7 +5381,7 @@ struct GameBridge::Impl {
                 log(line);
             }
         }
-        if (grip.victim != self || grip == abandoned_grip) return;
+        if (grip.death_serial || grip.victim != self || grip == abandoned_grip) return;
         auto* bird = enemy_mirror.visual_enemy(carrying_bird, world);
         auto* captive = local_captive(player, grip);
         if (now < local_grip_deadline && captive && guest_combat_world(player, world) &&
@@ -5196,8 +5394,10 @@ struct GameBridge::Impl {
     }
 
     /// Clears the previous map even if a network frame is still in flight.
-    void clear_world(bool retrying_host = false) {
+    void clear_world(std::optional<PlayerDeath> retry = {}) {
         release_bird();
+        for (auto& entry : fallen_allies) entry.second.clear();
+        fallen_allies.clear();
         next_grab_check = 0;
         multiplayer_menu.close();
         menu_is_open.store(false);
@@ -5211,7 +5411,7 @@ struct GameBridge::Impl {
         projectile_capture.clear();
         projectile_display.clear();
         pending_proxy_hits.clear();
-        if (!retrying_host) loot_native.clear();
+        if (!retry || !retry->host_loot) loot_native.clear();
         loot_display.clear();
         loot_prompt.clear();
         cancel_loot_action();
@@ -5220,8 +5420,9 @@ struct GameBridge::Impl {
         stock_loot_request = 0;
         native_enemy_receipts.clear();
         refill_guest_targets.clear();
-        enemy_mirror.clear();
-        applied_enemy_authority = {};
+        const bool retain_enemies = retry && retry->owner_enemies;
+        enemy_mirror.clear(retain_enemies);
+        if (!retain_enemies) applied_enemy_authority = {};
         next_enemy_capture = 0;
         last_contact_attack = 0;
         last_pvp_attack = 0;
@@ -5306,7 +5507,7 @@ struct GameBridge::Impl {
         incoming_hit_confirmation_map = 0;
         incoming_damage_map = 0;
         host_loot.reset();
-        if (!retrying_host) host_loot_death.reset();
+        if (!retry) player_death.reset();
         accepted_loot_claims.clear();
         accepted_mining.clear();
         local_mining.clear();
@@ -5315,9 +5516,9 @@ struct GameBridge::Impl {
     }
 
     /// Reads the death hold without leaving the mailbox locked during native work.
-    std::optional<HostLootDeath> host_death() {
+    std::optional<PlayerDeath> retry_snapshot() {
         const std::lock_guard<std::mutex> lock(mailbox);
-        return spawn_role == SpawnRole::host ? host_loot_death : std::nullopt;
+        return player_death;
     }
 
     /// Publishes a completed position before signaling the join handshake.
@@ -5447,27 +5648,6 @@ struct GameBridge::Impl {
         return true;
     }
 
-    /// Adds one transient modular part and ties it to the body's transform or pose.
-    FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose, const CosmeticPart& part) {
-        auto* child = spawn_actor(world, type, pose);
-        FWeakObjectPtr identity;
-        if (!usable(child)) {
-            return identity;
-        }
-        child->SetActorEnableCollision(false);
-        child->SetActorTickEnabled(false);
-        auto* component = object_field(child, L"SkeletalMeshComponent");
-        if (component && bind_mesh(component, part.asset) &&
-            attach_part(component, body, part.socket) &&
-            (!part.follow_pose || use_body_pose(component, body)) && renew(child)) {
-            identity = child;
-            if (identity.Get() == child) {
-                return identity;
-            }
-        }
-        child->K2_DestroyActor();
-        return {};
-    }
 
     /// Presents stock actions on the owned replica, with a velocity-driven fallback gait.
     void animate(Proxy& proxy, AActor* actor, Velocity velocity, ULONGLONG now,
@@ -5899,7 +6079,7 @@ struct GameBridge::Impl {
         auto* controller = usable(pawn) ? object_field(pawn, L"Controller") : nullptr;
         if (!controller || pawn->GetWorld() != world_hint ||
             object_field(controller, L"Pawn") != pawn || !locally_controlled(controller)) {
-            clear_world(host_death().has_value());
+            clear_world(retry_snapshot());
             if (log) {
                 log("Local gameplay pawn left its world or lost possession.");
             }
@@ -6079,7 +6259,7 @@ struct GameBridge::Impl {
         if (!usable(world) || !controller || object_field(controller, L"Pawn") != actor ||
             !locally_controlled(controller)) {
             if (actor == pawn_hint) {
-                clear_world(host_death().has_value());
+                clear_world(retry_snapshot());
             }
             return;
         }
@@ -6089,7 +6269,7 @@ struct GameBridge::Impl {
         }
         prepare_spawn_gate();
         if (actor != pawn_hint || world != world_hint) {
-            clear_world(host_death().has_value());
+            clear_world(retry_snapshot());
             pawn_hint = actor;
             pawn_identity = actor;
             world_hint = world;
@@ -6101,12 +6281,14 @@ struct GameBridge::Impl {
             apply_spawn_role_locked();
         }
         last_frame = now;
-        const auto death = host_death();
+        const auto death = retry_snapshot();
         const bool retry_pawn = death && !death->pawn.matches(actor);
         if (death && (!map || !supported_level(level) ||
             (retry_pawn && map == death->map && campaign == death->campaign && now - possessed_at < RestorePawnReady))) {
             return; // Ignore stock game-over pawns and wait for the replacement's world to initialize.
         }
+        const bool same_retry = death && death->owner_enemies && map == death->map && campaign == death->campaign;
+        if (same_retry && (now - death->observed_at < RestorePawnReady || !PeerHealthHud::living(actor))) return;
         const auto shared_menu_world = session_running.load();
         if (menu_session_running != shared_menu_world) {
             menu_session_running = shared_menu_world;
@@ -6139,11 +6321,12 @@ struct GameBridge::Impl {
         const auto attack = action ? action->instance : 0; // Keep this contact's action identity after publication.
         auto effects = local_effects(actor, now); // Reuse the current cosmetic state until activation changes.
         const auto health = local_health(actor, now); // Session health changes travel reliably.
-        if (retry_pawn && map == death->map && campaign == death->campaign && (!health || health->current <= 0.0f)) {
+        if (death && (retry_pawn || same_retry) && map == death->map && campaign == death->campaign && (!health || health->current <= 0.0f)) {
             return; // The stock retry still owns this pawn until its living health is available.
         }
         auto locomotion = local_locomotion_animation(actor, now); // Current stock locomotion loop.
         auto companions = shared_menu_world ? companion_capture.sample(actor, now) : CompanionRoster{}; // Stock local party.
+        check_party_lives(actor, companions, now);
         if (shared_menu_world && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
@@ -6155,11 +6338,13 @@ struct GameBridge::Impl {
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
         EnemyAuthority authority; // Copy the complete lease before touching native actors.
+        std::vector<BirdBody> bodies;
         PeerId local_peer{};
         std::optional<BirdShot> shot;
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
+            if (carry_fallen_enabled) bodies = desired_bodies;
             if (desired_enemy_authority.map == map) authority = desired_enemy_authority;
             local_peer = pvp_local_id;
             shot = std::exchange(accepted_bird_shot, std::nullopt);
@@ -6215,7 +6400,7 @@ struct GameBridge::Impl {
             // A solo map still sends the latest census for arrivals without sampling every motion tick.
             enemies_sample = enemy_mirror.refresh(world, now);
         }
-        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, companions, shot, now, enemies_sample);
+        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, companions, bodies, shot, now, enemies_sample);
         EnemyView enemies;
         std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;
@@ -6229,9 +6414,10 @@ struct GameBridge::Impl {
             local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
                                 std::move(effects), health, std::move(locomotion), sampled_vitals,
                                 std::move(companions), sampled_stock, sampled_live};
-            if (retry_pawn || (death && (map != death->map || campaign != death->campaign))) {
-                host_loot_death.reset();
-                if (log) log("The host's gameplay pawn returned after the stock death sequence.");
+            if (retry_pawn || same_retry || (death && (map != death->map || campaign != death->campaign))) {
+                player_death.reset();
+                if (log) log(same_retry ? "Map owner respawned on the retained enemy map." :
+                                         "The gameplay pawn returned after the stock death sequence.");
             }
             local_at = now;
             if (enemies_sample && authority == desired_enemy_authority) {
@@ -6267,6 +6453,7 @@ struct GameBridge::Impl {
         player_reflections.update(actor, world, proxies, companion_display, now);
         enemy_mirror.show(world, map, enemies, corpse_view.get(), now, delegated, log);
         if (authority.remote) update_viewer_bird(actor, world, local_peer, enemies, now);
+        if (!bodies.empty() || !fallen_allies.empty()) sync_fallen_bodies(world, bodies);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
             [host, this](const RemotePlayer& peer) { return host && peer.peer == host && peer.map == map; });
         const bool shared_world = host_player != remotes.end();
@@ -6842,6 +7029,12 @@ struct GameBridge::Impl {
         static const FName died(L"BP_OnDied", FNAME_Add);
         static const FName dead(L"BP_OnDead", FNAME_Add);
         const auto name = event->GetNamePrivate();
+        static const FName supporter_dead(L"OnDeaded", FNAME_Add);
+        if (carry_fallen_enabled && name == supporter_dead && event->GetNumParms() == 0 &&
+            receiver->GetFunctionByNameInChain(L"OnDeaded") == event && companion_capture.owns(receiver)) {
+            record_fallen(static_cast<AActor*>(receiver));
+            return false;
+        }
         if ((name != died && name != dead) || event->GetNumParms() != 0) return false;
         constexpr auto PlayerLogic = L"/Game/MadeInAbyss/Core/Characters/Player/BP_PlayerLogic.BP_PlayerLogic_C";
         if (event->GetOuterPrivate() != find(PlayerLogic)) return false;
@@ -6850,12 +7043,25 @@ struct GameBridge::Impl {
             return true;
         }
         if (receiver == pawn_hint && receiver == pawn_identity.Get()) {
+            record_fallen(static_cast<AActor*>(receiver));
             stock_hud_hidden = true;
             health_hud.clear();
-            const std::lock_guard<std::mutex> lock(mailbox);
-            if (!host_loot_death && spawn_role == SpawnRole::host && map && supported_level(level)) {
-                host_loot_death = HostLootDeath{map, campaign, EffectIdentity(receiver)};
-                if (log) log("Keeping the shared loot view through the host's stock death sequence.");
+            bool hold_enemies{};
+            {
+                const std::lock_guard<std::mutex> lock(mailbox);
+                if (player_death || spawn_role == SpawnRole::idle || !map || !supported_level(level)) return false;
+                const bool hold_loot = spawn_role == SpawnRole::host;
+                hold_enemies = applied_enemy_authority.map == map && applied_enemy_authority.capture &&
+                               desired_enemy_authority == applied_enemy_authority;
+                if (!hold_loot && !hold_enemies) return false;
+                player_death = PlayerDeath{map, campaign, EffectIdentity(receiver), game_time_ms(), hold_loot,
+                                           hold_enemies, applied_enemy_authority.generation};
+            }
+            if (hold_enemies) {
+                enemy_mirror.hold_retry(world_hint, map);
+                release_bird();
+                next_enemy_capture = 0;
+                if (log) log("Keeping the shared animals through the map owner's death.");
             }
         }
         return false;
@@ -6933,7 +7139,7 @@ struct GameBridge::Impl {
                 auto* world = mode->GetWorld();
                 if (usable(world) && world != world_hint) {
                     const std::lock_guard<std::mutex> lock(mailbox);
-                    if (world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Title/")) host_loot_death.reset();
+                    if (world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Title/")) player_death.reset();
                     enemy_spawn_map = 0; // The previous map's gate must not mute stock creation in the next map.
                     apply_spawn_role_locked();
                 }
@@ -7193,6 +7399,8 @@ void GameBridge::stop() {
         impl_->cancel_loot_action();
         impl_->silkfang_trap.clear();
         impl_->release_bird();
+        for (auto& entry : impl_->fallen_allies) entry.second.clear();
+        impl_->fallen_allies.clear();
         impl_->player_reflections.clear();
         impl_->companion_display.clear();
     }
@@ -7237,14 +7445,15 @@ void GameBridge::stop() {
     impl_->restore_result.reset();
 }
 
-std::optional<LocalPlayer> GameBridge::local_player(bool* retain_host_loot) const {
-    if (retain_host_loot) *retain_host_loot = false;
+std::optional<LocalPlayer> GameBridge::local_player(RetryHold* retry) const {
+    if (retry) *retry = {};
     if (!impl_->active.load()) {
         return std::nullopt;
     }
     std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (retain_host_loot) {
-        *retain_host_loot = impl_->spawn_role == Impl::SpawnRole::host && impl_->host_loot_death.has_value();
+    if (const auto& death = impl_->player_death) {
+        if (retry) *retry = {death->host_loot, death->owner_enemies ? death->map : 0};
+        if (death->owner_enemies) return std::nullopt;
     }
     auto player = impl_->local;
     if (player && game_time_ms() - impl_->local_at >= PawnTickGap) {
@@ -7356,6 +7565,7 @@ void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<
 std::shared_ptr<const EnemyView> GameBridge::local_enemies(std::uint32_t generation) const {
     static const auto empty = std::make_shared<const EnemyView>(); // A clear remains distinct from a stalled sample.
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    if (impl_->player_death && impl_->player_death->owner_enemies) return {};
     if (impl_->desired_enemy_authority.generation != generation) return {}; // Do not publish a prior lease's native sample.
     if (!impl_->desired_enemy_authority.capture || !impl_->local || !impl_->local_enemy_view ||
         impl_->local->map != impl_->local_enemy_view->map) {
@@ -7372,13 +7582,16 @@ void GameBridge::set_spawn_role(bool hosting, bool guest) {
     if (!impl_->active.load()) return;
     const auto role = hosting == guest ? Impl::SpawnRole::idle : hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
     if (impl_->spawn_role != role) {
+        impl_->carry_fallen_enabled.store(false);
+        impl_->desired_bodies.clear();
+        impl_->reported_bodies.clear();
         impl_->heal_map_.store(0);
         impl_->desired_enemy_authority = {};
         impl_->desired_enemies = {};
         impl_->local_enemy_view.reset();
+        impl_->player_death.reset();
     }
     impl_->spawn_role = role;
-    if (impl_->spawn_role != Impl::SpawnRole::host) impl_->host_loot_death.reset();
     impl_->apply_spawn_role_locked();
 }
 
@@ -7390,6 +7603,12 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
     impl_->session_running.store(connected);
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (!connected || !authority.map) authority = {};
+    if (auto& death = impl_->player_death; death && death->owner_enemies &&
+        (!connected || (authority.map && (authority.map != death->map || !authority.capture ||
+                                          authority.generation != death->generation)))) {
+        death->owner_enemies = false;
+        if (!death->host_loot || !connected) death.reset();
+    }
     if (impl_->desired_enemy_authority != authority) {
         impl_->local_enemy_view.reset();
         impl_->outgoing_bird_shot.reset();
@@ -7430,6 +7649,18 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
 std::vector<GameBridge::SpawnNotice> GameBridge::take_spawn_notices() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     return std::exchange(impl_->local_spawn_notices, {});
+}
+
+std::vector<BirdBody> GameBridge::take_bird_bodies() {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    return std::exchange(impl_->reported_bodies, {});
+}
+
+void GameBridge::publish_bird_bodies(bool enabled, std::vector<BirdBody> bodies) {
+    const std::lock_guard<std::mutex> lock(impl_->mailbox);
+    impl_->carry_fallen_enabled.store(enabled);
+    impl_->desired_bodies = std::move(bodies);
+    if (!enabled) impl_->reported_bodies.clear();
 }
 
 std::optional<BirdShot> GameBridge::exchange_bird_shots(MapId map, std::uint32_t generation,

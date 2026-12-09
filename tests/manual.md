@@ -41,6 +41,12 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 2. With the guest still there, take the host to Netherworld Gate. Check that both games show the same creature and that its movement and current health match. Compare the encounter ID from the guest's publish log with the host's display log. The host should see a single visual per roster entry.
 3. Leave the host in Netherworld Gate and have the guest travel back to Orth. Verify that the old guest-owned visuals retire. The new owner starts with the local stock encounter state.
 
+### Enemy persistence on retry
+
+1. With copied Deep in Abyss saves, keep a viewer beside an ordinary encounter. Wound one animal and kill another. Record the survivor's shared ID, remaining HP, and position. Let the lobby host die and watch the survivor from the viewer's screen throughout the death sequence and loading screen.
+2. Retry into the same map. Confirm there is one copy of the wounded animal with its previous ID and HP, it resumes moving, and a subsequent hit still applies to that ID. Check for a second award or a living copy of the killed animal. If the owner died while a Corpse-Weeper held a captive, verify normal movement returns to the captive during the wait.
+3. Repeat with a guest simulating the encounter while the lobby host is elsewhere. Have another player enter during the retry and compare the survivor on both viewers. Finally, leave the map or disconnect the simulator during the death sequence. Verify a new owner can publish its own encounter and that survivors from the previous visit do not appear on an unrelated map.
+
 ## Group combat and lobby capacity
 
 ### Corpse-Weeper carry
@@ -50,6 +56,7 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 3. Fire past the carrying bird, then hit it with a gun. The miss should leave the carry active. The hit should detach the captive immediately and start a stock fall from their current height. Compare a low release and a higher release with ordinary falls from similar heights onto the same terrain. Verify that landing applies damage once and movement returns afterward.
 4. Repeat with a guest owning Map 10, then with a remote guest as captive. Disconnect the owner during a carry and check that the captive regains control and old carry state does not reappear on rejoin.
 5. Check the owner and viewer logs for the same Corpse-Weeper roster ID. Position a companion in the swoop path and its player beside the path. Watch the windup, strike, lift and suspended pose on both screens. Shoot the bird and check that the companion falls and resumes following while its player retains control. Repeat with the other player's companion and with a remote player. Dismissing or replacing a captive companion must end that grip.
+6. With **Carry fallen allies off**, kill a test character and check the bird leaves its body alone. Turn the option on as the lobby host and repeat with a player and a companion. Watch the dead body's limbs swing while the bird turns. Shoot it and confirm the body falls and settles against the terrain. Retry as the original player while a body is held and verify the newly possessed pawn moves independently. Turn the option off and check the cosmetic bodies clear on both clients.
 
 ### Other combat checks
 

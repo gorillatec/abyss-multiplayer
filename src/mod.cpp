@@ -163,8 +163,8 @@ public:
 
         const auto guest_contacts = game_.take_local_enemy_hits(); // Read contacts before the actor snapshot that produced them.
         const auto pvp_contact = session_.pvp_enabled() ? game_.take_pvp_contact() : std::nullopt;
-        bool retain_host_loot{}; // The pawn and its death hold come from one game-thread snapshot.
-        auto local = game_.local_player(&retain_host_loot);
+        GameBridge::RetryHold retry;
+        auto local = game_.local_player(&retry);
         if (role_ == SessionRole::host && !host_world_ready_ && local) {
             open_host_world(local->campaign);
         }
@@ -193,7 +193,7 @@ public:
                 if (restore_admission_) session_.complete_restore(*result);
                 else session_.complete_peer_restore(*result);
                 restore_admission_ = false;
-                local = game_.local_player(&retain_host_loot);
+                local = game_.local_player(&retry);
                 if (role_ == SessionRole::host) {
                     if (*result) protected_checkpoints_.erase(transport_.local_id());
                 }
@@ -209,7 +209,8 @@ public:
             }
         };
         if (session_.host_loot_suspended()) send_loot_grants(); // Settle prior receipts before exposing the replacement pawn.
-        session_.update(local, now, retain_host_loot);
+        for (const auto& body : game_.take_bird_bodies()) session_.report_bird_body(body);
+        session_.update(local, now, retry.host_loot, retry.enemy_map != 0);
         if (session_.pvp_enabled()) {
             if (pvp_contact) session_.submit_pvp_contact(*pvp_contact);
             for (const auto& strike : game_.take_approved_pvp_strikes()) session_.send_pvp_damage(strike);
@@ -280,10 +281,11 @@ public:
 
         auto remotes = session_.visible_remotes();
         const GameBridge::EnemyAuthority authority{
-            local ? local->map : 0, session_.remote_enemy_owner(), session_.enemy_owner_generation(),
+            local ? local->map : retry.enemy_map, session_.remote_enemy_owner(), session_.enemy_owner_generation(),
             session_.local_enemy_owner()};
         game_.publish_enemies(role_ != SessionRole::idle, authority, session_.host_id(),
                               session_.enemy_authority_map(), session_.visible_enemies());
+        game_.publish_bird_bodies(session_.carry_dead_enabled(), session_.bird_bodies());
         game_.publish_loot(session_.visible_loot());
         if (remotes.size() != visible_count_) {
             visible_count_ = remotes.size();
@@ -351,6 +353,7 @@ private:
         }
         view.slots = menu_slots_;
         view.pvp_enabled = session_.pvp_enabled();
+        view.carry_dead_enabled = session_.carry_dead_enabled();
         game_.publish_menu(std::move(view));
     }
 
@@ -499,6 +502,14 @@ private:
                 write_log(session_.heal_peer(command.selection) ? "Guest healing requested." : "The guest could not be healed.");
             }
             break;
+        case MenuAction::carry_dead: {
+            const bool enabled = !session_.carry_dead_enabled();
+            if (positions_->save_carry_dead(enabled)) {
+                session_.set_carry_dead(enabled);
+                write_log(enabled ? "Corpse-Weeper fallen ally pickup enabled." : "Corpse-Weeper fallen ally pickup disabled.");
+            }
+            break;
+        }
         case MenuAction::pvp: {
             const bool enabled = !session_.pvp_enabled();
             if (positions_->save_pvp(enabled)) {
@@ -523,6 +534,7 @@ private:
             refresh_slots();
             const bool enabled = positions_->pvp_enabled();
             session_.set_pvp_enabled(enabled);
+            session_.set_carry_dead(positions_->carry_dead_enabled());
             transport_.set_lobby_pvp(enabled);
             write_log(transport_.is_public_lobby() ? "Hosting a public Steam lobby." : "Hosting an invite-only Steam lobby.");
             if (const auto checkpoint = positions_->load(transport_.local_id());

@@ -2230,6 +2230,151 @@ void shares_enemies_from_another_map() {
     require(sees_owner_enemy(viewer, 480), "a current owner cannot replay packets from a previous map assignment");
 }
 
+// A verified death suspends the current simulator through the gap in pawn possession.
+void retains_enemies_during_owner_retry(PeerId owner_id) {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[owner_id];
+    auto& viewer = net.sessions[B];
+    auto& arrival = net.sessions[C];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    here.health = PlayerHealth{80, 100};
+    auto away = here;
+    away.map = Second;
+    if (owner_id != Host) host.update(away, 0);
+    owner.update(here, 0);
+    net.flush();
+    viewer.update(here, 10);
+    arrival.update(away, 10);
+    net.flush();
+
+    EnemyView native{First, {{37, std::string(StockCorpseWeeperMesh), sample(First, 125).pose, {41, 90}}}};
+    native.enemies.front().carry = {B, 8};
+    owner.update_enemies(native, 20);
+    net.flush();
+    const auto assignment = viewer.enemy_owner_generation();
+    const auto sees = [&](const Session& peer, float x, float hp) {
+        const auto& view = peer.visible_enemies();
+        return peer.remote_enemy_owner() == owner_id && peer.enemy_owner_generation() == assignment &&
+               view.map == First && view.enemies.size() == 1 && view.enemies.front().id == 37 &&
+               view.enemies.front().mesh == StockCorpseWeeperMesh && view.enemies.front().pose.x == x &&
+               view.enemies.front().health == PlayerHealth{hp, 90};
+    };
+    require(sees(viewer, 125, 41) && viewer.visible_enemies().enemies.front().carry.victim == B,
+            "a wounded animal and its current grip are visible before the owner dies");
+
+    owner.update(std::nullopt, 50, owner_id == Host, true);
+    owner.update_enemies({}, 50); // The game bridge has no playable world to sample.
+    net.flush();
+    owner.update(std::nullopt, 1050, owner_id == Host, true);
+    viewer.update(here, 1050);
+    net.flush();
+    require(owner.local_enemy_owner() && !visible(viewer, owner_id) && sees(viewer, 125, 41) &&
+            !viewer.visible_enemies().enemies.front().carry.victim,
+            "owner death releases the captive while preserving the injured animal and the assignment");
+
+    arrival.update(here, 1100);
+    net.flush();
+    require(sees(arrival, 125, 41) && !arrival.visible_enemies().enemies.front().carry.victim,
+            "a viewer entering during retry receives the held animal from the lobby host");
+
+    owner.update(here, 1200);
+    owner.update_enemies({}, 1200); // The replacement pawn can arrive before its native census.
+    net.flush();
+    require(owner.local_enemy_owner() && sees(viewer, 125, 41) && sees(arrival, 125, 41),
+            "same-map respawn keeps the owner's survivors until native updates resume");
+    native.enemies.front().carry = {};
+    native.enemies.front().pose.x = 150;
+    native.enemies.front().health.current = 30;
+    owner.update_enemies(native, 1250);
+    net.flush();
+    require(sees(viewer, 150, 30) && sees(arrival, 150, 30),
+            "movement and damage resume on the same animal identity after retry");
+
+    owner.update(std::nullopt, 1300, owner_id == Host, true);
+    net.flush();
+    if (owner_id == Host) {
+        auto other_campaign = here;
+        other_campaign.campaign = Campaign::hello;
+        owner.update(other_campaign, 1400);
+    } else {
+        host.on_peer_left(owner_id);
+        owner.on_peer_left(Host);
+    }
+    net.flush();
+    require(!viewer.visible_enemies().map && !arrival.visible_enemies().map &&
+            viewer.local_enemy_owner() != arrival.local_enemy_owner(),
+            "a genuine departure during retry releases the old roster and assigns a new simulator");
+}
+
+// A death snapshot stays on its own map and the bird never confuses it with the replacement pawn or supporter.
+void carries_a_death_snapshot(PeerId owner_id, bool supporter) {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[owner_id];
+    auto& victim = net.sessions[B];
+    auto& arrival = net.sessions[C];
+    auto here = sample(First, 110);
+    here.campaign = Campaign::deep;
+    auto away = here;
+    away.map = Second;
+    host.update(owner_id == Host ? here : away, 0);
+    net.sessions[A].update(here, 0);
+    auto source = here;
+    source.companions[0] = companion(1, 72, 135);
+    source.appearance_assets = source.companions[0].assets;
+    victim.update(source, 0);
+    arrival.update(away, 0);
+    net.flush();
+    const std::uint8_t slot = supporter ? 1 : 0;
+    const std::uint32_t instance = supporter ? 72 : 0;
+    BirdBody report{B, 17, slot, instance, First, Campaign::deep, 0, here.pose, {}, false};
+    require(!victim.report_bird_body(report), "corpse collection defaults off");
+    host.set_carry_dead(true);
+    net.flush();
+    require(victim.carry_dead_enabled() && victim.report_bird_body(report), "the local party can report a verified death");
+    const auto event = take(victim);
+    deliver(host, A, event);
+    require(owner.bird_bodies().empty(), "a different Steam identity cannot report that player's corpse");
+    deliver(host, B, event);
+    net.flush();
+    const auto bodies = owner.bird_bodies();
+    require(bodies.size() == 1 && bodies.front().visit && bodies.front().assets && *bodies.front().assets == *source.appearance_assets &&
+            bodies.front().companion_instance == instance && arrival.bird_bodies().empty(), "corpse appearance and native slot are map scoped");
+    require(!victim.report_bird_body(report), "replayed death serial is rejected");
+    victim.update(away, 20);
+    victim.update(here, 40);
+    arrival.update(here, 40);
+    net.flush();
+    require(arrival.bird_bodies().size() == 1 && victim.bird_bodies().size() == 1, "the corpse survives the victim's return and reaches a late viewer");
+    EnemyView animal{First, {{9, std::string(StockCorpseWeeperMesh), sample(First, 135).pose, {50, 100}}}};
+    const BirdCarry grip{B, 99, slot, instance, 17};
+    animal.enemies.front().carry = grip;
+    owner.update_enemies(animal, 50);
+    net.flush();
+    require(arrival.visible_enemies().enemies.front().carry == grip && !victim.abort_bird_carry(9, grip),
+            "the dead target remains a separate body even after respawn or companion dismissal");
+    animal.enemies.front().pose.z += 300;
+    owner.update_enemies(animal, 75);
+    net.flush();
+    animal.enemies.front().carry = {};
+    owner.update_enemies(animal, 100);
+    net.flush();
+    const auto dropped = arrival.bird_bodies();
+    require(dropped.size() == 1 && dropped.front().spent && dropped.front().pose.z == animal.enemies.front().pose.z,
+            "release records the bird's last position for the local falling cosmetic and late viewers");
+    animal.enemies.front().carry = {B, 100, slot, instance, 17};
+    owner.update_enemies(animal, 125);
+    net.flush();
+    require(!arrival.visible_enemies().enemies.front().carry.victim, "a released corpse cannot be grabbed again");
+    arrival.update(here, 61000);
+    require(arrival.bird_bodies().empty(), "death snapshots expire without subsequent traffic");
+    host.set_carry_dead(false);
+    net.flush();
+    require(!victim.carry_dead_enabled() && owner.bird_bodies().empty(), "turning off the host option clears cosmetic bodies");
+}
+
 // A stock talon with 18 cm reach can touch the capsule's sides and rounded ends.
 void checks_corpse_weeper_talon_contact() {
     const Pose center{100, 200, 300};
@@ -2265,6 +2410,7 @@ void shares_corpse_weeper_carry(PeerId owner_id) {
     const BirdCarry grip{B, 5};
     EnemyView view{First, {{7, std::string(StockCorpseWeeperMesh), sample(First, 120).pose, {65, 80}}}};
     view.enemies.front().carry = grip;
+    view.enemies.front().flight_angles = {240, 8}; // Downward pitch and a shallow bank.
     auto other_bird = view;
     other_bird.enemies.front().mesh = "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
     owner.update_enemies(other_bird, 1);
@@ -2279,6 +2425,13 @@ void shares_corpse_weeper_carry(PeerId owner_id) {
     };
     require(sees(captive, grip) && rescuer.visible_enemies().enemies.empty(),
             "a carry names the correct victim on the bird's map");
+    require(captive.visible_enemies().enemies.front().flight_angles == view.enemies.front().flight_angles,
+            "the initial bird mesh carries its actual approach pitch and roll");
+    view.enemies.front().flight_angles = {18, 250};
+    owner.update_enemies(view, 40);
+    net.flush();
+    require(captive.visible_enemies().enemies.front().flight_angles == view.enemies.front().flight_angles,
+            "a turn in place updates the bird's pitch and roll through either map owner");
     auto shooter = melee_player(1);
     shooter.campaign = here.campaign;
     shooter.health = here.health;
@@ -2404,9 +2557,10 @@ void shares_companion_carry(PeerId owner_id) {
     while (sender.next_packet()) {
         auto packet = take(sender);
         if (packet.peer == (owner_id == Host ? B : Host)) {
-            require(packet.reliable && packet.bytes.size() >= 8 && packet.bytes[packet.bytes.size() - 8] == 17,
-                    "active bird roster includes the four-byte companion instance before the visit");
-            packet.bytes[packet.bytes.size() - 8] = 18;
+            constexpr auto tail = 2 * sizeof(std::uint32_t) + sizeof(EnemyVisual::flight_angles);
+            require(packet.reliable && packet.bytes.size() >= tail && packet.bytes[packet.bytes.size() - tail] == 17,
+                    "active bird roster includes the companion instance before the visit and flight angles");
+            packet.bytes[packet.bytes.size() - tail] = 18;
             replaced_instance = true;
         }
         deliver(tampered.sessions[packet.peer], owner_id, packet);
@@ -4592,6 +4746,10 @@ int main() {
     stock_moth_material_variant();
     shared_enemies();
     shares_enemies_from_another_map();
+    retains_enemies_during_owner_retry(Host);
+    retains_enemies_during_owner_retry(A);
+    carries_a_death_snapshot(Host, false);
+    carries_a_death_snapshot(A, true);
     checks_corpse_weeper_talon_contact();
     shares_corpse_weeper_carry(Host);
     shares_corpse_weeper_carry(A);

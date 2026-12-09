@@ -11,7 +11,7 @@ namespace abyss {
 /// A user action transferred from the Unreal UI to the session owner.
 enum class MenuAction {
     invite, leave, save, load, new_server, new_public_server, browse_public, join_public, teleport, teleport_all,
-    pvp, heal, kick, ban, unban, duplicate_slot, delete_slot
+    pvp, heal, kick, ban, unban, duplicate_slot, delete_slot, carry_dead
 };
 
 /// One click, with a selected player or slot and an optional display name.
@@ -73,6 +73,7 @@ struct MenuView {
     bool host_world_ready{};
     bool can_manage_bans{};
     bool pvp_enabled{};
+    bool carry_dead_enabled{}; ///< Allows Corpse-Weepers to pick up fallen players and supporters.
     bool can_browse_public{};
     bool joining_public{};
     bool public_join_failed{};

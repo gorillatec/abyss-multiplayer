@@ -181,4 +181,15 @@ int main() {
             "claw closure eases toward the current animated grip and then follows it exactly");
     require(bird_closing_grip(pickup, {30, 80, 20}, 80).z == pickup.z,
             "an early downward claw motion cannot pull the captive under the starting floor");
+    require(!bird_reaches_curse_height(400, 1599, 12, 1) && bird_reaches_curse_height(400, 1600, 12, 1),
+            "curse exposure depends on actual ascent through the stock metre steps");
+    require(!bird_reaches_curse_height(400, 350, 12, 1) && !bird_reaches_curse_height(400, 2400, 12, 0) &&
+            !bird_reaches_curse_height(400, 2400, 12, std::numeric_limits<float>::quiet_NaN()),
+            "falls and unknown stock settings cannot start a carry curse");
+    CharacterEffect symptom{};
+    symptom.asset = StockCurseVomit;
+    symptom.socket = "base-Neck";
+    require(uses_stock_curse_socket(symptom), "the stock companion curse burst can use its authored socket");
+    symptom.asset = StockAssaultParticle;
+    require(!uses_stock_curse_socket(symptom), "unrelated effects cannot use the curse socket exception");
 }

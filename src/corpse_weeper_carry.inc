@@ -148,6 +148,8 @@ private:
     float half_height_{}; ///< Captive's scaled stock capsule half-height.
     Pose pickup_pose_{}; ///< Capsule position at contact, before the stock hit reaction moves the feet.
     bool relocked_{}; ///< A stock hit reaction can restore walking once during claw closure.
+    std::optional<BirdCurseLayer> curse_layer_; ///< Stock threshold for the captive's current layer.
+    bool companion_cursed_{}; ///< A companion can receive at most one reaction per carry.
     FWeakObjectPtr pose_graph_, pose_montage_; ///< The airborne reaction owned by this carry.
     ULONGLONG pickup_at_{}, victim_end_{}; ///< Duration of the closure blend and the local release watchdog.
     ULONGLONG blocked_since_{}; ///< First frame the captive's swept capsule lagged behind the moving grip.
@@ -762,10 +764,12 @@ private:
     }
 
 public:
-    /// Sweeps the real captive capsule under the feet. The local stock player tick observes the ascent.
-    bool follow(AActor* victim, AActor* bird, ULONGLONG now, bool owned_companion = false) {
+    /// Sweeps the local captive capsule under the feet so the real avatar's native tick sees the climb.
+    bool follow(AActor* victim, AActor* bird, ULONGLONG now, AActor* local_player) {
         if (!usable(victim) || !usable(bird) || !usable(victim->GetWorld()) || bird->GetWorld() != victim->GetWorld() ||
+            !usable(local_player) || local_player->GetWorld() != victim->GetWorld() ||
             native_float(victim, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) <= 0) return false;
+        const bool owned_companion = victim != local_player;
         auto* controller = object_field(victim, L"Controller");
         if (!controller || object_field(controller, L"Pawn") != victim) return false;
         if (owned_companion) {
@@ -817,6 +821,7 @@ public:
             }
             locked_movement_ = movement_mode(movement, std::uint8_t{0}) == 0;
             if (!locked_movement_) return false;
+            curse_layer_ = bird_curse_layer(local_player);
             start_victim_pose(victim);
         } else if (captive_.Get() != victim || carried_by_.Get() != bird || held_movement_.Get() != movement ||
                    now >= victim_end_) {
@@ -831,7 +836,22 @@ public:
         if (loot_distance_squared(grip, prior) >= 0.25f) {
             FHitResult hit{};
             victim->K2_SetActorLocation({grip.x, grip.y, grip.z}, true, hit, false);
-            const float gap = loot_distance_squared(actor_pose(victim), grip);
+            const Pose actual = actor_pose(victim);
+            const bool exposed = curse_layer_ && finite(actual) && bird_reaches_curse_height(
+                pickup_pose_.z, actual.z, curse_layer_->gauge_max, curse_layer_->accumulation);
+            if (owned_companion && exposed && !companion_cursed_ &&
+                !bird_curse_flag(local_player, L"/Script/MadeInAbyss.MIAPlayerBase:IsInSafeHouse").value_or(true)) {
+                companion_cursed_ = true;
+                apply_bird_companion_curse(victim, local_player, *curse_layer_);
+                if (captive_.Get() != victim || !usable(victim)) return false;
+            }
+            if (!owned_companion && pose_montage_.Get() &&
+                (exposed || bird_curse_flag(status_manager(victim), L"/Script/MadeInAbyss.MIACharacterStatus:IsRisingLoad").value_or(false))) {
+                // The player's native Curse reaction needs the same slot as the temporary hanging pose.
+                stop_montage(pose_graph_.Get(), pose_montage_.Get());
+                pose_graph_ = pose_montage_ = FWeakObjectPtr{};
+            }
+            const float gap = loot_distance_squared(actual, grip);
             if (gap > 8.0f * 8.0f) {
                 if (!blocked_since_) blocked_since_ = now;
                 return gap <= half_height_ * half_height_ && now - blocked_since_ < 200;
@@ -848,6 +868,8 @@ public:
         captive_ = carried_by_ = FWeakObjectPtr{};
         victim_end_ = blocked_since_ = 0;
         relocked_ = false;
+        curse_layer_.reset();
+        companion_cursed_ = false;
         stop_montage(pose_graph_.Get(), pose_montage_.Get());
         pose_graph_ = pose_montage_ = FWeakObjectPtr{};
         const bool ignored_bird = std::exchange(ignore_bird_, false);

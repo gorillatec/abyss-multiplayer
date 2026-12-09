@@ -67,6 +67,8 @@ public:
     /// Queues an authenticated owner assignment and view while retaining legacy host combat routing.
     void publish_enemies(bool connected, EnemyAuthority authority, PeerId host, MapId host_map,
                          const EnemyView& view);
+    /// Exchanges real local bullet hits and victim interruptions with the current enemy simulator.
+    std::optional<BirdShot> exchange_bird_shots(MapId map, std::uint32_t generation, std::vector<BirdShot> accepted);
     /// Moves guest stock spawn requests to the session pump.
     std::vector<SpawnNotice> take_spawn_notices();
     /// Hands authenticated guest requests to the host's stock spawner owner.

@@ -71,6 +71,12 @@ public:
     PeerId remote_enemy_owner() const;
     /// Identifies the particular guest-owned map assignment. The host path uses zero.
     std::uint32_t enemy_owner_generation() const;
+    /// Reports stock firearm contact against the specific remote carry observed by the shooter.
+    bool report_bird_shot(std::uint32_t enemy, BirdCarry carry, std::uint32_t attack);
+    /// Lets the captive end its own grab if its physical movement is blocked or interrupted.
+    bool abort_bird_carry(std::uint32_t enemy, BirdCarry carry);
+    /// Consumes confirmed shots awaiting release by this map's simulation owner.
+    std::vector<BirdShot> take_bird_shots();
     /// Retains the legacy host combat scope across temporary gaps in the motion feed.
     MapId enemy_authority_map() const;
     /// Reports motion freshness independently of reliable enemy lifetime.
@@ -215,6 +221,7 @@ private:
         std::uint32_t enemy_owner_generation{}; // Last map assignment sent to this visit.
         std::uint32_t latest_action{}; // Monotonic stock animation instance last received.
         std::uint32_t last_enemy_attack{}; // Last accepted hit for this map visit.
+        std::uint32_t last_bird_shot{}; // Latest firearm contact accepted in this map visit.
         std::uint32_t last_pvp_attack{}; // One victim per authenticated stock swing.
         std::optional<std::uint64_t> pvp_attack_at{};
         std::uint64_t pose_at{}; // Arrival time of the latest authenticated position.
@@ -246,6 +253,7 @@ private:
         std::uint32_t generation{};
         EnemyFeed feed;
         std::uint16_t relay_sequence{}; // Orders accepted changes independently of the incoming sequence.
+        std::uint32_t dropping_enemy{}, dropping_carry{}; // One owner notification per active grip.
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -345,6 +353,13 @@ private:
     void clear_enemies();
     /// Refreshes assignments when an authenticated presence or map visit changes.
     void reconcile_enemy_maps();
+    /// Resolves a captive in the authenticated map and campaign, relative to one peer's view.
+    std::uint32_t bird_victim_visit(PeerId victim, MapId map, Campaign campaign, PeerId viewer) const;
+    /// Checks a firearm contact, then routes it only to the live map owner.
+    bool route_bird_shot(BirdShot shot, const Presence& shooter, PeerId owner, std::uint32_t generation);
+    bool submit_bird_contact(const BirdShot& shot);
+    /// Checks the authenticated map visit and owner assignment on receipt.
+    void receive_bird_shot(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
     /// Receives the lobby host's assignment for the current guest visit.
     void receive_enemy_owner(const std::uint8_t* bytes, std::size_t size, bool reliable);
     /// Validates a guest-owned stream at the host and fans it out to viewers on that map.
@@ -454,6 +469,10 @@ private:
     std::optional<Pose> latest_local_pose_{}; // Latest valid sample, not necessarily the last pose sent.
     std::shared_ptr<const PlayerStockCheckpoint> latest_local_stock_; // Stock selection when a tool is stowed on a wall.
     std::uint32_t submitted_enemy_attack_{}; // Prevents multiple local intents for one swing.
+    std::uint32_t submitted_bird_shot_{}; // Deduplicates local stock projectile contacts.
+    std::vector<BirdShot> bird_shots_; // Bounded owner inbox for the active grab.
+    BirdCarry last_native_carry_{}; // Pins a grab to the victim's original visit through map travel.
+    std::uint32_t last_carry_enemy_{}, last_carry_visit_{};
     std::vector<GuestEnemyHit> enemy_hits_; // Bounded host inbox awaiting native validation.
     std::uint32_t received_damage_serial_{}; // Last valid damage event from the connected host.
     std::vector<EnemyDamage> enemy_damage_; // Bounded guest inbox awaiting the game thread.

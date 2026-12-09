@@ -43,6 +43,15 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 
 ## Group combat and lobby capacity
 
+### Corpse-Weeper carry
+
+1. With copied Deep in Abyss saves, meet in the **Forest of Temptation (Map 10)** at an ordinary Corpse-Weeper. Let it miss a swoop, then let its talons hit one player. Check that only that player leaves the ground and that both screens show the same bird climbing with the captive. Have another player enter the map during the carry and check their view.
+2. Compare the captive's Curse warning and symptoms against an ordinary ascent from the same starting height with the same whistle rank and initial gauge. Check that a player standing nearby stays unaffected. Record the vertical distance gained and any stamina, health, or fullness changes.
+3. Fire past the carrying bird, then hit it with a gun. The miss should leave the carry active. The hit should detach the captive immediately and start a stock fall from their current height. Compare a low release and a higher release with ordinary falls from similar heights onto the same terrain. Verify that landing applies damage once and movement returns afterward.
+4. Repeat with a guest owning Map 10, then with a remote guest as captive. Disconnect the owner during a carry and check that the captive regains control and old carry state does not reappear on rejoin.
+
+### Other combat checks
+
 - For Kudara (Shadow), compare the host and guest using the same weapon, combo, and hit location. Read the enemy's HP on the host before and after each strike. Record body hits and weak-point hits separately.
 - With a host and four guests on copied saves, use a map where the host has no stock companion. Spread out around several ordinary enemies, then have all guests land hits at the same time. Confirm the host sees the damage on each enemy and that each guest loses HP only when their own proxy is hit.
 - Have a guest leave the map during combat. Check that the other three guests can still fight and receive damage. When the departing guest returns, check that a fresh hit reaches that guest and damage from the previous visit does not.

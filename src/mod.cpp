@@ -219,6 +219,11 @@ public:
         if (const auto enemies = game_.local_enemies(session_.enemy_owner_generation())) {
             session_.update_enemies(*enemies, now);
         }
+        if (const auto shot = game_.exchange_bird_shots(local ? local->map : 0, session_.enemy_owner_generation(),
+                                                        session_.take_bird_shots())) {
+            if (shot->attack) session_.report_bird_shot(shot->enemy, shot->carry, shot->attack);
+            else session_.abort_bird_carry(shot->enemy, shot->carry);
+        }
         for (const auto& row : game_.take_host_projectiles()) {
             if (const auto* launch = std::get_if<StockProjectileSpawn>(&row.event)) {
                 session_.publish_projectile_spawn(row.map, *launch);
@@ -276,7 +281,7 @@ public:
         auto remotes = session_.visible_remotes();
         const GameBridge::EnemyAuthority authority{
             local ? local->map : 0, session_.remote_enemy_owner(), session_.enemy_owner_generation(),
-            session_.local_enemy_owner() && (role_ != SessionRole::host || !remotes.empty())};
+            session_.local_enemy_owner()};
         game_.publish_enemies(role_ != SessionRole::idle, authority, session_.host_id(),
                               session_.enemy_authority_map(), session_.visible_enemies());
         game_.publish_loot(session_.visible_loot());

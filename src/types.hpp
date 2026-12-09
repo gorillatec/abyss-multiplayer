@@ -267,6 +267,29 @@ inline constexpr std::string_view EnemyParticleRoot = "/Game/MadeInAbyss/Effects
 /// The stock 1200 family shares one mesh and uses a different body material for each variant.
 enum class MothVariant : std::uint8_t { stock_1200, stock_1201, strength_sucker };
 inline constexpr std::string_view StockMothMesh = "/Game/MadeInAbyss/Enemies/1200Chou/Meshes/SK_1200_Body.SK_1200_Body";
+inline constexpr std::string_view StockCorpseWeeperMesh = "/Game/MadeInAbyss/Enemies/1100Nakikabane/Meshes/SK_1100_Body.SK_1100_Body";
+
+/// Squared distance in cm from a talon to the center segment of the vertical player capsule.
+inline float bird_talon_gap_squared(const Pose& talon, const Pose& center, float radius, float half_height) {
+    const float dx = talon.x - center.x, dy = talon.y - center.y;
+    const float dz = std::max(0.0f, std::abs(talon.z - center.z) - (half_height - radius));
+    return dx * dx + dy * dy + dz * dz;
+}
+
+/// Identifies the playable victim and one grab by the current map owner.
+struct BirdCarry {
+    PeerId victim{};
+    std::uint32_t serial{};
+    bool operator==(const BirdCarry& other) const { return victim == other.victim && serial == other.serial; }
+};
+
+/// A confirmed local firearm projectile touched this particular carry on a viewer.
+struct BirdShot {
+    std::uint32_t enemy{};
+    BirdCarry carry;
+    std::uint32_t attack{}; ///< Per-shooter projectile serial, independent of animation playback.
+    PeerId shooter{};
+};
 
 /// A display snapshot of an enemy simulated by the host.
 struct EnemyVisual {
@@ -278,6 +301,8 @@ struct EnemyVisual {
     std::array<std::int8_t, 2> vine_aim{}; ///< Vine-stopper aim yaw and pitch in whole degrees.
     MothVariant moth_variant{}; ///< Stock material selector, carried only in this family's reliable roster rows.
     std::shared_ptr<const EnemyPresentation> presentation{}; ///< Cached native cosmetic assets.
+    BirdCarry carry{}; ///< Only a living Corpse-Weeper can hold a player.
+    std::uint32_t carry_visit{}; ///< Session-supplied lifetime of the captive's map presence.
 };
 
 /// A roster applies only to one playable map. Zero clears the roster.

@@ -1,10 +1,14 @@
-/// Identifies the two stock birds that initialize TargetActor with player zero.
-bool stock_hammerbeak_target_candidate(UObject* enemy) {
+/// Identifies stock birds whose ordinary swoop uses the same attack-point and blackboard contract.
+bool stock_talon_bird_target_candidate(UObject* enemy) {
     if (!usable(enemy)) return false;
     constexpr auto Hammerbeak = L"/Game/MadeInAbyss/Enemies/1160Onituchibashi/AI/BP_1050Tuchibashi.BP_1050Tuchibashi_C";
     constexpr auto Giant = L"/Game/MadeInAbyss/Enemies/1160Onituchibashi/AI/BP_1160Onituchibashi.BP_1160Onituchibashi_C";
     constexpr auto Behavior = L"/Game/MadeInAbyss/Enemies/1160Onituchibashi/AI/BT_1160Onituchibashi.BT_1160Onituchibashi";
     const auto type = enemy->GetClassPrivate()->GetPathName();
+    if (type == L"/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C") {
+        auto* tree = object_field(enemy, L"BTAsset");
+        return tree && tree == find(L"/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BT_1100Nakikabane.BT_1100Nakikabane");
+    }
     if ((type != Hammerbeak && type != Giant) || !enemy_flag(enemy, L"bSetTargetActor").value_or(false)) return false;
     auto* tree = object_field(enemy, L"BTAsset");
     return tree && tree == find(Behavior);
@@ -294,7 +298,7 @@ public:
         if (prior.Get() != host) return;
         visit([&](AActor* bird) {
             const bool strength_sucker = stock_strength_sucker_target_candidate(bird);
-            if (leases_.size() >= MaxSharedEnemies || (!strength_sucker && !stock_hammerbeak_target_candidate(bird)) ||
+            if (leases_.size() >= MaxSharedEnemies || (!strength_sucker && !stock_talon_bird_target_candidate(bird)) ||
                 std::any_of(leases_.begin(), leases_.end(), [&](const Lease& lease) { return lease.enemy.Get() == bird; })) return;
             const auto position = actor_pose(bird);
             // The broad phase only avoids querying stock attack points on distant birds.
@@ -321,7 +325,7 @@ public:
                 return;
             }
             if (log) log(strength_sucker ? "Host assigned a stock Strength-sucker attack target to the guest companion." :
-                                          "Host assigned a stock Hammerbeak attack target to the guest companion.");
+                                          "Host assigned a stock bird attack target to the guest companion.");
         });
     }
 };

@@ -145,7 +145,7 @@ float guest_target_range(UObject* enemy, bool preparing = false) {
     constexpr std::wstring_view Stinger =
         L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C";
     /// The audited player-zero trees can safely approach this stock companion.
-    if (stock_hammerbeak_target_candidate(enemy) || stock_strength_sucker_target_candidate(enemy)) return GuestThreatRadius;
+    if (stock_talon_bird_target_candidate(enemy) || stock_strength_sucker_target_candidate(enemy)) return GuestThreatRadius;
     /// Known Party-aware trees may wait to publish their BTAsset during initialization.
     return type == VineBinderClass || type == TallVineBinderClass || type == Stinger || stock_party_target(enemy) ?
         GuestThreatRadius : 0.0f;
@@ -177,6 +177,7 @@ std::optional<float> stock_kill_z(UWorld* world) {
 /// Gives one admitted guest an invisible native target while preserving the real local pawn.
 class EnemyGuestTargetLease {
     friend class EnemyGuestTargets;
+    friend class CorpseWeeperCarry; // Reuse the checked movement ignore for the carrying bird only.
     static constexpr auto SequenceClass = L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
     static constexpr ULONGLONG MoveInterval = 50; // The independent cosmetic proxy handles rendering at frame rate.
     static constexpr ULONGLONG CensusInterval = 500; // Limits native scans for threat discovery and safe retirement.

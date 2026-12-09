@@ -112,7 +112,8 @@ public:
         const auto scale = transform.type ? vector(transform.type, transform.data, transform.type->GetStructureSize(), L"Scale") :
                                             std::nullopt;
         // The stock map uses the inverse panel scale to keep the local arrow the same size while zooming.
-        const float marker_size = 36.0f / std::clamp(scale ? (*scale)[0] : 1.0f, 0.1f, 10.0f);
+        const float zoom = std::clamp(scale ? (*scale)[0] : 1.0f, 0.1f, 10.0f);
+        const std::array marker_size{PlayerMapStampSize[0] / zoom, PlayerMapStampSize[1] / zoom};
         const Projection projection(view);
         active_panel_ = view;
         std::array<PeerId, MaxPlayers> shown{};

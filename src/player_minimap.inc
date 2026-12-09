@@ -149,13 +149,12 @@ public:
         const auto angle = getter<float>(object_field(minimap, L"MapAtlasParent"),
             L"/Script/UMG.Widget:GetRenderTransformAngle", L"FloatProperty");
         const auto radius = number<float>(plate, L"DistanceEdge", L"FloatProperty");
-        constexpr float PortraitSize = 36.0f;
-        constexpr float BorderInset = PortraitSize * 0.707107f; // Retainer's circle must also contain the portrait corners.
+        const float border_inset = 0.5f * std::hypot(PlayerMapStampSize[0], PlayerMapStampSize[1]);
         Projection projection;
         if (!minimap || !type || minimap->GetClassPrivate() != type ||
             !plate || !plate_type || plate->GetClassPrivate() != plate_type ||
             !canvas || !tree || !slot || !angle || !std::isfinite(*angle) ||
-            !radius || !(*radius > BorderInset) || !std::isfinite(*radius) ||
+            !radius || !(*radius > border_inset) || !std::isfinite(*radius) ||
             stock_menu_flag(minimap, L"bUnknownArea") || !projection.bind(minimap, slot)) {
             hide_markers();
             return;
@@ -179,9 +178,9 @@ public:
             if (!map_position) continue;
             const float dx = (*map_position)[0] - (*own)[0];
             const float dy = (*map_position)[1] - (*own)[1];
-            if (std::hypot(dx, dy) > *radius - BorderInset) continue;
+            if (std::hypot(dx, dy) > *radius - border_inset) continue;
             const Point center{dx * cosine - dy * sine, dx * sine + dy * cosine};
-            if (markers_[pin.peer].place(canvas, tree, center, PortraitSize, pin.texture)) drawn[count++] = pin.peer;
+            if (markers_[pin.peer].place(canvas, tree, center, PlayerMapStampSize, pin.texture)) drawn[count++] = pin.peer;
         }
         const auto end = drawn.begin() + count;
         for (auto it = markers_.begin(); it != markers_.end();) {

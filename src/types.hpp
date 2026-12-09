@@ -200,6 +200,21 @@ inline bool uses_stock_curse_socket(const CharacterEffect& effect) {
            (effect.asset == StockCurseVomit || effect.asset == StockCurseVomitDeep);
 }
 
+/// The native poison ability can attach its stock particle to a human root or head bone.
+inline bool uses_stock_poison_socket(const CharacterEffect& effect) {
+    constexpr std::array<std::string_view, 4> StockPoison{
+        "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_Blue_Poison.PS_Blue_Poison",
+        "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_Red_Poison.PS_Red_Poison",
+        "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_Tamaugachi_Poison.PS_Tamaugachi_Poison",
+        "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_Numbing_Poison.PS_Numbing_Poison",
+    };
+    if (effect.anchor != EffectAnchor::body || !effect.trail_start.empty() || !effect.trail_end.empty() ||
+        (effect.socket != "@00" && effect.socket != "base-Head" && effect.socket != "base-Neck")) {
+        return false;
+    }
+    return std::find(StockPoison.begin(), StockPoison.end(), effect.asset) != StockPoison.end();
+}
+
 /// The current small set of active cosmetic emitters for a player.
 struct CharacterEffects {
     std::vector<CharacterEffect> active;
@@ -252,6 +267,52 @@ inline constexpr std::uint8_t MaxEnemyContactCue = 5; ///< Stock impact fields i
 inline constexpr std::uint8_t MaxEnemyContactBlood = 1; ///< Selects the native enemy's configured particle.
 inline constexpr float MaxEnemyDrawDistance = 10'000'000.0f; ///< Upper bound for a stock mesh draw distance in centimeters.
 
+enum class EnemyPoisonColor : std::uint8_t { blue = 1, red = 2 };
+inline constexpr std::size_t MaxEnemyPoisonSocket = 64;
+inline constexpr float MaxEnemyPoisonScale = 10.0f;
+inline constexpr float MaxEnemyPoisonParam = 1000.0f;
+
+/// One of the two clouds used by the stock enemy poison particles.
+struct EnemyPoisonCloud {
+    std::array<float, 3> size{}, velocity{}, acceleration{};
+    float radius{};
+    bool operator==(const EnemyPoisonCloud& other) const {
+        return size == other.size && velocity == other.velocity && acceleration == other.acceleration &&
+               radius == other.radius;
+    }
+};
+
+/// Active stock poison visuals only. The host alone applies the actual poison condition.
+struct EnemyPoisonEffect {
+    EnemyPoisonColor color{};
+    std::string socket;
+    std::array<float, 3> scale{1.0f, 1.0f, 1.0f};
+    std::array<EnemyPoisonCloud, 2> clouds; ///< Smoke, then bubbles, in native parameter order.
+    std::array<float, 3> ring_size{};
+    bool operator==(const EnemyPoisonEffect& other) const {
+        return color == other.color && socket == other.socket && scale == other.scale &&
+               clouds == other.clouds && ring_size == other.ring_size;
+    }
+};
+
+/// Bounds both observed emitters and received cosmetic detail without trusting an asset or parameter name.
+inline bool valid_enemy_poison_effect(const EnemyPoisonEffect& poison) {
+    const auto vector_in = [](const std::array<float, 3>& values, float minimum, float maximum) {
+        return std::all_of(values.begin(), values.end(), [&](float value) { return value >= minimum && value <= maximum; });
+    };
+    if ((poison.color != EnemyPoisonColor::blue && poison.color != EnemyPoisonColor::red) ||
+        poison.socket.size() > MaxEnemyPoisonSocket ||
+        poison.socket.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@-") !=
+            std::string::npos || !vector_in(poison.scale, 0.01f, MaxEnemyPoisonScale) ||
+        !vector_in(poison.ring_size, 0.0f, MaxEnemyPoisonParam)) return false;
+    return std::all_of(poison.clouds.begin(), poison.clouds.end(), [&](const EnemyPoisonCloud& cloud) {
+        return cloud.radius >= 0.0f && cloud.radius <= MaxEnemyPoisonParam &&
+               vector_in(cloud.size, 0.0f, MaxEnemyPoisonParam) &&
+               vector_in(cloud.velocity, -MaxEnemyPoisonParam, MaxEnemyPoisonParam) &&
+               vector_in(cloud.acceleration, -MaxEnemyPoisonParam, MaxEnemyPoisonParam);
+    });
+}
+
 /// Rendering and cosmetic state read from one stock enemy, sent separately from roster and motion.
 struct EnemyPresentation {
     std::string sound_bank; ///< EnemySoundAsset used by stock sound notifies.
@@ -260,9 +321,11 @@ struct EnemyPresentation {
     std::string death; ///< Last compatible sequence authored by the native death montage.
     float death_position{}; ///< Sequence-local time at the end of the stock montage segment.
     float max_draw_distance{}; ///< Effective maximum on the host mesh. Zero disables distance culling.
+    std::optional<EnemyPoisonEffect> poison; ///< Observed native particle active on the live actor.
     bool operator==(const EnemyPresentation& other) const {
         return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
-            death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance;
+            death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance &&
+            poison == other.poison;
     }
 };
 

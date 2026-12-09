@@ -66,6 +66,7 @@ constexpr std::uint64_t SettleIntervalMs = 200;
 constexpr std::uint64_t VitalsIntervalMs = 500; // Native stat changes need no frame-by-frame reports.
 constexpr std::uint64_t DetailsIntervalMs = 1000; // Full inventory never rides a movement update.
 constexpr std::uint64_t EnemyHeartbeatMs = 200; // An unchanged roster needs only a header to remain fresh.
+constexpr std::uint64_t HostEnemyClaimWaitMs = 600; // Give separately queued placement details time to reach the relay.
 constexpr std::uint32_t BodyLifetimeMs = 60'000; // Cosmetic bodies have no persistent save representation.
 constexpr std::size_t MaxBodiesPerMap = 32; // Limits both a join baseline and the host's transient model memory.
 constexpr std::size_t EnemyOwnerHeader = 1 + sizeof(std::uint32_t); // Opcode and assignment generation.
@@ -268,7 +269,8 @@ bool valid_enemy_presentation(const EnemyPresentation& presentation, std::string
     const auto audio = [](const std::string& path) {
         return path.empty() || stock_enemy_cosmetic_path(path, EnemySoundRoot);
     };
-    return presentation.max_draw_distance >= 0.0f && valid_scalar(presentation.max_draw_distance, MaxEnemyDrawDistance) &&
+    return (!presentation.poison || valid_enemy_poison_effect(*presentation.poison)) &&
+        presentation.max_draw_distance >= 0.0f && valid_scalar(presentation.max_draw_distance, MaxEnemyDrawDistance) &&
         audio(presentation.sound_bank) && std::all_of(presentation.impacts.begin(), presentation.impacts.end(), audio) &&
         (presentation.blood.empty() || stock_enemy_cosmetic_path(presentation.blood, EnemyParticleRoot)) &&
         (presentation.death.empty() ? presentation.death_position == 0.0f :
@@ -407,7 +409,8 @@ bool valid_effect(const CharacterEffect& effect) {
            path.find("//") == std::string_view::npos && dot > slash + 1 &&
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1) &&
            (effect.anchor == EffectAnchor::body || effect.anchor == EffectAnchor::held_item) &&
-           (valid_effect_socket(effect.socket) || uses_stock_root_socket(effect) || uses_stock_curse_socket(effect)) &&
+           (valid_effect_socket(effect.socket) || uses_stock_root_socket(effect) || uses_stock_curse_socket(effect) ||
+            uses_stock_poison_socket(effect)) &&
            valid_effect_socket(effect.trail_start) &&
            valid_effect_socket(effect.trail_end) && effect.trail_start.empty() == effect.trail_end.empty() &&
            effect.trail_width_mode <= 2 && effect.trail_width >= 0 && effect.trail_width <= MaxTrailWidth &&
@@ -1403,6 +1406,13 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         last_motion_ms_ = now_ms;
         return;
     }
+    if (role_ == SessionRole::host && local_.map) {
+        const auto found = enemy_maps_.find({local_.campaign, local_.map});
+        if (found != enemy_maps_.end() && found->second.owner != local_id_ &&
+            (!local_health_ || local_health_->current > 0.0f) &&
+            (!found->second.host_claim_at || now_ms >= found->second.host_claim_at))
+            reconcile_enemy_maps(); // A source without a verified placement must not block the host indefinitely.
+    }
     publish_local_assets(player->appearance_assets);
     publish_local_details(*player);
     publish_local_companions(player->companions);
@@ -1960,7 +1970,7 @@ void Session::forward_pose(PeerId subject, const Presence& presence, std::uint32
 }
 
 void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
-    if (!local_enemy_owner() || retry_enemy_map_ || (awaiting_enemy_census_ && !view.map)) return;
+    if (!local_enemy_owner() || retry_enemy_map_ || (awaiting_enemy_census_ && view.map != local_.map)) return;
     if (view.map != local_.map) {
         if (role_ == SessionRole::host) clear_enemies();
         return;
@@ -2239,7 +2249,8 @@ void Session::send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint3
 
 void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
                                       const EnemyVisual& enemy, std::uint32_t generation) {
-    static_assert(EnemyOwnerHeader + 25 + sizeof(float) + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) <= MaxPacket);
+    static_assert(EnemyOwnerHeader + 25 + sizeof(float) + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) +
+                  2 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
     auto bytes = packet(Kind::enemy_presentation, generation);
     append(bytes, viewer_epoch);
     append(bytes, feed.revision);
@@ -2252,6 +2263,18 @@ void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std:
         append_text(bytes, assets->death);
         append_scalar(bytes, assets->death_position);
         append_scalar(bytes, assets->max_draw_distance);
+        if (const auto& poison = assets->poison) {
+            append(bytes, static_cast<std::uint8_t>(poison->color));
+            append_text(bytes, poison->socket);
+            for (const auto scale : poison->scale) append_scalar(bytes, scale);
+            for (const auto& cloud : poison->clouds) {
+                for (const auto& group : {cloud.size, cloud.velocity, cloud.acceleration}) {
+                    for (const auto value : group) append_scalar(bytes, value);
+                }
+                append_scalar(bytes, cloud.radius);
+            }
+            for (const auto value : poison->ring_size) append_scalar(bytes, value);
+        }
     }
     enqueue(viewer, true, std::move(bytes), 0, enemy.id);
 }
@@ -2500,15 +2523,28 @@ const EnemyVisual* Session::receive_enemy_detail(EnemyFeed& feed, MapId expected
         EnemyPresentation assets;
         if (!reader.text(assets.sound_bank)) return nullptr;
         for (auto& cue : assets.impacts) if (!reader.text(cue)) return nullptr;
-        if (reader.text(assets.blood) && reader.text(assets.death) && reader.scalar(assets.death_position, 600.0f) &&
-            reader.scalar(assets.max_draw_distance, MaxEnemyDrawDistance) && reader.empty() &&
-            valid_enemy_presentation(assets, enemy->mesh)) {
-            if (!enemy->presentation || !(*enemy->presentation == assets)) {
-                enemy->presentation = std::make_shared<const EnemyPresentation>(std::move(assets));
+        if (!reader.text(assets.blood) || !reader.text(assets.death) || !reader.scalar(assets.death_position, 600.0f) ||
+            !reader.scalar(assets.max_draw_distance, MaxEnemyDrawDistance)) return nullptr;
+        if (!reader.empty()) {
+            EnemyPoisonEffect poison{};
+            std::uint8_t color{};
+            if (!reader.read(color) || !reader.text(poison.socket, MaxEnemyPoisonSocket)) return nullptr;
+            poison.color = static_cast<EnemyPoisonColor>(color);
+            for (auto& scale : poison.scale) if (!reader.scalar(scale, MaxEnemyPoisonScale)) return nullptr;
+            for (auto& cloud : poison.clouds) {
+                for (auto* group : {&cloud.size, &cloud.velocity, &cloud.acceleration}) {
+                    for (auto& value : *group) if (!reader.scalar(value, MaxEnemyPoisonParam)) return nullptr;
+                }
+                if (!reader.scalar(cloud.radius, MaxEnemyPoisonParam)) return nullptr;
             }
-            return &*enemy;
+            for (auto& value : poison.ring_size) if (!reader.scalar(value, MaxEnemyPoisonParam)) return nullptr;
+            assets.poison = std::move(poison);
         }
-        return nullptr;
+        if (!reader.empty() || !valid_enemy_presentation(assets, enemy->mesh)) return nullptr;
+        if (!enemy->presentation || !(*enemy->presentation == assets)) {
+            enemy->presentation = std::make_shared<const EnemyPresentation>(std::move(assets));
+        }
+        return &*enemy;
     }
     if (reader.empty()) {
         enemy->animation.reset();
@@ -2860,7 +2896,7 @@ void Session::freeze_survivors(EnemyFeed& feed, MapId map) {
         row.carry = {};
         row.carry_visit = 0;
     }
-    advance(feed.revision); // Fences motion and combat from before the owner's death.
+    advance(feed.revision); // Fences motion and combat from the previous simulation.
     feed.sequence = 0;
     feed.motion_tick = 0;
     feed.pose_ticks.fill(0);
@@ -2903,6 +2939,39 @@ void Session::update_retry_owner(PeerId peer, const Presence& after, bool hold) 
     }
 }
 
+bool Session::can_reclaim_enemy_map(const EnemyMapKey& key, const EnemyMap& map) const {
+    if (!local_.map || EnemyMapKey{local_.campaign, local_.map} != key ||
+        (local_health_ && local_health_->current <= 0.0f) || !map.owner || map.owner == local_id_ ||
+        (map.feed.view.map && map.feed.view.map != local_.map)) return false;
+    if (map.host_claim_at && now_ms_ >= map.host_claim_at) return true;
+    return map.feed.view.map == local_.map &&
+           std::all_of(map.feed.view.enemies.begin(), map.feed.view.enemies.end(), [](const EnemyVisual& row) {
+               return row.health.current <= 0.0f || row.spawn_anchor;
+           });
+}
+
+void Session::begin_enemy_handoff(const EnemyMapKey& key, EnemyMap& map, const EnemyFeed& source,
+                                  PeerId successor, std::uint32_t successor_epoch) {
+    if (const auto* carrying = corpse_carrier(source.view)) {
+        settle_bird_body(carrying->carry, carrying->pose, {}, key.first);
+    }
+    EnemyFeed seed = source;
+    freeze_survivors(seed, key.second);
+    seed.revision = 1;
+    const auto retry_origin = map.retry_origin;
+    map = EnemyMap{successor, successor_epoch, advance(enemy_owner_counter_), std::move(seed), 0};
+    map.handoff = true;
+    map.retry_origin = retry_origin;
+    if (successor == local_id_) {
+        enemy_feed_ = map.feed;
+        enemy_restore_seed_ = map.feed.view;
+        enemy_publish_slot_.reset();
+        awaiting_enemy_census_ = true;
+    } else if (retry_enemy_map_ && *retry_enemy_map_ == key) {
+        retry_enemy_map_.reset(); // The dead lobby host yielded just this map.
+    }
+}
+
 void Session::reconcile_enemy_maps() {
     std::map<EnemyMapKey, std::pair<PeerId, std::uint32_t>> occupied; // Preferred owner for newly occupied maps.
     if (local_.map) occupied.emplace(EnemyMapKey{local_.campaign, local_.map}, std::make_pair(local_id_, local_.epoch));
@@ -2928,6 +2997,16 @@ void Session::reconcile_enemy_maps() {
         const auto prior = guests_.find(map.owner);
         const Presence* visit = map.owner == local_id_ ? &local_ : prior != guests_.end() ? &prior->second.presence : nullptr;
         const bool current = visit && EnemyMapKey{visit->campaign, visit->map} == key && visit->epoch == map.owner_epoch;
+        if (map.owner && map.owner != local_id_ && key == EnemyMapKey{local_.campaign, local_.map} &&
+            (!local_health_ || local_health_->current > 0.0f)) {
+            if (!map.host_claim_at) map.host_claim_at = now_ms_ + HostEnemyClaimWaitMs;
+        } else {
+            map.host_claim_at = 0;
+        }
+        if (can_reclaim_enemy_map(key, map)) {
+            begin_enemy_handoff(key, map, map.feed, local_id_, local_.epoch);
+            continue;
+        }
         if (map.retrying || (map.handoff && !current)) {
             auto& source = map.owner == local_id_ && !map.handoff ? enemy_feed_ : map.feed;
             const bool anchored = std::any_of(source.view.enemies.begin(), source.view.enemies.end(), [](const EnemyVisual& row) {
@@ -2949,21 +3028,7 @@ void Session::reconcile_enemy_maps() {
                     break;
                 }
                 if (successor) {
-                    EnemyFeed seed = source;
-                    freeze_survivors(seed, key.second);
-                    seed.revision = 1;
-                    const auto origin = map.retry_origin;
-                    map = EnemyMap{successor, successor_epoch, advance(enemy_owner_counter_), std::move(seed), 0};
-                    map.handoff = true;
-                    map.retry_origin = origin;
-                    if (successor == local_id_) {
-                        enemy_feed_ = map.feed;
-                        enemy_restore_seed_ = map.feed.view;
-                        enemy_publish_slot_.reset();
-                        awaiting_enemy_census_ = true;
-                    } else if (retry_enemy_map_ && *retry_enemy_map_ == key) {
-                        retry_enemy_map_.reset(); // The dead lobby host yielded just this map.
-                    }
+                    begin_enemy_handoff(key, map, source, successor, successor_epoch);
                     continue;
                 }
             }
@@ -3133,7 +3198,11 @@ void Session::receive_owned_enemy(PeerId sender, const std::uint8_t* bytes, std:
     const auto motion = detail ? std::nullopt : receive_enemies(map.feed, visit.map, visit.epoch,
         envelope.current(), envelope.remaining(), reliable);
     if (!enemy && !motion) return;
-    if (kind == Kind::enemy_spawn_anchor) return; // The relay keeps this out of ordinary viewer traffic.
+    if (kind == Kind::enemy_spawn_anchor) {
+        // The host may have arrived while the reliable roster was still receiving its stock anchors.
+        if (can_reclaim_enemy_map(found->first, map)) reconcile_enemy_maps();
+        return; // Keep placement and class details out of ordinary viewer traffic.
+    }
     if (kind == Kind::enemy_roster) {
         map.handoff = false;
         for (auto& row : map.feed.view.enemies) {
@@ -3143,6 +3212,10 @@ void Session::receive_owned_enemy(PeerId sender, const std::uint8_t* bytes, std:
             }
         }
         settle_bird_body(prior_body, release_pose, map.feed.view, visit.campaign);
+        if (can_reclaim_enemy_map(found->first, map)) {
+            reconcile_enemy_maps();
+            return;
+        }
     }
     if (kind == Kind::enemy_motion) ++map.relay_sequence;
     for (const auto& [peer, viewer] : guests_) {
@@ -4404,7 +4477,11 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             if (next.map || !reader.read(retry_generation) || !retry_generation || !reader.empty()) return;
             const auto map = enemy_maps_.find({guest.presence.campaign, guest.presence.map});
             if (map == enemy_maps_.end() || map->second.owner != peer || map->second.owner_epoch != guest.presence.epoch ||
-                map->second.generation != retry_generation) return;
+                map->second.generation != retry_generation) {
+                // A death can reach us just after we changed the lease. The authenticated player
+                // still left the map, but its previous generation cannot reserve enemy authority.
+                retry_generation = 0;
+            }
         }
         next.campaign = static_cast<Campaign>(campaign);
         const MapId prior_map = guest.presence.map;

@@ -159,4 +159,12 @@ int main() {
     bounded_progress();
     limits_attack_lean();
     pursues_distant_targets();
+    const Pose pickup{0, 100, 80}, toes{100, 300, 180};
+    require(loot_distance_squared(bird_closing_grip(pickup, toes, 0), pickup) == 0,
+            "fast-moving talons cannot displace the captive at the instant of contact");
+    require(loot_distance_squared(bird_closing_grip(pickup, toes, 125), Pose{50, 200, 130}) == 0 &&
+            loot_distance_squared(bird_closing_grip(pickup, toes, 320), toes) == 0,
+            "claw closure eases toward the current animated grip and then follows it exactly");
+    require(bird_closing_grip(pickup, {30, 80, 20}, 80).z == pickup.z,
+            "an early downward claw motion cannot pull the captive under the starting floor");
 }

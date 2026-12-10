@@ -6448,7 +6448,7 @@ struct GameBridge::Impl {
             menu_is_open.store(false);
             return true;
         }
-        auto* controller = animation_object(settings_tab.root(), L"/Script/UMG.UserWidget:GetOwningPlayer");
+        auto* controller = SettingsMultiplayerTab::owning_player(settings_tab.root());
         if (!controller || !locally_controlled(controller) || !settings_tab.page()) {
             report("Could not open Multiplayer Options without the local Settings controller.");
             return false;
@@ -6477,7 +6477,7 @@ struct GameBridge::Impl {
         const auto thread = game_thread.load();
         if (!active.load() || (thread && thread != GetCurrentThreadId())) return false;
         if (settings_tab.root() != receiver &&
-            !settings_tab.attach(receiver, animation_object(receiver, L"/Script/UMG.UserWidget:GetOwningPlayer"))) return false;
+            !settings_tab.attach(receiver, SettingsMultiplayerTab::owning_player(receiver))) return false;
         const auto index = settings_tab.current_stock_index();
         if (!settings_tab.selected()) {
             settings_key_index = index;
@@ -6509,7 +6509,7 @@ struct GameBridge::Impl {
         static const FName key_down(L"OnKeyDown", FNAME_Add);
         if (event->GetNamePrivate() == construct) {
             if (settings_tab.selected() && settings_tab.root() != receiver) select_settings_tab(false);
-            auto* owner = animation_object(receiver, L"/Script/UMG.UserWidget:GetOwningPlayer");
+            auto* owner = SettingsMultiplayerTab::owning_player(receiver);
             if (settings_tab.attach(receiver, owner)) report("Multiplayer Options tab attached to stock Settings.");
         } else if (event->GetNamePrivate() == destruct && settings_tab.root() == receiver) {
             settings_key_index = -1;

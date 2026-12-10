@@ -62,9 +62,9 @@ public:
         constexpr auto normal_sprite = "/Game/MadeInAbyss/UI/HUD/Textures/SPR_MoneyPlate.SPR_MoneyPlate";
         constexpr auto highlight_sprite =
             "/Game/MadeInAbyss/UI/HUD/Textures/SPR_HUD_ChoicePlateTitleCsr.SPR_HUD_ChoicePlateTitleCsr";
-        constexpr std::array<float, 4> title_slice{0.5f, 0, 0.5f, 0};
-        if (!menu_ui::add(row, layers) || !fill_overlay(menu_ui::add(layers, normal)) ||
-            !fill_overlay(menu_ui::add(layers, highlight)) ||
+        if (!menu_ui::add(row, layers) ||
+            !add_backing(layers, normal, normal_sprite, {80.0f, 48.0f}, {0.031896f, 0.031896f, 0.031896f, 1.0f}) ||
+            !add_backing(layers, highlight, highlight_sprite, {56.0f, 40.0f}, {0.723055f, 1.0f, 0.015209f, 1.0f}) ||
             !menu_ui::set(row, L"/Script/UMG.SizeBox:SetWidthOverride", L"InWidthOverride",
                          L"FloatProperty", PlateSize[0]) ||
             !menu_ui::set(row, L"/Script/UMG.SizeBox:SetHeightOverride", L"InHeightOverride",
@@ -72,8 +72,6 @@ public:
             !menu_ui::set_font(text, 18) ||
             !menu_ui::ink(text, std::array<float, 4>{1, 1, 1, 1}) ||
             !menu_ui::set_text(text, L"/Script/UMG.TextBlock:SetText", L"InText", L"Multiplayer") ||
-            !menu_ui::stock_brush(menu_ui::image_brush(normal), normal_sprite, title_slice) ||
-            !menu_ui::stock_brush(menu_ui::image_brush(highlight), highlight_sprite, title_slice) ||
             !menu_ui::show(highlight, false)) {
             return failed(log, "Title Multiplayer could not build the title label and stock cursor.");
         }
@@ -260,7 +258,27 @@ private:
         return title_world(player) && locally_controlled(player) ? player : nullptr;
     }
 
-    /// Makes the cursor sprite and transparent click area fill the fixed row.
+    /// Uses the stock title plate's sliced brush, inset, tint, and centered height.
+    static bool add_backing(UObject* layers, UObject* image, std::string_view sprite,
+                            const std::array<float, 2>& size, const std::array<float, 4>& tint) {
+        const auto brush = menu_ui::image_brush(image);
+        if (!menu_ui::stock_brush(brush, sprite, {0.5f, 0.0f, 0.5f, 0.0f})) return false;
+        const auto dimensions = menu_ui::struct_storage(brush.type, brush.data, brush.type->GetStructureSize(),
+                                                        L"ImageSize", L"/Script/CoreUObject.Vector2D");
+        if (!dimensions.type || dimensions.type->GetStructureSize() != sizeof(size)) return false;
+        std::memcpy(dimensions.data, size.data(), sizeof(size));
+        auto* slot = menu_ui::add(layers, image);
+        return menu_ui::set(image, L"/Script/UMG.Image:SetColorAndOpacity", L"InColorAndOpacity",
+                            L"StructProperty", tint) &&
+               menu_ui::set(slot, L"/Script/UMG.OverlaySlot:SetPadding", L"InPadding",
+                            L"StructProperty", std::array<float, 4>{25.0f, 0.0f, 25.0f, 0.0f}) &&
+               menu_ui::set(slot, L"/Script/UMG.OverlaySlot:SetHorizontalAlignment", L"InHorizontalAlignment",
+                            L"ByteProperty", std::uint8_t{0}) &&
+               menu_ui::set(slot, L"/Script/UMG.OverlaySlot:SetVerticalAlignment", L"InVerticalAlignment",
+                            L"ByteProperty", std::uint8_t{2});
+    }
+
+    /// Makes the transparent click area fill the fixed row.
     static bool fill_overlay(UObject* slot) {
         return menu_ui::set(slot, L"/Script/UMG.OverlaySlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                             L"ByteProperty", std::uint8_t{0}) &&

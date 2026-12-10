@@ -13,25 +13,27 @@ std::optional<bool> stock_options_tab_direction(UObject* layout, UFunction* on_k
                          layout->GetClassPrivate()->GetPropertiesSize());
     if (!phase || *phase->ContainerPtrToValuePtr<std::int32_t>(layout) != 0) return std::nullopt;
 
-    // Use the stock KeyControl mask without recording a button press before its handler.
+    // Use the same input resolver as the stock KeyControl Blueprint.
     constexpr std::int32_t OptionsButtonMask = 59;
     constexpr std::uint8_t PreviousTab = 5; // EButtonAssign::PAD_L1
     constexpr std::uint8_t NextTab = 6; // EButtonAssign::PAD_R1
     alignas(16) std::array<std::byte, 64> parameters{};
-    auto* call = function(L"/Script/MadeInAbyss.PauseUserWidget:WidgetSelectButtonAssignWithMask", 3, parameters.size());
+    auto* call = function(L"/Script/MadeInAbyss.PauseUserWidget:WidgetPressedButtonAssign", 4, parameters.size());
     if (!call) return std::nullopt;
     const auto bytes = call->GetParmsSize();
     auto* mask = scalar(call, L"MaskFlag", L"IntProperty", sizeof(OptionsButtonMask), bytes);
+    auto* forced = scalar(call, L"bForced", L"BoolProperty", 1, bytes);
     auto* assign = scalar(call, L"ButtonAssign", L"EnumProperty", sizeof(std::uint8_t), bytes);
     const auto input = menu_ui::struct_storage(on_key_down, frame, on_key_down->GetParmsSize(),
                                                L"InKeyEvent", L"/Script/SlateCore.KeyEvent");
     const auto key = menu_ui::struct_storage(call, parameters.data(), bytes,
                                              L"InKeyEvent", L"/Script/SlateCore.KeyEvent");
-    if (!input.field || !key.field || !mask || !assign) return std::nullopt;
+    if (!input.field || !key.field || !mask || !forced || !assign) return std::nullopt;
 
     key.field->InitializeValue(key.data);
     key.field->CopyCompleteValue(key.data, input.data);
     *mask->ContainerPtrToValuePtr<std::int32_t>(parameters.data()) = OptionsButtonMask;
+    static_cast<FBoolProperty*>(forced)->SetPropertyValueInContainer(parameters.data(), false);
     layout->ProcessEvent(call, parameters.data());
     const auto button = *assign->ContainerPtrToValuePtr<std::uint8_t>(parameters.data());
     key.field->DestroyValue(key.data);

@@ -6536,7 +6536,11 @@ struct GameBridge::Impl {
 
     /// Routes title-screen selection into the same widget used by the F6 shortcut.
     void open_title_multiplayer() {
-        if (!multiplayer_menu.visible()) menu_toggle_until.store(game_time_ms() + 1000);
+        const auto now = game_time_ms();
+        if (!multiplayer_menu.visible() && menu_toggle_until.load() <= now) {
+            menu_toggle_until.store(now + 1000);
+            TitleMultiplayerMenu::play_confirm_sound();
+        }
     }
 
     /// Lets the injected title row consume only its own selection and activation keys.

@@ -22,7 +22,7 @@ enum class Kind : std::uint8_t {
     peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result, peer_heal,
     player_details = PlayerDetailsOpcode, enemy_owner, owned_enemy, bird_shot, bird_body, bird_body_rule,
     enemy_spawn_anchor, enemy_handoff_ready,
-    blackjack = 0xE0 // Optional extension outside the ordinary co-op opcode range.
+    mod_channel = 0xE0 // Optional extension outside the ordinary co-op opcode range.
 };
 
 static_assert(static_cast<std::uint8_t>(Kind::join) == PlayerJoinOpcode &&
@@ -1048,7 +1048,7 @@ bool read_companion_motion(Reader& reader, CompanionRoster& companions,
 
 } // namespace
 
-#include "blackjack_session.inc"
+#include "mod_channel_session.inc"
 
 void Session::reset(SessionRole role, PeerId local_id) {
     *this = Session{};
@@ -1092,6 +1092,7 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 }
 
 void Session::on_peer_left(PeerId peer) {
+    for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
     clear_peer_spawns(peer);
     pvp_strikes_.erase(std::remove_if(pvp_strikes_.begin(), pvp_strikes_.end(), [peer](const PvpStrike& strike) {
         return strike.attacker == peer || strike.contact.target == peer;
@@ -1301,8 +1302,8 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
     if (size > (host_loot ? MaxHostLootPayload : details ? MaxPlayerCheckpointPacket : MaxPacket)) {
         return;
     }
-    if (bytes[0] == static_cast<std::uint8_t>(Kind::blackjack)) {
-        receive_blackjack(peer, bytes, size, reliable);
+    if (bytes[0] == static_cast<std::uint8_t>(Kind::mod_channel)) {
+        receive_mod_channel(peer, bytes, size, reliable);
         return;
     }
     if (role_ == SessionRole::host) {
@@ -1451,7 +1452,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot,
                          bool retain_owner_enemies) {
     const MapId prior_map = local_.map;
-    clear_blackjack();
+    clear_mod_channel_scope();
     const bool holding = !map && prior_map && retain_owner_enemies && local_enemy_owner();
     const bool returning = retry_enemy_map_ && *retry_enemy_map_ == EnemyMapKey{campaign, map};
     peer_restore_.reset();
@@ -4494,6 +4495,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         next.campaign = static_cast<Campaign>(campaign);
         const MapId prior_map = guest.presence.map;
         const auto prior_appearance = guest.appearance;
+        for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
         clear_peer_spawns(peer);
         guest.spawn_budget = {};
         pvp_strikes_.erase(std::remove_if(pvp_strikes_.begin(), pvp_strikes_.end(), [peer](const PvpStrike& strike) {
@@ -4513,7 +4515,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
                     (enemy_packet(opcode) || opcode == Kind::enemy_owner || opcode == Kind::enemy_handoff_ready || opcode == Kind::enemy_damage ||
                      opcode == Kind::shared_hit_effect || opcode == Kind::silkfang_trap ||
                      opcode == Kind::peer_teleport || opcode == Kind::peer_restore || opcode == Kind::pvp_damage ||
-                     opcode == Kind::peer_heal || opcode == Kind::blackjack ||
+                     opcode == Kind::peer_heal || opcode == Kind::mod_channel ||
                      loot_packet(opcode) || projectile_packet(opcode)));
         }), outbox_.end());
         guest.presence = next;
@@ -4820,6 +4822,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
     if (kind == Kind::hide) {
         if (reliable && reader.empty() && found != replicas_.end() && found->second.epoch == appearance) {
             if (subject == host_peer_) {
+                clear_mod_channel_scope();
                 clear_projectiles();
                 last_projectile_spawn_ = 0;
                 /// Retain transmitted claim IDs to accept awards earned before the host vanished.

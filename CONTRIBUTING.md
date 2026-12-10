@@ -23,6 +23,24 @@ cmake --install build --config Release --prefix dist/AbyssMultiplayer
 
 The install step stages the mod with the generated `Mods/AbyssMultiplayer/enabled.txt` marker that UE4SS uses. For local installation, follow the [README](README.md#install).
 
+## Lua add-on networking
+
+Start Abyss Multiplayer before your Lua add-on in the UE4SS `mods.txt` load order. Your add-on can open a channel when the shared API is available. Use a name under your own namespace and increase the channel version when its message format changes.
+
+```lua
+local mp = AbyssMultiplayer
+local channel = mp and mp.ApiVersion == 1 and mp.OpenChannel("yourname.yourmod", 1)
+```
+
+| Call | Result |
+| --- | --- |
+| `OpenChannel(name, version)` | Returns a channel or `nil`. Names are lowercase, dot-separated, and up to 64 characters. Segments start with a letter or digit and may contain hyphens or underscores. Channel versions are integers from 1 to 65535. |
+| `channel.Status()` | Returns `role, localPeer, hostPeer, scope, ready`. Peer IDs and scope are decimal strings. Role is `idle`, `host`, or `guest`. Host readiness means the local map can accept channels. Learn which individual peers are ready from `Poll()`. Reset add-on session state when scope changes. |
+| `channel.Send(peer, kind, payload)` | Returns whether the message entered the local queue. Guests send `intent` only to the host. The host sends `snapshot` to one negotiated guest at a time. Payloads are 1 to 2,048 bytes of printable ASCII. |
+| `channel.Poll()` | Returns `kind, peer, appearance, x, y, z, payload` or `nil` when empty. Drain this regularly for `ready`, `left`, and incoming messages. The peer ID comes from Steam, and the pose is the latest accepted co-op position. |
+
+Only peers with the same channel version on the same playable map, level, and campaign exchange messages. Channels close with their Lua mod. Up to eight local channels share a bounded reliable queue. Use channels for discrete actions and state changes. Validate incoming payloads and gameplay rules in the host add-on.
+
 ## Test
 
 Run the standalone tests from the repository root.

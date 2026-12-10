@@ -1,4 +1,4 @@
-#include "blackjack_mailbox.hpp"
+#include "mod_channel_mailbox.hpp"
 #include "session.hpp"
 
 #include <algorithm>
@@ -8,6 +8,8 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <string>
+#include <string_view>
 #include <utility>
 
 using namespace abyss;
@@ -17,6 +19,9 @@ namespace {
 // Stable peer IDs and two unrelated map IDs for deterministic local tests.
 constexpr PeerId Host = 1, A = 2, B = 3, C = 4;
 constexpr MapId First = 111, Second = 222;
+// Two optional add-ons share one session while their data stays on separate channels.
+const ModChannelKey TableChannel{"tests.table", 1};
+const ModChannelKey ChatChannel{"tests.chat", 1};
 constexpr LootReach TestPickupReach{{}, 60.0f, 60.0f}; // Spherical overlap for synthetic stock sources.
 
 // These assertions also stay active in Release builds.
@@ -5017,8 +5022,8 @@ void retains_shared_loot_during_host_death() {
 
 } // namespace
 
-// Exercises the optional blackjack channel without replacing the stock Steam session protocol.
-void blackjack_transport() {
+// Exercises an optional mod channel without replacing the stock Steam session protocol.
+void mod_channel_transport() {
     Network net{A, B, C};
     auto table_map = sample(First, 55);
     table_map.level = 6;
@@ -5034,31 +5039,36 @@ void blackjack_transport() {
     legacy.update(table_map, 1);
     other.update(different_campaign, 1);
     net.flush();
-    host.tick_blackjack(true);
-    require(host.blackjack_status().ready, "host can open a table before other players join it");
-    guest.tick_blackjack(true);
-    other.tick_blackjack(true);
-    require(!guest.blackjack_status().ready, "guest cannot act before authenticated host acknowledgement");
+    host.set_mod_channels({TableChannel});
+    require(host.mod_channel_status(TableChannel).ready, "host can open a table before other players join it");
+    guest.set_mod_channels({TableChannel});
+    other.set_mod_channels({TableChannel});
+    require(!guest.mod_channel_status(TableChannel).ready, "guest cannot act before authenticated host acknowledgement");
     net.flush();
 
-    const auto admitted = host.take_blackjack_events();
-    require(admitted.size() == 1 && admitted.front().kind == BlackjackEventKind::ready && admitted.front().peer == A &&
+    const auto admitted = host.take_mod_channel_events(TableChannel);
+    require(admitted.size() == 1 && admitted.front().kind == ModChannelEventKind::ready && admitted.front().peer == A &&
             admitted.front().appearance != 0, "only bridge-enabled same-campaign guest negotiates an appearance");
-    require(guest.blackjack_status().ready && guest.take_blackjack_events().size() == 1 &&
-            !legacy.blackjack_status().ready && !other.blackjack_status().ready,
-            "same-campaign acknowledgement enables blackjack without changing the stock lobby");
+    require(guest.mod_channel_status(TableChannel).ready && guest.take_mod_channel_events(TableChannel).size() == 1 &&
+            !legacy.mod_channel_status(TableChannel).ready && !other.mod_channel_status(TableChannel).ready,
+            "same-campaign acknowledgement enables the mod channel without changing the stock lobby");
     require(peer_pose(legacy, A).x == 55, "stock movement remains available to a legacy endpoint");
-    const auto host_appearance = guest.blackjack_status().host_appearance;
-    require(host.send_blackjack(B, admitted.front().appearance, BlackjackEventKind::snapshot, "testing") == BlackjackSendResult::discard &&
-            guest.send_blackjack(Host, host_appearance, BlackjackEventKind::snapshot, "testing") == BlackjackSendResult::discard &&
-            guest.send_blackjack(Host, host_appearance, BlackjackEventKind::intent, "bad\npayload") == BlackjackSendResult::discard &&
-            guest.send_blackjack(Host, host_appearance, BlackjackEventKind::intent,
-                                 std::string(MaxBlackjackPayload + 1, 'x')) == BlackjackSendResult::discard,
+    const auto host_appearance = guest.mod_channel_status(TableChannel).host_appearance;
+    require(host.send_mod_channel(TableChannel, B, admitted.front().appearance, ModChannelEventKind::snapshot, "testing") ==
+                ModChannelSendResult::discard &&
+            guest.send_mod_channel(TableChannel, Host, host_appearance, ModChannelEventKind::snapshot, "testing") ==
+                ModChannelSendResult::discard &&
+            guest.send_mod_channel(TableChannel, Host, host_appearance, ModChannelEventKind::intent, "bad\npayload") ==
+                ModChannelSendResult::discard &&
+            guest.send_mod_channel(TableChannel, Host, host_appearance, ModChannelEventKind::intent, std::string_view{"x\0y", 3}) ==
+                ModChannelSendResult::discard &&
+            guest.send_mod_channel(TableChannel, Host, host_appearance, ModChannelEventKind::intent,
+                                   std::string(MaxModChannelPayload + 1, 'x')) == ModChannelSendResult::discard,
             "directions, eligibility and payload are bounded");
 
     host.update(table_map, 1000);
     guest.update(table_map, 1000);
-    require(guest.send_blackjack(Host, host_appearance, BlackjackEventKind::intent, "sit") == BlackjackSendResult::queued,
+    require(guest.send_mod_channel(TableChannel, Host, host_appearance, ModChannelEventKind::intent, "sit") == ModChannelSendResult::queued,
             "guest intent queues behind fresh stationary pose");
     const auto pose = take(guest);
     const auto intent = take(guest);
@@ -5068,64 +5078,64 @@ void blackjack_transport() {
     unreliable.reliable = false;
     deliver(host, A, pose);
     deliver(host, A, unreliable);
-    require(host.take_blackjack_events().empty(), "stale pose, unnegotiated or unreliable intents are rejected");
+    require(host.take_mod_channel_events(TableChannel).empty(), "stale pose, unnegotiated or unreliable intents are rejected");
     deliver(host, A, intent);
-    const auto intents = host.take_blackjack_events();
+    const auto intents = host.take_mod_channel_events(TableChannel);
     require(intents.size() == 1 && intents.front().peer == A && intents.front().appearance == admitted.front().appearance &&
             intents.front().pose.x == 55 && intents.front().payload == "sit", "host attaches authenticated sender and measured pose");
 
-    const std::string table_snapshot(MaxBlackjackPayload, 'x');
-    require(host.send_blackjack(A, admitted.front().appearance, BlackjackEventKind::snapshot,
-                                table_snapshot) == BlackjackSendResult::queued,
+    const std::string table_snapshot(MaxModChannelPayload, 'x');
+    require(host.send_mod_channel(TableChannel, A, admitted.front().appearance, ModChannelEventKind::snapshot,
+                                  table_snapshot) == ModChannelSendResult::queued,
             "snapshot queues for its negotiated guest");
     net.flush();
-    const auto snapshots = guest.take_blackjack_events();
-    require(snapshots.size() == 1 && snapshots.front().kind == BlackjackEventKind::snapshot && snapshots.front().peer == Host &&
-            snapshots.front().payload == table_snapshot && legacy.take_blackjack_events().empty(),
+    const auto snapshots = guest.take_mod_channel_events(TableChannel);
+    require(snapshots.size() == 1 && snapshots.front().kind == ModChannelEventKind::snapshot && snapshots.front().peer == Host &&
+            snapshots.front().payload == table_snapshot && legacy.take_mod_channel_events(TableChannel).empty(),
             "only targeted guest consumes table state from its host");
 
     auto different_level = table_map;
     ++different_level.level;
     other.update(different_level, 1025);
     net.flush();
-    other.tick_blackjack(true);
+    other.set_mod_channels({TableChannel});
     net.flush();
-    require(!other.blackjack_status().ready && host.take_blackjack_events().empty(),
+    require(!other.mod_channel_status(TableChannel).ready && host.take_mod_channel_events(TableChannel).empty(),
             "matching map and campaign cannot bypass the stock level check");
 
     auto outside = table_map;
     outside.map = Second;
     outside.level = 61;
     guest.update(outside, 1050);
-    guest.tick_blackjack(true);
+    guest.set_mod_channels({TableChannel});
     net.flush();
-    host.tick_blackjack(true);
+    host.set_mod_channels({TableChannel});
     deliver(host, A, intent);
-    const auto departed = host.take_blackjack_events();
-    require(departed.size() == 1 && departed.front().kind == BlackjackEventKind::left &&
-            departed.front().appearance == admitted.front().appearance && !guest.blackjack_status().ready,
+    const auto departed = host.take_mod_channel_events(TableChannel);
+    require(departed.size() == 1 && departed.front().kind == ModChannelEventKind::left &&
+            departed.front().appearance == admitted.front().appearance && !guest.mod_channel_status(TableChannel).ready,
             "travel retires the previous seat and stale intents cannot reacquire it");
 
     guest.update(table_map, 1100);
     net.flush();
-    guest.tick_blackjack(true);
+    guest.set_mod_channels({TableChannel});
     net.flush();
-    const auto readmitted = host.take_blackjack_events();
+    const auto readmitted = host.take_mod_channel_events(TableChannel);
     require(readmitted.size() == 1 && readmitted.front().appearance != admitted.front().appearance,
             "returning to the table map requires a new lease");
     host.on_peer_left(A);
-    host.tick_blackjack(true);
-    const auto disconnected = host.take_blackjack_events();
-    require(disconnected.size() == 1 && disconnected.front().kind == BlackjackEventKind::left &&
+    host.set_mod_channels({TableChannel});
+    const auto disconnected = host.take_mod_channel_events(TableChannel);
+    require(disconnected.size() == 1 && disconnected.front().kind == ModChannelEventKind::left &&
             disconnected.front().appearance == readmitted.front().appearance,
             "disconnect retires the current appearance");
 
     guest.update(table_map, 7500);
-    guest.tick_blackjack(true);
-    require(!guest.blackjack_status().ready, "a departed bridge loses its lease even before the next stock visibility update");
+    guest.set_mod_channels({TableChannel});
+    require(!guest.mod_channel_status(TableChannel).ready, "a departed bridge loses its lease even before the next stock visibility update");
 }
 
-void blackjack_mailbox_backpressure() {
+void mod_channel_mailbox_backpressure() {
     Network net{A};
     auto table_map = sample(First, 55);
     table_map.level = 6;
@@ -5135,70 +5145,157 @@ void blackjack_mailbox_backpressure() {
     host.update(table_map, 1);
     guest.update(table_map, 1);
     net.flush();
-    BlackjackMailbox mailbox;
-    mailbox.activate(true);
+    ModChannelMailbox mailbox;
+    const auto channel = mailbox.open(TableChannel);
+    require(channel, "host opens the table channel");
     mailbox.pump(host);
-    guest.tick_blackjack(true);
+    guest.set_mod_channels({TableChannel});
     net.flush();
     mailbox.pump(host);
-    const auto admitted = mailbox.poll();
-    require(admitted && admitted->kind == BlackjackEventKind::ready && guest.blackjack_status().ready,
+    const auto admitted = mailbox.poll(channel);
+    require(admitted && admitted->kind == ModChannelEventKind::ready && guest.mod_channel_status(TableChannel).ready,
             "host mailbox tracks a negotiated appearance");
-    guest.take_blackjack_events();
+    guest.take_mod_channel_events(TableChannel);
 
     const auto fill_outbox = [&] {
-        auto result = BlackjackSendResult::queued;
-        for (std::size_t count = 0; count < 4000 && result == BlackjackSendResult::queued; ++count) {
-            result = host.send_blackjack(A, admitted->appearance, BlackjackEventKind::snapshot, "filler");
+        auto result = ModChannelSendResult::queued;
+        for (std::size_t count = 0; count < 4000 && result == ModChannelSendResult::queued; ++count) {
+            result = host.send_mod_channel(TableChannel, A, admitted->appearance, ModChannelEventKind::snapshot, "filler");
         }
-        require(result == BlackjackSendResult::retry && !host.overflowed(), "a full stock outbox reports temporary capacity");
+        require(result == ModChannelSendResult::retry && !host.overflowed(), "a full stock outbox reports temporary capacity");
     };
 
     fill_outbox();
-    require(mailbox.send(A, BlackjackEventKind::snapshot, "retained"), "mailbox accepted one reliable snapshot");
+    require(mailbox.send(channel, A, ModChannelEventKind::snapshot, "retained"), "mailbox accepted one reliable snapshot");
     mailbox.pump(host);
     net.flush();
-    guest.take_blackjack_events();
+    guest.take_mod_channel_events(TableChannel);
     mailbox.pump(host);
     net.flush();
-    const auto retained = guest.take_blackjack_events();
+    const auto retained = guest.take_mod_channel_events(TableChannel);
     require(retained.size() == 1 && retained.front().payload == "retained", "mailbox retries a snapshot after stock capacity frees");
 
     fill_outbox();
-    require(mailbox.send(A, BlackjackEventKind::snapshot, "stale"), "mailbox accepted snapshot for active appearance");
+    require(mailbox.send(channel, A, ModChannelEventKind::snapshot, "stale"), "mailbox accepted snapshot for active appearance");
     mailbox.pump(host);
     auto away = table_map;
     away.map = Second;
     guest.update(away, 2);
-    guest.tick_blackjack(true);
+    guest.set_mod_channels({TableChannel});
     while (guest.next_packet()) deliver(host, A, take(guest));
     mailbox.pump(host);
-    const auto left = mailbox.poll();
-    require(!host.overflowed() && left && left->kind == BlackjackEventKind::left &&
-            !mailbox.send(A, BlackjackEventKind::snapshot, "no seat"),
-            "stock map changes remain available under Blackjack pressure and retire the departed lease");
+    const auto left = mailbox.poll(channel);
+    require(!host.overflowed() && left && left->kind == ModChannelEventKind::left &&
+            !mailbox.send(channel, A, ModChannelEventKind::snapshot, "no seat"),
+            "stock map changes remain available under mod-channel pressure and retire the departed lease");
     net.flush();
 
     guest.update(table_map, 3);
     net.flush();
-    guest.tick_blackjack(true);
+    guest.set_mod_channels({TableChannel});
     net.flush();
     mailbox.pump(host);
-    const auto returned = mailbox.poll();
-    require(returned && returned->kind == BlackjackEventKind::ready && returned->appearance != admitted->appearance,
+    const auto returned = mailbox.poll(channel);
+    require(returned && returned->kind == ModChannelEventKind::ready && returned->appearance != admitted->appearance,
             "returning guest negotiates a new appearance");
-    guest.take_blackjack_events();
-    require(mailbox.send(A, BlackjackEventKind::snapshot, "new visit"), "mailbox can use the new validated route");
+    guest.take_mod_channel_events(TableChannel);
+    require(mailbox.send(channel, A, ModChannelEventKind::snapshot, "new visit"), "mailbox can use the new validated route");
     mailbox.pump(host);
     net.flush();
-    const auto fresh = guest.take_blackjack_events();
+    const auto fresh = guest.take_mod_channel_events(TableChannel);
     require(fresh.size() == 1 && fresh.front().payload == "new visit", "stale backlog cannot cross into another appearance");
+}
+
+// Exercises independent mailboxes, exact version matching, and closing one channel.
+void mod_channel_isolation() {
+    Network net{A, B};
+    auto player = sample(First, 55);
+    player.level = 6;
+    player.campaign = Campaign::deep;
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& incompatible = net.sessions[B];
+    for (auto& [peer, session] : net.sessions) session.update(player, 1);
+    net.flush();
+
+    ModChannelMailbox host_mailbox;
+    ModChannelMailbox guest_mailbox;
+    const auto host_table = host_mailbox.open(TableChannel, 1);
+    const auto host_chat = host_mailbox.open(ChatChannel, 2);
+    const auto guest_table = guest_mailbox.open(TableChannel);
+    const auto guest_chat = guest_mailbox.open(ChatChannel);
+    require(host_table && host_chat && guest_table && guest_chat,
+            "two installed mods can register on the same endpoints");
+    const ModChannelKey other_table_version{TableChannel.name, 2};
+    require(!host_mailbox.open(TableChannel, 2) && !host_mailbox.open(other_table_version, 2),
+            "a different local mod cannot take over an occupied namespace");
+    host_mailbox.pump(host);
+    guest_mailbox.pump(guest);
+    incompatible.set_mod_channels({other_table_version});
+    net.flush();
+    host_mailbox.pump(host);
+    guest_mailbox.pump(guest);
+    const auto table_ready = host_mailbox.poll(host_table);
+    const auto chat_ready = host_mailbox.poll(host_chat);
+    require(table_ready && table_ready->kind == ModChannelEventKind::ready && table_ready->peer == A &&
+            chat_ready && chat_ready->kind == ModChannelEventKind::ready && chat_ready->peer == A &&
+            !host_mailbox.poll(host_table) && !incompatible.mod_channel_status(other_table_version).ready,
+            "a second channel negotiates independently and a different version gets no route");
+    require(guest_mailbox.poll(guest_table).has_value() && guest_mailbox.poll(guest_chat).has_value(),
+            "the guest receives capabilities only on its registered channels");
+
+    require(guest_mailbox.send(guest_table, Host, ModChannelEventKind::intent, "sit"),
+            "an intent enters the table channel");
+    guest_mailbox.pump(guest);
+    deliver(host, A, take(guest)); // Fresh stock pose.
+    const auto previous_intent = take(guest);
+    deliver(host, A, previous_intent);
+    host_mailbox.pump(host);
+    const auto intent = host_mailbox.poll(host_table);
+    require(intent && intent->kind == ModChannelEventKind::intent && intent->payload == "sit" &&
+            !host_mailbox.poll(host_chat), "the other mod cannot read a table intent");
+
+    require(host_mailbox.send(host_table, A, ModChannelEventKind::snapshot, "queued table state"),
+            "the table can queue a response");
+    host_mailbox.close(host_table);
+    require(!host_mailbox.send(host_table, A, ModChannelEventKind::snapshot, "closed table state") &&
+            host_mailbox.send(host_chat, A, ModChannelEventKind::snapshot, "chat state"),
+            "closing the table leaves the other channel ready");
+    host_mailbox.pump(host);
+    net.flush();
+    guest_mailbox.pump(guest);
+    const auto chat = guest_mailbox.poll(guest_chat);
+    const auto table = guest_mailbox.poll(guest_table);
+    require(chat && chat->kind == ModChannelEventKind::snapshot && chat->payload == "chat state" &&
+            (!table || table->kind == ModChannelEventKind::left),
+            "only the still-open channel sends its queued response");
+
+    const auto reopened = host_mailbox.open(TableChannel, 1);
+    require(reopened && reopened != host_table, "reopening a channel issues a fresh local handle");
+    host_mailbox.pump(host);
+    net.flush();
+    host_mailbox.pump(host);
+    guest_mailbox.pump(guest);
+    const auto new_table = host_mailbox.poll(reopened);
+    require(new_table && new_table->kind == ModChannelEventKind::ready &&
+            new_table->appearance == table_ready->appearance,
+            "a reopened channel negotiates within the same map appearance");
+    deliver(host, A, previous_intent);
+    require(guest_mailbox.send(guest_table, Host, ModChannelEventKind::intent, "new sit"),
+            "the guest can act in the reopened channel");
+    guest_mailbox.pump(guest);
+    net.flush();
+    host_mailbox.pump(host);
+    const auto new_intent = host_mailbox.poll(reopened);
+    require(new_intent && new_intent->kind == ModChannelEventKind::intent && new_intent->payload == "new sit" &&
+            !host_mailbox.poll(reopened), "the reopened channel rejects traffic from its retired generation");
 }
 
 // Runs the focused multiplayer protocol and routing checks.
 int main() {
-    blackjack_transport();
-    blackjack_mailbox_backpressure();
+    mod_channel_transport();
+    mod_channel_mailbox_backpressure();
+    mod_channel_isolation();
     visibility_and_movement();
     shares_stock_companions();
     streams_stock_companion_motion();

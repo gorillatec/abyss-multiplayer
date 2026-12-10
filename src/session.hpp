@@ -1,6 +1,6 @@
 #pragma once
 
-#include "types.hpp"
+#include "mod_channel_types.hpp"
 
 #include <array>
 #include <cstddef>
@@ -13,37 +13,6 @@
 #include <vector>
 
 namespace abyss {
-
-/// Gameplay role of this endpoint, independent of transport and Unreal.
-enum class SessionRole { idle, host, guest };
-
-enum class BlackjackEventKind { ready, left, intent, snapshot };
-enum class BlackjackSendResult { queued, retry, discard };
-
-struct BlackjackEvent {
-    BlackjackEventKind kind{};
-    PeerId peer{};
-    std::uint32_t appearance{};
-    Pose pose{};
-    std::string payload;
-};
-
-struct BlackjackStatus {
-    SessionRole role{};
-    PeerId local{};
-    PeerId host{};
-    std::uint32_t epoch{};
-    std::uint32_t host_appearance{};
-    bool ready{};
-};
-
-inline constexpr std::size_t MaxBlackjackPayload = 2048;
-inline constexpr std::size_t MaxBlackjackInbox = 64;
-
-inline bool valid_blackjack_payload(std::string_view payload) {
-    return !payload.empty() && payload.size() <= MaxBlackjackPayload &&
-           std::all_of(payload.begin(), payload.end(), [](unsigned char byte) { return byte >= 32 && byte <= 126; });
-}
 
 /// One outbound message and its requested delivery guarantee.
 struct SessionPacket {
@@ -87,12 +56,17 @@ public:
     void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false,
                 bool retain_owner_enemies = false);
 
-    /// Negotiates an optional Blackjack endpoint among peers sharing the current map, level, and campaign.
-    void tick_blackjack(bool enabled);
-    BlackjackStatus blackjack_status() const;
-    BlackjackSendResult send_blackjack(PeerId peer, std::uint32_t appearance, BlackjackEventKind kind,
-                                       std::string_view payload);
-    std::vector<BlackjackEvent> take_blackjack_events();
+    /// Advances each registered add-on's same-map handshake and lease.
+    void set_mod_channels(const std::set<ModChannelKey>& channels);
+    /// Discards one registration's queued traffic before the same key can reopen.
+    void close_mod_channel(const ModChannelKey& key);
+    /// Reports the stock session scope and whether the registration can communicate.
+    ModChannelStatus mod_channel_status(const ModChannelKey& key) const;
+    /// Queues one authenticated message or reports temporary backpressure.
+    ModChannelSendResult send_mod_channel(const ModChannelKey& key, PeerId peer, std::uint32_t appearance,
+                                         ModChannelEventKind kind, std::string_view payload);
+    /// Drains only the specified add-on's events.
+    std::vector<ModChannelEvent> take_mod_channel_events(const ModChannelKey& key);
 
     /// Enemy identity survives a confirmed owner retry, independently of the pawn's visibility.
     bool owner_enemies_suspended() const { return retry_enemy_map_.has_value(); }
@@ -338,10 +312,13 @@ private:
     /// Sends a movement sample or a reliable final pose after movement stops.
     void send_local_pose(const Pose& pose, bool reliable);
 
-    void receive_blackjack(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
-    bool blackjack_eligible() const;
-    bool blackjack_eligible_guest(PeerId peer) const;
-    void clear_blackjack();
+    struct ModChannel;
+    void receive_mod_channel(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    bool mod_channel_eligible() const;
+    bool mod_channel_eligible_guest(const Guest& guest) const;
+    void remove_mod_channel_packets(const ModChannelKey& key, PeerId peer = 0);
+    void leave_mod_channel(const ModChannelKey& key, ModChannel& channel, PeerId peer);
+    void clear_mod_channel_scope();
 
     /// Publishes changed stock slot descriptions and rate-limited owner poses.
     void publish_local_companions(const CompanionRoster& samples);
@@ -603,17 +580,22 @@ private:
     std::vector<GuestMiningCompletion> mining_completions_; // Native host validations still pending.
     std::vector<LootGrant> loot_grants_; // Verified results awaiting the guest game thread.
 
-    bool blackjack_enabled_{};
-    std::uint32_t blackjack_host_appearance_{};
-    std::uint32_t blackjack_observed_host_{};
-    std::uint64_t blackjack_retry_at_{};
-    std::uint64_t blackjack_host_lease_{};
-    struct BlackjackPeer {
+    /// Steam appearance and add-on registration lifetime of one negotiated endpoint.
+    struct ModChannelPeer {
         std::uint32_t appearance{};
-        std::uint64_t lease{};
+        std::uint32_t generation{};
+        std::uint64_t expires_at{};
     };
-    std::map<PeerId, BlackjackPeer> blackjack_peers_;
-    std::vector<BlackjackEvent> blackjack_events_;
+    /// Independent negotiated peers and events for one add-on.
+    struct ModChannel {
+        std::uint32_t generation{};
+        std::uint32_t observed_host{};
+        std::uint64_t retry_at{};
+        std::map<PeerId, ModChannelPeer> peers;
+        std::vector<ModChannelEvent> events;
+    };
+    std::map<ModChannelKey, ModChannel> mod_channels_;
+    std::uint32_t mod_channel_generation_{};
 
     /// Bounded FIFO with a terminal flag for reliable backpressure.
     std::deque<Pending> outbox_;

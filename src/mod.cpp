@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <share.h>
@@ -13,8 +14,8 @@
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Mod/CppUserModBase.hpp>
 
-#include "blackjack_mailbox.hpp"
 #include "game_bridge.hpp"
+#include "mod_channel_mailbox.hpp"
 #include "position_store.hpp"
 #include "session.hpp"
 #include "steam_transport.hpp"
@@ -85,7 +86,7 @@ std::string utf8_name(std::wstring_view name) {
     return {buffer, static_cast<std::size_t>(count)};
 }
 
-#include "blackjack_lua.inc"
+#include "mod_channel_lua.inc"
 
 /// Owns the session and routes state between Steam and the game-thread bridge.
 class MultiplayerMod final : public RC::CppUserModBase {
@@ -108,7 +109,8 @@ public:
 
     /// Stops transport and game callbacks before destroying their owners.
     ~MultiplayerMod() override {
-        blackjack_mailbox.activate(false);
+        for (const auto& [state, owner] : mod_channel_owners) mod_channels.close_owner(owner);
+        mod_channel_owners.clear();
         save_locations();
         transport_.leave();
         game_.stop();
@@ -124,20 +126,18 @@ public:
         game_.start();
     }
 
-    void on_lua_start(RC::StringViewType mod_name, RC::LuaMadeSimple::Lua& lua,
+    /// Gives each Lua mod the same opt-in channel API.
+    void on_lua_start(RC::StringViewType, RC::LuaMadeSimple::Lua& lua,
                       RC::LuaMadeSimple::Lua&, RC::LuaMadeSimple::Lua&,
                       std::vector<RC::LuaMadeSimple::Lua*>&) override {
-        if (mod_name != STR("AbyssBlackjack")) return;
-        lua.register_function("AbyssBlackjackNetworkStatus", blackjack_lua_status);
-        lua.register_function("AbyssBlackjackNetworkSend", blackjack_lua_send);
-        lua.register_function("AbyssBlackjackNetworkPoll", blackjack_lua_poll);
-        blackjack_mailbox.activate(true);
+        register_mod_channel_lua(lua);
     }
 
-    void on_lua_stop(RC::StringViewType mod_name, RC::LuaMadeSimple::Lua&,
+    /// Closes only the channels from the Lua state UE4SS is stopping.
+    void on_lua_stop(RC::StringViewType, RC::LuaMadeSimple::Lua& lua,
                      RC::LuaMadeSimple::Lua&, RC::LuaMadeSimple::Lua&,
                      std::vector<RC::LuaMadeSimple::Lua*>&) override {
-        if (mod_name == STR("AbyssBlackjack")) blackjack_mailbox.activate(false);
+        unregister_mod_channel_lua(lua);
     }
 
     /// Processes transport events and publishes the current presentation state.
@@ -299,7 +299,7 @@ public:
             transport_.leave();
             sync_role();
         }
-        blackjack_mailbox.pump(session_);
+        mod_channels.pump(session_);
         send_packets(now);
 
         auto remotes = session_.visible_remotes();
@@ -643,7 +643,7 @@ private:
             next_checkpoint_ = 0;
             role_ = role;
             session_.reset(role_, transport_.local_id());
-            blackjack_mailbox.reset();
+            mod_channels.reset();
             blocked_peer_ = 0;
         }
     }
@@ -689,7 +689,7 @@ private:
                 game_.cancel_restore();
                 restoring_ = false;
                 session_.reset(role_, transport_.local_id());
-                blackjack_mailbox.reset();
+                mod_channels.reset();
                 blocked_peer_ = 0;
                 break;
             }

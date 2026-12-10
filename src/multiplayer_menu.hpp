@@ -11,7 +11,8 @@ namespace abyss {
 /// A user action transferred from the Unreal UI to the session owner.
 enum class MenuAction {
     invite, leave, save, load, new_server, new_public_server, browse_public, join_public, teleport, teleport_all,
-    pvp, heal, kick, ban, unban, duplicate_slot, delete_slot, carry_dead
+    pvp, heal, kick, ban, unban, duplicate_slot, delete_slot, carry_dead,
+    accept_invite, start_server, duplicate_server, delete_server, toggle_server_pvp, toggle_server_visibility
 };
 
 /// One click, with a selected player or slot and an optional display name.
@@ -27,6 +28,17 @@ struct MenuSlot {
     std::wstring name;
     std::uint32_t level{};
     bool operator==(const MenuSlot&) const = default;
+};
+
+/// A saved campaign previously hosted on this Steam account.
+struct MenuServerSave {
+    std::uint64_t id{};
+    std::wstring name;
+    std::uint64_t last_hosted{};
+    std::uint64_t runtime_seconds{};
+    bool pvp{};
+    bool public_lobby{};
+    bool operator==(const MenuServerSave&) const = default;
 };
 
 /// One Steam lobby member shown regardless of their current map.
@@ -77,6 +89,10 @@ struct MenuView {
     bool can_browse_public{};
     bool joining_public{};
     bool public_join_failed{};
+    std::vector<MenuServerSave> hosted_servers;
+    bool pending_invite{};
+    bool can_start_server{};
+    bool can_change_rules{}; ///< Active lobby host rights, including while in Orth.
     bool operator==(const MenuView&) const = default;
 };
 

@@ -1,0 +1,407 @@
+/// Inserts the multiplayer choice into the stock title list without adding a native menu index.
+class TitleMultiplayerMenu {
+    using Log = void (*)(const char*);
+    static constexpr auto TitleLayoutClass = L"/Game/MadeInAbyss/Maps/Title/WBP_TitleLayout.WBP_TitleLayout_C";
+    static constexpr auto TitlePlateClass = L"/Game/MadeInAbyss/Maps/Title/WBP_ChoicePlateTitle.WBP_ChoicePlateTitle_C";
+    static constexpr int Continue = 1, Options = 2; ///< Retail ListCursor indices.
+    static constexpr std::array<float, 2> PlateSize{420.0f, 70.0f}; ///< Stock title row dimensions.
+    static constexpr float RowGap = -14.0f; ///< Stock spacers overlap the plates' transparent edges.
+    static constexpr const wchar_t* StockPlates[]{
+        L"WBP_ChoicePlateTitle_00", L"WBP_ChoicePlateTitle_01",
+        L"WBP_ChoicePlateTitle_02", L"WBP_ChoicePlateTitle_03"
+    };
+
+public:
+    /// Recognizes the retail title layout, including when it owns an active subpage.
+    static bool matches(UObject* widget) {
+        static const FName type(L"WBP_TitleLayout_C", FNAME_Add);
+        constexpr auto template_flags = static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject);
+        return usable(widget) && !widget->HasAnyFlags(template_flags) &&
+               widget->GetClassPrivate()->GetNamePrivate() == type;
+    }
+
+    /// Adds a stock-styled title row without changing the native panel's choice indices.
+    bool attach(UObject* layout, Log log = nullptr) {
+        if (root() == layout && button_.Get()) return true;
+        if (!matches(layout)) return false;
+        if (root() != layout) {
+            clear();
+            root_ = layout;
+        }
+        seen_in_viewport_ |= in_viewport(layout);
+        auto* player = local_title_owner(layout);
+        if (!player) return failed(log, "Title Multiplayer is waiting for a local title controller.");
+        owner_ = player; // F6 can open with the native owner even if the button cannot be inserted.
+        owner_world_ = player->GetWorld();
+        auto* panel = object_field(layout, L"WBP_TitleMenuPanel");
+        auto* box = object_field(panel, L"PlateBox");
+        auto* tree = object_field(layout, L"WidgetTree");
+        if (!menu_ui::is_a(box, L"/Script/UMG.VerticalBox") || !tree) {
+            return failed(log, "Title Multiplayer is waiting for the stock title menu panel and widget tree.");
+        }
+        auto* options = child_at(box, 4);
+        auto* quit = child_at(box, 6);
+        auto* between = child_at(box, 5);
+        if (!menu_ui::is_a(options, TitlePlateClass) || !menu_ui::is_a(quit, TitlePlateClass) ||
+            !menu_ui::is_a(between, L"/Script/UMG.Spacer") || child_at(box, 7)) {
+            return failed(log, "Title Multiplayer could not identify the stock Options and Quit rows.");
+        }
+        box_ = box;
+
+        auto* panel_slot = object_field(panel, L"Slot");
+        auto* box_slot = object_field(box, L"Slot");
+        const auto panel_geometry = canvas_offsets(panel_slot);
+        const auto box_geometry = canvas_offsets(box_slot);
+        if (!panel_geometry || !box_geometry) return failed(log, "Title Multiplayer could not read the stock title canvas slots.");
+        auto* row = menu_ui::make_widget(tree, L"/Script/UMG.SizeBox");
+        auto* layers = menu_ui::make_widget(tree, L"/Script/UMG.Overlay");
+        auto* click = menu_ui::make_widget(tree, L"/Script/UMG.Button");
+        auto* text = menu_ui::make_widget(tree, L"/Script/UMG.TextBlock");
+        auto* normal = menu_ui::make_widget(tree, L"/Script/UMG.Image");
+        auto* highlight = menu_ui::make_widget(tree, L"/Script/UMG.Image");
+        constexpr auto normal_sprite = "/Game/MadeInAbyss/UI/HUD/Textures/SPR_MoneyPlate.SPR_MoneyPlate";
+        constexpr auto highlight_sprite =
+            "/Game/MadeInAbyss/UI/HUD/Textures/SPR_HUD_ChoicePlateTitleCsr.SPR_HUD_ChoicePlateTitleCsr";
+        constexpr std::array<float, 4> title_slice{0.5f, 0, 0.5f, 0};
+        if (!menu_ui::add(row, layers) || !fill_overlay(menu_ui::add(layers, normal)) ||
+            !fill_overlay(menu_ui::add(layers, highlight)) ||
+            !menu_ui::set(row, L"/Script/UMG.SizeBox:SetWidthOverride", L"InWidthOverride",
+                         L"FloatProperty", PlateSize[0]) ||
+            !menu_ui::set(row, L"/Script/UMG.SizeBox:SetHeightOverride", L"InHeightOverride",
+                         L"FloatProperty", PlateSize[1]) ||
+            !menu_ui::set_font(text, 18) ||
+            !menu_ui::ink(text, std::array<float, 4>{1, 1, 1, 1}) ||
+            !menu_ui::set_text(text, L"/Script/UMG.TextBlock:SetText", L"InText", L"Multiplayer") ||
+            !menu_ui::stock_brush(menu_ui::image_brush(normal), normal_sprite, title_slice) ||
+            !menu_ui::stock_brush(menu_ui::image_brush(highlight), highlight_sprite, title_slice) ||
+            !menu_ui::show(highlight, false)) {
+            return failed(log, "Title Multiplayer could not build the title label and stock cursor.");
+        }
+        auto* label_slot = menu_ui::add(layers, text);
+        constexpr auto center = std::uint8_t{2};
+        if (!label_slot ||
+            !menu_ui::set(label_slot, L"/Script/UMG.OverlaySlot:SetHorizontalAlignment",
+                          L"InHorizontalAlignment", L"ByteProperty", center) ||
+            !menu_ui::set(label_slot, L"/Script/UMG.OverlaySlot:SetVerticalAlignment",
+                          L"InVerticalAlignment", L"ByteProperty", center)) {
+            return failed(log, "Title Multiplayer could not center the title label.");
+        }
+        if (!fill_overlay(menu_ui::add(layers, click)) ||
+            !menu_ui::set(click, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor",
+                          L"StructProperty", std::array<float, 4>{}) ||
+            !menu_ui::bind_button_signal(click, L"OnClicked", menu_ui::click_method())) {
+            return failed(log, "Title Multiplayer could not bind input to the new title choice.");
+        }
+
+        // Retail trailing VerticalBox slots have default padding, alignment, and Auto sizing.
+        const std::array tail{options, between, quit};
+        for (auto* stock : tail) remove(stock);
+        auto* slot = menu_ui::add(box, row);
+        bool fitted = slot && menu_ui::set(slot, L"/Script/UMG.VerticalBoxSlot:SetPadding",
+                                            L"InPadding", L"StructProperty", std::array<float, 4>{0, 0, 0, RowGap});
+        for (auto* stock : tail) fitted = (menu_ui::add(box, stock) != nullptr) && fitted;
+        if (!fitted) {
+            remove(row);
+            return failed(log, "Title Multiplayer could not slot the new choice into the stock title menu.");
+        }
+        root_ = layout;
+        owner_ = player;
+        box_ = box;
+        added_ = row;
+        button_ = click;
+        highlight_ = highlight;
+        label_ = text;
+        allow_child_clicks({box, animation_object(box, L"/Script/UMG.Widget:GetParent"), panel,
+                            animation_object(panel, L"/Script/UMG.Widget:GetParent"), layout});
+        panel_slot_ = panel_slot;
+        box_slot_ = box_slot;
+        panel_size_ = {(*panel_geometry)[2], (*panel_geometry)[3]};
+        panel_position_ = {(*panel_geometry)[0], (*panel_geometry)[1]};
+        box_size_ = {(*box_geometry)[2], (*box_geometry)[3]};
+        constexpr float extra_row = PlateSize[1] + RowGap;
+        set_position(panel_slot, {panel_position_[0], panel_position_[1] - extra_row});
+        set_size(panel_slot, {panel_size_[0], panel_size_[1] + extra_row});
+        set_size(box_slot, {box_size_[0], box_size_[1] + extra_row});
+        previous_cursor_ = menu_ui::cursor_visible(player);
+        if (previous_cursor_) menu_ui::set_cursor_visible(player, true);
+        last_failure_ = nullptr;
+        if (log) log("Multiplayer entry attached to the stock title screen.");
+        return true;
+    }
+
+    /// Looks for a missed title Construct or ownership assigned after that event.
+    bool retry(std::uint64_t now, Log log = nullptr) {
+        if (now < next_probe_) return button_.Get() != nullptr;
+        if (auto* layout = root()) {
+            if ((seen_in_viewport_ && !in_viewport(layout)) || (owner_.Get() && !owner())) {
+                clear();
+            } else if (button_.Get()) {
+                seen_in_viewport_ |= in_viewport(layout);
+                next_probe_ = now + 500;
+                return true;
+            } else if (attempts_ < 24) {
+                ++attempts_;
+                next_probe_ = now + 500;
+                return attach(layout, log);
+            }
+        }
+        next_probe_ = now + 500;
+        if (root() || attempts_ >= 24 || !find(TitleLayoutClass)) return false;
+        ++attempts_;
+        std::vector<UObject*> layouts;
+        UObjectGlobals::FindAllOf(L"WBP_TitleLayout_C", layouts);
+        for (auto* layout : layouts) {
+            if (!matches(layout) || !in_viewport(layout) || !local_title_owner(layout)) continue;
+            const auto attached = attach(layout, log);
+            next_probe_ = now + 500;
+            return attached;
+        }
+        return false;
+    }
+
+    /// Restores the native list and pointer after the title layout is removed.
+    void clear() {
+        select(false);
+        remove(added_.Get());
+        for (const auto& widget : hit_test_changed_) set_visibility(widget.Get(), 3);
+        set_position(panel_slot_.Get(), panel_position_);
+        set_size(panel_slot_.Get(), panel_size_);
+        set_size(box_slot_.Get(), box_size_);
+        if (previous_cursor_ && owner()) menu_ui::set_cursor_visible(owner(), *previous_cursor_);
+        *this = {};
+    }
+
+    UObject* root() const { return root_.Get(); }
+    UObject* owner() const {
+        auto* player = owner_.Get();
+        auto* world = owner_world_.Get();
+        return player && world && player->GetWorld() == world ? player : nullptr;
+    }
+    bool available() const { return interactive(); }
+
+    /// Routes the click from the real UMG button, including its normal Slate activation.
+    bool clicked(UObject* receiver, UFunction* event) const {
+        return receiver && receiver == button_.Get() && event == menu_ui::click_method() && interactive();
+    }
+
+    /// Handles keys while the injected choice has focus and lets native navigation handle other keys.
+    bool before_key(UObject* receiver, UFunction* event, void* frame, bool& activate) {
+        if (!title_key(receiver, event) || !button_.Get()) return false;
+        before_ = -1;
+        if (!interactive()) return false;
+        if (!selected_) {
+            before_ = stock_index();
+            return false;
+        }
+        const auto direction = key_assignment(receiver, event, frame, true);
+        if (direction == 1 || direction == 2) { // EDPadAssign::PAD_LU / PAD_LD.
+            const bool already_at_neighbor = stock_index() == (direction == 1 ? Continue : Options);
+            select(false);
+            return already_at_neighbor && handle_stock_options_reply(event, frame);
+        }
+        const auto button = key_assignment(receiver, event, frame, false);
+        if ((button == 1 || button == 12) && handle_stock_options_reply(event, frame)) { // PAD_OK / PAD_START.
+            activate = true;
+            return true;
+        }
+        return false;
+    }
+
+    /// Recognizes movement across the inserted row after the game's own bindings move its cursor.
+    void after_key(UObject* receiver, UFunction* event, void*) {
+        if (!title_key(receiver, event) || !button_.Get() || !interactive()) return;
+        const int before = std::exchange(before_, -1);
+        const int after = stock_index();
+        if ((before == Continue && after == Options) || (before == Options && after == Continue)) select(true);
+    }
+
+    /// Returns input to the native title layout after F6 closes.
+    void restore_focus() const {
+        if (!root() || !owner() || object_field(root(), L"SubWidget")) return;
+        menu_ui::set_input_mode(owner(), root(), true);
+        menu_ui::no_args(root(), L"/Script/UMG.Widget:SetKeyboardFocus");
+    }
+
+private:
+    /// Reports an attachment failure once while that condition persists.
+    bool failed(Log log, const char* reason) {
+        if (log && last_failure_ != reason) {
+            log(reason);
+            last_failure_ = reason;
+        }
+        return false;
+    }
+
+    static bool title_world(UObject* object) {
+        auto* world = usable(object) ? object->GetWorld() : nullptr;
+        return usable(world) && world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Title/");
+    }
+
+    static bool in_viewport(UObject* layout) {
+        return usable(layout) && menu_ui::button_state(layout, L"/Script/UMG.UserWidget:IsInViewport");
+    }
+
+    /// Stock title logic can obtain its local player before the widget's owner is assigned.
+    static UObject* local_title_owner(UObject* layout) {
+        auto* direct = animation_object(layout, L"/Script/UMG.Widget:GetOwningPlayer");
+        if (title_world(direct) && locally_controlled(direct)) return direct;
+        if (!title_world(layout)) return nullptr;
+        auto* call = function(L"/Script/Engine.GameplayStatics:GetPlayerController", 3, 24, true);
+        auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+        if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
+        const auto bytes = call->GetParmsSize();
+        auto* context = scalar(call, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), bytes);
+        auto* result = scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), bytes);
+        if (!context || !result) return nullptr;
+        alignas(16) std::array<std::byte, 24> frame{};
+        *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = layout;
+        library->ProcessEvent(call, frame.data());
+        auto* player = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+        return title_world(player) && locally_controlled(player) ? player : nullptr;
+    }
+
+    /// Makes the cursor sprite and transparent click area fill the fixed row.
+    static bool fill_overlay(UObject* slot) {
+        return menu_ui::set(slot, L"/Script/UMG.OverlaySlot:SetHorizontalAlignment", L"InHorizontalAlignment",
+                            L"ByteProperty", std::uint8_t{0}) &&
+               menu_ui::set(slot, L"/Script/UMG.OverlaySlot:SetVerticalAlignment", L"InVerticalAlignment",
+                            L"ByteProperty", std::uint8_t{0});
+    }
+
+    static bool set_visibility(UObject* widget, std::uint8_t value) {
+        return menu_ui::set(widget, L"/Script/UMG.Widget:SetVisibility", L"InVisibility", L"EnumProperty", value);
+    }
+
+    /// Allows mouse input through stock title containers that do not participate in hit tests.
+    void allow_child_clicks(const std::array<UObject*, 5>& containers) {
+        std::size_t count{};
+        for (auto* widget : containers) {
+            auto* field = widget ? scalar(widget, L"Visibility", L"EnumProperty", 1,
+                                           widget->GetClassPrivate()->GetPropertiesSize()) : nullptr;
+            if (field && *field->ContainerPtrToValuePtr<std::uint8_t>(widget) == 3 &&
+                set_visibility(widget, 4)) hit_test_changed_[count++] = widget;
+        }
+    }
+
+    static void remove(UObject* widget) {
+        menu_ui::no_args(widget, L"/Script/UMG.Widget:RemoveFromParent");
+    }
+
+    static UObject* child_at(UObject* panel, int index) {
+        if (!usable(panel)) return nullptr;
+        auto* call = function(L"/Script/UMG.PanelWidget:GetChildAt", 2, 16);
+        const auto size = call ? call->GetParmsSize() : 0;
+        auto* arg = call ? scalar(call, L"Index", L"IntProperty", sizeof(int), size) : nullptr;
+        auto* result = call ? scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size) : nullptr;
+        if (!arg || !result) return nullptr;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *arg->ContainerPtrToValuePtr<int>(frame.data()) = index;
+        panel->ProcessEvent(call, frame.data());
+        return *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+    }
+
+    static void set_size(UObject* slot, const std::array<float, 2>& value) {
+        menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetSize", L"InSize", L"StructProperty", value);
+    }
+
+    static void set_position(UObject* slot, const std::array<float, 2>& value) {
+        menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetPosition", L"InPosition", L"StructProperty", value);
+    }
+
+    static std::optional<std::array<float, 4>> canvas_offsets(UObject* slot) {
+        if (!menu_ui::is_a(slot, L"/Script/UMG.CanvasPanelSlot")) return std::nullopt;
+        const auto layout = menu_ui::struct_storage(slot, slot, slot->GetClassPrivate()->GetPropertiesSize(),
+                                                      L"LayoutData", L"/Script/UMG.AnchorData");
+        if (!layout.type || layout.type->GetStructureSize() != sizeof(float) * 10) return std::nullopt;
+        // Fixed title anchors store width and height in the Right and Bottom offsets.
+        const auto* offsets = static_cast<const float*>(layout.data);
+        return std::array{offsets[0], offsets[1], offsets[2], offsets[3]};
+    }
+
+    bool interactive() const {
+        auto* layout = root();
+        auto* box = box_.Get();
+        if (!layout || stock_menu_flag(layout, L"bCheckSkip")) return false;
+        if (auto* subpage = object_field(layout, L"SubWidget"); subpage && in_viewport(subpage)) return false;
+        if (!box) return true; // F6 still works when a different title layout prevents inserting the row.
+        auto* opacity = scalar(box, L"RenderOpacity", L"FloatProperty", sizeof(float),
+                               box->GetClassPrivate()->GetPropertiesSize());
+        return opacity && *opacity->ContainerPtrToValuePtr<float>(box) > 0.1f;
+    }
+
+    bool title_key(UObject* receiver, UFunction* event) const {
+        static const FName on_key(L"OnKeyDown", FNAME_Add);
+        return receiver && receiver == root() && event && event->GetNamePrivate() == on_key;
+    }
+
+    int stock_index() const {
+        auto* panel = object_field(root(), L"WBP_TitleMenuPanel");
+        auto* index = panel ? scalar(panel, L"OldIndex", L"IntProperty", sizeof(int),
+                                     panel->GetClassPrivate()->GetPropertiesSize()) : nullptr;
+        return index ? *index->ContainerPtrToValuePtr<int>(panel) : -1;
+    }
+
+    /// Plays the title plate's own focus animations when focus crosses the new row.
+    void select(bool selected) {
+        if (selected_ == selected) return;
+        selected_ = selected;
+        const int index = stock_index();
+        auto* panel = object_field(root(), L"WBP_TitleMenuPanel");
+        if (index >= 0 && index < static_cast<int>(std::size(StockPlates))) {
+            set_focus(object_field(panel, StockPlates[index]), !selected);
+        }
+        menu_ui::show(highlight_.Get(), selected);
+        menu_ui::ink(label_.Get(), selected ? std::array<float, 4>{0, 0, 0, 1}
+                                            : std::array<float, 4>{1, 1, 1, 1});
+    }
+
+    static void set_focus(UObject* plate, bool focused) {
+        constexpr auto path = L"/Game/MadeInAbyss/Maps/Title/WBP_ChoicePlateTitle.WBP_ChoicePlateTitle_C:SetPanelFocus";
+        auto* object = find(path);
+        if (!usable(plate) || !usable(object) || !object->IsA<UFunction>()) return;
+        auto* call = static_cast<UFunction*>(object);
+        if (plate->GetClassPrivate() != call->GetOuterPrivate() || call->GetNumParms() != 1 || call->GetParmsSize() != 1) return;
+        auto* flag = scalar(call, L"bFlag", L"BoolProperty", 1, 1);
+        if (!flag) return;
+        std::uint8_t frame{};
+        static_cast<FBoolProperty*>(flag)->SetPropertyValueInContainer(&frame, focused);
+        plate->ProcessEvent(call, &frame);
+    }
+
+    /// Uses the exact button and d-pad bindings as the native title Blueprint.
+    static std::uint8_t key_assignment(UObject* layout, UFunction* event, void* incoming, bool direction) {
+        if (!incoming || !stock_options_can_copy_input()) return 0;
+        alignas(16) std::array<std::byte, 64> frame{};
+        auto* call = direction ? function(L"/Script/MadeInAbyss.UIUtilities:SelectDPadAssignWithMask", 3,
+                                          frame.size(), true)
+                               : function(L"/Script/MadeInAbyss.PauseUserWidget:WidgetPressedButtonAssign", 4,
+                                          frame.size());
+        auto* receiver = direction ? find(L"/Script/MadeInAbyss.Default__UIUtilities") : layout;
+        if (!call || !usable(receiver) || (direction && receiver->GetClassPrivate() != call->GetOuterPrivate())) return 0;
+        const auto bytes = call->GetParmsSize();
+        constexpr auto key_type = L"/Script/SlateCore.KeyEvent";
+        const auto source = menu_ui::struct_storage(event, incoming, event->GetParmsSize(), L"InKeyEvent", key_type);
+        const auto target = menu_ui::struct_storage(call, frame.data(), bytes,
+                                                    direction ? L"KeyEvent" : L"InKeyEvent", key_type);
+        auto* mask = scalar(call, L"MaskFlag", L"IntProperty", sizeof(int), bytes);
+        auto* assign = scalar(call, direction ? L"DPadAssign" : L"ButtonAssign", L"EnumProperty", 1, bytes);
+        if (!source.field || !target.field || !mask || !assign) return 0;
+        *mask->ContainerPtrToValuePtr<int>(frame.data()) = direction ? 3 : 2049;
+        target.field->InitializeValue(target.data);
+        target.field->CopyCompleteValue(target.data, source.data);
+        receiver->ProcessEvent(call, frame.data());
+        target.field->DestroyValue(target.data);
+        return *assign->ContainerPtrToValuePtr<std::uint8_t>(frame.data());
+    }
+
+    FWeakObjectPtr root_, owner_, owner_world_, box_, added_, button_, highlight_, label_, panel_slot_, box_slot_;
+    std::array<FWeakObjectPtr, 5> hit_test_changed_{};
+    std::array<float, 2> panel_size_{}, panel_position_{}, box_size_{};
+    std::optional<bool> previous_cursor_;
+    const char* last_failure_{};
+    std::uint64_t next_probe_{};
+    unsigned attempts_{};
+    int before_{-1};
+    bool selected_{};
+    bool seen_in_viewport_{};
+};

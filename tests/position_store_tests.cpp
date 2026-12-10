@@ -1,4 +1,5 @@
 #include "position_store.hpp"
+#include "server_save_game.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -345,4 +346,36 @@ int main() {
     const auto after_unban = BanStore(bans_folder).load();
     require(after_unban && after_unban->size() == 1 && after_unban->count(FirstPlayer) == 1,
             "unban did not clear only the selected account");
+
+    require(SetEnvironmentVariableW(L"LOCALAPPDATA", scratch.path.c_str()) != FALSE,
+            "could not isolate the hosted-world catalog in this test process");
+    const HostedServerStore worlds(FirstPlayer);
+    auto oldest = worlds.create("First world", Campaign::deep, false, true, false);
+    auto newest = worlds.create("Newer world", Campaign::deep, true, false, true);
+    require(oldest && newest && worlds.list().empty(), "only successfully hosted worlds are listed");
+    oldest->last_hosted = 80;
+    oldest->runtime_seconds = 3800;
+    newest->last_hosted = 90;
+    require(worlds.update(*oldest) && worlds.update(*newest), "could not publish hosted worlds");
+    const auto listed = worlds.list();
+    require(listed.size() == 2 && listed[0].id == newest->id && listed[1].runtime_seconds == 3800 &&
+            listed[1].pvp && listed[0].public_lobby, "the catalog lost runtime, ordering, or per-world settings");
+    require(worlds.checkpoints(oldest->id).save(SecondPlayer, second) &&
+            !worlds.checkpoints(newest->id).load(SecondPlayer), "worlds share a guest checkpoint path");
+    auto copy = worlds.create(oldest->name, oldest->campaign, oldest->public_lobby, oldest->pvp, oldest->carry_dead);
+    require(copy && worlds.duplicate_checkpoints(*oldest, *copy), "could not duplicate an isolated hosted world");
+    const auto copied = worlds.find(copy->id);
+    const auto copied_guest = worlds.checkpoints(copy->id).load(SecondPlayer);
+    require(copied && copied_guest && copied->name == "First world (Copy)" && matches(*copied_guest, second) &&
+            copied->runtime_seconds == oldest->runtime_seconds,
+            "duplication lost the hosted settings or guest checkpoint");
+    require(worlds.retire(copy->id) && !worlds.find(copy->id) &&
+            worlds.checkpoints(copy->id).load(SecondPlayer) && worlds.find(oldest->id),
+            "delete did not retire only the requested listing and leave a recoverable save");
+
+    const auto native = server_save_slot(FirstPlayer, SecondPlayer, oldest->id);
+    require(valid_server_save_slot(native) && native != server_save_slot(SecondPlayer, SecondPlayer, oldest->id) &&
+            native != server_save_slot(FirstPlayer, SecondPlayer, newest->id) &&
+            !valid_server_save_slot(L"Slot00") && !valid_server_save_slot(L"AbyssMP_1_2_.."),
+            "multiplayer native slots must be scoped to the account and server without inheriting stock numbered slots");
 }

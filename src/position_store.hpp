@@ -74,6 +74,7 @@ public:
     bool save_carry_dead(bool enabled) const noexcept;
 
 private:
+    friend class HostedServerStore; // A duplicate includes the checkpoint profile the source actually uses.
     /// Reads an enabled flag from this host's account directory.
     bool host_rule_enabled(const wchar_t* filename) const noexcept;
     /// Atomically replaces one host rule before updating the lobby.
@@ -85,6 +86,42 @@ private:
 
 /// Finds this host account's default checkpoint directory for one campaign.
 std::filesystem::path position_store_root(PeerId host, Campaign campaign) noexcept;
+
+/// A hosted world and its persistent lobby settings.
+struct HostedServer {
+    std::uint64_t id{};
+    std::string name;
+    Campaign campaign{Campaign::deep};
+    std::uint64_t last_hosted{}; ///< Unix timestamp of the last successful start.
+    std::uint64_t runtime_seconds{};
+    bool public_lobby{};
+    bool pvp{};
+    bool carry_dead{};
+};
+
+/// Lists only the multiplayer worlds owned by one local authenticated Steam account.
+class HostedServerStore {
+public:
+    explicit HostedServerStore(PeerId account) noexcept;
+
+    std::vector<HostedServer> list() const noexcept;
+    std::optional<HostedServer> find(std::uint64_t id) const noexcept;
+    std::optional<HostedServer> create(std::string_view name, Campaign campaign, bool public_lobby,
+                                       bool pvp, bool carry_dead) const noexcept;
+    bool update(const HostedServer& server) const noexcept;
+
+    /// Copies the durable host and guest checkpoint records before publishing the new listing.
+    bool duplicate_checkpoints(const HostedServer& source, HostedServer destination) const noexcept;
+
+    /// Retires the listing and leaves the save data recoverable.
+    bool retire(std::uint64_t id) const noexcept;
+
+    /// Opens the isolated host-side checkpoint directory for this world.
+    PositionStore checkpoints(std::uint64_t id) const;
+
+private:
+    std::filesystem::path directory_;
+};
 
 /// Local, host-owned moderation records indexed by stable Steam ID.
 class BanStore {

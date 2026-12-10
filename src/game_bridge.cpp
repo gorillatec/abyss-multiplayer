@@ -12,6 +12,7 @@
 #include <Unreal/AActor.hpp>
 #include <Unreal/AGameModeBase.hpp>
 #include <Unreal/FMemory.hpp>
+#include <Unreal/FFrame.hpp>
 #include <Unreal/FProperty.hpp>
 #include <Unreal/FString.hpp>
 #include <Unreal/FText.hpp>
@@ -21,6 +22,7 @@
 #include <Unreal/Property/FArrayProperty.hpp>
 #include <Unreal/Property/FBoolProperty.hpp>
 #include <Unreal/Property/FStructProperty.hpp>
+#include <Unreal/Script.hpp>
 #include <Unreal/UAssetRegistry.hpp>
 #include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UScriptStruct.hpp>
@@ -2590,7 +2592,9 @@ struct EffectIdentity {
 #include "multiplayer_menu_widgets.inc"
 #include "multiplayer_menu.inc"
 #include "settings_tab_input.inc"
+#include "title_multiplayer_menu.inc"
 #include "settings_multiplayer_tab.inc"
+#include "server_save_game.inc"
 #include "player_map_widgets.inc"
 #include "player_map_portraits.inc"
 #include "player_minimap.inc"
@@ -4826,6 +4830,8 @@ struct GameBridge::Impl {
     std::vector<PeerHealth> desired_health; // The connected party, including peers on other maps.
     std::shared_ptr<const MenuView> menu_view; // Immutable UI snapshot from the session thread.
     std::vector<MenuCommand> menu_commands; // Completed clicks waiting for the session owner.
+    std::vector<ServerSaveCommand> server_save_commands; // Operations run only on Unreal's game thread.
+    std::vector<ServerSaveResult> server_save_results; // Native completions for the lobby and roster.
     std::atomic<ULONGLONG> menu_toggle_until{0}; // F6 expires while stock gameplay is paused.
     std::atomic<bool> menu_close{false}; // Explicit menu close, including F8.
     std::atomic<bool> menu_escape{false}; // Escape dismisses a confirmation before the menu itself.
@@ -4892,6 +4898,8 @@ struct GameBridge::Impl {
     PeerHealthHud health_hud; // Owns only the multiplayer widgets appended to the stock panel.
     MultiplayerMenu multiplayer_menu; // Owns the stock-styled F6 widget tree.
     SettingsMultiplayerTab settings_tab; // Adds a page to the current live Settings layout.
+    TitleMultiplayerMenu title_multiplayer; // Adds the entry to the live title menu.
+    std::atomic<bool> title_multiplayer_ready{false};
     FWeakObjectPtr settings_owner; // Local player controller while the Settings page is active.
     int settings_key_index{-1}; // Stock cursor recorded before Settings handles one key.
     bool stock_hud_hidden{}; // Follows the current local HUD's explicit hide/show events.
@@ -6524,6 +6532,49 @@ struct GameBridge::Impl {
         }
     }
 
+    UObject* title_owner() const { return title_multiplayer.owner(); }
+
+    /// Routes title-screen selection into the same widget used by the F6 shortcut.
+    void open_title_multiplayer() {
+        if (!multiplayer_menu.visible()) menu_toggle_until.store(game_time_ms() + 1000);
+    }
+
+    /// Lets the injected title row consume only its own selection and activation keys.
+    bool before_title_key(UObject* receiver, UFunction* event, void* frame) {
+        const auto thread = game_thread.load();
+        if (!active.load() || !event || (thread && thread != GetCurrentThreadId()) ||
+            receiver != title_multiplayer.root() || multiplayer_menu.visible()) return false;
+        bool activate{};
+        const bool consumed = title_multiplayer.before_key(receiver, event, frame, activate);
+        if (activate) open_title_multiplayer();
+        return consumed;
+    }
+
+    /// Keeps the added title row scoped to the stock widget's lifetime.
+    void after_title_event(UObject* receiver, UFunction* event, void* frame) {
+        const auto thread = game_thread.load();
+        if (!active.load() || !event || (thread && thread != GetCurrentThreadId())) return;
+        if (title_multiplayer.clicked(receiver, event)) {
+            open_title_multiplayer();
+            return;
+        }
+        if (!TitleMultiplayerMenu::matches(receiver)) return;
+        static const FName construct(L"Construct", FNAME_Add);
+        static const FName destruct(L"Destruct", FNAME_Add);
+        const auto& name = event->GetNamePrivate();
+        if (name == construct) {
+            title_multiplayer.attach(receiver, log);
+            title_multiplayer_ready.store(title_owner() != nullptr);
+        } else if (name == destruct && title_multiplayer.root() == receiver) {
+            multiplayer_menu.close();
+            menu_is_open.store(false);
+            title_multiplayer.clear();
+            title_multiplayer_ready.store(false);
+        } else if (title_multiplayer.root() == receiver) {
+            title_multiplayer.after_key(receiver, event, frame);
+        }
+    }
+
     /// Services pending native menu work on the game thread.
     void tick_multiplayer_menu(UObject* controller) {
         const bool toggle = menu_toggle_until.exchange(0) > game_time_ms();
@@ -6545,6 +6596,98 @@ struct GameBridge::Impl {
                 menu_commands.insert(menu_commands.end(), std::make_move_iterator(commands.begin()),
                                      std::make_move_iterator(commands.end()));
             }
+        }
+    }
+
+    /// Pumps the title overlay without waiting for a gameplay pawn and restores stock focus on close.
+    void tick_title_menu() {
+        const bool settings_visible = settings_tab.selected() ||
+            menu_ui::button_state(settings_tab.root(), L"/Script/UMG.UserWidget:IsInViewport");
+        if (!map && !settings_visible) {
+            title_multiplayer.retry(game_time_ms(), log);
+            title_multiplayer_ready.store(title_owner() != nullptr);
+        }
+        auto* root = title_multiplayer.root();
+        auto* owner = title_owner();
+        if (settings_visible) return;
+        if (root) {
+            if (!owner || !title_multiplayer.available()) return;
+        } else if (!map && native_server_save.active() && (menu_toggle_until.load() || multiplayer_menu.visible())) {
+            owner = orth_menu_owner();
+        }
+        if (!owner) return;
+        const bool was_open = multiplayer_menu.visible();
+        tick_multiplayer_menu(owner);
+        if (root && was_open && !multiplayer_menu.visible()) title_multiplayer.restore_focus();
+    }
+
+    /// Orth uses a menu controller and presents no playable pawn for the normal F6 tick.
+    UObject* orth_menu_owner() const {
+        auto* context = native_server_save.instance();
+        auto* method = function(L"/Script/Engine.GameplayStatics:GetPlayerController", 3, 24, true);
+        auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+        if (!usable(context) || !method || !usable(library) || method->GetOuterPrivate() != library->GetClassPrivate()) {
+            return nullptr;
+        }
+        const auto size = method->GetParmsSize();
+        auto* input = scalar(method, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+        auto* output = scalar(method, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+        if (!input || !output) return nullptr;
+        alignas(16) std::array<std::byte, 24> frame{}; // Stock local player index defaults to zero.
+        *input->ContainerPtrToValuePtr<UObject*>(frame.data()) = context;
+        library->ProcessEvent(method, frame.data());
+        auto* owner = *output->ContainerPtrToValuePtr<UObject*>(frame.data());
+        return usable(owner) ? owner : nullptr;
+    }
+
+    /// Saves against the actual native world, including the Orth and title menus without a pawn.
+    void pump_server_save() {
+        auto* context = native_server_save.instance();
+        if (!context) context = title_owner();
+        if (!context) context = pawn_identity.Get();
+        auto* world = context ? context->GetWorld() : nullptr;
+        auto completed = native_server_save.update(world, log);
+        std::optional<ServerSaveCommand> command;
+        {
+            const std::lock_guard lock(mailbox);
+            if (completed) server_save_results.push_back(*completed);
+            if (server_save_commands.empty() || server_save_results.size() >= 8) return;
+            if (!usable(world) && server_save_commands.front().operation != ServerSaveOperation::duplicate) return;
+            command = std::move(server_save_commands.front());
+            server_save_commands.erase(server_save_commands.begin());
+        }
+        const auto operation = command->operation;
+        const auto request = command->request;
+        std::optional<bool> result;
+        switch (operation) {
+        case ServerSaveOperation::launch: {
+            auto* pawn = pawn_identity.Get();
+            auto* controller = object_field(pawn, L"Controller");
+            const bool playable = map && pawn && pawn->GetWorld() == world && controller &&
+                                  object_field(controller, L"Pawn") == pawn && locally_controlled(controller);
+            result = native_server_save.launch(world, std::move(*command), playable, log);
+            break;
+        }
+        case ServerSaveOperation::persist: result = native_server_save.persist(world); break;
+        case ServerSaveOperation::duplicate: result = native_server_save.duplicate(*command); break;
+        case ServerSaveOperation::detach: result = native_server_save.detach(world); break;
+        }
+        if (result) {
+            if (!*result) report("Could not complete the dedicated multiplayer save operation.");
+            const std::lock_guard lock(mailbox);
+            server_save_results.push_back({operation, request, *result});
+        }
+    }
+
+    /// Restores the prior single-player title flags before the native title widget reads them.
+    void before_stock_title(UObject* receiver, UFunction* event) {
+        static const FName construct(L"Construct", FNAME_Add);
+        static const FName title(L"WBP_TitleLayout_C", FNAME_Add);
+        if (!native_server_save.active() || !event || event->GetNamePrivate() != construct ||
+            !receiver || !receiver->GetClassPrivate() || receiver->GetClassPrivate()->GetNamePrivate() != title) return;
+        if (auto result = native_server_save.update(receiver->GetWorld(), log)) {
+            const std::lock_guard lock(mailbox);
+            server_save_results.push_back(*result);
         }
     }
 
@@ -7724,6 +7867,14 @@ void GameBridge::start() {
     }
     if (UObject::ProcessEventInternal.is_ready()) {
         event_pre = Hook::RegisterProcessEventPreCallback([shared](auto& hook, UObject* receiver, UFunction* notify, void* frame) {
+            try { shared->before_stock_title(receiver, notify); }
+            catch (...) { shared->report("Could not restore the stock title save state."); }
+            try {
+                if (shared->before_title_key(receiver, notify, frame)) {
+                    hook.PreventOriginalFunctionCall();
+                    return;
+                }
+            } catch (...) { shared->report("Could not select the multiplayer title entry."); }
             try {
                 if (shared->before_settings_key(receiver, notify, frame)) {
                     hook.PreventOriginalFunctionCall();
@@ -7749,6 +7900,8 @@ void GameBridge::start() {
         }, options(L"Observe stock events before dispatch"));
         if (event_pre != Hook::ERROR_ID) {
             event_post = Hook::RegisterProcessEventPostCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
+                try { shared->after_title_event(receiver, notify, frame); }
+                catch (...) { shared->report("Could not update the multiplayer title entry."); }
                 try { shared->after_settings_event(receiver, notify); }
                 catch (...) { shared->report("Could not update the Multiplayer Options tab."); }
                 const auto thread = shared->game_thread.load();
@@ -7771,7 +7924,13 @@ void GameBridge::start() {
     }
     if (event_post != Hook::ERROR_ID && UEngine::TickInternal.is_ready()) {
         engine_tick = Hook::RegisterEngineTickPostCallback([shared](auto&, UEngine*, float, bool) {
-            if (!shared->active.load() || !shared->settings_tab.selected()) return;
+            if (!shared->active.load()) return;
+            try { shared->pump_server_save(); }
+            catch (...) { shared->report("A dedicated multiplayer save could not be serviced."); }
+            try { shared->tick_title_menu(); }
+            catch (const std::exception& error) { shared->report(error.what()); }
+            catch (...) { shared->report("Could not refresh the title multiplayer menu."); }
+            if (!shared->settings_tab.selected()) return;
             try {
                 if (auto* owner = shared->settings_owner.Get(); shared->settings_tab.root() && owner) {
                     shared->tick_multiplayer_menu(owner);
@@ -7799,6 +7958,8 @@ void GameBridge::stop() {
         if (tick != Hook::ERROR_ID) impl_->cleanup_tick.store(tick);
     } else if (thread) {
         impl_->multiplayer_menu.close();
+        impl_->title_multiplayer.clear();
+        impl_->title_multiplayer_ready.store(false);
         impl_->settings_tab.clear();
         impl_->cancel_loot_action();
         impl_->silkfang_trap.clear();
@@ -7907,9 +8068,37 @@ bool GameBridge::menu_open() const {
     return impl_->menu_is_open.load();
 }
 
+bool GameBridge::title_menu_ready() const {
+    return impl_->title_multiplayer_ready.load();
+}
+
 std::vector<MenuCommand> GameBridge::take_menu_commands() {
     const std::lock_guard lock(impl_->mailbox);
     return std::exchange(impl_->menu_commands, {});
+}
+
+bool GameBridge::request_server_save(ServerSaveCommand command) {
+    const bool starting = command.operation == ServerSaveOperation::launch;
+    const bool cloning = command.operation == ServerSaveOperation::duplicate;
+    if ((starting || cloning) && !valid_server_save_slot(command.slot)) return false;
+    if (cloning && (!valid_server_save_slot(command.destination) || command.destination == command.slot)) return false;
+    if (!impl_->active.load()) return false;
+    const std::lock_guard lock(impl_->mailbox);
+    if (impl_->server_save_commands.size() >= 8) return false;
+    impl_->server_save_commands.push_back(std::move(command));
+    return true;
+}
+
+std::optional<ServerSaveResult> GameBridge::take_server_save_result() {
+    const std::lock_guard lock(impl_->mailbox);
+    if (impl_->server_save_results.empty()) return std::nullopt;
+    const auto result = impl_->server_save_results.front();
+    impl_->server_save_results.erase(impl_->server_save_results.begin());
+    return result;
+}
+
+bool GameBridge::server_save_active() const {
+    return native_server_save.active();
 }
 
 void GameBridge::cancel_restore() {

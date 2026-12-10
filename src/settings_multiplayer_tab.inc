@@ -61,7 +61,7 @@ public:
         if (!caption || !page || !menu_ui::add(tab_box, button) ||
             !menu_ui::set(tab_box, L"/Script/UMG.SizeBox:SetWidthOverride", L"InWidthOverride", L"FloatProperty", TabWidth) ||
             !menu_ui::set(tab_box, L"/Script/UMG.SizeBox:SetHeightOverride", L"InHeightOverride", L"FloatProperty", TabHeight) ||
-            !menu_ui::set_button_style(button) || !menu_ui::set_font(label, 22) ||
+            !menu_ui::set_button_style(button) || !match_stock_font(label, plates[0].widget.Get()) ||
             !menu_ui::set_text(label, L"/Script/UMG.TextBlock:SetText", L"InText", L"Multiplayer Options") ||
             !menu_ui::bind_button_signal(button, L"OnClicked", menu_ui::click_method())) return false;
         menu_ui::set_button_padding(caption, {8, 4, 8, 4});
@@ -141,6 +141,12 @@ public:
     UObject* root() const { return root_.Get(); }
     UObject* page() const { return page_.Get(); }
     bool selected() const { return selected_; }
+
+    /// The retail engine declares the owner query on Widget, which Settings inherits.
+    static UObject* owning_player(UObject* layout) {
+        return animation_object(layout, L"/Script/UMG.Widget:GetOwningPlayer");
+    }
+
     bool clicked(UObject* receiver, UFunction* event) const {
         return receiver && receiver == button_.Get() && event == menu_ui::click_method();
     }
@@ -159,6 +165,21 @@ public:
     }
 
 private:
+    /// Uses the authored Font, including point size and typeface, from the live stock plate.
+    static bool match_stock_font(UObject* label, UObject* plate) {
+        auto* stock = object_field(plate, L"TextBlock_Tab");
+        if (!menu_ui::is_a(label, L"/Script/UMG.TextBlock") ||
+            !menu_ui::is_a(stock, L"/Script/UMG.TextBlock")) return false;
+        constexpr auto type = L"/Script/SlateCore.SlateFontInfo";
+        const auto src = menu_ui::struct_storage(stock, stock, stock->GetClassPrivate()->GetPropertiesSize(),
+                                                  L"Font", type);
+        const auto dst = menu_ui::struct_storage(label, label, label->GetClassPrivate()->GetPropertiesSize(),
+                                                  L"Font", type);
+        if (!src.field || !dst.field || src.type != dst.type) return false;
+        dst.field->CopyCompleteValue(dst.data, src.data);
+        return true;
+    }
+
     /// Copies POD geometry only after checking the exact reflected stock struct.
     template<class Value>
     static bool read_struct(UObject* object, const wchar_t* member, const wchar_t* type, Value& out) {

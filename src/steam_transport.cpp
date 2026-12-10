@@ -2,6 +2,7 @@
 #include "position_store.hpp"
 
 #include <Windows.h>
+#include <shellapi.h>
 #include <steam/steam_api.h>
 #include <steam/isteamnetworkingsockets.h>
 #include <steam/isteamnetworkingutils.h>
@@ -21,6 +22,8 @@
 #include <system_error>
 #include <utility>
 
+#pragma comment(lib, "shell32.lib")
+
 namespace abyss {
 namespace {
 
@@ -33,6 +36,8 @@ constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned b
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 constexpr char LobbyPublicKey[] = "abyss_multiplayer_public";
 constexpr char LobbyPvpKey[] = "abyss_multiplayer_pvp";
+constexpr char LobbyServerKey[] = "abyss_multiplayer_server_id";
+constexpr char LobbyCampaignKey[] = "abyss_multiplayer_campaign";
 constexpr int MaxPublicLobbies = 50;
 constexpr std::size_t MaxLobbyNameBytes = 128;
 constexpr int KickedReason = k_ESteamNetConnectionEnd_App_Min + 10; // Disconnected by the current host.
@@ -48,13 +53,15 @@ constexpr std::size_t CallbackCapacity = 128;
 constexpr auto MembershipGrace = std::chrono::milliseconds(2500);
 constexpr auto PersonaPollInterval = std::chrono::seconds(1);
 constexpr auto PersonaRequestInterval = std::chrono::seconds(5);
+constexpr auto InviteLifetime = std::chrono::minutes(15);
+constexpr std::size_t MaxInvites = 8;
 using Clock = std::chrono::steady_clock;
 
 /// A lobby creation or join stays pending until its call result arrives.
 enum class Request { none, create, join };
 
 /// Compact data copied from Steam before leaving the callback.
-enum class SignalKind { created, joined, invite, socket, membership, lobby_list };
+enum class SignalKind { created, joined, join_requested, invite, lobby_data, socket, membership, lobby_list };
 struct Signal {
     SignalKind kind{};
     PeerId id{};
@@ -81,6 +88,46 @@ struct PersonaLabel {
     Clock::time_point next_poll{}; // Cached Steam answers can refresh on rename.
     Clock::time_point next_request{}; // Throttles unresolved requests to Steam.
 };
+
+/// One recent invitation delivered by Steam, qualified after its metadata arrives.
+struct PendingInvite {
+    PeerId lobby{};
+    Clock::time_point expires{};
+    bool compatible{};
+};
+
+/// Parses a bounded decimal Steam or server ID from lobby metadata.
+std::uint64_t parse_id(const char* value) {
+    constexpr std::size_t capacity = 21; // At most 20 digits in a 64-bit unsigned integer.
+    const auto length = strnlen_s(value, capacity);
+    if (!length || length == capacity) return 0;
+    const auto* end = value + length;
+    std::uint64_t id{};
+    const auto parsed = std::from_chars(value, end, id);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? id : 0;
+}
+
+/// Reads the lobby argument supplied when Steam launches the game from an accepted invite.
+PeerId launched_lobby() {
+    int count{};
+    auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return 0;
+    PeerId lobby{};
+    for (int index = 1; index + 1 < count; ++index) {
+        if (std::wstring_view(args[index]) != L"+connect_lobby") continue;
+        const std::wstring_view digits(args[index + 1]);
+        std::array<char, 21> ascii{};
+        if (digits.size() < ascii.size() &&
+            std::all_of(digits.begin(), digits.end(), [](wchar_t digit) { return digit >= L'0' && digit <= L'9'; })) {
+            std::transform(digits.begin(), digits.end(), ascii.begin(),
+                           [](wchar_t digit) { return static_cast<char>(digit); });
+            lobby = parse_id(ascii.data());
+        }
+        break;
+    }
+    LocalFree(args);
+    return lobby;
+}
 
 /// Copies Steam's UTF-8 display text into a bounded single-line Windows string.
 std::wstring decode_persona_name(const char* utf8) {
@@ -126,7 +173,9 @@ struct SteamTransport::Impl {
             return;
         }
         connection_changed_.Unregister();
+        join_requested_.Unregister();
         invite_.Unregister();
+        lobby_data_changed_.Unregister();
         membership_changed_.Unregister();
         create_result_.Cancel();
         join_result_.Cancel();
@@ -177,16 +226,23 @@ struct SteamTransport::Impl {
         matchmaking_ = matchmaking;
         friends_ = friends;
         connection_changed_.Register(this, &Impl::on_connection_changed);
+        join_requested_.Register(this, &Impl::on_join_requested);
         invite_.Register(this, &Impl::on_invite);
+        lobby_data_changed_.Register(this, &Impl::on_lobby_data);
         membership_changed_.Register(this, &Impl::on_membership_changed);
         networking->InitRelayNetworkAccess();
         log("Steam transport ready for Made in Abyss (1324340).");
+        if (const auto lobby = launched_lobby()) post({SignalKind::join_requested, lobby});
         return true;
     }
 
     /// Copies callback data while holding a lock independent of Steam API calls.
     void post(Signal signal) {
         std::lock_guard<std::mutex> lock(inbox_mutex_);
+        if (signal.kind == SignalKind::lobby_data &&
+            (!signal.id || std::find(watched_invites_.begin(), watched_invites_.end(), signal.id) == watched_invites_.end())) {
+            return;
+        }
         /// Reserve slots for one session operation and one independent public search.
         const bool result = signal.kind == SignalKind::created || signal.kind == SignalKind::joined ||
                             signal.kind == SignalKind::lobby_list;
@@ -218,8 +274,24 @@ struct SteamTransport::Impl {
     }
 
     /// Queues a lobby invite accepted through the overlay or Steam chat.
-    void on_invite(GameLobbyJoinRequested_t* info) {
-        post({SignalKind::invite, info->m_steamIDLobby.ConvertToUint64()});
+    void on_join_requested(GameLobbyJoinRequested_t* info) {
+        if (info) post({SignalKind::join_requested, info->m_steamIDLobby.ConvertToUint64()});
+    }
+
+    /// Queues a new invitation without acting on the player's behalf.
+    void on_invite(LobbyInvite_t* info) {
+        if (info && CGameID(info->m_ulGameID).AppID() == GameAppId) {
+            post({SignalKind::invite, info->m_ulSteamIDLobby, info->m_ulSteamIDUser});
+        }
+    }
+
+    /// Tracks metadata updates for invited lobbies, excluding lobby member updates.
+    void on_lobby_data(LobbyDataUpdate_t* info) {
+        if (info && info->m_ulSteamIDLobby == info->m_ulSteamIDMember) {
+            Signal signal{SignalKind::lobby_data, info->m_ulSteamIDLobby};
+            signal.success = info->m_bSuccess != 0;
+            post(signal);
+        }
     }
 
     /// Copies lobby departure data without changing shared transport state.
@@ -239,7 +311,8 @@ struct SteamTransport::Impl {
     }
 
     /// Creates a private lobby first so it cannot be discovered before it is ready.
-    bool host_or_invite(bool show_invites, std::string_view name, bool public_lobby, bool pvp) {
+    bool host_or_invite(bool show_invites, std::string_view name, bool public_lobby, bool pvp,
+                        std::uint64_t server_id, Campaign campaign) {
         if (!initialize()) {
             return false;
         }
@@ -265,6 +338,8 @@ struct SteamTransport::Impl {
         invite_on_create_ = show_invites;
         public_on_create_ = public_lobby;
         lobby_pvp_ = pvp;
+        server_on_create_ = server_id;
+        campaign_on_create_ = campaign == Campaign::hello ? Campaign::hello : Campaign::deep;
         name_on_create_ = name.size() <= MaxLobbyNameBytes && name.find('\0') == std::string_view::npos ? name : std::string_view{};
         discard_public_search();
         request_ = Request::create;
@@ -299,8 +374,11 @@ struct SteamTransport::Impl {
         lobby_ = CSteamID(signal.id);
         const auto host = std::to_string(local_id_);
         if (!matchmaking_->SetLobbyData(lobby_, LobbyHostKey, host.c_str()) ||
-            !matchmaking_->SetLobbyData(lobby_, LobbyKey, LobbyVersion)) {
-            log("Steam could not set the lobby's mod protocol.");
+            !matchmaking_->SetLobbyData(lobby_, LobbyKey, LobbyVersion) ||
+            (server_on_create_ &&
+             (!matchmaking_->SetLobbyData(lobby_, LobbyServerKey, std::to_string(server_on_create_).c_str()) ||
+              !matchmaking_->SetLobbyData(lobby_, LobbyCampaignKey, campaign_on_create_ == Campaign::hello ? "1" : "2")))) {
+            log("Steam could not publish the lobby's world identity and mod protocol.");
             close_session();
             return;
         }
@@ -316,6 +394,9 @@ struct SteamTransport::Impl {
             }
             public_lobby_ = true;
         }
+        lobby_host_id_ = local_id_;
+        lobby_server_id_ = server_on_create_;
+        lobby_campaign_ = campaign_on_create_;
         role_ = TransportRole::host;
         if (invite_on_create_) show_invite_dialog();
     }
@@ -342,12 +423,11 @@ struct SteamTransport::Impl {
             public_search_ = PublicLobbySearch::failed;
             return false;
         }
-        if (role_ != TransportRole::idle || request_ != Request::none) return false;
+        if (request_ != Request::none) return false;
         if (search_in_flight_) {
             public_search_ = PublicLobbySearch::searching;
             return true; // Reopening the browser may reuse one pending request.
         }
-        public_lobbies_.clear();
         matchmaking_->AddRequestLobbyListStringFilter(LobbyKey, LobbyVersion, k_ELobbyComparisonEqual);
         matchmaking_->AddRequestLobbyListStringFilter(LobbyPublicKey, "1", k_ELobbyComparisonEqual);
         matchmaking_->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
@@ -355,6 +435,7 @@ struct SteamTransport::Impl {
         matchmaking_->AddRequestLobbyListResultCountFilter(MaxPublicLobbies);
         const auto call = matchmaking_->RequestLobbyList();
         if (call == k_uAPICallInvalid) {
+            public_lobbies_.clear();
             public_search_ = PublicLobbySearch::failed;
             log("Steam could not request the public lobby list.");
             return false;
@@ -365,10 +446,15 @@ struct SteamTransport::Impl {
         return true;
     }
 
+    /// Checks the compatibility marker without treating Steam's missing metadata as a match.
+    bool is_compatible_lobby(CSteamID lobby) const {
+        const auto* protocol = matchmaking_->GetLobbyData(lobby, LobbyKey);
+        return protocol && std::strcmp(protocol, LobbyVersion) == 0;
+    }
+
     /// Tests the mod marker and public opt-in even when Steam has already filtered the search.
     bool is_public_listing(CSteamID lobby) const {
-        const auto* protocol = matchmaking_->GetLobbyData(lobby, LobbyKey);
-        if (!protocol || std::strcmp(protocol, LobbyVersion) != 0) return false;
+        if (!is_compatible_lobby(lobby)) return false;
         const auto* visibility = matchmaking_->GetLobbyData(lobby, LobbyPublicKey);
         return visibility && std::strcmp(visibility, "1") == 0;
     }
@@ -377,6 +463,7 @@ struct SteamTransport::Impl {
     void finish_public_search(const Signal& signal) {
         search_in_flight_ = false;
         if (public_search_ != PublicLobbySearch::searching) return;
+        public_lobbies_.clear(); // Keep the previous snapshot until Steam completes the refresh.
         if (!signal.success) {
             public_search_ = PublicLobbySearch::failed;
             log("Steam public lobby search failed.");
@@ -423,6 +510,67 @@ struct SteamTransport::Impl {
         return decode_lobby_name(matchmaking_->GetLobbyData(lobby_, LobbyNameKey));
     }
 
+    /// Allows callback threads to discard unrelated updates from the public browser.
+    void watch_invites() {
+        std::lock_guard<std::mutex> lock(inbox_mutex_);
+        watched_invites_.fill(0);
+        std::transform(invites_.begin(), invites_.end(), watched_invites_.begin(),
+                       [](const auto& entry) { return entry.lobby; });
+    }
+
+    /// Retires an invitation when it is consumed, replaced, or denied by Steam.
+    void forget_invite(PeerId lobby) {
+        if (std::erase_if(invites_, [lobby](const PendingInvite& invite) { return invite.lobby == lobby; })) {
+            watch_invites();
+        }
+    }
+
+    /// Records only exact-app Steam lobby invitations with plausible identities.
+    void remember_invite(const Signal& signal) {
+        const CSteamID lobby(signal.id);
+        const CSteamID sender(signal.subject);
+        if (!lobby.IsValid() || !lobby.IsLobby() || lobby == lobby_ ||
+            !sender.IsValid() || !sender.BIndividualAccount() || signal.subject == local_id_) return;
+        forget_invite(signal.id);
+        const auto* marker = matchmaking_->GetLobbyData(lobby, LobbyKey);
+        const bool known = marker && *marker;
+        if (known && std::strcmp(marker, LobbyVersion) != 0) return;
+        if (invites_.size() >= MaxInvites) invites_.pop_front();
+        invites_.push_back({signal.id, Clock::now() + InviteLifetime, known});
+        watch_invites();
+        if (!matchmaking_->RequestLobbyData(lobby) && !known) forget_invite(signal.id);
+    }
+
+    /// Drops unavailable or unrelated lobbies and reveals an invitation once verified.
+    void update_invite(const Signal& signal) {
+        const auto invite = std::find_if(invites_.begin(), invites_.end(), [&](const auto& row) {
+            return row.lobby == signal.id;
+        });
+        if (invite == invites_.end()) return;
+        if (!signal.success || !is_compatible_lobby(CSteamID(signal.id))) {
+            forget_invite(signal.id);
+            return;
+        }
+        invite->compatible = true;
+    }
+
+    /// Picks the latest qualified invitation without queuing or consuming it.
+    PeerId pending_invite_lobby() const {
+        const auto now = Clock::now();
+        const auto found = std::find_if(invites_.rbegin(), invites_.rend(), [now](const auto& row) {
+            return row.compatible && now < row.expires;
+        });
+        return found == invites_.rend() ? 0 : found->lobby;
+    }
+
+    /// Uses the same lobby admission as an accepted Steam overlay invitation.
+    bool join_pending_invite() {
+        const auto lobby = pending_invite_lobby();
+        if (!lobby || role_ != TransportRole::idle || request_ != Request::none) return false;
+        forget_invite(lobby);
+        return join_lobby(lobby);
+    }
+
     /// Starts joining only while idle so a late invite cannot disrupt a game.
     bool join_lobby(PeerId id, bool require_public = false) {
         if (role_ != TransportRole::idle || request_ != Request::none) {
@@ -443,9 +591,9 @@ struct SteamTransport::Impl {
         return true;
     }
 
-    /// A browser row is selectable only while it still belongs to the latest search.
+    /// A browser row is selectable until the next completed search replaces it.
     bool join_public_lobby(std::uint64_t id) {
-        if (public_search_ != PublicLobbySearch::ready ||
+        if ((public_search_ != PublicLobbySearch::ready && public_search_ != PublicLobbySearch::searching) ||
             std::none_of(public_lobbies_.begin(), public_lobbies_.end(), [id](const PublicLobby& lobby) {
                 return lobby.id == id;
             }) || !is_public_listing(CSteamID(id))) {
@@ -469,8 +617,7 @@ struct SteamTransport::Impl {
             return;
         }
         lobby_ = CSteamID(signal.id);
-        const char* marker = matchmaking_->GetLobbyData(lobby_, LobbyKey);
-        if (!marker || std::strcmp(marker, LobbyVersion) != 0) {
+        if (!is_compatible_lobby(lobby_)) {
             log("The Steam lobby is not a compatible Abyss Multiplayer lobby.");
             close_session();
             return;
@@ -480,16 +627,8 @@ struct SteamTransport::Impl {
             close_session();
             return;
         }
-        const char* host_value = matchmaking_->GetLobbyData(lobby_, LobbyHostKey);
-        PeerId host{};
-        if (!host_value) {
-            log("The Steam lobby did not provide a host identity.");
-            close_session();
-            return;
-        }
-        const auto* end = host_value + std::strlen(host_value);
-        const auto parsed = std::from_chars(host_value, end, host);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || host == local_id_ ||
+        const PeerId host = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyHostKey));
+        if (host == local_id_ ||
             !CSteamID(host).BIndividualAccount() || !CSteamID(host).IsValid() ||
             matchmaking_->GetLobbyOwner(lobby_).ConvertToUint64() != host) {
             log("Steam could not verify the lobby's original host.");
@@ -504,6 +643,10 @@ struct SteamTransport::Impl {
             close_session();
             return;
         }
+        lobby_host_id_ = host;
+        lobby_server_id_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyServerKey));
+        lobby_campaign_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyCampaignKey)) == 1
+            ? Campaign::hello : Campaign::deep;
         role_ = TransportRole::guest;
         connections_.emplace(handle, Connection{host, ConnectionPhase::connecting});
         discard_public_search();
@@ -775,10 +918,14 @@ struct SteamTransport::Impl {
             case SignalKind::joined:
                 finish_join(signal);
                 break;
+            case SignalKind::join_requested:
+                if (!overflow && join_lobby(signal.id)) forget_invite(signal.id);
+                break;
             case SignalKind::invite:
-                if (!overflow) {
-                    join_lobby(signal.id);
-                }
+                if (!overflow) remember_invite(signal);
+                break;
+            case SignalKind::lobby_data:
+                update_invite(signal);
                 break;
             case SignalKind::socket:
                 socket_event(signal);
@@ -790,6 +937,10 @@ struct SteamTransport::Impl {
                 finish_public_search(signal);
                 break;
             }
+        }
+        if (!invites_.empty()) {
+            const auto now = Clock::now();
+            if (std::erase_if(invites_, [now](const auto& entry) { return now >= entry.expires; })) watch_invites();
         }
         admit_members();
         receive();
@@ -830,6 +981,9 @@ struct SteamTransport::Impl {
             matchmaking_->SetLobbyJoinable(lobby_, false);
         }
         public_lobby_ = false;
+        lobby_host_id_ = 0;
+        lobby_server_id_ = 0;
+        lobby_campaign_ = Campaign::deep;
         for (const auto& entry : connections_) {
             sockets_->CloseConnection(entry.first, 0, nullptr, false);
         }
@@ -897,12 +1051,18 @@ struct SteamTransport::Impl {
     bool joining_public_{};
     bool lobby_pvp_{}; // Last published rule or the pending creation's initial rule.
     std::string name_on_create_; // Name retained across Steam's asynchronous creation callback.
+    std::uint64_t server_on_create_{}; // World ID retained until the creation callback.
+    std::uint64_t lobby_server_id_{}; // World ID published by the authenticated lobby owner.
+    Campaign campaign_on_create_{Campaign::deep};
+    Campaign lobby_campaign_{Campaign::deep};
+    PeerId lobby_host_id_{}; // Steam identity for namespacing remote world saves.
     std::map<HSteamNetConnection, Connection> connections_;
     std::map<PeerId, PersonaLabel> personas_; // Display text for connected lobby peers.
     BanStore bans_; // Local storage shared across this host's lobbies.
     std::map<PeerId, std::wstring> banned_; // Applied before new Steam connections are admitted.
     std::set<PeerId> kicked_; // Transient removals until the accounts leave this lobby.
     std::deque<TransportEvent> events_;
+    std::deque<PendingInvite> invites_; // Recent invitations, with Steam metadata verified before being offered.
 
     /// Public discovery has no socket or session role until a row is joined.
     PublicLobbySearch public_search_{PublicLobbySearch::idle};
@@ -912,13 +1072,16 @@ struct SteamTransport::Impl {
     /// Callback inbox may be written by Steam on another game thread.
     std::mutex inbox_mutex_;
     std::array<Signal, CallbackCapacity> inbox_{};
+    std::array<PeerId, MaxInvites> watched_invites_{}; // Suppresses unrelated lobby data callbacks.
     std::size_t inbox_count_{};
     bool inbox_overflow_{};
     CCallResult<Impl, LobbyCreated_t> create_result_;
     CCallResult<Impl, LobbyEnter_t> join_result_;
     CCallResult<Impl, LobbyMatchList_t> lobby_list_result_;
     CCallbackManual<Impl, SteamNetConnectionStatusChangedCallback_t> connection_changed_;
-    CCallbackManual<Impl, GameLobbyJoinRequested_t> invite_;
+    CCallbackManual<Impl, GameLobbyJoinRequested_t> join_requested_;
+    CCallbackManual<Impl, LobbyInvite_t> invite_;
+    CCallbackManual<Impl, LobbyDataUpdate_t> lobby_data_changed_;
     CCallbackManual<Impl, LobbyChatUpdate_t> membership_changed_;
 };
 
@@ -926,10 +1089,13 @@ SteamTransport::SteamTransport(void (*log)(const char*)) : impl_(std::make_uniqu
 SteamTransport::~SteamTransport() = default;
 bool SteamTransport::initialize() { return impl_->initialize(); }
 void SteamTransport::tick() { impl_->tick(); }
-bool SteamTransport::host_or_invite(bool show_invites, std::string_view name, bool public_lobby, bool pvp) {
-    return impl_->host_or_invite(show_invites, name, public_lobby, pvp);
+bool SteamTransport::host_or_invite(bool show_invites, std::string_view name, bool public_lobby, bool pvp,
+                                    std::uint64_t server_id, Campaign campaign) {
+    return impl_->host_or_invite(show_invites, name, public_lobby, pvp, server_id, campaign);
 }
 
+bool SteamTransport::has_pending_invite() const { return impl_->pending_invite_lobby() != 0; }
+bool SteamTransport::join_pending_invite() { return impl_->join_pending_invite(); }
 bool SteamTransport::is_public_lobby() const { return impl_->public_lobby_; }
 bool SteamTransport::browse_public_lobbies() { return impl_->browse_public_lobbies(); }
 bool SteamTransport::join_public_lobby(std::uint64_t lobby) { return impl_->join_public_lobby(lobby); }
@@ -942,6 +1108,9 @@ bool SteamTransport::lobby_full() const { return impl_->lobby_full(); }
 bool SteamTransport::lobby_pending() const { return impl_->request_ != Request::none; }
 
 std::wstring SteamTransport::lobby_name() const { return impl_->lobby_name(); }
+std::uint64_t SteamTransport::lobby_server_id() const { return impl_->lobby_server_id_; }
+Campaign SteamTransport::lobby_campaign() const { return impl_->lobby_campaign_; }
+PeerId SteamTransport::lobby_host_id() const { return impl_->lobby_host_id_; }
 void SteamTransport::leave() { impl_->leave(); }
 void SteamTransport::disconnect(PeerId peer) { impl_->disconnect(peer); }
 bool SteamTransport::peer_connected(PeerId peer) const { return impl_->peer_connected(peer); }

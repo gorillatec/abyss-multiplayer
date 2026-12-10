@@ -30,6 +30,7 @@ namespace fs = std::filesystem;
 constexpr char Signature[] = "ABYSS_POSITION"; // Identifies this mod's position files.
 constexpr char SlotSignature[] = "ABYSS_SLOT"; // Identifies a named snapshot.
 constexpr char ProfileSignature[] = "ABYSS_PROFILE"; // Identifies an active autosave pointer.
+constexpr char ServerSignature[] = "ABYSS_SERVER"; // Identifies a multiplayer world listing.
 constexpr unsigned DetailVersion = 3; // Uses the shared binary detail codec.
 constexpr unsigned VitalsVersion = 2; // Supports the optional native gauges.
 constexpr unsigned PositionOnlyVersion = 1; // The original position-only format.
@@ -593,6 +594,132 @@ std::filesystem::path position_store_root(PeerId host, Campaign campaign) noexce
         return !name || root.empty() ? std::filesystem::path{} : root / name / L"players";
     } catch (...) {
         return {};
+    }
+}
+
+HostedServerStore::HostedServerStore(PeerId account) noexcept {
+    try {
+        if (auto root = host_data_root(account); !root.empty()) directory_ = root / L"servers";
+    } catch (...) {
+        // Leave the catalog disabled if the account directory is unavailable.
+    }
+}
+
+std::optional<HostedServer> HostedServerStore::find(std::uint64_t id) const noexcept {
+    if (!id || directory_.empty()) return std::nullopt;
+    try {
+        std::ifstream file(directory_ / std::to_wstring(id) / L"server.dat", std::ios::binary);
+        std::istringstream record(read_line(file));
+        record.imbue(std::locale::classic());
+        std::string signature;
+        unsigned version{}, campaign{}, public_lobby{}, pvp{}, carry_dead{};
+        HostedServer server;
+        server.id = id;
+        if (!(record >> signature >> version >> campaign >> server.last_hosted >> server.runtime_seconds >>
+              public_lobby >> pvp >> carry_dead >> std::quoted(server.name)) || signature != ServerSignature ||
+            version != 1 || campaign > static_cast<unsigned>(Campaign::deep) ||
+            public_lobby > 1 || pvp > 1 || carry_dead > 1 || !valid_name(server.name) ||
+            !(record >> std::ws).eof()) return std::nullopt;
+        server.campaign = static_cast<Campaign>(campaign);
+        if (!campaign_folder(server.campaign)) return std::nullopt;
+        server.public_lobby = public_lobby != 0;
+        server.pvp = pvp != 0;
+        server.carry_dead = carry_dead != 0;
+        return server;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::vector<HostedServer> HostedServerStore::list() const noexcept {
+    if (directory_.empty()) return {};
+    try {
+        std::vector<HostedServer> out;
+        std::error_code error;
+        for (const auto& entry : fs::directory_iterator(directory_, error)) {
+            if (const auto server = find(file_id(entry.path(), L"")); server && server->last_hosted) {
+                out.push_back(*server);
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const HostedServer& a, const HostedServer& b) {
+            return a.last_hosted != b.last_hosted ? a.last_hosted > b.last_hosted : a.id > b.id;
+        });
+        return out;
+    } catch (...) {
+        return {};
+    }
+}
+
+std::optional<HostedServer> HostedServerStore::create(std::string_view name, Campaign campaign,
+                                                      bool public_lobby, bool pvp, bool carry_dead) const noexcept {
+    if (directory_.empty() || !campaign_folder(campaign)) return std::nullopt;
+    try {
+        name = trimmed_name(name);
+        if (name.empty()) name = "New server";
+        if (!valid_name(name)) return std::nullopt;
+        fs::create_directories(directory_);
+        auto id = static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+        while (!fs::create_directory(directory_ / std::to_wstring(id))) ++id;
+        HostedServer server{id, std::string(name), campaign, 0, 0, public_lobby, pvp, carry_dead};
+        if (update(server)) return server;
+    } catch (...) {
+        // A failed write cannot appear as a hosted world.
+    }
+    return std::nullopt;
+}
+
+bool HostedServerStore::update(const HostedServer& server) const noexcept {
+    if (!server.id || directory_.empty() || !valid_name(server.name) || !campaign_folder(server.campaign)) return false;
+    try {
+        std::ostringstream record;
+        record.imbue(std::locale::classic());
+        record << ServerSignature << " 1 " << static_cast<unsigned>(server.campaign) << ' ' <<
+            server.last_hosted << ' ' << server.runtime_seconds << ' ' << server.public_lobby << ' ' <<
+            server.pvp << ' ' << server.carry_dead << ' ' << std::quoted(server.name) << '\n';
+        return record && commit(directory_ / std::to_wstring(server.id) / L"server.dat", record.str());
+    } catch (...) {
+        return false;
+    }
+}
+
+PositionStore HostedServerStore::checkpoints(std::uint64_t id) const {
+    if (!id || directory_.empty()) return PositionStore({});
+    return PositionStore::open_active(directory_ / std::to_wstring(id) / L"players");
+}
+
+bool HostedServerStore::duplicate_checkpoints(const HostedServer& source, HostedServer destination) const noexcept {
+    if (!source.id || source.id == destination.id || !find(source.id) || !find(destination.id)) return false;
+    try {
+        auto target = checkpoints(destination.id);
+        auto original = checkpoints(source.id);
+        const auto& start = original.directory_;
+        std::error_code error;
+        if (fs::exists(start)) {
+            for (const auto& file : fs::directory_iterator(start, error)) {
+                const auto peer = file_id(file.path(), L".dat");
+                if (!peer || !file.is_regular_file()) continue;
+                const auto checkpoint = original.load(peer);
+                if (!checkpoint || !target.save(peer, *checkpoint)) return false;
+            }
+            if (error) return false;
+        }
+        destination.name = duplicate_name(source.name);
+        destination.last_hosted = source.last_hosted;
+        destination.runtime_seconds = source.runtime_seconds;
+        return update(destination);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool HostedServerStore::retire(std::uint64_t id) const noexcept {
+    if (!find(id)) return false;
+    try {
+        const auto folder = directory_ / std::to_wstring(id);
+        return MoveFileExW((folder / L"server.dat").c_str(), (folder / L"server.deleted").c_str(),
+                           MOVEFILE_WRITE_THROUGH) != FALSE;
+    } catch (...) {
+        return false;
     }
 }
 

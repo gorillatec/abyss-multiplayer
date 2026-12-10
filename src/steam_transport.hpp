@@ -61,7 +61,12 @@ public:
 
     /// Creates a lobby with the chosen visibility or reopens the current host's invite dialog.
     bool host_or_invite(bool show_invites = true, std::string_view name = {},
-                        bool public_lobby = false, bool pvp = false);
+                        bool public_lobby = false, bool pvp = false, std::uint64_t server_id = 0,
+                        Campaign campaign = Campaign::deep);
+    /// Reports a recent Steam invitation to a compatible lobby.
+    bool has_pending_invite() const;
+    /// Accepts the newest pending invitation while idle.
+    bool join_pending_invite();
     /// Indicates whether Steam has published the lobby hosted by this transport.
     bool is_public_lobby() const;
     /// Requests a bounded worldwide snapshot of compatible public lobbies.
@@ -82,6 +87,12 @@ public:
     bool lobby_full() const;
     /// Returns the current lobby's sanitized server name or an empty label when idle.
     std::wstring lobby_name() const;
+    /// Identifies the world advertised by the lobby. Older hosts can omit this ID.
+    std::uint64_t lobby_server_id() const;
+    /// Selects the stock campaign before the guest loads its isolated save.
+    Campaign lobby_campaign() const;
+    /// Returns the verified Steam host that owns the advertised world.
+    PeerId lobby_host_id() const;
 
     /// Ends this client's participation in the current session.
     void leave();

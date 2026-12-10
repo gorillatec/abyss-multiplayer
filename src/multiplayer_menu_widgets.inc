@@ -19,11 +19,11 @@ UObject* widget_library(UFunction* call) {
         call->GetOuterPrivate() == library->GetClassPrivate() ? library : nullptr;
 }
 
-/// Creates a fresh instance of the game's concrete native base widget with local player ownership.
-UObject* create_shell(UObject* controller) {
+/// Creates a locally owned widget from the requested concrete game class.
+UObject* create_shell(UObject* controller, const wchar_t* class_path = L"/Script/MadeInAbyss.PauseUserWidget") {
     auto* create = function(L"/Script/UMG.WidgetBlueprintLibrary:Create", 4, 32, true);
     auto* library = widget_library(create);
-    auto* type = class_at(L"/Script/MadeInAbyss.PauseUserWidget"); // Native base has no Blueprint menu behavior.
+    auto* type = class_at(class_path);
     auto* base = class_at(L"/Script/UMG.UserWidget");
     if (!library || !type || !base || !type->IsChildOf(base) || (type->GetClassFlags() & CLASS_Abstract) ||
         !is_a(controller, L"/Script/Engine.PlayerController")) {
@@ -186,6 +186,21 @@ bool set_parchment(UObject* image) {
                        {.09f, .16f, .09f, .10f});
 }
 
+/// Uses the retail map's player marker for each member of the party icon.
+bool set_player_icon(UObject* image) {
+    const auto brush = image_brush(image);
+    return stock_brush(brush,
+        "/Game/MadeInAbyss/UI/Menu/Map/Textures/SPR_MapListPlayer.SPR_MapListPlayer", {}, false) ||
+        stock_brush(brush,
+        "/Game/MadeInAbyss/UI/Menu/Map/Textures/SPR_MapDetailPlayer.SPR_MapDetailPlayer", {}, false);
+}
+
+/// A small stock title-screen star supplies the join invite's shimmer.
+bool set_invite_star(UObject* image) {
+    return stock_brush(image_brush(image),
+        "/Game/MadeInAbyss/Maps/Title/Textures/SPR_TitleBGStar.SPR_TitleBGStar", {}, false);
+}
+
 /// Assigns an authored atlas sprite to each requested state of a native button.
 bool set_button_art(UObject* button, std::string_view normal, std::string_view focus,
                     std::array<float, 4> margins, bool slot) {
@@ -228,6 +243,8 @@ bool set_button_art(UObject* button, std::string_view normal, std::string_view f
 
 /// The regular stock option tab is shared by action buttons and the PvP effect.
 constexpr std::string_view OptionTab = "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateNml.SPR_OptionTabPlateNml";
+constexpr std::string_view OptionTabHighlight =
+    "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateFocus.SPR_OptionTabPlateFocus";
 constexpr std::array<float, 4> OptionTabMargins{.16f, .18f, .16f, .18f};
 
 /// Uses the exact same tab artwork on both visual layers of the PvP control.
@@ -236,10 +253,9 @@ bool set_option_tab_image(UObject* image) {
 }
 
 /// Preserves the game's option-tab artwork for the action buttons.
-bool set_button_style(UObject* button) {
-    return set_button_art(button, OptionTab,
-        "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateFocus.SPR_OptionTabPlateFocus",
-        OptionTabMargins, false);
+bool set_button_style(UObject* button, bool focused = false) {
+    return set_button_art(button, focused ? OptionTabHighlight : OptionTab, OptionTabHighlight,
+                          OptionTabMargins, false);
 }
 
 /// Uses the rectangular save-menu artwork for both lists, including empty rows.
@@ -294,6 +310,15 @@ bool set_list_scrolling(UObject* list, bool allow) {
         }
     }
     return wheel && bar;
+}
+
+/// Lets Slate keep the selected row visible during keyboard or controller navigation.
+void set_list_focus_scroll(UObject* list) {
+    if (!is_a(list, L"/Script/UMG.ScrollBox")) return;
+    auto* schema = list->GetClassPrivate();
+    auto* scroll = scalar(schema, L"ScrollWhenFocusChanges", L"EnumProperty", sizeof(std::uint8_t),
+                          schema->GetPropertiesSize());
+    if (scroll) *scroll->ContainerPtrToValuePtr<std::uint8_t>(list) = 2; // EScrollWhenFocusChanges::Animated.
 }
 
 /// Returns the native offset in layout units for positioning menus beside scrolled rows.

@@ -6,6 +6,7 @@
 
 #include "types.hpp"
 #include "multiplayer_menu.hpp"
+#include "server_save_game.hpp"
 
 namespace abyss {
 
@@ -47,8 +48,16 @@ public:
     void publish_menu(MenuView view);
     /// Reports whether the game thread has taken input for the menu.
     bool menu_open() const;
+    /// The stock title screen can launch multiplayer without a single-player pawn.
+    bool title_menu_ready() const;
     /// Reads native button commands on the session owner thread.
     std::vector<MenuCommand> take_menu_commands();
+    /// Queues an operation on a dedicated native server save.
+    bool request_server_save(ServerSaveCommand command);
+    /// Takes one completed native save request on the session owner thread.
+    std::optional<ServerSaveResult> take_server_save_result();
+    /// Retains save isolation until the player has returned to stock title.
+    bool server_save_active() const;
     /// Discards queued work and any result from the previous connection.
     void cancel_restore();
     /// Consumes a finished or timed-out restore result once.

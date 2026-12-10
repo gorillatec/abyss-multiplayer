@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -9,8 +10,10 @@
 #include <share.h>
 #include <utility>
 
+#include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Mod/CppUserModBase.hpp>
 
+#include "blackjack_mailbox.hpp"
 #include "game_bridge.hpp"
 #include "position_store.hpp"
 #include "session.hpp"
@@ -82,6 +85,8 @@ std::string utf8_name(std::wstring_view name) {
     return {buffer, static_cast<std::size_t>(count)};
 }
 
+#include "blackjack_lua.inc"
+
 /// Owns the session and routes state between Steam and the game-thread bridge.
 class MultiplayerMod final : public RC::CppUserModBase {
 public:
@@ -103,6 +108,7 @@ public:
 
     /// Stops transport and game callbacks before destroying their owners.
     ~MultiplayerMod() override {
+        blackjack_mailbox.activate(false);
         save_locations();
         transport_.leave();
         game_.stop();
@@ -116,6 +122,22 @@ public:
     /// Installs runtime observations after Unreal is initialized.
     void on_unreal_init() override {
         game_.start();
+    }
+
+    void on_lua_start(RC::StringViewType mod_name, RC::LuaMadeSimple::Lua& lua,
+                      RC::LuaMadeSimple::Lua&, RC::LuaMadeSimple::Lua&,
+                      std::vector<RC::LuaMadeSimple::Lua*>&) override {
+        if (mod_name != STR("AbyssBlackjack")) return;
+        lua.register_function("AbyssBlackjackNetworkStatus", blackjack_lua_status);
+        lua.register_function("AbyssBlackjackNetworkSend", blackjack_lua_send);
+        lua.register_function("AbyssBlackjackNetworkPoll", blackjack_lua_poll);
+        blackjack_mailbox.activate(true);
+    }
+
+    void on_lua_stop(RC::StringViewType mod_name, RC::LuaMadeSimple::Lua&,
+                     RC::LuaMadeSimple::Lua&, RC::LuaMadeSimple::Lua&,
+                     std::vector<RC::LuaMadeSimple::Lua*>&) override {
+        if (mod_name == STR("AbyssBlackjack")) blackjack_mailbox.activate(false);
     }
 
     /// Processes transport events and publishes the current presentation state.
@@ -277,6 +299,7 @@ public:
             transport_.leave();
             sync_role();
         }
+        blackjack_mailbox.pump(session_);
         send_packets(now);
 
         auto remotes = session_.visible_remotes();
@@ -620,6 +643,7 @@ private:
             next_checkpoint_ = 0;
             role_ = role;
             session_.reset(role_, transport_.local_id());
+            blackjack_mailbox.reset();
             blocked_peer_ = 0;
         }
     }
@@ -665,6 +689,7 @@ private:
                 game_.cancel_restore();
                 restoring_ = false;
                 session_.reset(role_, transport_.local_id());
+                blackjack_mailbox.reset();
                 blocked_peer_ = 0;
                 break;
             }

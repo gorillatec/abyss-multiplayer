@@ -1,3 +1,4 @@
+#include "blackjack_mailbox.hpp"
 #include "session.hpp"
 
 #include <algorithm>
@@ -5016,8 +5017,188 @@ void retains_shared_loot_during_host_death() {
 
 } // namespace
 
+// Exercises the optional blackjack channel without replacing the stock Steam session protocol.
+void blackjack_transport() {
+    Network net{A, B, C};
+    auto table_map = sample(First, 55);
+    table_map.level = 6;
+    table_map.campaign = Campaign::deep;
+    auto different_campaign = table_map;
+    different_campaign.campaign = Campaign::hello;
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& legacy = net.sessions[B];
+    auto& other = net.sessions[C];
+    host.update(table_map, 1);
+    guest.update(table_map, 1);
+    legacy.update(table_map, 1);
+    other.update(different_campaign, 1);
+    net.flush();
+    host.tick_blackjack(true);
+    require(host.blackjack_status().ready, "host can open a table before other players join it");
+    guest.tick_blackjack(true);
+    other.tick_blackjack(true);
+    require(!guest.blackjack_status().ready, "guest cannot act before authenticated host acknowledgement");
+    net.flush();
+
+    const auto admitted = host.take_blackjack_events();
+    require(admitted.size() == 1 && admitted.front().kind == BlackjackEventKind::ready && admitted.front().peer == A &&
+            admitted.front().appearance != 0, "only bridge-enabled same-campaign guest negotiates an appearance");
+    require(guest.blackjack_status().ready && guest.take_blackjack_events().size() == 1 &&
+            !legacy.blackjack_status().ready && !other.blackjack_status().ready,
+            "same-campaign acknowledgement enables blackjack without changing the stock lobby");
+    require(peer_pose(legacy, A).x == 55, "stock movement remains available to a legacy endpoint");
+    const auto host_appearance = guest.blackjack_status().host_appearance;
+    require(host.send_blackjack(B, admitted.front().appearance, BlackjackEventKind::snapshot, "testing") == BlackjackSendResult::discard &&
+            guest.send_blackjack(Host, host_appearance, BlackjackEventKind::snapshot, "testing") == BlackjackSendResult::discard &&
+            guest.send_blackjack(Host, host_appearance, BlackjackEventKind::intent, "bad\npayload") == BlackjackSendResult::discard &&
+            guest.send_blackjack(Host, host_appearance, BlackjackEventKind::intent,
+                                 std::string(MaxBlackjackPayload + 1, 'x')) == BlackjackSendResult::discard,
+            "directions, eligibility and payload are bounded");
+
+    host.update(table_map, 1000);
+    guest.update(table_map, 1000);
+    require(guest.send_blackjack(Host, host_appearance, BlackjackEventKind::intent, "sit") == BlackjackSendResult::queued,
+            "guest intent queues behind fresh stationary pose");
+    const auto pose = take(guest);
+    const auto intent = take(guest);
+    deliver(host, B, intent);
+    deliver(host, A, intent);
+    auto unreliable = intent;
+    unreliable.reliable = false;
+    deliver(host, A, pose);
+    deliver(host, A, unreliable);
+    require(host.take_blackjack_events().empty(), "stale pose, unnegotiated or unreliable intents are rejected");
+    deliver(host, A, intent);
+    const auto intents = host.take_blackjack_events();
+    require(intents.size() == 1 && intents.front().peer == A && intents.front().appearance == admitted.front().appearance &&
+            intents.front().pose.x == 55 && intents.front().payload == "sit", "host attaches authenticated sender and measured pose");
+
+    const std::string table_snapshot(MaxBlackjackPayload, 'x');
+    require(host.send_blackjack(A, admitted.front().appearance, BlackjackEventKind::snapshot,
+                                table_snapshot) == BlackjackSendResult::queued,
+            "snapshot queues for its negotiated guest");
+    net.flush();
+    const auto snapshots = guest.take_blackjack_events();
+    require(snapshots.size() == 1 && snapshots.front().kind == BlackjackEventKind::snapshot && snapshots.front().peer == Host &&
+            snapshots.front().payload == table_snapshot && legacy.take_blackjack_events().empty(),
+            "only targeted guest consumes table state from its host");
+
+    auto different_level = table_map;
+    ++different_level.level;
+    other.update(different_level, 1025);
+    net.flush();
+    other.tick_blackjack(true);
+    net.flush();
+    require(!other.blackjack_status().ready && host.take_blackjack_events().empty(),
+            "matching map and campaign cannot bypass the stock level check");
+
+    auto outside = table_map;
+    outside.map = Second;
+    outside.level = 61;
+    guest.update(outside, 1050);
+    guest.tick_blackjack(true);
+    net.flush();
+    host.tick_blackjack(true);
+    deliver(host, A, intent);
+    const auto departed = host.take_blackjack_events();
+    require(departed.size() == 1 && departed.front().kind == BlackjackEventKind::left &&
+            departed.front().appearance == admitted.front().appearance && !guest.blackjack_status().ready,
+            "travel retires the previous seat and stale intents cannot reacquire it");
+
+    guest.update(table_map, 1100);
+    net.flush();
+    guest.tick_blackjack(true);
+    net.flush();
+    const auto readmitted = host.take_blackjack_events();
+    require(readmitted.size() == 1 && readmitted.front().appearance != admitted.front().appearance,
+            "returning to the table map requires a new lease");
+    host.on_peer_left(A);
+    host.tick_blackjack(true);
+    const auto disconnected = host.take_blackjack_events();
+    require(disconnected.size() == 1 && disconnected.front().kind == BlackjackEventKind::left &&
+            disconnected.front().appearance == readmitted.front().appearance,
+            "disconnect retires the current appearance");
+
+    guest.update(table_map, 7500);
+    guest.tick_blackjack(true);
+    require(!guest.blackjack_status().ready, "a departed bridge loses its lease even before the next stock visibility update");
+}
+
+void blackjack_mailbox_backpressure() {
+    Network net{A};
+    auto table_map = sample(First, 55);
+    table_map.level = 6;
+    table_map.campaign = Campaign::deep;
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(table_map, 1);
+    guest.update(table_map, 1);
+    net.flush();
+    BlackjackMailbox mailbox;
+    mailbox.activate(true);
+    mailbox.pump(host);
+    guest.tick_blackjack(true);
+    net.flush();
+    mailbox.pump(host);
+    const auto admitted = mailbox.poll();
+    require(admitted && admitted->kind == BlackjackEventKind::ready && guest.blackjack_status().ready,
+            "host mailbox tracks a negotiated appearance");
+    guest.take_blackjack_events();
+
+    const auto fill_outbox = [&] {
+        auto result = BlackjackSendResult::queued;
+        for (std::size_t count = 0; count < 4000 && result == BlackjackSendResult::queued; ++count) {
+            result = host.send_blackjack(A, admitted->appearance, BlackjackEventKind::snapshot, "filler");
+        }
+        require(result == BlackjackSendResult::retry && !host.overflowed(), "a full stock outbox reports temporary capacity");
+    };
+
+    fill_outbox();
+    require(mailbox.send(A, BlackjackEventKind::snapshot, "retained"), "mailbox accepted one reliable snapshot");
+    mailbox.pump(host);
+    net.flush();
+    guest.take_blackjack_events();
+    mailbox.pump(host);
+    net.flush();
+    const auto retained = guest.take_blackjack_events();
+    require(retained.size() == 1 && retained.front().payload == "retained", "mailbox retries a snapshot after stock capacity frees");
+
+    fill_outbox();
+    require(mailbox.send(A, BlackjackEventKind::snapshot, "stale"), "mailbox accepted snapshot for active appearance");
+    mailbox.pump(host);
+    auto away = table_map;
+    away.map = Second;
+    guest.update(away, 2);
+    guest.tick_blackjack(true);
+    while (guest.next_packet()) deliver(host, A, take(guest));
+    mailbox.pump(host);
+    const auto left = mailbox.poll();
+    require(!host.overflowed() && left && left->kind == BlackjackEventKind::left &&
+            !mailbox.send(A, BlackjackEventKind::snapshot, "no seat"),
+            "stock map changes remain available under Blackjack pressure and retire the departed lease");
+    net.flush();
+
+    guest.update(table_map, 3);
+    net.flush();
+    guest.tick_blackjack(true);
+    net.flush();
+    mailbox.pump(host);
+    const auto returned = mailbox.poll();
+    require(returned && returned->kind == BlackjackEventKind::ready && returned->appearance != admitted->appearance,
+            "returning guest negotiates a new appearance");
+    guest.take_blackjack_events();
+    require(mailbox.send(A, BlackjackEventKind::snapshot, "new visit"), "mailbox can use the new validated route");
+    mailbox.pump(host);
+    net.flush();
+    const auto fresh = guest.take_blackjack_events();
+    require(fresh.size() == 1 && fresh.front().payload == "new visit", "stale backlog cannot cross into another appearance");
+}
+
 // Runs the focused multiplayer protocol and routing checks.
 int main() {
+    blackjack_transport();
+    blackjack_mailbox_backpressure();
     visibility_and_movement();
     shares_stock_companions();
     streams_stock_companion_motion();

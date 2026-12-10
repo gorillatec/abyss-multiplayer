@@ -4893,6 +4893,7 @@ struct GameBridge::Impl {
     MultiplayerMenu multiplayer_menu; // Owns the stock-styled F6 widget tree.
     SettingsMultiplayerTab settings_tab; // Adds a page to the current live Settings layout.
     FWeakObjectPtr settings_owner; // Local player controller while the Settings page is active.
+    int settings_key_index{-1}; // Stock cursor recorded before Settings handles one key.
     bool stock_hud_hidden{}; // Follows the current local HUD's explicit hide/show events.
     std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
@@ -6448,7 +6449,10 @@ struct GameBridge::Impl {
             return true;
         }
         auto* controller = animation_object(settings_tab.root(), L"/Script/UMG.UserWidget:GetOwningPlayer");
-        if (!controller || !locally_controlled(controller) || !settings_tab.page()) return false;
+        if (!controller || !locally_controlled(controller) || !settings_tab.page()) {
+            report("Could not open Multiplayer Options without the local Settings controller.");
+            return false;
+        }
         std::shared_ptr<const MenuView> view;
         {
             const std::lock_guard lock(mailbox);
@@ -6457,6 +6461,7 @@ struct GameBridge::Impl {
         settings_tab.select(true);
         if (!multiplayer_menu.open_in_options(controller, settings_tab.page(), view ? *view : MenuView{})) {
             settings_tab.select(false);
+            report("Could not mount the multiplayer controls inside Settings.");
             return false;
         }
         settings_owner = controller;
@@ -6470,22 +6475,23 @@ struct GameBridge::Impl {
         static const FName key_down(L"OnKeyDown", FNAME_Add);
         if (!event || event->GetNamePrivate() != key_down || !SettingsMultiplayerTab::matches(receiver)) return false;
         const auto thread = game_thread.load();
-        if (!active.load() || (thread && thread != GetCurrentThreadId()) || !settings_tab.attach(receiver)) return false;
+        if (!active.load() || (thread && thread != GetCurrentThreadId())) return false;
+        if (settings_tab.root() != receiver &&
+            !settings_tab.attach(receiver, animation_object(receiver, L"/Script/UMG.UserWidget:GetOwningPlayer"))) return false;
         const auto index = settings_tab.current_stock_index();
-        if (!settings_tab.selected() && index != 0 && index != 3) return false;
-        const auto previous = stock_options_tab_direction(receiver, event, frame);
-        if (!previous) return settings_tab.selected() && handle_stock_options_reply(event, frame);
-        if (settings_tab.selected()) {
-            if (!handle_stock_options_reply(event, frame)) return false;
-            select_settings_tab(false);
-            const int target = *previous ? 3 : 0;
-            for (int step = 0; step < 3 && settings_tab.current_stock_index() != target; ++step) {
-                if (!move_stock_options_tab(receiver, *previous)) break;
-            }
-            return true;
+        if (!settings_tab.selected()) {
+            settings_key_index = index;
+            return false; // Observe actual stock wrap, including each player's own key mapping.
         }
-        if (index != (*previous ? 0 : 3) || !handle_stock_options_reply(event, frame)) return false;
-        return select_settings_tab(true);
+        const auto previous = stock_options_tab_direction(receiver, event, frame);
+        if (!handle_stock_options_reply(event, frame)) return false;
+        if (!previous) return true;
+        select_settings_tab(false);
+        const int target = *previous ? 3 : 0;
+        for (int step = 0; step < 3 && settings_tab.current_stock_index() != target; ++step) {
+            if (!move_stock_options_tab(receiver, *previous)) break;
+        }
+        return true;
     }
 
     /// Attaches and removes the added controls with the authored Settings widget.
@@ -6500,12 +6506,21 @@ struct GameBridge::Impl {
         if (!SettingsMultiplayerTab::matches(receiver)) return;
         static const FName construct(L"Construct", FNAME_Add);
         static const FName destruct(L"Destruct", FNAME_Add);
+        static const FName key_down(L"OnKeyDown", FNAME_Add);
         if (event->GetNamePrivate() == construct) {
             if (settings_tab.selected() && settings_tab.root() != receiver) select_settings_tab(false);
-            if (settings_tab.attach(receiver)) report("Multiplayer Options tab attached to stock Settings.");
+            auto* owner = animation_object(receiver, L"/Script/UMG.UserWidget:GetOwningPlayer");
+            if (settings_tab.attach(receiver, owner)) report("Multiplayer Options tab attached to stock Settings.");
         } else if (event->GetNamePrivate() == destruct && settings_tab.root() == receiver) {
+            settings_key_index = -1;
             if (settings_tab.selected()) select_settings_tab(false);
             settings_tab.clear();
+        } else if (event->GetNamePrivate() == key_down && settings_tab.root() == receiver) {
+            const int before = std::exchange(settings_key_index, -1);
+            const int after = settings_tab.current_stock_index();
+            if (!settings_tab.selected() && ((before == 3 && after == 0) || (before == 0 && after == 3))) {
+                select_settings_tab(true);
+            }
         }
     }
 

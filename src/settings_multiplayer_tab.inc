@@ -1,7 +1,10 @@
 /// Extends the retail Settings tree while leaving its four native option indices intact.
 class SettingsMultiplayerTab {
     using Anchors = std::array<float, 10>;
-    using ChildSize = std::array<std::byte, 8>;
+    static constexpr float StockRowWidth = 1560.0f; ///< Retail canvas width reserved for the tab plates.
+    static constexpr float TabGap = 8.0f;
+    static constexpr float TabWidth = (StockRowWidth - 4 * TabGap) / 5;
+    static constexpr float TabHeight = 68.0f;
     static constexpr const wchar_t* PlateNames[] = {
         L"WBP_OptionTabPlate_00", L"WBP_OptionTabPlate_01",
         L"WBP_OptionTabPlate_02", L"WBP_OptionTabPlate_03"
@@ -12,9 +15,7 @@ class SettingsMultiplayerTab {
     /// Holds original stock layout values for this live widget, including when it is reused.
     struct Plate {
         FWeakObjectPtr widget;
-        FWeakObjectPtr row_slot;
         FWeakObjectPtr inner_slot;
-        ChildSize size{};
         Anchors layout{};
     };
 
@@ -26,7 +27,7 @@ public:
     }
 
     /// Appends a clickable tab and fits the original plates into the same row.
-    bool attach(UObject* layout) {
+    bool attach(UObject* layout, UObject* controller) {
         if (root_.Get() == layout && button_.Get()) return true;
         clear();
         auto* panel = object_field(layout, L"WBP_OptionTabPanel2");
@@ -42,24 +43,25 @@ public:
         for (std::size_t i = 0; i < plates.size(); ++i) {
             auto* widget = object_field(panel, PlateNames[i]);
             auto* owner = parent_of(widget);
-            auto* row_slot = object_field(widget, L"Slot");
             auto* canvas = object_field(object_field(widget, L"WidgetTree"), L"RootWidget");
             auto* overlay = first_child(canvas);
             auto* inner_slot = object_field(overlay, L"Slot");
             if (!owner || (row && row != owner) || !menu_ui::is_a(owner, L"/Script/UMG.HorizontalBox") ||
-                !read_struct(row_slot, L"Size", L"/Script/UMG.SlateChildSize", plates[i].size) ||
                 !read_struct(inner_slot, L"LayoutData", L"/Script/UMG.AnchorData", plates[i].layout)) return false;
             row = owner;
             plates[i].widget = widget;
-            plates[i].row_slot = row_slot;
             plates[i].inner_slot = inner_slot;
         }
 
         auto* button = menu_ui::make_widget(tree, L"/Script/UMG.Button");
         auto* label = menu_ui::make_widget(tree, L"/Script/UMG.TextBlock");
         auto* page = menu_ui::make_widget(tree, L"/Script/UMG.SizeBox");
+        auto* tab_box = menu_ui::make_widget(tree, L"/Script/UMG.SizeBox");
         auto* caption = menu_ui::add(button, label);
-        if (!caption || !page || !menu_ui::set_button_style(button) || !menu_ui::set_font(label, 22) ||
+        if (!caption || !page || !menu_ui::add(tab_box, button) ||
+            !menu_ui::set(tab_box, L"/Script/UMG.SizeBox:SetWidthOverride", L"InWidthOverride", L"FloatProperty", TabWidth) ||
+            !menu_ui::set(tab_box, L"/Script/UMG.SizeBox:SetHeightOverride", L"InHeightOverride", L"FloatProperty", TabHeight) ||
+            !menu_ui::set_button_style(button) || !menu_ui::set_font(label, 22) ||
             !menu_ui::set_text(label, L"/Script/UMG.TextBlock:SetText", L"InText", L"Multiplayer Options") ||
             !menu_ui::bind_button_signal(button, L"OnClicked", menu_ui::click_method())) return false;
         menu_ui::set_button_padding(caption, {8, 4, 8, 4});
@@ -75,25 +77,35 @@ public:
         root_ = layout;
         panel_ = panel;
         button_ = button;
+        tab_box_ = tab_box;
         caption_ = label;
         page_ = page;
         plates_ = plates;
         menu_ui::show(page, false);
         auto* page_slot = menu_ui::add(list_parent, page);
-        auto* new_slot = menu_ui::add(row, button);
-        ChildSize fill{};
-        const float weight = 1.0f;
-        std::memcpy(fill.data(), &weight, sizeof(weight));
-        fill[sizeof(weight)] = std::byte{1}; // ESlateSizeRule::Fill.
-        constexpr Anchors stretch{0, 0, 0, 0, 0, 0, 1, 1, 0, 0};
-        constexpr std::array<float, 4> gap{8, 0, 0, 0};
-        bool fitted = set_layout(page_slot, list_layout) && set_size(new_slot, fill) &&
+        auto* new_slot = menu_ui::add(row, tab_box);
+        constexpr std::array<float, 4> gap{TabGap, 0, 0, 0};
+        bool fitted = set_layout(page_slot, list_layout) &&
             menu_ui::set(new_slot, L"/Script/UMG.HorizontalBoxSlot:SetPadding", L"InPadding", L"StructProperty", gap);
         for (const auto& plate : plates_) {
-            fitted = fitted && set_size(plate.row_slot.Get(), fill) && set_layout(plate.inner_slot.Get(), stretch);
+            auto anchored_size = plate.layout;
+            anchored_size[2] = TabWidth; // Fixed stock anchors use the right offset as width.
+            fitted = fitted && set_layout(plate.inner_slot.Get(), anchored_size);
         }
-        if (!fitted) clear();
-        return fitted;
+        if (!fitted) {
+            clear();
+            return false;
+        }
+        // The stock visual tab containers can hide all descendant hit targets.
+        auto* tab_overlay = parent_of(row);
+        auto* tabs_canvas = parent_of(tab_overlay);
+        allow_child_clicks({row, tab_overlay, tabs_canvas, panel, parent_of(panel), layout, list_parent});
+        if (const auto cursor = menu_ui::cursor_visible(controller)) {
+            cursor_owner_ = controller;
+            previous_cursor_ = *cursor;
+            menu_ui::set_cursor_visible(controller, true);
+        }
+        return true;
     }
 
     /// Switches content and art without setting a fifth value on the game's category enum.
@@ -117,10 +129,11 @@ public:
     void clear() {
         if (selected_) select(false, false);
         for (const auto& plate : plates_) {
-            set_size(plate.row_slot.Get(), plate.size);
             set_layout(plate.inner_slot.Get(), plate.layout);
         }
-        menu_ui::no_args(button_.Get(), L"/Script/UMG.Widget:RemoveFromParent");
+        for (const auto& widget : hit_test_changed_) visibility(widget.Get(), 3);
+        menu_ui::set_cursor_visible(cursor_owner_.Get(), previous_cursor_);
+        menu_ui::no_args(tab_box_.Get(), L"/Script/UMG.Widget:RemoveFromParent");
         menu_ui::no_args(page_.Get(), L"/Script/UMG.Widget:RemoveFromParent");
         *this = {};
     }
@@ -172,22 +185,34 @@ private:
         return menu_ui::is_a(child, L"/Script/UMG.Overlay") ? child : nullptr;
     }
 
-    static bool set_size(UObject* slot, const ChildSize& size) {
-        return menu_ui::set(slot, L"/Script/UMG.HorizontalBoxSlot:SetSize", L"InSize", L"StructProperty", size);
-    }
-
     static bool set_layout(UObject* slot, const Anchors& layout) {
         return menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetLayout", L"InLayoutData",
                             L"StructProperty", layout);
     }
 
-    void refresh_visibility(UObject* widget, std::uint8_t& stored) const {
+    static std::optional<std::uint8_t> visibility_of(UObject* widget) {
         auto* field = widget ? scalar(widget, L"Visibility", L"EnumProperty", 1,
                                       widget->GetClassPrivate()->GetPropertiesSize()) : nullptr;
-        if (!field) return;
-        if (selected_) stored = *field->ContainerPtrToValuePtr<std::uint8_t>(widget);
-        menu_ui::set(widget, L"/Script/UMG.Widget:SetVisibility", L"InVisibility", L"EnumProperty",
-                     selected_ ? std::uint8_t{1} : stored);
+        return field ? std::optional(*field->ContainerPtrToValuePtr<std::uint8_t>(widget)) : std::nullopt;
+    }
+
+    static bool visibility(UObject* widget, std::uint8_t value) {
+        return menu_ui::set(widget, L"/Script/UMG.Widget:SetVisibility", L"InVisibility", L"EnumProperty", value);
+    }
+
+    void refresh_visibility(UObject* widget, std::uint8_t& stored) const {
+        const auto current = visibility_of(widget);
+        if (!current) return;
+        if (selected_) stored = *current;
+        visibility(widget, selected_ ? std::uint8_t{1} : stored);
+    }
+
+    void allow_child_clicks(const std::array<UObject*, 7>& containers) {
+        std::size_t count{};
+        for (auto* widget : containers) {
+            // HitTestInvisible -> SelfHitTestInvisible. The container stays transparent to input.
+            if (visibility_of(widget) == 3 && visibility(widget, 4)) hit_test_changed_[count++] = widget;
+        }
     }
 
     void set_stock_focus(bool visible) const {
@@ -211,8 +236,10 @@ private:
                                                 : std::array<float, 4>{1, 1, 1, 1});
     }
 
-    FWeakObjectPtr root_, panel_, button_, caption_, page_;
+    FWeakObjectPtr root_, panel_, button_, tab_box_, caption_, page_, cursor_owner_;
     std::array<Plate, 4> plates_{};
+    std::array<FWeakObjectPtr, 7> hit_test_changed_{};
     bool selected_{};
+    bool previous_cursor_{};
     std::uint8_t list_visibility_{}, footer_visibility_{};
 };

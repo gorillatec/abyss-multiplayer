@@ -6,6 +6,7 @@ class TitleMultiplayerMenu {
     static constexpr int Continue = 1, Options = 2; ///< Retail ListCursor indices.
     static constexpr std::array<float, 2> PlateSize{420.0f, 70.0f}; ///< Stock title row dimensions.
     static constexpr float RowGap = -14.0f; ///< Stock spacers overlap the plates' transparent edges.
+    enum class TitleSound : std::uint8_t { ok = 0, cursor_move = 2 }; ///< Stock ESystemSeKind values.
 
 public:
     /// Recognizes the retail title layout, including when it owns an active subpage.
@@ -203,6 +204,7 @@ public:
                 if (entering && handle_stock_options_reply(event, frame)) {
                     before_ = -1;
                     select(true);
+                    play_sound(TitleSound::cursor_move);
                     return true;
                 }
             }
@@ -213,7 +215,9 @@ public:
             const bool already_at_neighbor = stock_index() == (direction == 1 ? Continue : Options);
             // Restore the parked neighbor only when the native cursor will stay on it.
             select(false, already_at_neighbor);
-            return already_at_neighbor && handle_stock_options_reply(event, frame);
+            const bool handled = already_at_neighbor && handle_stock_options_reply(event, frame);
+            if (handled) play_sound(TitleSound::cursor_move);
+            return handled;
         }
         const auto button = key_assignment(receiver, event, frame, false);
         if ((button == 1 || button == 12) && handle_stock_options_reply(event, frame)) { // PAD_OK / PAD_START.
@@ -238,7 +242,22 @@ public:
         menu_ui::no_args(root(), L"/Script/UMG.Widget:SetKeyboardFocus");
     }
 
+    /// The stock title uses OK for accepting a normal menu row.
+    static void play_confirm_sound() { play_sound(TitleSound::ok); }
+
 private:
+    /// Plays the game's native cue only for input handled by the injected row.
+    static void play_sound(TitleSound sound) {
+        auto* call = function(L"/Script/MadeInAbyss.LibSound:PlaySystemSe", 2, 16, true);
+        auto* library = find(L"/Script/MadeInAbyss.Default__LibSound");
+        if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return;
+        auto* kind = scalar(call, L"Kind", L"EnumProperty", sizeof(std::uint8_t), call->GetParmsSize());
+        if (!kind) return;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *kind->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = static_cast<std::uint8_t>(sound);
+        library->ProcessEvent(call, frame.data());
+    }
+
     /// Reports an attachment failure once while that condition persists.
     bool failed(Log log, const char* reason) {
         if (log && last_failure_ != reason) {

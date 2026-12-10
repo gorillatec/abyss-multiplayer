@@ -6,10 +6,6 @@ class TitleMultiplayerMenu {
     static constexpr int Continue = 1, Options = 2; ///< Retail ListCursor indices.
     static constexpr std::array<float, 2> PlateSize{420.0f, 70.0f}; ///< Stock title row dimensions.
     static constexpr float RowGap = -14.0f; ///< Stock spacers overlap the plates' transparent edges.
-    static constexpr const wchar_t* StockPlates[]{
-        L"WBP_ChoicePlateTitle_00", L"WBP_ChoicePlateTitle_01",
-        L"WBP_ChoicePlateTitle_02", L"WBP_ChoicePlateTitle_03"
-    };
 
 public:
     /// Recognizes the retail title layout, including when it owns an active subpage.
@@ -39,12 +35,13 @@ public:
         if (!menu_ui::is_a(box, L"/Script/UMG.VerticalBox") || !tree) {
             return failed(log, "Title Multiplayer is waiting for the stock title menu panel and widget tree.");
         }
-        auto* options = child_at(box, 4);
-        auto* quit = child_at(box, 6);
+        const std::array stock_plates{child_at(box, 0), child_at(box, 2), child_at(box, 4), child_at(box, 6)};
+        auto* options = stock_plates[2];
+        auto* quit = stock_plates[3];
         auto* between = child_at(box, 5);
-        if (!menu_ui::is_a(options, TitlePlateClass) || !menu_ui::is_a(quit, TitlePlateClass) ||
+        if (!std::ranges::all_of(stock_plates, [](auto* plate) { return menu_ui::is_a(plate, TitlePlateClass); }) ||
             !menu_ui::is_a(between, L"/Script/UMG.Spacer") || child_at(box, 7)) {
-            return failed(log, "Title Multiplayer could not identify the stock Options and Quit rows.");
+            return failed(log, "Title Multiplayer could not identify the stock title rows.");
         }
         box_ = box;
 
@@ -84,6 +81,12 @@ public:
                           L"InVerticalAlignment", L"ByteProperty", center)) {
             return failed(log, "Title Multiplayer could not center the title label.");
         }
+        auto* cursor = make_title_cursor(tree);
+        if (cursor && (!fill_overlay(menu_ui::add(layers, cursor)) || !menu_ui::show(cursor, false))) {
+            remove(cursor);
+            cursor = nullptr;
+        }
+        if (!cursor && log) log("Title Multiplayer could not draw the stock title cursor border.");
         if (!fill_overlay(menu_ui::add(layers, click)) ||
             !menu_ui::set(click, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor",
                           L"StructProperty", std::array<float, 4>{}) ||
@@ -108,7 +111,11 @@ public:
         added_ = row;
         button_ = click;
         highlight_ = highlight;
+        selection_cursor_ = cursor;
         label_ = text;
+        for (std::size_t index = 0; index < stock_plates.size(); ++index) {
+            stock_plates_[index] = stock_plates[index];
+        }
         allow_child_clicks({box, animation_object(box, L"/Script/UMG.Widget:GetParent"), panel,
                             animation_object(panel, L"/Script/UMG.Widget:GetParent"), layout});
         panel_slot_ = panel_slot;
@@ -189,12 +196,23 @@ public:
         if (!interactive()) return false;
         if (!selected_) {
             before_ = stock_index();
+            if (before_ == Continue || before_ == Options) {
+                const auto direction = key_assignment(receiver, event, frame, true);
+                const bool entering = (before_ == Continue && direction == 2) ||
+                                      (before_ == Options && direction == 1);
+                if (entering && handle_stock_options_reply(event, frame)) {
+                    before_ = -1;
+                    select(true);
+                    return true;
+                }
+            }
             return false;
         }
         const auto direction = key_assignment(receiver, event, frame, true);
         if (direction == 1 || direction == 2) { // EDPadAssign::PAD_LU / PAD_LD.
             const bool already_at_neighbor = stock_index() == (direction == 1 ? Continue : Options);
-            select(false);
+            // Restore the parked neighbor only when the native cursor will stay on it.
+            select(false, already_at_neighbor);
             return already_at_neighbor && handle_stock_options_reply(event, frame);
         }
         const auto button = key_assignment(receiver, event, frame, false);
@@ -258,15 +276,23 @@ private:
         return title_world(player) && locally_controlled(player) ? player : nullptr;
     }
 
-    /// Uses the stock title plate's sliced brush, inset, tint, and centered height.
-    static bool add_backing(UObject* layers, UObject* image, std::string_view sprite,
-                            const std::array<float, 2>& size, const std::array<float, 4>& tint) {
+    /// Keeps each image at its authored Slate dimensions.
+    static bool set_title_brush(UObject* image, std::string_view sprite,
+                                const std::array<float, 2>& size, bool sliced) {
         const auto brush = menu_ui::image_brush(image);
-        if (!menu_ui::stock_brush(brush, sprite, {0.5f, 0.0f, 0.5f, 0.0f})) return false;
+        const float inset = sliced ? 0.5f : 0.0f;
+        if (!menu_ui::stock_brush(brush, sprite, {inset, 0.0f, inset, 0.0f}, sliced)) return false;
         const auto dimensions = menu_ui::struct_storage(brush.type, brush.data, brush.type->GetStructureSize(),
                                                         L"ImageSize", L"/Script/CoreUObject.Vector2D");
         if (!dimensions.type || dimensions.type->GetStructureSize() != sizeof(size)) return false;
         std::memcpy(dimensions.data, size.data(), sizeof(size));
+        return true;
+    }
+
+    /// Uses the stock title plate's sliced brush, inset, tint, and centered height.
+    static bool add_backing(UObject* layers, UObject* image, std::string_view sprite,
+                            const std::array<float, 2>& size, const std::array<float, 4>& tint) {
+        if (!set_title_brush(image, sprite, size, true)) return false;
         auto* slot = menu_ui::add(layers, image);
         return menu_ui::set(image, L"/Script/UMG.Image:SetColorAndOpacity", L"InColorAndOpacity",
                             L"StructProperty", tint) &&
@@ -276,6 +302,31 @@ private:
                             L"ByteProperty", std::uint8_t{0}) &&
                menu_ui::set(slot, L"/Script/UMG.OverlaySlot:SetVerticalAlignment", L"InVerticalAlignment",
                             L"ByteProperty", std::uint8_t{2});
+    }
+
+    /// Reuses the three authored sprites around the title plate's selected state.
+    static UObject* make_title_cursor(UObject* tree) {
+        constexpr auto side = "/Game/MadeInAbyss/UI/HUD/Textures/SPR_ListCsr2.SPR_ListCsr2";
+        constexpr auto center = "/Game/MadeInAbyss/UI/HUD/Textures/SPR_ListCsr2P.SPR_ListCsr2P";
+        auto* row = menu_ui::make_widget(tree, L"/Script/UMG.HorizontalBox");
+        auto* left = menu_ui::make_widget(tree, L"/Script/UMG.Image");
+        auto* middle = menu_ui::make_widget(tree, L"/Script/UMG.Image");
+        auto* right = menu_ui::make_widget(tree, L"/Script/UMG.Image");
+        if (!set_title_brush(left, side, {56.0f, 70.0f}, false) ||
+            !set_title_brush(middle, center, {32.0f, 70.0f}, false) ||
+            !set_title_brush(right, side, {56.0f, 70.0f}, false) ||
+            !menu_ui::set(right, L"/Script/UMG.Widget:SetRenderScale", L"Scale", L"StructProperty",
+                          std::array<float, 2>{-1.0f, 1.0f}) || !menu_ui::add(row, left)) return nullptr;
+        auto* middle_slot = menu_ui::add(row, middle);
+        // UE4.25 FSlateChildSize stores the weight followed by ESlateSizeRule and padding.
+        struct ChildSize {
+            float weight{1.0f};
+            std::uint8_t rule{1}; ///< Fill.
+            std::array<std::byte, 3> padding{};
+        };
+        if (!menu_ui::set(middle_slot, L"/Script/UMG.HorizontalBoxSlot:SetSize", L"InSize",
+                          L"StructProperty", ChildSize{}) || !menu_ui::add(row, right)) return nullptr;
+        return row;
     }
 
     /// Makes the transparent click area fill the fixed row.
@@ -360,27 +411,39 @@ private:
     }
 
     /// Plays the title plate's own focus animations when focus crosses the new row.
-    void select(bool selected) {
+    void select(bool selected, bool restore_stock = true) {
         if (selected_ == selected) return;
         selected_ = selected;
         const int index = stock_index();
-        auto* panel = object_field(root(), L"WBP_TitleMenuPanel");
-        if (index >= 0 && index < static_cast<int>(std::size(StockPlates))) {
-            set_focus(object_field(panel, StockPlates[index]), !selected);
+        if ((selected || restore_stock) && index >= 0 && index < static_cast<int>(stock_plates_.size())) {
+            set_focus(stock_plates_[static_cast<std::size_t>(index)].Get(), !selected);
         }
         menu_ui::show(highlight_.Get(), selected);
+        menu_ui::show(selection_cursor_.Get(), selected);
         menu_ui::ink(label_.Get(), selected ? std::array<float, 4>{0, 0, 0, 1}
                                             : std::array<float, 4>{1, 1, 1, 1});
     }
 
     static void set_focus(UObject* plate, bool focused) {
-        constexpr auto path = L"/Game/MadeInAbyss/Maps/Title/WBP_ChoicePlateTitle.WBP_ChoicePlateTitle_C:SetPanelFocus";
-        auto* object = find(path);
-        if (!usable(plate) || !usable(object) || !object->IsA<UFunction>()) return;
-        auto* call = static_cast<UFunction*>(object);
-        if (plate->GetClassPrivate() != call->GetOuterPrivate() || call->GetNumParms() != 1 || call->GetParmsSize() != 1) return;
-        auto* flag = scalar(call, L"bFlag", L"BoolProperty", 1, 1);
+        if (!usable(plate)) return;
+        auto* call = plate->GetFunctionByNameInChain(L"SetPanelFocus");
+        if (!usable(call) || call->GetNumParms() != 1 || call->GetParmsSize() != 1) return;
+        auto* flag = scalar(call, L"bFlag", L"BoolProperty", 1, call->GetParmsSize());
         if (!flag) return;
+        // Stock opacity animations retain their last key while the sequence player is still active.
+        auto* stop = function(L"/Script/UMG.UserWidget:StopAnimation", 1, 8);
+        auto* animation_arg = stop ? scalar(stop, L"InAnimation", L"ObjectProperty", sizeof(UObject*),
+                                          stop->GetParmsSize()) : nullptr;
+        if (animation_arg) {
+            const auto opposite = focused ? std::array{L"CsrOff", L"Nml"} : std::array{L"CsrOn", L"Focus"};
+            for (const auto* name : opposite) {
+                auto* animation = object_field(plate, name);
+                if (!animation) continue;
+                alignas(8) std::array<std::byte, 8> params{};
+                *animation_arg->ContainerPtrToValuePtr<UObject*>(params.data()) = animation;
+                plate->ProcessEvent(stop, params.data());
+            }
+        }
         std::uint8_t frame{};
         static_cast<FBoolProperty*>(flag)->SetPropertyValueInContainer(&frame, focused);
         plate->ProcessEvent(call, &frame);
@@ -412,7 +475,9 @@ private:
         return *assign->ContainerPtrToValuePtr<std::uint8_t>(frame.data());
     }
 
-    FWeakObjectPtr root_, owner_, owner_world_, box_, added_, button_, highlight_, label_, panel_slot_, box_slot_;
+    FWeakObjectPtr root_, owner_, owner_world_, box_, added_, button_, highlight_, selection_cursor_, label_;
+    FWeakObjectPtr panel_slot_, box_slot_;
+    std::array<FWeakObjectPtr, 4> stock_plates_{};
     std::array<FWeakObjectPtr, 5> hit_test_changed_{};
     std::array<float, 2> panel_size_{}, panel_position_{}, box_size_{};
     std::optional<bool> previous_cursor_;

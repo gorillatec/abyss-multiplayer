@@ -12,7 +12,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 
 ## Play
 
-1. Launch through Steam and enter gameplay. Press **F6** to open the Multiplayer menu. Accept a Steam invite with the game open, or use **Browse Public Servers** while outside a lobby. The browser shows compatible lobbies with open slots, their names, player counts, and PvP settings. Select a server to join.
+1. Launch through Steam and enter gameplay. Press **F6** or select **Multiplayer Options** in the game's Settings to open the multiplayer controls. Accept a Steam invite with the game open, or use **Browse Public Servers** while outside a lobby. The browser shows compatible lobbies with open slots, their names, player counts, and PvP settings. Select a server to join.
 2. Load the same campaign and meet on the same map. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
 3. Use **Leave** in the menu or press **F8**. If the host leaves, the session ends.
 

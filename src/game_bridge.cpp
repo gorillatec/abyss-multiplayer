@@ -25,6 +25,7 @@
 #include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UScriptStruct.hpp>
 #include <Unreal/UClass.hpp>
+#include <Unreal/UEngine.hpp>
 #include <Unreal/UFunction.hpp>
 #include <Unreal/UObjectArray.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -2588,6 +2589,8 @@ struct EffectIdentity {
 
 #include "multiplayer_menu_widgets.inc"
 #include "multiplayer_menu.inc"
+#include "settings_tab_input.inc"
+#include "settings_multiplayer_tab.inc"
 #include "player_map_widgets.inc"
 #include "player_map_portraits.inc"
 #include "player_minimap.inc"
@@ -4847,7 +4850,7 @@ struct GameBridge::Impl {
     Log log{};
     bool registered{};
     bool proxy_death_guard{}; // Set before enabling game-thread callbacks that can admit a combat proxy.
-    std::array<Hook::GlobalCallbackId, 5> callbacks{}; // Own only this bridge's loader registrations.
+    std::array<Hook::GlobalCallbackId, 6> callbacks{}; // Own only this bridge's loader registrations.
     std::atomic<Hook::GlobalCallbackId> cleanup_tick{}; // Retains the existing tick long enough to unlock on the game thread.
     std::atomic<bool> active{false};
     std::atomic<DWORD> game_thread{0};
@@ -4888,6 +4891,8 @@ struct GameBridge::Impl {
     std::shared_ptr<const HeldItemAppearance> held_item; // Reused until the visible grip changes.
     PeerHealthHud health_hud; // Owns only the multiplayer widgets appended to the stock panel.
     MultiplayerMenu multiplayer_menu; // Owns the stock-styled F6 widget tree.
+    SettingsMultiplayerTab settings_tab; // Adds a page to the current live Settings layout.
+    FWeakObjectPtr settings_owner; // Local player controller while the Settings page is active.
     bool stock_hud_hidden{}; // Follows the current local HUD's explicit hide/show events.
     std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
@@ -5623,6 +5628,7 @@ struct GameBridge::Impl {
         next_bird_target_report_ = 0;
         next_grab_check = 0;
         multiplayer_menu.close();
+        settings_tab.clear();
         menu_is_open.store(false);
         menu_session_running = false;
         menu_pause_suppressed = false;
@@ -6432,6 +6438,77 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Opens or closes multiplayer inside the same Settings layout.
+    bool select_settings_tab(bool selected) {
+        if (!selected) {
+            multiplayer_menu.close();
+            settings_tab.select(false);
+            settings_owner = FWeakObjectPtr{};
+            menu_is_open.store(false);
+            return true;
+        }
+        auto* controller = animation_object(settings_tab.root(), L"/Script/UMG.UserWidget:GetOwningPlayer");
+        if (!controller || !locally_controlled(controller) || !settings_tab.page()) return false;
+        std::shared_ptr<const MenuView> view;
+        {
+            const std::lock_guard lock(mailbox);
+            view = menu_view;
+        }
+        settings_tab.select(true);
+        if (!multiplayer_menu.open_in_options(controller, settings_tab.page(), view ? *view : MenuView{})) {
+            settings_tab.select(false);
+            return false;
+        }
+        settings_owner = controller;
+        menu_is_open.store(true);
+        report("Opened Multiplayer Options in stock Settings.");
+        return true;
+    }
+
+    /// Lets the stock shoulder controls reach the separate multiplayer page at either end.
+    bool before_settings_key(UObject* receiver, UFunction* event, void* frame) {
+        static const FName key_down(L"OnKeyDown", FNAME_Add);
+        if (!event || event->GetNamePrivate() != key_down || !SettingsMultiplayerTab::matches(receiver)) return false;
+        const auto thread = game_thread.load();
+        if (!active.load() || (thread && thread != GetCurrentThreadId()) || !settings_tab.attach(receiver)) return false;
+        const auto index = settings_tab.current_stock_index();
+        if (!settings_tab.selected() && index != 0 && index != 3) return false;
+        const auto previous = stock_options_tab_direction(receiver, event, frame);
+        if (!previous) return settings_tab.selected() && handle_stock_options_reply(event, frame);
+        if (settings_tab.selected()) {
+            if (!handle_stock_options_reply(event, frame)) return false;
+            select_settings_tab(false);
+            const int target = *previous ? 3 : 0;
+            for (int step = 0; step < 3 && settings_tab.current_stock_index() != target; ++step) {
+                if (!move_stock_options_tab(receiver, *previous)) break;
+            }
+            return true;
+        }
+        if (index != (*previous ? 0 : 3) || !handle_stock_options_reply(event, frame)) return false;
+        return select_settings_tab(true);
+    }
+
+    /// Attaches and removes the added controls with the authored Settings widget.
+    void after_settings_event(UObject* receiver, UFunction* event) {
+        const auto thread = game_thread.load();
+        if (!active.load() || !event || (thread && thread != GetCurrentThreadId())) return;
+        if (settings_tab.clicked(receiver, event)) {
+            select_settings_tab(!settings_tab.selected());
+            return;
+        }
+        settings_tab.update_hover(receiver, event);
+        if (!SettingsMultiplayerTab::matches(receiver)) return;
+        static const FName construct(L"Construct", FNAME_Add);
+        static const FName destruct(L"Destruct", FNAME_Add);
+        if (event->GetNamePrivate() == construct) {
+            if (settings_tab.selected() && settings_tab.root() != receiver) select_settings_tab(false);
+            if (settings_tab.attach(receiver)) report("Multiplayer Options tab attached to stock Settings.");
+        } else if (event->GetNamePrivate() == destruct && settings_tab.root() == receiver) {
+            if (settings_tab.selected()) select_settings_tab(false);
+            settings_tab.clear();
+        }
+    }
+
     /// Services pending native menu work on the game thread.
     void tick_multiplayer_menu(UObject* controller) {
         const bool toggle = menu_toggle_until.exchange(0) > game_time_ms();
@@ -6444,6 +6521,7 @@ struct GameBridge::Impl {
             view = menu_view;
         }
         multiplayer_menu.tick(controller, toggle, close, escape, view ? *view : MenuView{}, log);
+        if (settings_tab.selected() && !multiplayer_menu.visible()) select_settings_tab(false);
         menu_is_open.store(multiplayer_menu.visible());
         auto commands = multiplayer_menu.take_commands();
         if (!commands.empty()) {
@@ -6544,7 +6622,7 @@ struct GameBridge::Impl {
             menu_session_running = shared_menu_world;
             sync_stock_menu_pause(actor);
         }
-        if (map) tick_multiplayer_menu(controller);
+        if (map && !settings_tab.selected()) tick_multiplayer_menu(controller);
         if (!map || restore_player(actor, world, now)) {
             if (carrying_bird || !bird_pursuits.empty()) { clear_bird_pursuits(); next_enemy_capture = 0; }
             cancel_loot_action();
@@ -7611,7 +7689,7 @@ void GameBridge::start() {
     const auto options = [](const wchar_t* name) {
         return Hook::FCallbackOptions{false, false, L"AbyssMultiplayer", name};
     };
-    auto& [tick, init, begin, event_pre, event_post] = shared->callbacks;
+    auto& [tick, init, begin, event_pre, event_post, engine_tick] = shared->callbacks;
     tick = Hook::RegisterAActorTickPostCallback([shared](auto&, AActor* actor, float) {
         shared->on_tick(actor);
     }, options(L"Gameplay pawn tick"));
@@ -7631,6 +7709,12 @@ void GameBridge::start() {
     }
     if (UObject::ProcessEventInternal.is_ready()) {
         event_pre = Hook::RegisterProcessEventPreCallback([shared](auto& hook, UObject* receiver, UFunction* notify, void* frame) {
+            try {
+                if (shared->before_settings_key(receiver, notify, frame)) {
+                    hook.PreventOriginalFunctionCall();
+                    return;
+                }
+            } catch (...) { shared->report("Could not switch the Multiplayer Options tab."); }
             if (shared->handle_stock_player_death(receiver, notify)) {
                 hook.PreventOriginalFunctionCall();
                 return;
@@ -7650,7 +7734,10 @@ void GameBridge::start() {
         }, options(L"Observe stock events before dispatch"));
         if (event_pre != Hook::ERROR_ID) {
             event_post = Hook::RegisterProcessEventPostCallback([shared](auto&, UObject* receiver, UFunction* notify, void* frame) {
-                if (shared->active.load() && shared->menu_is_open.load() && shared->game_thread.load() == GetCurrentThreadId()) {
+                try { shared->after_settings_event(receiver, notify); }
+                catch (...) { shared->report("Could not update the Multiplayer Options tab."); }
+                const auto thread = shared->game_thread.load();
+                if (shared->active.load() && shared->menu_is_open.load() && (!thread || thread == GetCurrentThreadId())) {
                     try { shared->multiplayer_menu.button_event(receiver, notify); }
                     catch (...) { shared->report("A multiplayer menu action could not be completed."); }
                 }
@@ -7666,6 +7753,19 @@ void GameBridge::start() {
         }
         shared->footstep_hook = event_post != Hook::ERROR_ID;
         shared->proxy_death_guard = event_pre != Hook::ERROR_ID;
+    }
+    if (event_post != Hook::ERROR_ID && UEngine::TickInternal.is_ready()) {
+        engine_tick = Hook::RegisterEngineTickPostCallback([shared](auto&, UEngine*, float, bool) {
+            if (!shared->active.load() || !shared->settings_tab.selected()) return;
+            try {
+                if (auto* owner = shared->settings_owner.Get(); shared->settings_tab.root() && owner) {
+                    shared->tick_multiplayer_menu(owner);
+                    shared->sync_stock_menu_pause(static_cast<AActor*>(shared->pawn_identity.Get()));
+                } else {
+                    shared->select_settings_tab(false);
+                }
+            } catch (...) { shared->report("Multiplayer Options could not refresh."); }
+        }, options(L"Refresh the Settings page during stock pause"));
     }
     shared->registered = true;
     shared->active.store(true);
@@ -7684,6 +7784,7 @@ void GameBridge::stop() {
         if (tick != Hook::ERROR_ID) impl_->cleanup_tick.store(tick);
     } else if (thread) {
         impl_->multiplayer_menu.close();
+        impl_->settings_tab.clear();
         impl_->cancel_loot_action();
         impl_->silkfang_trap.clear();
         impl_->clear_bird_pursuits();

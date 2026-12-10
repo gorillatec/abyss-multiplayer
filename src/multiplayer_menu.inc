@@ -205,6 +205,7 @@ public:
     void close() {
         auto* shell = shell_.Get();
         auto* owner = controller_.Get();
+        const bool embedded = std::exchange(embedded_, false);
         shell_ = FWeakObjectPtr{};
         controller_ = FWeakObjectPtr{};
         buttons_.clear();
@@ -220,9 +221,17 @@ public:
         commands_.clear();
         menu_ui::no_args(shell, L"/Script/UMG.Widget:RemoveFromParent");
         if (usable(owner)) {
-            menu_ui::set_input_mode(owner, nullptr, false);
+            if (!embedded) menu_ui::set_input_mode(owner, nullptr, false);
             menu_ui::set_cursor_visible(owner, previous_cursor_);
         }
+    }
+
+    /// Mounts the shared controls in the stock Options page without replacing its input mode.
+    bool open_in_options(UObject* controller, UObject* panel, const MenuView& view) {
+        if (visible()) close();
+        if (open(controller, view, panel)) return true;
+        close();
+        return false;
     }
 
     /// Creates or removes the menu on a proven local player tick.
@@ -561,7 +570,8 @@ private:
         if (!carry_dead) return false;
         menu_ui::set_text(carry_dead, L"/Script/UMG.Widget:SetToolTipText", L"InToolTipText",
                           L"Allow Corpse-Weepers to pick up dead players and companions.");
-        return place(button(Control::close, L"Close"), 824, 83, 132, 46) &&
+        close_button_ = button(Control::close, L"Close");
+        return place(close_button_, 824, 83, 132, 46) &&
                place(button(Control::invite, L"Invite Friends"), 764, 159, 192, 46) &&
                place(button(Control::new_slot, L"New save"), 64, 432, 148, 48) &&
                place(carry_dead, 224, 432, 266, 48) &&
@@ -574,7 +584,7 @@ private:
     }
 
     /// Opens a stock controller-owned shell and takes focus only after construction succeeds.
-    bool open(UObject* controller, const MenuView& view) {
+    bool open(UObject* controller, const MenuView& view, UObject* panel = nullptr) {
         auto* shell = menu_ui::create_shell(controller);
         if (!shell) return false;
         shell_ = shell;
@@ -590,6 +600,15 @@ private:
         menu_ui::set(dialog_text_, L"/Script/UMG.TextBlock:SetAutoWrapText", L"InAutoTextWrap", L"BoolProperty", true);
         if (!menu_ui::set(scale, L"/Script/UMG.ScaleBox:SetStretch", L"InStretch", L"ByteProperty", std::uint8_t{2})) return false;
         refresh(view);
+        if (panel) {
+            if (!menu_ui::add(panel, shell)) return false;
+            embedded_ = true;
+            controller_ = controller;
+            previous_cursor_ = *cursor;
+            menu_ui::set_cursor_visible(controller, true);
+            menu_ui::no_args(close_button_, L"/Script/UMG.Widget:SetKeyboardFocus");
+            return true;
+        }
         if (!menu_ui::set(shell, L"/Script/UMG.UserWidget:AddToViewport", L"ZOrder", L"IntProperty", std::int32_t{75})) {
             return false;
         }
@@ -988,6 +1007,7 @@ private:
 
     FWeakObjectPtr shell_; ///< Native widget lifetime follows the owning local controller.
     FWeakObjectPtr controller_; ///< Controller whose input mode the menu changed.
+    bool embedded_{}; ///< The stock Options layout owns input while it hosts these controls.
     bool previous_cursor_{}; ///< Cursor state before entering the menu.
     UObject* tree_{}; ///< Owned by the shell while open.
     UObject* canvas_{}; ///< Root of the fixed-size layout inside the scale box.
@@ -995,6 +1015,7 @@ private:
     UObject* players_{}; ///< Scrollable Steam roster.
     UObject* players_title_{}; ///< Current player count.
     UObject* entry_{}; ///< Optional name for newly created slot or server.
+    UObject* close_button_{}; ///< Initial keyboard focus when mounted in Settings.
     UObject* server_{}; ///< Active lobby name.
     UObject* pvp_color_{}; ///< Colored tab that fades over its stock desaturated copy.
     ULONGLONG pvp_fade_started_{}; ///< Zero once the visual state is settled.

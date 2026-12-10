@@ -5,6 +5,7 @@ class SettingsMultiplayerTab {
     static constexpr float TabGap = 8.0f;
     static constexpr float TabWidth = (StockRowWidth - 4 * TabGap) / 5;
     static constexpr float TabHeight = 68.0f;
+    static constexpr float FocusOffsetY = -8.0f; ///< Y translation in the stock tab's Focus animation.
     static constexpr const wchar_t* PlateNames[] = {
         L"WBP_OptionTabPlate_00", L"WBP_OptionTabPlate_01",
         L"WBP_OptionTabPlate_02", L"WBP_OptionTabPlate_03"
@@ -116,6 +117,8 @@ public:
         auto* button = button_.Get();
         menu_ui::set_button_art(button, selected ? FocusArt : menu_ui::OptionTab,
                                 FocusArt, menu_ui::OptionTabMargins, false);
+        menu_ui::set(button, L"/Script/UMG.Widget:SetRenderTranslation", L"Translation", L"StructProperty",
+                     std::array<float, 2>{0.0f, selected ? FocusOffsetY : 0.0f});
         tint_title();
         auto* list = object_field(root_.Get(), L"WBP_OptionListPanel");
         auto* footer = object_field(root_.Get(), L"WBP_OptionFooter");

@@ -21,7 +21,8 @@ enum class Kind : std::uint8_t {
     companion_roster, companion_motion, companion_action, companion_effects, enemy_presentation, companion_held_item,
     peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result, peer_heal,
     player_details = PlayerDetailsOpcode, enemy_owner, owned_enemy, bird_shot, bird_body, bird_body_rule,
-    enemy_spawn_anchor, enemy_handoff_ready
+    enemy_spawn_anchor, enemy_handoff_ready,
+    blackjack = 0xE0 // Optional extension outside the ordinary co-op opcode range.
 };
 
 static_assert(static_cast<std::uint8_t>(Kind::join) == PlayerJoinOpcode &&
@@ -1047,6 +1048,8 @@ bool read_companion_motion(Reader& reader, CompanionRoster& companions,
 
 } // namespace
 
+#include "blackjack_session.inc"
+
 void Session::reset(SessionRole role, PeerId local_id) {
     *this = Session{};
     role_ = local_id ? role : SessionRole::idle;
@@ -1298,6 +1301,10 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
     if (size > (host_loot ? MaxHostLootPayload : details ? MaxPlayerCheckpointPacket : MaxPacket)) {
         return;
     }
+    if (bytes[0] == static_cast<std::uint8_t>(Kind::blackjack)) {
+        receive_blackjack(peer, bytes, size, reliable);
+        return;
+    }
     if (role_ == SessionRole::host) {
         receive_guest(peer, bytes, size, reliable);
     } else if (role_ == SessionRole::guest && peer == host_peer_) {
@@ -1444,6 +1451,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot,
                          bool retain_owner_enemies) {
     const MapId prior_map = local_.map;
+    clear_blackjack();
     const bool holding = !map && prior_map && retain_owner_enemies && local_enemy_owner();
     const bool returning = retry_enemy_map_ && *retry_enemy_map_ == EnemyMapKey{campaign, map};
     peer_restore_.reset();
@@ -4505,7 +4513,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
                     (enemy_packet(opcode) || opcode == Kind::enemy_owner || opcode == Kind::enemy_handoff_ready || opcode == Kind::enemy_damage ||
                      opcode == Kind::shared_hit_effect || opcode == Kind::silkfang_trap ||
                      opcode == Kind::peer_teleport || opcode == Kind::peer_restore || opcode == Kind::pvp_damage ||
-                     opcode == Kind::peer_heal ||
+                     opcode == Kind::peer_heal || opcode == Kind::blackjack ||
                      loot_packet(opcode) || projectile_packet(opcode)));
         }), outbox_.end());
         guest.presence = next;

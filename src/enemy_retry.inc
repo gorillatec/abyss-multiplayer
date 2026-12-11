@@ -150,11 +150,12 @@ private:
             if (enumerated) index = forest_lottery_retry(survivors_, placement, type, living);
             if (index) {
                 const auto& saved = survivors_[*index];
-                move = stock_spawn_territory_contains(spawner, saved.actor_pose);
+                const StockSpawnTerritory territory;
+                move = territory.contains(spawner, saved.actor_pose);
                 if (!move && imported_retry_) {
                     auto* prior = find(saved.placement.c_str()); // Resolve only a loaded, exact stock lottery placement.
                     move = usable(prior) && forest_corpse_weeper_spawner(prior, world) &&
-                           stock_spawn_territory_contains(static_cast<AActor*>(prior), saved.actor_pose);
+                           territory.contains(static_cast<AActor*>(prior), saved.actor_pose);
                 }
             }
         }

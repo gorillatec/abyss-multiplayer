@@ -3,6 +3,7 @@
 #include "types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -74,7 +75,7 @@ enum class MenuLobbySearch { idle, searching, ready, failed };
 /// Supplies labels and permissions without exposing Steam or disk I/O to Unreal.
 struct MenuView {
     std::wstring server_name;
-    std::vector<MenuSlot> slots;
+    std::shared_ptr<const std::vector<MenuSlot>> slots; ///< Replaced only when the slot catalog changes.
     std::vector<MenuPlayer> players;
     std::vector<MenuBan> bans;
     std::vector<MenuPublicLobby> public_lobbies;
@@ -89,10 +90,19 @@ struct MenuView {
     bool can_browse_public{};
     bool joining_public{};
     bool public_join_failed{};
-    std::vector<MenuServerSave> hosted_servers;
+    std::shared_ptr<const std::vector<MenuServerSave>> hosted_servers; ///< Newest host session first.
     bool pending_invite{};
     bool can_start_server{};
     bool can_change_rules{}; ///< Active lobby host rights, including while in Orth.
+    /// An empty Steam profile has no saved records yet.
+    const std::vector<MenuSlot>& slot_list() const {
+        static const std::vector<MenuSlot> empty;
+        return slots ? *slots : empty;
+    }
+    const std::vector<MenuServerSave>& server_list() const {
+        static const std::vector<MenuServerSave> empty;
+        return hosted_servers ? *hosted_servers : empty;
+    }
     bool operator==(const MenuView&) const = default;
 };
 

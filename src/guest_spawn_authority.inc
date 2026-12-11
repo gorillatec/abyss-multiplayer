@@ -38,6 +38,7 @@ public:
         std::uint64_t placement{};
         bool known_silkfang{};
         bool matched_placement{};
+        const StockSpawnTerritory territory;
         for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* spawner) {
             const bool ordinary = ordinary_spawner(spawner, world);
             const bool silkfang = !ordinary && !pending_.empty() &&
@@ -50,8 +51,8 @@ public:
                     if (row.request.placement != key) return false;
                     matches_request = true;
                     const auto* guest = current_peer(row.request);
-                    return guest && stock_spawn_territory_contains(spawner, row.request.claimant) &&
-                        stock_spawn_territory_contains(spawner, guest->pose);
+                    return guest && territory.contains(spawner, row.request.claimant) &&
+                        territory.contains(spawner, guest->pose);
                 });
                 matched_placement |= matches_request;
                 if (requested) {
@@ -81,7 +82,7 @@ public:
             }
             if (!ordinary) return; // Scripted Silkfang never uses the passive proximity fallback.
             const bool occupied = std::any_of(peers.begin(), peers.end(), [&](const RemotePlayer& guest) {
-                return guest.peer && guest.map == map && stock_spawn_territory_contains(spawner, guest.pose);
+                return guest.peer && guest.map == map && territory.contains(spawner, guest.pose);
             });
             if (!occupied) return;
             const auto identity = enemy_identity(spawner); // Engine-owned weak reference to the exact placement.

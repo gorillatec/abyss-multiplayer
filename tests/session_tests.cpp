@@ -130,7 +130,7 @@ void visibility_and_movement() {
     require(!motion.reliable && motion.bytes.size() == 35, "guest motion is 35 unreliable bytes");
     deliver(net.sessions[Host], A, motion);
     const auto forwarded = take(net.sessions[Host]);
-    require(forwarded.peer == B && !forwarded.reliable && forwarded.bytes.size() == 47,
+    require(forwarded.peer == B && !forwarded.reliable && forwarded.bytes.size() == 39,
             "host forwards only to the same-map guest");
     require(!net.sessions[Host].next_packet(), "guest does not receive an echo");
     const auto host_pose = peer_pose(net.sessions[Host], A);
@@ -312,6 +312,113 @@ void streams_stock_companion_motion() {
     net.flush();
     owner.update(player, 450);
     require(!owner.next_packet(), "stationary supporters send no per-frame traffic");
+}
+
+// Checks independent per-slot ordering, reliable repair, and coalescing under backpressure.
+void sparse_companion_motion() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto player = sample(First);
+    player.companions[0] = companion(1, 1, 120);
+    player.companions[1] = companion(2, 2, 130);
+    player.companions[2] = companion(3, 3, 140);
+    player.companions[3] = companion(4, 4, 150);
+    host.update(sample(First), 0);
+    viewer.update(sample(First), 0);
+    owner.update(player, 0);
+    net.flush();
+
+    auto& first = player.companions[0];
+    auto& last = player.companions[3];
+    last.pose.x = 175;
+    last.pose.velocity.x = 100;
+    owner.update(player, 50);
+    const auto single = take(owner);
+    require(single.bytes.size() == 40 && single.bytes[5] == 8 && !single.reliable && !owner.next_packet(),
+            "one moving slot out of four carries only one guest pose");
+    auto invalid = single;
+    invalid.bytes[5] = 16;
+    deliver(host, A, invalid);
+    invalid = single;
+    invalid.bytes.pop_back();
+    deliver(host, A, invalid);
+    require(!host.next_packet() && visible(host, A)->companions[3].pose.x == 150,
+            "unknown slots and truncated motion never mutate an accepted pose");
+    deliver(host, A, single);
+    const auto relay = take(host);
+    require(relay.peer == B && relay.bytes.size() == 52 && relay.bytes[17] == 8 && !host.next_packet(),
+            "the relay preserves the sparse mask and suppresses sender echo");
+    deliver(viewer, Host, relay);
+
+    first.pose.x = 190;
+    last.pose.x = 210;
+    owner.update(player, 100);
+    const auto both = take(owner);
+    require(both.bytes.size() == 74 && both.bytes[5] == 9, "two moved slots share one header");
+    auto truncated = both;
+    truncated.bytes.pop_back();
+    deliver(host, A, truncated);
+    require(!host.next_packet() && visible(host, A)->companions[0].pose.x == 120,
+            "malformed second row leaves the first row untouched");
+    last.pose.x = 220;
+    owner.update(player, 150);
+    deliver(host, A, take(owner));
+    net.flush();
+    deliver(host, A, both);
+    const auto late = take(host);
+    require(late.bytes.size() == 52 && late.bytes[17] == 1,
+            "an out-of-order packet relays just its previously unseen slot");
+    deliver(viewer, Host, late);
+    deliver(host, A, both);
+    require(!host.next_packet() && visible(viewer, A)->companions[0].pose.x == 190 &&
+            visible(viewer, A)->companions[3].pose.x == 220, "a late companion update cannot roll back another slot");
+
+    first.pose.x = 200;
+    owner.update(player, 200);
+    last.pose.x = 250;
+    owner.update(player, 250);
+    const auto merged = take(owner);
+    require(merged.bytes[5] == 9 && !owner.next_packet(), "coalescing retains unsent rows for different companions");
+    // Lose the merged packet. The first follower is now stationary with zero velocity.
+    last.pose.x = 265;
+    owner.update(player, 400);
+    const auto repair = take(owner);
+    const auto moving = take(owner);
+    require(repair.reliable && repair.bytes[5] == 1 && !moving.reliable && moving.bytes[5] == 8,
+            "one final pose is repaired reliably while the other slot continues moving");
+    deliver(host, A, repair);
+    deliver(host, A, moving);
+    net.flush();
+    const auto repaired = visible(viewer, A);
+    require(repaired && repaired->companions[0].pose.x == 200 && repaired->companions[3].pose.x == 265 &&
+            repaired->companions[1].sequence == 0, "independent repair leaves untouched followers unchanged");
+
+    last.pose.x = 320;
+    owner.update(player, 450);
+    const auto retired = take(owner);
+    last = companion(4, 9, 500);
+    owner.update(player, 500);
+    net.flush();
+    deliver(host, A, retired);
+    require(!host.next_packet() && visible(host, A)->companions[3].pose.x == 500,
+            "an old slot revision cannot move the newly supplied occupant");
+    first.pose.x = 320;
+    last.pose.x = 520;
+    owner.update(player, 550);
+    const auto mixed = take(owner);
+    require(mixed.bytes[5] == 9, "two slots are in flight before one leaves");
+    last = {};
+    owner.update(player, 600);
+    net.flush();
+    deliver(host, A, retired);
+    require(!host.next_packet() && !visible(host, A)->companions[3].stock_id, "a vacant slot rejects stale movement");
+    deliver(host, A, mixed);
+    net.flush();
+    const auto after_removal = visible(viewer, A);
+    require(after_removal && after_removal->companions[0].pose.x == 320 && !after_removal->companions[3].stock_id,
+            "reordered slot removal does not discard an unrelated follower's newest pose");
 }
 
 // Carries one stock held tool on its owner's authenticated slot without changing movement packets.
@@ -646,6 +753,76 @@ void routes_party_teleports_and_slot_restores() {
     first.update(other, 120);
     deliver(first, Host, old_visit);
     require(!first.take_peer_restore(), "travel and return reject an unsent command from the old visit");
+    net.flush();
+    const auto interrupted = host.take_peer_restore_results();
+    require(interrupted.size() == 1 && interrupted[0].peer == A && interrupted[0].interrupted &&
+            !interrupted[0].restored && checkpoint_for(A) && checkpoint_for(A)->map == Second,
+            "the new visit releases the old restore and resumes saving on a fresh playable sample");
+    require(host.heal_peer(A) && host.teleport_to_host(A) == 1 && !checkpoint_for(B),
+            "an interrupted guest can receive host actions without unlocking a failed native restore");
+}
+
+/// A valid cross-map restore can pass through an empty world, and a lost result cannot hold the party forever.
+void recover_interrupted_restores() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto here = sample(First);
+    here.level = 1;
+    here.campaign = Campaign::deep;
+    auto there = sample(Second, 100);
+    there.level = 11;
+    there.campaign = Campaign::deep;
+    const PlayerCheckpoint destination{Second, 11, Campaign::deep, there.pose};
+    const auto saved = [&host]() -> std::optional<PlayerCheckpoint> {
+        for (const auto& [peer, point] : host.checkpoints()) if (peer == A) return point;
+        return std::nullopt;
+    };
+    host.update(here, 0);
+    guest.update(here, 0);
+    net.flush();
+
+    require(host.restore_peer(A, destination), "a named restore can start on another map");
+    net.flush();
+    require(guest.take_peer_restore().has_value(), "guest began the native cross-map restore");
+    guest.update(std::nullopt, 20);
+    guest.update(there, 40);
+    net.flush();
+    require(host.take_peer_restore_results().empty() && !saved(), "loading waits for native completion");
+    guest.complete_peer_restore(true);
+    guest.update(there, 60);
+    net.flush();
+    const auto success = host.take_peer_restore_results();
+    require(success.size() == 1 && success.front().restored && !success.front().interrupted &&
+            saved() && saved()->map == Second, "a native restore can complete after a loading gap");
+
+    require(host.restore_peer(A, destination), "another named restore can be queued");
+    net.flush();
+    require(guest.take_peer_restore().has_value(), "guest accepts a request whose reply will be delayed");
+    guest.complete_peer_restore(true);
+    const auto delayed = take(guest);
+    host.update(here, 40000);
+    require(!saved() && host.take_peer_restore_results().empty(),
+            "expiry alone cannot overwrite a protected slot with the old position");
+    deliver(host, A, delayed);
+    require(host.take_peer_restore_results().empty(), "a late success from an expired serial is ignored");
+    guest.update(there, 40001);
+    net.flush();
+    const auto expired = host.take_peer_restore_results();
+    require(expired.size() == 1 && expired.front().interrupted && saved() && saved()->map == Second,
+            "a fresh visit after a timeout is reported once and can be saved");
+
+    require(host.restore_peer(A, destination), "pending without transport delivery can time out");
+    host.update(here, 80000);
+    require(!host.next_packet() && !saved(), "expiry retires unsent restores and preserves their disk seed");
+    there.pose.x = 130;
+    guest.update(there, 80000);
+    net.flush();
+    require(saved() && saved()->pose.x == 130 && host.heal_peer(A) && host.teleport_to_host(A) == 1,
+            "a fresh movement sample recovers a guest who never received the expired command");
+    const auto recovered = host.take_peer_restore_results();
+    require(recovered.size() == 1 && recovered.front().interrupted,
+            "host persistence can resume for the expired command after movement");
 }
 
 // Exercises one-shot host healing without the Steam client or game SDK.
@@ -1299,7 +1476,7 @@ void replicates_cosmetic_effects() {
     require(!motion.reliable && motion.bytes.size() == 35, "guest movement still carries only the pose");
     deliver(net.sessions[Host], A, motion);
     const auto forwarded_motion = take(net.sessions[Host]);
-    require(!forwarded_motion.reliable && forwarded_motion.bytes.size() == 47, "forwarded pose carries no effects");
+    require(!forwarded_motion.reliable && forwarded_motion.bytes.size() == 39, "forwarded pose carries no effects");
     deliver(net.sessions[B], Host, forwarded_motion);
     remote = visible(net.sessions[B], A);
     require(remote && remote->effects && *remote->effects == *effects, "received motion retains the active effects");
@@ -1586,6 +1763,66 @@ void invalid_inputs() {
     require(net.sessions[Host].visible_remotes().empty(), "invalid pose during travel removes old visibility");
 }
 
+// A slow Steam peer must not stall the lobby or receive its own reliable events out of order.
+void isolates_reliable_backpressure() {
+    Network net{A, B, C};
+    for (auto& [id, endpoint] : net.sessions) endpoint.update(sample(First), 0);
+    net.flush();
+    auto& host = net.sessions.at(Host);
+    require(host.heal_peer(A) && host.heal_peer(B) && host.heal_peer(A), "queue interleaved reliable events");
+    const auto first = host.next_packet()->bytes;
+    int tries = 0;
+    const auto slow_a = [&](const SessionPacket& packet) {
+        if (packet.peer == A) {
+            ++tries;
+            return false;
+        }
+        deliver(net.sessions.at(packet.peer), Host, packet);
+        return true;
+    };
+    require(host.drain_packets(10, 256, slow_a).empty() && tries == 1 && net.sessions.at(B).take_heal() == First,
+            "one failed send skips later sends to the same guest only");
+    require(host.next_packet() && host.next_packet()->bytes == first, "first unsent command remains at the front");
+    std::vector<SessionPacket> recovered;
+    const auto retry = [&](const SessionPacket& packet) { recovered.push_back(packet); return true; };
+    require(host.drain_packets(900, 256, retry).empty() && recovered.size() == 2 &&
+            recovered[0].bytes == first && recovered[1].bytes != first && !host.next_packet(),
+            "a recovered peer receives both commands in order");
+    require(host.heal_peer(A) && host.heal_peer(C), "queue a fresh blockage");
+    require(host.drain_packets(2000, 256, slow_a).empty() && net.sessions.at(C).take_heal() == First,
+            "recovery resets only the old stall deadline");
+    host.update(sample(First, 20), 2100);
+    require(host.drain_packets(3999, 256, slow_a).empty() && peer_pose(net.sessions.at(B), Host).x == 20,
+            "healthy viewers keep moving before the stall deadline");
+    require(host.drain_packets(4000, 256, slow_a) == std::set<PeerId>{A}, "only the persistently blocked peer times out");
+    host.on_peer_left(A);
+    net.flush();
+    const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    const LootView loot{First, {{9, LootKind::ground, 0, mesh, sample(First).pose, {}, 0, TestPickupReach}}};
+    host.update_loot(loot);
+    net.flush();
+    require(net.sessions.at(B).submit_loot_claim(9), "the blocked guest starts with a valid claim");
+    net.flush();
+    require(host.take_loot_claims().size() == 1, "host received the pending claim");
+    require(!host.overflowed() && host.heal_peer(B), "remaining guests continue after removal");
+
+    // A blocked guest can reach the hard queue cap before its timeout expires.
+    require(host.drain_packets(5000, 256, [](const SessionPacket&) { return false; }).empty(),
+            "a new guest starts its own stall timer");
+    for (int i = 0; i < 3000 && host.heal_peer(B); ++i) {}
+    require(!host.send_loot_grant({B, First, 9, {{3915, 1, -1}}}) && !host.heal_peer(B),
+            "an overloaded peer cannot be reported as receiving a grant or action after eviction");
+    auto updated = sample(First, 20);
+    updated.health = PlayerHealth{50, 100};
+    host.update(updated, 5100);
+    require(!host.overflowed() && host.drain_packets(5100, 256, slow_a) == std::set<PeerId>{B},
+            "exhausting reliable capacity retires the blocked guest only");
+    require(health_of(net.sessions.at(C), Host) == updated.health,
+            "the healthy viewer still receives the new reliable state");
+    require(net.sessions.at(C).visible_loot().items.size() == 1,
+            "refused grant does not produce a false pickup removal for healthy viewers");
+}
+
 // The outbox stays bounded when reliable messages cannot make progress.
 void bounded_outbox() {
     Session guest;
@@ -1607,6 +1844,48 @@ void bounded_outbox() {
     require(count == 256, "outbox has a hard limit");
     guest.reset(SessionRole::idle, 0);
     require(!guest.overflowed() && !guest.next_packet(), "reset clears backpressure state");
+}
+
+// Validates whole batches before applying independently sequenced motion for each appearance.
+void validates_player_motion_batches() {
+    Network net{A, B};
+    auto& host = net.sessions.at(Host);
+    auto& sender = net.sessions.at(A);
+    auto& observer = net.sessions.at(B);
+    for (auto& entry : net.sessions) entry.second.update(sample(First), 0);
+    net.flush();
+    host.update(sample(First, 10), 20);
+    sender.update(sample(First, 25), 20);
+    deliver(host, A, take(sender));
+    sender.update(sample(First, 35), 40);
+    deliver(host, A, take(sender));
+    take(host); // Update for A.
+    const auto both = take(host);
+    require(!host.next_packet() && both.peer == B && both.bytes.size() == 73,
+            "newer motion replaces the matching unsent row without displacing a different subject");
+    auto bad = both;
+    bad.bytes.pop_back();
+    deliver(observer, Host, bad);
+    bad = both;
+    std::copy_n(bad.bytes.begin() + 5, 4, bad.bytes.begin() + 39);
+    deliver(observer, Host, bad);
+    require(peer_pose(observer, Host).x == 0 && peer_pose(observer, A).x == 0,
+            "a truncated or duplicate row cannot partly change the visible party");
+    sender.update(sample(First, 45), 60);
+    deliver(host, A, take(sender));
+    deliver(observer, Host, take(host));
+    deliver(observer, Host, both);
+    require(peer_pose(observer, Host).x == 10 && peer_pose(observer, A).x == 45,
+            "a late batch can fill an older subject without rolling back a newer one");
+    sender.update(sample(First, 55), 80);
+    deliver(host, A, take(sender));
+    const auto retired = take(host);
+    sender.update(sample(Second), 100);
+    net.flush();
+    sender.update(sample(First, 100), 120);
+    net.flush();
+    deliver(observer, Host, retired);
+    require(peer_pose(observer, A).x == 100, "retired appearances cannot move a returning player");
 }
 
 // Verifies the room cap and latest-state coalescing during a burst.
@@ -1641,11 +1920,12 @@ void full_party() {
     std::size_t wave{};
     while (host.next_packet()) {
         const auto packet = take(host);
-        require(!packet.reliable && packet.bytes.size() == 47, "the full party still sends compact movement snapshots");
+        require(!packet.reliable && packet.bytes.size() == 5 + 34 * MaxGuests,
+                "one bounded motion batch describes all fifteen other players");
         deliver(net.sessions[packet.peer], Host, packet);
         ++wave;
     }
-    require(wave == MaxGuests * MaxGuests && !host.overflowed(), "one full party's simultaneous motion fits the host queue");
+    require(wave == MaxGuests && !host.overflowed(), "one full party's motion uses one message per viewer");
     require(peer_pose(net.sessions[MaxPlayers], A).x == 202 && peer_pose(net.sessions[A], MaxPlayers).x == 216,
             "movement routes between the first and last admitted guests");
 
@@ -1678,6 +1958,94 @@ void large_enemy_roster() {
     deliver(guest, Host, roster);
     require(guest.visible_enemies().enemies.size() == MaxSharedEnemies &&
             guest.visible_enemies().enemies.back().mesh == vine_binder, "the guest receives the full mixed enemy roster");
+}
+
+/// Living health updates stay sparse and independent of motion, including through a delegated map.
+void sparse_enemy_health(bool delegated) {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    const PeerId publisher = delegated ? A : Host;
+    auto& owner = net.sessions[publisher];
+    auto& viewer = net.sessions[B];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    auto away = here;
+    away.map = Second;
+    host.update(delegated ? away : here, 0);
+    if (delegated) net.sessions[A].update(here, 0);
+    net.flush();
+    viewer.update(here, 0);
+    net.flush();
+    require(owner.local_enemy_owner(), "the correct simulator owns the health test roster");
+
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
+    EnemyView world{First, {}};
+    for (std::uint32_t id = 1; id <= MaxSharedEnemies; ++id) {
+        world.enemies.push_back({id, mesh, here.pose, {100, 100}});
+    }
+    owner.update_enemies(world, 0);
+    net.flush();
+    const auto next_for_viewer = [&] {
+        if (delegated) deliver(host, publisher, take(owner));
+        auto sent = take(host);
+        require(sent.peer == B && sent.reliable, "the health payload targets its same-map viewer reliably");
+        return sent;
+    };
+    const auto& rows = viewer.visible_enemies().enemies;
+    require(rows.size() == MaxSharedEnemies, "the full baseline arrived before the first health delta");
+    world.enemies[5].health.current = 90;
+    owner.update_enemies(world, 17);
+    const auto older = next_for_viewer();
+    const std::size_t envelope = delegated ? 5 : 0;
+    require(older.bytes.size() == envelope + 30 && !host.next_packet() && !owner.next_packet(),
+            "one living HP change among 24 enemies carries only its scope, ID, version and HP");
+    auto invalid = older;
+    invalid.reliable = false;
+    deliver(viewer, Host, invalid);
+    invalid = older;
+    std::fill(invalid.bytes.end() - 4, invalid.bytes.end(), std::uint8_t{});
+    deliver(viewer, Host, invalid);
+    deliver(viewer, A, older);
+    require(rows[5].health.current == 100, "unreliable, forged and zero-HP deltas cannot alter a live enemy");
+
+    world.enemies[5].health.current = 80;
+    owner.update_enemies(world, 34);
+    world.enemies[2].health.current = 74;
+    owner.update_enemies(world, 51);
+    const auto packed = next_for_viewer();
+    require(packed.bytes.size() == envelope + 42 && !host.next_packet() && !owner.next_packet(),
+            "under pressure a reliable batch keeps changes for both IDs");
+    invalid = packed;
+    invalid.bytes.pop_back();
+    deliver(viewer, Host, invalid);
+    require(rows[2].health.current == 100, "a truncated final row cannot apply the earlier row");
+    deliver(viewer, Host, packed);
+    deliver(viewer, Host, older);
+    deliver(viewer, Host, packed);
+    require(rows[5].health.current == 80 && rows[2].health.current == 74 && rows[1].health.current == 100,
+            "replayed and reordered health cannot undo a newer value or change an untouched row");
+
+    world.enemies[2].health.current = 89;
+    world.enemies[2].pose.x = 125;
+    owner.update_enemies(world, 68);
+    net.flush();
+    require(rows[2].health.current == 89 && rows[2].pose.x == 125, "healing and concurrent movement both arrive");
+    net.sessions[C].update(here, 75);
+    net.flush();
+    owner.update_enemies(world, 85);
+    net.flush();
+    const auto& joined = net.sessions[C].visible_enemies().enemies;
+    require(joined.size() == rows.size() && joined[2].health == rows[2].health &&
+            joined[5].health == rows[5].health, "late viewers receive current HP in their baseline");
+
+    world.enemies[5].health.current = 42;
+    owner.update_enemies(world, 102);
+    world.enemies[5].health.current = 0;
+    owner.update_enemies(world, 119);
+    net.flush();
+    deliver(viewer, Host, packed);
+    require(rows[5].health.current == 0 && joined[5].health.current == 0,
+            "a reliable death roster retires unsent and delayed HP batches");
 }
 
 // Exercises authoritative enemy metadata, compact poses, and both kinds of map change.
@@ -2905,7 +3273,7 @@ void replicates_enemy_presentation() {
     updated->death_position = 1.0f;
     view.enemies.front().presentation = updated;
     host.update_enemies(view, 40);
-    view.enemies.front().health.current = 35;
+    view.enemies.front().health.maximum += 10; // Force a structural revision while presentation data is queued.
     host.update_enemies(view, 60);
     deliver(guest, Host, take(host));
     deliver(guest, Host, take(host));
@@ -3082,7 +3450,7 @@ void replicates_enemy_actions() {
     rate->play_rate = 1.5f;
     view.enemies[0].animation = rate;
     host.update_enemies(view, 200); // Leave the reliable rate change queued behind motion.
-    view.enemies[0].health.current = 50;
+    view.enemies[0].health.maximum += 10; // A changed maximum still requires a complete roster.
     host.update_enemies(view, 300); // Supersede that motion and carry the pending action to the new revision.
     deliver(guest, Host, take(host));
     const auto new_rate = take(host);
@@ -3095,7 +3463,7 @@ void replicates_enemy_actions() {
 
     view.enemies[0].animation.reset();
     host.update_enemies(view, 400);
-    view.enemies[0].health.current = 40;
+    view.enemies[0].health.maximum += 10;
     host.update_enemies(view, 500);
     deliver(guest, Host, take(host));
     const auto cleared = take(host);
@@ -5083,6 +5451,14 @@ void mod_channel_transport() {
     const auto intents = host.take_mod_channel_events(TableChannel);
     require(intents.size() == 1 && intents.front().peer == A && intents.front().appearance == admitted.front().appearance &&
             intents.front().pose.x == 55 && intents.front().payload == "sit", "host attaches authenticated sender and measured pose");
+    require(!host.next_packet(), "a stationary contact does not forward another pose to observers");
+    for (const auto* command : {"again", "stay"}) {
+        require(guest.send_mod_channel(TableChannel, Host, host_appearance, ModChannelEventKind::intent, command) ==
+                    ModChannelSendResult::queued, "two valid intents share one position");
+    }
+    require(take(guest).bytes.size() == 35, "one fresh position starts the interaction batch");
+    require(take(guest).bytes.size() > 35 && take(guest).bytes.size() > 35 && !guest.next_packet(),
+            "a batch of two intents has exactly one pose");
 
     const std::string table_snapshot(MaxModChannelPayload, 'x');
     require(host.send_mod_channel(TableChannel, A, admitted.front().appearance, ModChannelEventKind::snapshot,
@@ -5299,12 +5675,14 @@ int main() {
     visibility_and_movement();
     shares_stock_companions();
     streams_stock_companion_motion();
+    sparse_companion_motion();
     shares_stock_companion_tools();
     shares_stock_companion_capsules();
     sends_a_prompt_stop();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();
     routes_party_teleports_and_slot_restores();
+    recover_interrupted_restores();
     routes_host_heals();
     restores_guest_vitals();
     persists_player_checkpoint_details();
@@ -5321,8 +5699,12 @@ int main() {
     reconnect_and_departure();
     invalid_inputs();
     bounded_outbox();
+    isolates_reliable_backpressure();
     full_party();
+    validates_player_motion_batches();
     large_enemy_roster();
+    sparse_enemy_health(false);
+    sparse_enemy_health(true);
     sparse_enemy_motion();
     vine_stopper_aim();
     stock_moth_material_variant();

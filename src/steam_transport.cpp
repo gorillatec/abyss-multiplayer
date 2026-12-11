@@ -31,7 +31,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "58"; // Enemy presentation details can include the stock poison particles.
+constexpr char LobbyVersion[] = "59"; // Batched player motion, sparse companion slots and enemy health deltas.
 constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned by the active host.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 constexpr char LobbyPublicKey[] = "abyss_multiplayer_public";
@@ -384,21 +384,32 @@ struct SteamTransport::Impl {
         }
         const auto* name = name_on_create_.empty() ? "Abyss Multiplayer" : name_on_create_.c_str();
         const bool named = matchmaking_->SetLobbyData(lobby_, LobbyNameKey, name);
-        if (public_on_create_) {
-            if (!named || !matchmaking_->SetLobbyData(lobby_, LobbyPvpKey, lobby_pvp_ ? "1" : "0") ||
-                !matchmaking_->SetLobbyData(lobby_, LobbyPublicKey, "1") ||
-                !matchmaking_->SetLobbyType(lobby_, k_ELobbyTypePublic)) {
-                log("Steam could not publish the public lobby.");
-                close_session();
-                return;
-            }
-            public_lobby_ = true;
+        if (public_on_create_ && (!named || !apply_visibility(true, lobby_pvp_))) {
+            log("Steam could not publish the public lobby.");
+            close_session();
+            return;
         }
         lobby_host_id_ = local_id_;
         lobby_server_id_ = server_on_create_;
         lobby_campaign_ = campaign_on_create_;
         role_ = TransportRole::host;
         if (invite_on_create_) show_invite_dialog();
+    }
+
+    /// Publish discovery metadata before going public. Hide the listing before going private.
+    bool apply_visibility(bool make_public, bool pvp) {
+        if (public_lobby_ == make_public) return true;
+        if (make_public && !matchmaking_->SetLobbyData(lobby_, LobbyPvpKey, pvp ? "1" : "0")) return false;
+        if (!matchmaking_->SetLobbyData(lobby_, LobbyPublicKey, make_public ? "1" : "0")) return false;
+        if (!matchmaking_->SetLobbyType(lobby_, make_public ? k_ELobbyTypePublic : k_ELobbyTypePrivate)) {
+            if (!matchmaking_->SetLobbyData(lobby_, LobbyPublicKey, public_lobby_ ? "1" : "0")) {
+                log("Steam could not restore the previous lobby listing.");
+            }
+            return false;
+        }
+        public_lobby_ = make_public;
+        lobby_pvp_ = pvp;
+        return true;
     }
 
     /// Keeps public metadata in sync with the active host's PvP rules.
@@ -1097,6 +1108,10 @@ bool SteamTransport::host_or_invite(bool show_invites, std::string_view name, bo
 bool SteamTransport::has_pending_invite() const { return impl_->pending_invite_lobby() != 0; }
 bool SteamTransport::join_pending_invite() { return impl_->join_pending_invite(); }
 bool SteamTransport::is_public_lobby() const { return impl_->public_lobby_; }
+bool SteamTransport::set_lobby_visibility(bool make_public, bool pvp) {
+    return impl_->role_ == TransportRole::host && impl_->lobby_.IsValid() &&
+           impl_->apply_visibility(make_public, pvp);
+}
 bool SteamTransport::browse_public_lobbies() { return impl_->browse_public_lobbies(); }
 bool SteamTransport::join_public_lobby(std::uint64_t lobby) { return impl_->join_public_lobby(lobby); }
 PublicLobbySearch SteamTransport::public_lobby_search() const { return impl_->public_search_; }

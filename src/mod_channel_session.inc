@@ -183,7 +183,8 @@ void Session::set_mod_channels(const std::set<ModChannelKey>& channels) {
 
 ModChannelSendResult Session::send_mod_channel(const ModChannelKey& key, PeerId peer, std::uint32_t appearance,
                                                ModChannelEventKind kind, std::string_view payload) {
-    if (!mod_channel_eligible() || !appearance || !valid_mod_channel_payload(payload)) return ModChannelSendResult::discard;
+    if (!mod_channel_eligible() || !appearance || overloaded_.count(peer) ||
+        !valid_mod_channel_payload(payload)) return ModChannelSendResult::discard;
     const auto found = mod_channels_.find(key);
     if (found == mod_channels_.end()) return ModChannelSendResult::discard;
     const auto& channel = found->second;
@@ -191,11 +192,9 @@ ModChannelSendResult Session::send_mod_channel(const ModChannelKey& key, PeerId 
     if (remote == channel.peers.end() || remote->second.appearance != appearance || now_ms_ >= remote->second.expires_at)
         return ModChannelSendResult::discard;
     if (role_ == SessionRole::guest && kind == ModChannelEventKind::intent && peer == host_peer_) {
-        if (outbox_.size() + 2 > ModChannelOutboxLimit) return ModChannelSendResult::retry;
-        // Publish a fresh stock pose ahead of the intent, even while stationary.
-        send_local_pose(*latest_local_pose_, true);
-        last_motion_ms_ = now_ms_;
-        pending_settlement_ = has_velocity(*latest_local_pose_);
+        const auto needed = interaction_pose_sent_ && !outbox_.empty() ? 1u : 2u;
+        if (outbox_.size() + needed > ModChannelOutboxLimit) return ModChannelSendResult::retry;
+        send_interaction_pose();
         enqueue(peer, true, mod_channel_packet(ModChannelFrame::intent, key,
             {local_.epoch, appearance, channel.generation, remote->second.generation}, payload));
         return ModChannelSendResult::queued;

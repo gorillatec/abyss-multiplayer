@@ -136,7 +136,11 @@ public:
     }
 
     /// Saves complete native state into the active server profile on the game thread.
-    bool persist(UWorld* world, GameBridge::Log log = nullptr) const {
+    bool persist(UWorld* world, GameBridge::Log log = nullptr, std::wstring_view expected = {}) const {
+        if (!expected.empty() && slot_ != expected) {
+            if (log) log("Server save cancelled because the active multiplayer slot changed.");
+            return false;
+        }
         auto* game = instance_.Get();
         auto* make = function(L"/Script/MadeInAbyss.MIAGameInstance:MakeSaveData", 1, 8);
         auto* level_save = make ? scalar(make, L"LevelSave", L"BoolProperty", 1, make->GetParmsSize()) : nullptr;
@@ -166,13 +170,17 @@ public:
     }
 
     /// Duplicates the user's local native snapshot without replacing any existing slot.
-    bool duplicate(const ServerSaveCommand& command) const {
+    bool duplicate(UWorld* world, const ServerSaveCommand& command, GameBridge::Log log) const {
         if (command.slot == command.destination || !valid_server_save_slot(command.slot) ||
             !valid_server_save_slot(command.destination)) return false;
-        const auto source = slot_exists(command.slot);
         const auto target = slot_exists(command.destination);
-        if (!source || !target || *target) return false;
-        if (!*source) return true; // Old server metadata can exist without any native snapshot yet.
+        if (!target || *target) return false;
+        // Capture the live pawn before reading this slot. A failed capture must never copy an older file.
+        if (active() && command.slot == slot_ && !persist(world, log, command.slot)) return false;
+        if (!slot_exists(command.slot).value_or(false)) {
+            if (log) log("Cannot duplicate this server because its native save is missing.");
+            return false;
+        }
         auto* save = read_slot(command.slot);
         return save_matches(save, command.campaign) && write_slot(save, command.destination);
     }

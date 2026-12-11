@@ -804,6 +804,8 @@ public:
             bool depleted{};
         };
         std::vector<GatherObservation> gather_observations;
+        // Stock ancestry is identical for all instances of a class in this game-thread sweep.
+        std::unordered_map<UClass*, FloorFamily> floor_classes;
         const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
             auto* type = actor->GetClassPrivate();
             const auto name = type->GetNamePrivate();
@@ -870,7 +872,11 @@ public:
                 }
             }
             if (!carcass) {
-                if (!fishing && !gathering && !backpack && type != apple_type && floor_family(type) == FloorFamily::none) return;
+                if (!fishing && !gathering && !backpack && type != apple_type) {
+                    auto [entry, added] = floor_classes.try_emplace(type);
+                    if (added) entry->second = floor_family(type);
+                    if (entry->second == FloorFamily::none) return;
+                }
                 if (!enemy_flag(actor, L"bInteractable").value_or(false) &&
                     !(known && (fishing || gathering || backpack) && object_field(actor, L"InteractingCharacter"))) return;
                 // Gathering and tree fruit availability comes from the host's stock records.

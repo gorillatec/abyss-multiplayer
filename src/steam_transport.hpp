@@ -69,6 +69,8 @@ public:
     bool join_pending_invite();
     /// Indicates whether Steam has published the lobby hosted by this transport.
     bool is_public_lobby() const;
+    /// Changes the current lobby's discoverability and listing together.
+    bool set_lobby_visibility(bool make_public, bool pvp);
     /// Requests a bounded worldwide snapshot of compatible public lobbies.
     bool browse_public_lobbies();
     /// Joins a lobby from the last completed public search through normal admission.

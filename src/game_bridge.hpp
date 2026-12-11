@@ -48,12 +48,16 @@ public:
     void publish_menu(MenuView view);
     /// Reports whether the game thread has taken input for the menu.
     bool menu_open() const;
+    /// True only while the standalone F6 browser page is visible.
+    bool public_browser_visible() const;
     /// The stock title screen can launch multiplayer without a single-player pawn.
     bool title_menu_ready() const;
     /// Reads native button commands on the session owner thread.
     std::vector<MenuCommand> take_menu_commands();
     /// Queues an operation on a dedicated native server save.
     bool request_server_save(ServerSaveCommand command);
+    /// Drops a queued world transition if the player leaves before it starts.
+    void cancel_server_launch(std::uint64_t request);
     /// Takes one completed native save request on the session owner thread.
     std::optional<ServerSaveResult> take_server_save_result();
     /// Retains save isolation until the player has returned to stock title.

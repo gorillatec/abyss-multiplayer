@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.92");
+        ModVersion = STR("0.1.93");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -176,6 +176,7 @@ public:
             if (leave) {
                 joining_public_ = false;
                 public_join_failed_ = false;
+                cancel_server_launch();
                 persist_native_save();
                 transport_.leave();
             }
@@ -219,13 +220,13 @@ public:
         }
         if (const auto map = session_.take_heal(); map && !restoring_) game_.request_heal(*map);
         for (const auto& result : session_.take_peer_restore_results()) {
-            if (result.restored) protected_checkpoints_.erase(result.peer);
+            if (result.restored || result.interrupted) protected_checkpoints_.erase(result.peer);
             else write_log("A guest could not apply their checkpoint. Their saved slot is still available.");
         }
         for (const auto& command : game_.take_menu_commands()) {
             apply_menu(command, local, now);
         }
-        if (steam_ready_ && (menu || game_.menu_open()) && now >= next_public_search_) {
+        if (steam_ready_ && game_.public_browser_visible() && now >= next_public_search_) {
             next_public_search_ = now + PublicSearchIntervalMs;
             transport_.browse_public_lobbies();
         }
@@ -362,6 +363,8 @@ private:
         std::optional<HostedServer> source; ///< Set while duplicating an existing hosted world.
         PeerId guest_host{}; ///< Set when booting the local guest's copy of a remote world.
         bool invite{};
+        bool fork_current{}; ///< Copy the playable pawn when starting a brand-new server.
+        bool flushing{}; ///< Wait for the previous native world before replacing its slot.
     };
 
     /// Resolves a stored profile without altering any of the game's save files.
@@ -380,7 +383,8 @@ private:
         view.can_create = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
                           (playable || game_.title_menu_ready()) && !restoring_ && !pending_server_save_;
         view.can_start_server = view.can_create;
-        view.server_name = positions_ ? wide_name(positions_->server_name()) : transport_.lobby_name();
+        view.server_name = hosted_ ? wide_name(hosted_->name) : transport_.lobby_name();
+        if (view.server_name.empty() && positions_) view.server_name = wide_name(positions_->server_name());
         if (view.server_name.empty()) view.server_name = view.connected ? L"Steam lobby" : L"No active lobby";
         if (hosting) view.server_name += transport_.is_public_lobby() ? L"  ·  Public" : L"  ·  Invite-only";
         const auto id = transport_.local_id();
@@ -404,7 +408,7 @@ private:
                               transport_.has_pending_invite();
         view.joining_public = joining_public_;
         view.public_join_failed = public_join_failed_;
-        if (view.can_browse_public) {
+        if (view.can_browse_public && game_.public_browser_visible()) {
             switch (transport_.public_lobby_search()) {
             case PublicLobbySearch::idle: break;
             case PublicLobbySearch::searching: view.public_search = MenuLobbySearch::searching; break;
@@ -428,37 +432,64 @@ private:
 
     /// Refreshes the saved checkpoint list after opening a profile or recording a snapshot.
     void refresh_slots() {
-        menu_slots_.clear();
+        auto slots = std::make_shared<std::vector<MenuSlot>>();
         if (positions_) {
             for (const auto& slot : positions_->slots()) {
-                menu_slots_.push_back({slot.id, wide_name(slot.name), slot.level});
+                slots->push_back({slot.id, wide_name(slot.name), slot.level});
             }
         }
+        menu_slots_ = std::move(slots);
     }
 
     /// Rebuilds the menu list when a world is started, copied, deleted, or edited.
     void refresh_hosted_servers() {
-        hosted_servers_.clear();
         if (!server_store_) return;
+        auto catalog = std::make_shared<std::vector<MenuServerSave>>();
         for (const auto& server : server_store_->list()) {
-            hosted_servers_.push_back({server.id, wide_name(server.name), server.last_hosted,
-                                       server.runtime_seconds, server.pvp, server.public_lobby});
+            catalog->push_back({server.id, wide_name(server.name), server.last_hosted,
+                                server.runtime_seconds, server.pvp, server.public_lobby});
         }
+        hosted_servers_ = std::move(catalog);
+    }
+
+    /// Keep the old lobby and native world intact until the game thread confirms the final save.
+    bool queue_world_launch(PendingServerSave pending) {
+        const auto id = transport_.local_id();
+        const bool active = game_.server_save_active();
+        if (pending_server_save_ || restoring_ || (!active && (pending.flushing || hosted_))) return false;
+        pending.request = ++next_server_save_request_;
+        if (active && !pending.flushing) {
+            pending.flushing = true;
+            const auto expected = hosted_ ? server_save_slot(id, id, hosted_->id) : std::wstring{};
+            if (!game_.request_server_save({ServerSaveOperation::persist, expected, {},
+                                             Campaign::unknown, false, pending.request})) return false;
+        } else {
+            pending.flushing = false;
+            const auto owner = pending.guest_host ? pending.guest_host : id;
+            const auto slot = server_save_slot(id, owner, pending.target.id);
+            if (!save_locations() || !game_.request_server_save({ServerSaveOperation::launch, slot, {},
+                    pending.target.campaign, pending.fork_current, pending.request})) return false;
+            if (!pending.guest_host) {
+                transport_.leave();
+                sync_role();
+            }
+            game_.request_menu(false, true);
+        }
+        pending_server_save_ = std::move(pending);
+        return true;
     }
 
     /// Queues an isolated native load before advertising the hosted world to Steam.
     bool launch_hosted_server(HostedServer server, bool fork_current, bool invite) {
-        if (!server_store_ || pending_server_save_ || transport_.lobby_pending() || role_ == SessionRole::guest) return false;
-        const auto id = transport_.local_id();
-        const auto request = ++next_server_save_request_;
-        save_locations();
-        if (!game_.request_server_save({ServerSaveOperation::launch, server_save_slot(id, id, server.id), {},
-                                         server.campaign, fork_current, request})) return false;
-        transport_.leave();
-        sync_role();
-        pending_server_save_ = PendingServerSave{request, std::move(server), {}, 0, invite};
-        game_.request_menu(false, true);
-        return true;
+        if (!server_store_ || transport_.lobby_pending() || role_ == SessionRole::guest) return false;
+        return queue_world_launch({0, std::move(server), {}, 0, invite, fork_current});
+    }
+
+    /// A late completion must never start or rejoin a lobby after Leave.
+    void cancel_server_launch() {
+        if (!pending_server_save_ || pending_server_save_->source) return;
+        game_.cancel_server_launch(pending_server_save_->request);
+        pending_server_save_.reset();
     }
 
     /// Publishes a created world only after the native game has loaded or copied its dedicated save.
@@ -487,23 +518,41 @@ private:
             }
             return;
         }
-        const auto request = ++next_server_save_request_;
         HostedServer target;
         target.id = server_id;
         target.campaign = transport_.lobby_campaign();
-        if (game_.request_server_save({ServerSaveOperation::launch,
-                server_save_slot(transport_.local_id(), guest_host_, server_id), {}, target.campaign, false, request})) {
-            pending_server_save_ = PendingServerSave{request, std::move(target), {}, guest_host_, false};
-            game_.request_menu(false, true);
+        if (!queue_world_launch({0, std::move(target), {}, guest_host_})) {
+            write_log("Could not queue the guest's dedicated server save.");
+            public_join_failed_ = true;
+            transport_.leave();
+            sync_role();
         }
     }
 
     /// Finishes one validated native-save transaction and preserves unrelated lobby state.
     void service_server_saves(const std::optional<LocalPlayer>& local) {
         while (const auto result = game_.take_server_save_result()) {
+            if (result->operation == ServerSaveOperation::persist && !result->request) {
+                if (!result->success) write_log("Could not write the current multiplayer world to its native save.");
+                continue;
+            }
             if (!pending_server_save_ || result->request != pending_server_save_->request) continue;
             auto finished = std::exchange(pending_server_save_, std::nullopt);
             const auto& target = finished->target;
+            if (finished->guest_host && (role_ != SessionRole::guest || guest_host_ != finished->guest_host ||
+                transport_.lobby_server_id() != target.id)) continue;
+            if (finished->flushing) {
+                const bool guest = finished->guest_host != 0;
+                if (result->operation == ServerSaveOperation::persist && result->success &&
+                    queue_world_launch(std::move(*finished))) continue;
+                write_log("Server switch cancelled. The previous world could not be saved or the next load could not be queued.");
+                if (guest) {
+                    public_join_failed_ = true;
+                    transport_.leave();
+                    sync_role();
+                }
+                continue;
+            }
             if (finished->source) {
                 if (result->success && server_store_ && server_store_->duplicate_checkpoints(*finished->source, target)) {
                     refresh_hosted_servers();
@@ -512,8 +561,6 @@ private:
                     write_log("Could not duplicate the multiplayer server save.");
                 }
             } else if (finished->guest_host) {
-                if (role_ != SessionRole::guest || guest_host_ != finished->guest_host ||
-                    transport_.lobby_server_id() != target.id) continue;
                 if (result->success) guest_save_ready_ = true;
                 else {
                     write_log("Could not load the dedicated guest save.");
@@ -532,11 +579,13 @@ private:
     /// Persists the currently loaded multiplayer slot without touching any numbered game save.
     bool persist_native_save() {
         if (!game_.server_save_active() || pending_server_save_ || restoring_) return false;
-        return game_.request_server_save({ServerSaveOperation::persist, {}, {}, Campaign::deep, false, 0});
+        if (game_.request_server_save({ServerSaveOperation::persist, {}, {}, Campaign::unknown, false, 0})) return true;
+        write_log("Could not queue a native multiplayer save.");
+        return false;
     }
 
     /// Accounts for hosting time in whole seconds without losing the fractional remainder.
-    void save_hosted_runtime(std::uint64_t now) noexcept {
+    void save_hosted_runtime(std::uint64_t now) {
         if (!hosted_ || !server_store_ || !hosted_since_ || now <= hosted_since_) return;
         const auto seconds = (now - hosted_since_) / 1000;
         if (!seconds) return;
@@ -544,8 +593,12 @@ private:
         hosted_->runtime_seconds += std::min(seconds, std::numeric_limits<std::uint64_t>::max() - previous);
         if (server_store_->update(*hosted_)) {
             hosted_since_ += seconds * 1000;
-            for (auto& row : hosted_servers_) {
-                if (row.id == hosted_->id) row.runtime_seconds = hosted_->runtime_seconds;
+            if (hosted_servers_) {
+                auto catalog = std::make_shared<std::vector<MenuServerSave>>(*hosted_servers_);
+                for (auto& row : *catalog) {
+                    if (row.id == hosted_->id) row.runtime_seconds = hosted_->runtime_seconds;
+                }
+                hosted_servers_ = std::move(catalog);
             }
         } else hosted_->runtime_seconds = previous;
     }
@@ -554,6 +607,7 @@ private:
     void apply_menu(const MenuCommand& command, const std::optional<LocalPlayer>& local, std::uint64_t now) {
         const auto id = transport_.local_id();
         if (command.action == MenuAction::leave) {
+            cancel_server_launch();
             if (role_ != SessionRole::idle) {
                 persist_native_save();
                 transport_.leave();
@@ -570,7 +624,7 @@ private:
             return;
         }
         if (command.action == MenuAction::browse_public) {
-            if (steam_ready_ && now >= next_public_search_) {
+            if (steam_ready_ && game_.public_browser_visible()) {
                 next_public_search_ = now + PublicSearchIntervalMs;
                 transport_.browse_public_lobbies();
             }
@@ -604,24 +658,38 @@ private:
             if (!restoring_ && role_ != SessionRole::guest) create_hosted_server(utf8_name(command.name), public_host, false, local);
             return;
         }
-        if (server_store_ && !pending_server_save_ && role_ != SessionRole::guest &&
-            command.action >= MenuAction::start_server) {
+        const bool server_action = command.action == MenuAction::start_server ||
+            command.action == MenuAction::duplicate_server || command.action == MenuAction::delete_server ||
+            command.action == MenuAction::toggle_server_pvp || command.action == MenuAction::toggle_server_visibility;
+        if (server_action) {
+            if (!server_store_ || pending_server_save_ || role_ == SessionRole::guest) return;
             auto server = server_store_->find(command.selection);
             if (!server || !server->last_hosted) return;
             switch (command.action) {
             case MenuAction::start_server:
-                if (!restoring_) launch_hosted_server(*server, false, false);
+                if (!restoring_ && !launch_hosted_server(*server, false, false))
+                    write_log("Could not queue the saved multiplayer world.");
                 return;
             case MenuAction::duplicate_server: {
-                save_locations();
+                if (hosted_ && hosted_->id == server->id) {
+                    if (!game_.server_save_active() || !save_locations()) {
+                        write_log("Could not save the running world before duplication.");
+                        return;
+                    }
+                    save_hosted_runtime(now);
+                    *server = *hosted_;
+                }
                 auto copy = server_store_->create(server->name, server->campaign, server->public_lobby,
                                                    server->pvp, server->carry_dead);
-                if (!copy) return;
+                if (!copy) {
+                    write_log("Could not reserve a new multiplayer save for the copy.");
+                    return;
+                }
                 const auto request = ++next_server_save_request_;
                 if (game_.request_server_save({ServerSaveOperation::duplicate, server_save_slot(id, id, server->id),
                                                server_save_slot(id, id, copy->id), server->campaign, false, request})) {
                     pending_server_save_ = PendingServerSave{request, std::move(*copy), std::move(server)};
-                }
+                } else write_log("Could not queue duplication of the selected world.");
                 return;
             }
             case MenuAction::delete_server:
@@ -631,14 +699,22 @@ private:
             case MenuAction::toggle_server_visibility:
                 if (command.action == MenuAction::toggle_server_pvp) server->pvp = !server->pvp;
                 else server->public_lobby = !server->public_lobby;
-                if (server_store_->update(*server)) {
-                    if (hosted_ && hosted_->id == server->id) {
-                        *hosted_ = *server;
-                        session_.set_pvp_enabled(server->pvp);
-                        transport_.set_lobby_pvp(server->pvp);
-                    }
-                    refresh_hosted_servers();
+                if (!server_store_->update(*server)) {
+                    write_log("Could not save the server options.");
+                    return;
                 }
+                if (hosted_ && hosted_->id == server->id) {
+                    if (command.action == MenuAction::toggle_server_visibility &&
+                        !transport_.set_lobby_visibility(server->public_lobby, server->pvp)) {
+                        write_log("Steam rejected the visibility change. The current lobby kept its previous type.");
+                        if (!server_store_->update(*hosted_)) write_log("Could not restore saved lobby visibility.");
+                        return;
+                    }
+                    *hosted_ = *server;
+                    session_.set_pvp_enabled(server->pvp);
+                    transport_.set_lobby_pvp(server->pvp);
+                }
+                refresh_hosted_servers();
                 return;
             default: return;
             }
@@ -806,10 +882,10 @@ private:
     }
 
     /// Flushes changed, verified locations on the pump and before discarding a peer.
-    void save_locations() noexcept {
-        if (!positions_ || restoring_) {
-            return;
-        }
+    bool save_locations() noexcept {
+        if (!positions_) return true;
+        if (restoring_) return false;
+        bool success = true;
         try {
             for (const auto& [peer, point] : session_.checkpoints()) {
                 if (point.campaign != campaign_ || protected_checkpoints_.contains(peer)) {
@@ -827,20 +903,25 @@ private:
                 if (positions_->save(peer, point)) {
                     if (saved == committed_.end()) write_log("Saved player location checkpoint.");
                     committed_.insert_or_assign(peer, point);
-                } else if (!checkpoint_error_) {
+                } else {
+                    success = false;
+                    if (checkpoint_error_) continue;
                     checkpoint_error_ = true;
                     write_log("Could not save a player location checkpoint.");
                 }
             }
         } catch (...) {
             write_log("Player location checkpoint failed.");
+            return false;
         }
+        return success;
     }
 
     /// Starts a fresh gameplay roster when a new Steam role takes effect.
     void sync_role() {
         const auto role = session_role(transport_.role());
         if (role != role_) {
+            cancel_server_launch();
             /// Record the lobby role before the current map's simulation assignment is known.
             game_.set_spawn_role(role == SessionRole::host, false);
             save_hosted_runtime(next_update_);
@@ -850,7 +931,7 @@ private:
             restore_admission_ = false;
             host_world_ready_ = false;
             positions_.reset();
-            menu_slots_.clear();
+            menu_slots_.reset();
             pending_joins_.clear();
             committed_.clear();
             protected_checkpoints_.clear();
@@ -877,7 +958,6 @@ private:
                 session_.set_carry_dead(hosted_->carry_dead);
             }
             mod_channels.reset();
-            blocked_peer_ = 0;
         }
     }
 
@@ -913,9 +993,6 @@ private:
                     restoring_ = false;
                 }
                 session_.on_peer_left(event.peer);
-                if (blocked_peer_ == event.peer) {
-                    blocked_peer_ = 0;
-                }
                 break;
             case TransportEventKind::message:
                 session_.on_message(event.peer, event.bytes.data(), event.bytes.size(), event.reliable);
@@ -927,37 +1004,21 @@ private:
                 restoring_ = false;
                 session_.reset(role_, transport_.local_id());
                 mod_channels.reset();
-                blocked_peer_ = 0;
                 break;
             }
         }
     }
 
-    /// Discards skipped motion and gives failed reliable sends a bounded retry.
+    /// A blocked Steam socket must never hold up another guest's movement or reliable events.
     void send_packets(std::uint64_t now) {
-        for (int index = 0; index < BatchLimit; ++index) {
-            const auto* packet = session_.next_packet();
-            if (!packet) {
-                break;
-            }
-            if (transport_.send(packet->peer, packet->bytes.data(), packet->bytes.size(), packet->reliable) ||
-                !packet->reliable) {
-                session_.finish_packet();
-                blocked_peer_ = 0;
-                continue;
-            }
-            if (blocked_peer_ != packet->peer) {
-                blocked_peer_ = packet->peer;
-                blocked_since_ = now;
-            }
-            if (now - blocked_since_ >= 2000) {
-                write_log("Disconnecting a peer after its reliable send queue stayed blocked.");
-                transport_.disconnect(blocked_peer_);
-                save_locations();
-                session_.on_peer_left(blocked_peer_);
-                blocked_peer_ = 0;
-            }
-            break;
+        const auto stalled = session_.drain_packets(now, BatchLimit, [this](const SessionPacket& packet) {
+            return transport_.send(packet.peer, packet.bytes.data(), packet.bytes.size(), packet.reliable);
+        });
+        if (!stalled.empty()) save_locations();
+        for (const auto peer : stalled) {
+            write_log("Disconnecting a peer whose reliable send queue could not make progress.");
+            transport_.disconnect(peer);
+            session_.on_peer_left(peer);
         }
     }
 
@@ -982,7 +1043,7 @@ private:
     Session session_; // Owns replication rules and the message queue.
     std::optional<PositionStore> positions_; // Active host campaign's local checkpoint directory.
     std::optional<HostedServerStore> server_store_; // Local Steam account's available multiplayer worlds.
-    std::vector<MenuServerSave> hosted_servers_; // Cached listing shared with the Unreal menu.
+    std::shared_ptr<const std::vector<MenuServerSave>> hosted_servers_; // Shared until a world changes.
     std::optional<HostedServer> hosted_; // Current Steam lobby's saved world.
     std::optional<PendingServerSave> pending_server_save_; // One native load or copy at a time.
     PeerId guest_host_{}; // Set only for the authenticated connection to the lobby host.
@@ -1001,13 +1062,11 @@ private:
     SessionRole role_{SessionRole::idle}; // Current gameplay session role.
     MapId last_map_{}; // Last logged map key.
     std::size_t visible_count_{}; // Last logged number of same-map peers.
-    PeerId blocked_peer_{}; // Peer at the front of a blocked reliable queue.
-    std::uint64_t blocked_since_{}; // Time the current reliable retry began.
     std::uint64_t next_update_{}; // Earliest next network pump in milliseconds.
     std::uint64_t next_steam_attempt_{}; // Earliest automatic retry after a startup failure.
     std::uint64_t next_menu_refresh_{}; // Menu state needs no per-frame Steam or filesystem work.
     std::uint64_t next_public_search_{};
-    std::vector<MenuSlot> menu_slots_; // Changed when the local checkpoint list changes.
+    std::shared_ptr<const std::vector<MenuSlot>> menu_slots_; // Shared until a party slot changes.
     bool joining_public_{}; // The browser waits for the authenticated P2P connection.
     bool public_join_failed_{}; // Cleared by a fresh search or another join attempt.
     bool steam_ready_{}; // Steam initialization completed.

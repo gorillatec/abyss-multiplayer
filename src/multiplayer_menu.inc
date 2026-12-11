@@ -215,7 +215,7 @@ class MultiplayerMenu {
 
 public:
     /// Releases the menu and hands input back to the controller on the game thread.
-    void close() {
+    void close(bool discard_commands = true) {
         auto* shell = shell_.Get();
         auto* owner = controller_.Get();
         const bool embedded = std::exchange(embedded_, false);
@@ -237,10 +237,11 @@ public:
         options_server_ = 0;
         new_public_ = false;
         join_requested_ = false;
+        exit_requested_ = false;
         invite_shimmer_next_ = 0;
         invite_stars_.fill(nullptr);
         pvp_fade_started_ = 0;
-        commands_.clear();
+        if (discard_commands) commands_.clear(); // A normal button close still delivers accepted clicks.
         menu_ui::no_args(shell, L"/Script/UMG.Widget:RemoveFromParent");
         if (usable(owner)) {
             if (!embedded) menu_ui::set_input_mode(owner, nullptr, false);
@@ -249,15 +250,16 @@ public:
     }
 
     /// Mounts the shared controls in the stock Options page without replacing its input mode.
-    bool open_in_options(UObject* controller, UObject* panel, const MenuView& view) {
+    bool open_in_options(UObject* controller, UObject* panel, const std::shared_ptr<const MenuView>& view) {
         if (visible()) close();
         return open_or_reset(controller, view, panel);
     }
 
     /// Creates or removes the menu on a proven local player tick.
     void tick(UObject* controller, bool toggle, bool close_requested, bool escape,
-              const MenuView& view, void (*log)(const char*)) {
+              const std::shared_ptr<const MenuView>& view, void (*log)(const char*)) {
         if (shell_.Get() && controller_.Get() != controller) close();
+        close_requested = close_requested || exit_requested_;
         if (close_requested || ((toggle || escape) && shell_.Get())) {
             if (escape && !toggle && !close_requested) {
                 if (pending_) { dismiss_dialog(); return; }
@@ -265,7 +267,7 @@ public:
                 if (dropdown_ != Dropdown::none) { dismiss_actions(); return; }
                 if (!embedded_ && page_ != Page::landing) { go_back(); return; }
             }
-            close();
+            close(false);
             return;
         }
         if (!shell_.Get()) {
@@ -277,16 +279,16 @@ public:
             }
             if (log) log("Opened the stock-styled multiplayer menu.");
         }
-        if (!previous_ || view != *previous_) refresh(view);
+        if (previous_ != view) refresh(view);
         if (pvp_fade_started_) animate_pvp(game_time_ms());
-        if (page_ == Page::landing && view.pending_invite && !pending_ && !view.joining_public) {
+        if (shell_.Get() && page_ == Page::landing && view->pending_invite && !pending_ && !view->joining_public) {
             animate_invite(game_time_ms());
         }
     }
 
     /// Handles only this menu's native button bindings.
     void button_event(UObject* object, UFunction* method) {
-        if (!shell_.Get() || buttons_.empty()) return;
+        if (!shell_.Get() || buttons_.empty() || exit_requested_) return;
         const auto found = buttons_.find(object);
         if (found == buttons_.end()) return;
         if (found->second.contrast_on_highlight && method == menu_ui::highlight_method()) {
@@ -301,9 +303,9 @@ public:
         case Control::pick_empty: open_slot_actions(object, found->second.id); return;
         case Control::pick_player: open_player_actions(object, found->second.id); return;
         case Control::pick_server: open_server_actions(object, found->second.id); return;
-        case Control::close: close(); return;
+        case Control::close: exit_requested_ = true; return;
         case Control::back: go_back(); return;
-        case Control::show_load: show_page(Page::load, load_focus()); return;
+        case Control::show_load: show_load(); return;
         case Control::show_new: show_page(Page::create_server, new_entry_); return;
         case Control::show_options: show_page(Page::options, options_back_); return;
         case Control::cancel: dismiss_dialog(); return;
@@ -380,9 +382,12 @@ public:
     /// Checks whether native gameplay input is currently owned by this menu.
     bool visible() const { return shell_.Get() != nullptr && controller_.Get() != nullptr; }
 
+    /// Tells the network pump when a Steam search can actually update the visible page.
+    bool on_landing_page() const { return page_ == Page::landing && !embedded_; }
+
 private:
     /// Discards a partial widget tree before another F6 press can reuse it.
-    bool open_or_reset(UObject* controller, const MenuView& view, UObject* panel,
+    bool open_or_reset(UObject* controller, const std::shared_ptr<const MenuView>& view, UObject* panel,
                        void (*log)(const char*) = nullptr) {
         try {
             if (open(controller, view, panel)) return true;
@@ -734,7 +739,7 @@ private:
     }
 
     /// Opens a stock controller-owned shell and takes focus only after construction succeeds.
-    bool open(UObject* controller, const MenuView& view, UObject* panel = nullptr) {
+    bool open(UObject* controller, const std::shared_ptr<const MenuView>& view, UObject* panel = nullptr) {
         auto* shell = menu_ui::create_shell(controller);
         if (!shell) return false;
         shell_ = shell;
@@ -768,19 +773,20 @@ private:
         controller_ = controller;
         if (!menu_ui::set_cursor_visible(controller, true) ||
             !menu_ui::set_input_mode(controller, landing_focus(), true)) return false;
-        if (view.can_browse_public && view.public_search == MenuLobbySearch::idle) search_public_servers();
+        search_public_servers();
         return true;
     }
 
     /// Rebuilds only a list that actually changed, so unrelated updates preserve scrolling.
-    void refresh(const MenuView& view) {
+    void refresh(const std::shared_ptr<const MenuView>& snapshot) {
+        const auto& view = *snapshot;
         if (page_ == Page::landing && previous_ && !previous_->connected && view.connected && join_requested_) {
-            close();
+            close(false);
             return;
         }
         if (view.public_join_failed) join_requested_ = false;
-        if (!previous_ || previous_->hosted_servers != view.hosted_servers) {
-            refresh_server_saves(view.hosted_servers);
+        if (page_ == Page::load && (!previous_ || previous_->hosted_servers != view.hosted_servers)) {
+            refresh_server_saves(view.server_list());
         }
         if (!previous_ || previous_->slots != view.slots) {
             if (dropdown_ == Dropdown::save) dismiss_actions(false);
@@ -788,15 +794,16 @@ private:
                 return item.second.control == Control::pick_slot || item.second.control == Control::pick_empty;
             });
             menu_ui::no_args(saves_, L"/Script/UMG.PanelWidget:ClearChildren");
-            for (const auto& slot : view.slots) {
+            const auto& slots = view.slot_list();
+            for (const auto& slot : slots) {
                 auto caption = slot.name;
                 if (slot.level) caption += L"  ·  Map " + std::to_wstring(slot.level);
                 add_row(saves_, Control::pick_slot, caption, slot.id);
             }
-            for (auto index = view.slots.size(); index < VisibleSaveRows; ++index) {
-                add_row(saves_, Control::pick_empty, L"Empty save slot", 0, index == view.slots.size());
+            for (auto index = slots.size(); index < VisibleSaveRows; ++index) {
+                add_row(saves_, Control::pick_empty, L"Empty save slot", 0, index == slots.size());
             }
-            menu_ui::set_list_scrolling(saves_, view.slots.size() > VisibleSaveRows);
+            menu_ui::set_list_scrolling(saves_, slots.size() > VisibleSaveRows);
         }
         if (!previous_ || previous_->players != view.players) {
             if (dropdown_ == Dropdown::player) dismiss_actions(false);
@@ -828,16 +835,16 @@ private:
         }
         update_public_status(view);
         if (!previous_ || previous_->pvp_enabled != view.pvp_enabled) {
-            set_pvp_visual(view.pvp_enabled, previous_.has_value());
+            set_pvp_visual(view.pvp_enabled, previous_ != nullptr);
         }
-        previous_ = view;
+        previous_ = snapshot;
         update_controls();
         if (page_ == Page::server_options) {
             if (auto* saved = server_save(options_server_)) {
                 menu_ui::set_text(server_options_title_, L"/Script/UMG.TextBlock:SetText", L"InText", saved->name);
             } else {
                 options_server_ = 0;
-                show_page(Page::load, load_focus());
+                show_load();
             }
         }
     }
@@ -865,6 +872,14 @@ private:
         return row == server_rows_.end() ? load_back_ : row->second.button;
     }
 
+    /// Build the unbounded list only when it is needed, then resolve focus against the new rows.
+    void show_load(std::uint64_t selected = 0) {
+        if (!previous_) return;
+        refresh_server_saves(previous_->server_list());
+        const auto row = server_rows_.find(selected);
+        show_page(Page::load, row == server_rows_.end() ? load_focus() : row->second.button);
+    }
+
     void show_page(Page next, UObject* focused = nullptr) {
         page_ = next;
         update_page_visibility();
@@ -875,9 +890,7 @@ private:
             }
         }
         if (page_ == Page::landing) {
-            if (previous_ && previous_->can_browse_public && previous_->public_search == MenuLobbySearch::idle) {
-                search_public_servers();
-            }
+            search_public_servers();
             if (const auto selected = buttons_.find(focused); selected == buttons_.end() || !selected->second.enabled) {
                 focused = landing_focus();
             }
@@ -890,18 +903,14 @@ private:
         case Page::load: show_page(Page::landing, load_button_); return;
         case Page::create_server: show_page(Page::landing, new_button_); return;
         case Page::options: show_page(Page::landing, options_button_); return;
-        case Page::server_options: {
-            const auto row = server_rows_.find(options_server_);
-            show_page(Page::load, row == server_rows_.end() ? load_focus() : row->second.button);
-            return;
-        }
-        case Page::landing: close(); return;
+        case Page::server_options: show_load(options_server_); return;
+        case Page::landing: exit_requested_ = true; return;
         }
     }
 
     const MenuServerSave* server_save(std::uint64_t id) const {
         if (!previous_) return nullptr;
-        const auto& saves = previous_->hosted_servers;
+        const auto& saves = previous_->server_list();
         const auto saved = std::ranges::find(saves, id, &MenuServerSave::id);
         return saved == saves.end() ? nullptr : &*saved;
     }
@@ -913,9 +922,8 @@ private:
         return label + std::to_wstring(hundredths) + L" h";
     }
 
-    void refresh_server_saves(std::vector<MenuServerSave> saves) {
-        std::ranges::stable_sort(saves, std::greater<>{}, &MenuServerSave::last_hosted);
-        const bool same_rows = previous_ && std::ranges::equal(saves, server_order_,
+    void refresh_server_saves(const std::vector<MenuServerSave>& saves) {
+        const bool same_rows = !saves.empty() && std::ranges::equal(saves, server_order_,
             [this](const MenuServerSave& saved, std::uint64_t id) {
                 if (saved.id != id) return false;
                 const auto row = server_rows_.find(id);
@@ -985,7 +993,7 @@ private:
     /// Slot zero represents the next empty save row.
     void open_slot_actions(UObject* source, std::uint64_t slot) {
         if (!previous_ || !previous_->host_world_ready) return;
-        const auto& slots = previous_->slots;
+        const auto& slots = previous_->slot_list();
         const auto row = std::ranges::find(slots, slot, &MenuSlot::id);
         if (slot && row == slots.end()) return;
         open_actions(source, Dropdown::save, slot, 490.0f, saves_, ListsTop, static_cast<float>(row - slots.begin()),
@@ -1306,7 +1314,7 @@ private:
             break;
         case MenuAction::delete_slot: {
             if (!previous_) return;
-            const auto& slots = previous_->slots;
+            const auto& slots = previous_->slot_list();
             const auto slot = std::ranges::find(slots, selection, &MenuSlot::id);
             if (slot == slots.end()) return;
             title = L"Delete save?";
@@ -1449,6 +1457,7 @@ private:
     std::array<UObject*, 3> invite_stars_{};
     ULONGLONG invite_shimmer_next_{};
     bool join_requested_{};
+    bool exit_requested_{}; ///< Button events queue a close for the same tick path as Escape and F6.
     UObject* load_button_{};
     UObject* new_button_{};
     UObject* options_button_{};
@@ -1473,7 +1482,7 @@ private:
     std::uint64_t action_target_{}; ///< The selected Steam account or named checkpoint.
     bool bans_open_{}; ///< The banned list owns input when visible.
     std::unordered_map<UObject*, Button> buttons_; ///< Contains only current native buttons.
-    std::optional<MenuView> previous_; ///< Last snapshot rendered in the game.
+    std::shared_ptr<const MenuView> previous_; ///< Immutable snapshot last rendered in the game.
     std::optional<MenuCommand> pending_; ///< Operation waiting for local confirmation.
     std::vector<MenuCommand> commands_; ///< Recent clicks awaiting transfer to the network pump.
 };

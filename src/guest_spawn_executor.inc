@@ -514,21 +514,33 @@ struct ReadyLease {
 
 } // namespace guest_spawn_native
 
-/// Uses the exact stock territory shape and radius for both request author and host validation.
-bool stock_spawn_territory_contains(AActor* spawner, const Pose& pose) {
-    if (!finite(pose)) return false;
-    auto* call = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);
-    if (!call || !spawner->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
-    const auto size = call->GetParmsSize();
-    auto* point = scalar(call, L"TargetLocation", L"StructProperty", 3 * sizeof(float), size);
-    auto* offset = scalar(call, L"Offset", L"FloatProperty", sizeof(float), size);
-    auto* result = static_cast<FBoolProperty*>(scalar(call, L"ReturnValue", L"BoolProperty", 1, size));
-    if (!point || !offset || !result) return false;
-    alignas(16) std::array<std::byte, 32> frame{};
-    *point->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {pose.x, pose.y, pose.z};
-    spawner->ProcessEvent(call, frame.data());
-    return result->GetPropertyValueInContainer(frame.data());
-}
+/// Validates the stock territory call once for one game-thread scan.
+class StockSpawnTerritory {
+public:
+    StockSpawnTerritory() {
+        call_ = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);
+        if (!call_) return;
+        const auto size = call_->GetParmsSize();
+        if (!scalar(call_, L"Offset", L"FloatProperty", sizeof(float), size)) return;
+        point_ = scalar(call_, L"TargetLocation", L"StructProperty", 3 * sizeof(float), size);
+        result_ = static_cast<FBoolProperty*>(scalar(call_, L"ReturnValue", L"BoolProperty", 1, size));
+    }
+
+    /// The game's own territory shape and radius decide whether each position qualifies.
+    bool contains(AActor* spawner, const Pose& pose) const {
+        if (!point_ || !result_ || !finite(pose) || !spawner ||
+            !spawner->IsA(static_cast<UClass*>(call_->GetOuterPrivate()))) return false;
+        alignas(16) std::array<std::byte, 32> frame{}; // Keep the stock zero offset on each invocation.
+        *point_->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {pose.x, pose.y, pose.z};
+        spawner->ProcessEvent(call_, frame.data());
+        return result_->GetPropertyValueInContainer(frame.data());
+    }
+
+private:
+    UFunction* call_{};
+    FProperty* point_{};
+    FBoolProperty* result_{};
+};
 
 /// Installs on the first known game-thread pump, before any network role is armed.
 bool install_guest_spawn_gate() {
@@ -574,6 +586,7 @@ std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices(const Pose& pose) {
     if (gate_policy.load() != guest_policy || !notice_count || now < next_notice_scan) return {};
     next_notice_scan = now + 50;
     std::vector<NativeGuestSpawnNotice> pending;
+    std::optional<StockSpawnTerritory> territory; // Latched notices need no reflected call.
     constexpr std::size_t DrainLimit = 4;
     constexpr std::size_t TerritoryBudget = 8;
     for (std::size_t scanned = 0, checked = 0;
@@ -584,7 +597,8 @@ std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices(const Pose& pose) {
         if (!usable(source) || source->GetWorld() != notice_world) continue;
         ++checked;
         entry.next_territory = now + 200;
-        if (!stock_spawn_territory_contains(source, pose) ||
+        if (!territory) territory.emplace();
+        if (!territory->contains(source, pose) ||
             (entry.needs_ready && !natural_spawn_ready(source))) continue;
         pending.push_back(entry.notice);
         entry.latched = true;

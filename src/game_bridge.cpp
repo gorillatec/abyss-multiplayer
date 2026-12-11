@@ -49,6 +49,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace abyss {
@@ -4693,7 +4694,7 @@ struct GameBridge::Impl {
     EnemyAuthority desired_enemy_authority; // Authenticated assignment, guarded by the mailbox.
     EnemyAuthority applied_enemy_authority; // Game-thread assignment used to identify replica changes.
     MapId enemy_spawn_map{}; // Current playable map included in the mailbox's spawn policy.
-    EnemyView desired_enemies; // Snapshot from the remote map owner, published through the mailbox.
+    std::shared_ptr<const EnemyView> desired_enemies; // Immutable remote snapshot shared by both threads.
     std::optional<EnemyView> pending_enemy_restore; // Retained roster for the next local capture tick after a handoff.
     bool accepted_enemy_restore{}; // A repeated publication must not restore the same generation again.
     PeerId enemy_host{}; // Authenticated lobby owner used for the shared encounter radius.
@@ -4828,14 +4829,15 @@ struct GameBridge::Impl {
     std::atomic<MapId> heal_map_{}; // One host-authorized heal latched for the playable local pawn.
     std::vector<RemotePlayer> desired;
     std::vector<PeerHealth> desired_health; // The connected party, including peers on other maps.
-    std::shared_ptr<const MenuView> menu_view; // Immutable UI snapshot from the session thread.
+    std::shared_ptr<const MenuView> menu_view = std::make_shared<const MenuView>(); // Safe before Steam is ready.
     std::vector<MenuCommand> menu_commands; // Completed clicks waiting for the session owner.
     std::vector<ServerSaveCommand> server_save_commands; // Operations run only on Unreal's game thread.
     std::vector<ServerSaveResult> server_save_results; // Native completions for the lobby and roster.
     std::atomic<ULONGLONG> menu_toggle_until{0}; // F6 expires while stock gameplay is paused.
     std::atomic<bool> menu_close{false}; // Explicit menu close, including F8.
     std::atomic<bool> menu_escape{false}; // Escape dismisses a confirmation before the menu itself.
-    std::atomic<bool> menu_is_open{false}; // Shared input ownership status.
+    enum class MenuSurface { closed, controls, browser };
+    std::atomic<MenuSurface> menu_surface{MenuSurface::closed}; // Publish input ownership and browse state together.
     ULONGLONG local_at{};
     /// The exact player death and native simulation assignment that are allowed to survive a retry.
     struct PlayerDeath {
@@ -4901,6 +4903,7 @@ struct GameBridge::Impl {
     TitleMultiplayerMenu title_multiplayer; // Adds the entry to the live title menu.
     std::atomic<bool> title_multiplayer_ready{false};
     FWeakObjectPtr settings_owner; // Local player controller while the Settings page is active.
+    FWeakObjectPtr orth_selector; // The stock destination menu that owns keyboard focus in Orth.
     int settings_key_index{-1}; // Stock cursor recorded before Settings handles one key.
     bool stock_hud_hidden{}; // Follows the current local HUD's explicit hide/show events.
     std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
@@ -5133,7 +5136,7 @@ struct GameBridge::Impl {
     /// Observes the stock notify on the tracked local mesh without replaying its gameplay tags.
     void on_footstep(UFunction* notify, void* frame, bool finished) noexcept {
         if (!active.load() || game_thread.load() != GetCurrentThreadId() || !frame || !footstep_notify ||
-            notify != footstep_notify || !map || !pawn_hint) {
+            notify != footstep_notify || !map || !pawn_hint || !session_running.load()) {
             return;
         }
         try {
@@ -5628,6 +5631,36 @@ struct GameBridge::Impl {
         outgoing_bird_shot = BirdShot{carrying_bird, grip, 0, self}; // The captive's capsule could not follow.
     }
 
+    /// A new session needs a fresh appearance even when it reuses the same pawn.
+    void clear_local_presentation() {
+        companion_capture.clear();
+        outfit.reset();
+        next_outfit_sample = 0;
+        locomotion_animation.reset();
+        captured_locomotion_clip = FWeakObjectPtr{};
+        next_locomotion_sample = 0;
+        captured_action.reset();
+        capture_montage = {};
+        capture_sequence = {};
+        next_action_sample = 0;
+        held_item.reset();
+        pending_grip.reset();
+        next_held_sample = 0;
+        effects.reset();
+        observed_effects.active = {};
+        observed_effects.count = 0;
+        observed_effects.bound = {};
+        observed_effects.bound_count = 0;
+        next_effect_sample = 0;
+        logged_local_trail = false;
+        footsteps = {};
+        footstep_frame = nullptr;
+        footstep_notify = nullptr;
+        footstep_mesh_arg = nullptr;
+        next_footstep_lookup = 0;
+        logged_local_dust = false;
+    }
+
     /// Clears the previous map even if a network frame is still in flight.
     void clear_world(std::optional<PlayerDeath> retry = {}) {
         clear_bird_pursuits();
@@ -5638,7 +5671,7 @@ struct GameBridge::Impl {
         next_grab_check = 0;
         multiplayer_menu.close();
         settings_tab.clear();
-        menu_is_open.store(false);
+        menu_surface.store(MenuSurface::closed);
         menu_session_running = false;
         menu_pause_suppressed = false;
         guest_enemy_view.clear();
@@ -5686,33 +5719,8 @@ struct GameBridge::Impl {
             retire(proxy);
         }
         proxies.clear();
-        companion_capture.clear();
+        clear_local_presentation();
         companion_display.clear();
-        outfit.reset();
-        next_outfit_sample = 0;
-        locomotion_animation.reset();
-        captured_locomotion_clip = FWeakObjectPtr{};
-        next_locomotion_sample = 0;
-        captured_action.reset();
-        capture_montage = {};
-        capture_sequence = {};
-        next_action_sample = 0;
-        held_item.reset();
-        pending_grip.reset();
-        next_held_sample = 0;
-        effects.reset();
-        observed_effects.active = {};
-        observed_effects.count = 0;
-        observed_effects.bound = {};
-        observed_effects.bound_count = 0;
-        next_effect_sample = 0;
-        logged_local_trail = false;
-        footsteps = {};
-        footstep_frame = nullptr;
-        footstep_notify = nullptr;
-        footstep_mesh_arg = nullptr;
-        next_footstep_lookup = 0;
-        logged_local_dust = false;
         pawn_hint = nullptr;
         pawn_identity = FWeakObjectPtr{};
         world_hint = nullptr;
@@ -6453,7 +6461,7 @@ struct GameBridge::Impl {
             multiplayer_menu.close();
             settings_tab.select(false);
             settings_owner = FWeakObjectPtr{};
-            menu_is_open.store(false);
+            menu_surface.store(MenuSurface::closed);
             return true;
         }
         auto* controller = SettingsMultiplayerTab::owning_player(settings_tab.root());
@@ -6467,13 +6475,14 @@ struct GameBridge::Impl {
             view = menu_view;
         }
         settings_tab.select(true);
-        if (!multiplayer_menu.open_in_options(controller, settings_tab.page(), view ? *view : MenuView{})) {
+        if (!view || !multiplayer_menu.open_in_options(controller, settings_tab.page(), view)) {
             settings_tab.select(false);
+            menu_surface.store(MenuSurface::closed);
             report("Could not mount the multiplayer controls inside Settings.");
             return false;
         }
         settings_owner = controller;
-        menu_is_open.store(true);
+        menu_surface.store(MenuSurface::controls);
         report("Opened Multiplayer Options in stock Settings.");
         return true;
     }
@@ -6562,16 +6571,24 @@ struct GameBridge::Impl {
             open_title_multiplayer();
             return;
         }
-        if (!TitleMultiplayerMenu::matches(receiver)) return;
         static const FName construct(L"Construct", FNAME_Add);
         static const FName destruct(L"Destruct", FNAME_Add);
         const auto& name = event->GetNamePrivate();
+        if ((name == construct || name == destruct) && usable(receiver)) {
+            static const FName orth(L"WBP_StageSelectOrth_C", FNAME_Add);
+            if (receiver->GetClassPrivate()->GetNamePrivate() == orth) {
+                if (name == construct) orth_selector = receiver;
+                else if (orth_selector.Get() == receiver) orth_selector = FWeakObjectPtr{};
+                return;
+            }
+        }
+        if (!TitleMultiplayerMenu::matches(receiver)) return;
         if (name == construct) {
             title_multiplayer.attach(receiver, log);
             title_multiplayer_ready.store(title_owner() != nullptr);
         } else if (name == destruct && title_multiplayer.root() == receiver) {
             multiplayer_menu.close();
-            menu_is_open.store(false);
+            menu_surface.store(MenuSurface::closed);
             title_multiplayer.clear();
             title_multiplayer_ready.store(false);
         } else if (title_multiplayer.root() == receiver) {
@@ -6584,16 +6601,21 @@ struct GameBridge::Impl {
         const bool toggle = menu_toggle_until.exchange(0) > game_time_ms();
         const bool close = menu_close.exchange(false);
         const bool escape = menu_escape.exchange(false);
-        if (!toggle && !close && !escape && !multiplayer_menu.visible()) return;
+        if (!toggle && !close && !escape && menu_surface.load() == MenuSurface::closed) return;
         std::shared_ptr<const MenuView> view;
         {
             const std::lock_guard lock(mailbox);
             view = menu_view;
         }
-        multiplayer_menu.tick(controller, toggle, close, escape, view ? *view : MenuView{}, log);
-        if (settings_tab.selected() && !multiplayer_menu.visible()) select_settings_tab(false);
-        menu_is_open.store(multiplayer_menu.visible());
+        if (!view) return;
+        multiplayer_menu.tick(controller, toggle, close, escape, view, log);
         auto commands = multiplayer_menu.take_commands();
+        if (!multiplayer_menu.visible()) {
+            if (settings_tab.selected()) select_settings_tab(false);
+            menu_surface.store(MenuSurface::closed);
+        } else {
+            menu_surface.store(multiplayer_menu.on_landing_page() ? MenuSurface::browser : MenuSurface::controls);
+        }
         if (!commands.empty()) {
             const std::lock_guard lock(mailbox);
             if (menu_commands.size() + commands.size() <= 8) {
@@ -6622,7 +6644,14 @@ struct GameBridge::Impl {
         if (!owner) return;
         const bool was_open = multiplayer_menu.visible();
         tick_multiplayer_menu(owner);
-        if (root && was_open && !multiplayer_menu.visible()) title_multiplayer.restore_focus();
+        if (!was_open || multiplayer_menu.visible()) return;
+        if (root) {
+            title_multiplayer.restore_focus();
+        } else if (auto* orth = orth_selector.Get(); usable(orth) && orth->GetWorld() == owner->GetWorld() &&
+                   menu_ui::button_state(orth, L"/Script/UMG.UserWidget:IsInViewport")) {
+            auto* focus = orth->GetFunctionByNameInChain(L"SetSelfWidgetFocus");
+            if (usable(focus) && !focus->GetNumParms()) orth->ProcessEvent(focus, nullptr);
+        }
     }
 
     /// Orth uses a menu controller and presents no playable pawn for the normal F6 tick.
@@ -6656,25 +6685,30 @@ struct GameBridge::Impl {
             const std::lock_guard lock(mailbox);
             if (completed) server_save_results.push_back(*completed);
             if (server_save_commands.empty() || server_save_results.size() >= 8) return;
-            if (!usable(world) && server_save_commands.front().operation != ServerSaveOperation::duplicate) return;
+            if (!usable(world) && server_save_commands.front().operation == ServerSaveOperation::launch) return;
             command = std::move(server_save_commands.front());
             server_save_commands.erase(server_save_commands.begin());
         }
         const auto operation = command->operation;
         const auto request = command->request;
         std::optional<bool> result;
-        switch (operation) {
-        case ServerSaveOperation::launch: {
-            auto* pawn = pawn_identity.Get();
-            auto* controller = object_field(pawn, L"Controller");
-            const bool playable = map && pawn && pawn->GetWorld() == world && controller &&
-                                  object_field(controller, L"Pawn") == pawn && locally_controlled(controller);
-            result = native_server_save.launch(world, std::move(*command), playable, log);
-            break;
-        }
-        case ServerSaveOperation::persist: result = native_server_save.persist(world); break;
-        case ServerSaveOperation::duplicate: result = native_server_save.duplicate(*command); break;
-        case ServerSaveOperation::detach: result = native_server_save.detach(world); break;
+        try {
+            switch (operation) {
+            case ServerSaveOperation::launch: {
+                auto* pawn = pawn_identity.Get();
+                auto* controller = object_field(pawn, L"Controller");
+                const bool playable = map && pawn && pawn->GetWorld() == world && controller &&
+                                      object_field(controller, L"Pawn") == pawn && locally_controlled(controller);
+                result = native_server_save.launch(world, std::move(*command), playable, log);
+                break;
+            }
+            case ServerSaveOperation::persist: result = native_server_save.persist(world, log, command->slot); break;
+            case ServerSaveOperation::duplicate: result = native_server_save.duplicate(world, *command, log); break;
+            case ServerSaveOperation::detach: result = native_server_save.detach(world); break;
+            }
+        } catch (...) {
+            // Resolve the request so a failed engine call cannot strand all future saves.
+            result = false;
         }
         if (result) {
             if (!*result) report("Could not complete the dedicated multiplayer save operation.");
@@ -6782,6 +6816,7 @@ struct GameBridge::Impl {
         const auto shared_menu_world = session_running.load();
         if (menu_session_running != shared_menu_world) {
             menu_session_running = shared_menu_world;
+            if (!shared_menu_world) clear_local_presentation();
             sync_stock_menu_pause(actor);
         }
         if (map && !settings_tab.selected()) tick_multiplayer_menu(controller);
@@ -6805,19 +6840,26 @@ struct GameBridge::Impl {
             guest_enemy_view.clear();
             return;
         }
-        auto look = local_appearance(actor, pose, now); // Read engine fields before publishing the copy.
-        auto held = local_held_item(actor, now); // Reuse the sampled hand state until it changes.
-        auto action = local_action_animation(actor, now); // The current stock action, when available.
-        const auto attack = action ? action->instance : 0; // Keep this contact's action identity after publication.
-        auto effects = local_effects(actor, now); // Reuse the current cosmetic state until activation changes.
         const auto health = local_health(actor, now); // Session health changes travel reliably.
         if (death && (retry_pawn || same_retry) && map == death->map && campaign == death->campaign && (!health || health->current <= 0.0f)) {
             return; // The stock retry still owns this pawn until its living health is available.
         }
-        auto locomotion = local_locomotion_animation(actor, now); // Current stock locomotion loop.
-        auto companions = shared_menu_world ? companion_capture.sample(actor, now) : CompanionRoster{}; // Stock local party.
-        check_party_lives(actor, companions, now);
+        LocalPlayer current{map, pose, level, campaign};
+        current.health = health;
+        current.vitals = sampled_vitals;
+        if (shared_menu_world) {
+            current.appearance_assets = local_appearance(actor, pose, now);
+            current.held_item = local_held_item(actor, now);
+            current.action_animation = local_action_animation(actor, now);
+            current.effects = local_effects(actor, now);
+            current.locomotion_animation = local_locomotion_animation(actor, now);
+            current.companions = companion_capture.sample(actor, now);
+        }
+        const auto attack = current.action_animation ? current.action_animation->instance : 0;
+        check_party_lives(actor, current.companions, now);
         if (shared_menu_world && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
+        current.stock = sampled_stock;
+        current.live = sampled_live;
         const bool refresh_health_hud = now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
         std::vector<GuestSpawnRequest> spawn_requests;
@@ -6900,8 +6942,8 @@ struct GameBridge::Impl {
             // A solo map still sends the latest census for arrivals without sampling every motion tick.
             enemies_sample = enemy_mirror.refresh(world, now);
         }
-        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, companions, bodies, shot, now, enemies_sample);
-        EnemyView enemies;
+        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, current.companions, bodies, shot, now, enemies_sample);
+        std::shared_ptr<const EnemyView> remote_enemies;
         std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;
         std::vector<EnemyHitConfirmation> hit_confirmations;
@@ -6911,9 +6953,7 @@ struct GameBridge::Impl {
             if (restore_request) {
                 return;
             }
-            local = LocalPlayer{map, pose, level, campaign, std::move(look), std::move(held), std::move(action),
-                                std::move(effects), health, std::move(locomotion), sampled_vitals,
-                                std::move(companions), sampled_stock, sampled_live};
+            local = std::move(current);
             if (retry_pawn || same_retry || (death && (map != death->map || campaign != death->campaign))) {
                 player_death.reset();
                 if (log) log(same_retry && death->owner_enemies ? "Map owner respawned on the retained enemy map." :
@@ -6934,14 +6974,16 @@ struct GameBridge::Impl {
                 damage_for_guest.swap(incoming_enemy_damage);
             }
             if (incoming_hit_confirmation_map == map && host) hit_confirmations.swap(incoming_hit_confirmations);
-            if (authority.remote && authority == desired_enemy_authority && desired_enemies.map == map) {
-                enemies = desired_enemies;
+            if (authority.remote && authority == desired_enemy_authority && desired_enemies && desired_enemies->map == map) {
+                remote_enemies = desired_enemies;
             }
             if (!delegated) corpse_view = desired_loot;
             if (refresh_health_hud) {
                 party_health = desired_health;
             }
         }
+        static const EnemyView empty_enemies;
+        const auto& enemies = remote_enemies ? *remote_enemies : empty_enemies;
         if (refresh_health_hud) {
             next_health_hud = now + 100;
             health_hud.sync(actor, party_health, now, stock_hud_hidden);
@@ -7909,7 +7951,8 @@ void GameBridge::start() {
                 try { shared->after_settings_event(receiver, notify); }
                 catch (...) { shared->report("Could not update the Multiplayer Options tab."); }
                 const auto thread = shared->game_thread.load();
-                if (shared->active.load() && shared->menu_is_open.load() && (!thread || thread == GetCurrentThreadId())) {
+                if (shared->active.load() && shared->menu_surface.load() != Impl::MenuSurface::closed &&
+                    (!thread || thread == GetCurrentThreadId())) {
                     try { shared->multiplayer_menu.button_event(receiver, notify); }
                     catch (...) { shared->report("A multiplayer menu action could not be completed."); }
                 }
@@ -7984,7 +8027,7 @@ void GameBridge::stop() {
     impl_->desired_health.clear();
     impl_->menu_view.reset();
     impl_->menu_commands.clear();
-    impl_->menu_is_open.store(false);
+    impl_->menu_surface.store(Impl::MenuSurface::closed);
     impl_->desired_enemies = {};
     impl_->pending_enemy_restore.reset();
     impl_->accepted_enemy_restore = false;
@@ -8063,13 +8106,24 @@ void GameBridge::request_menu(bool toggle, bool close, bool escape) {
 }
 
 void GameBridge::publish_menu(MenuView view) {
+    // The session pump is the only publisher. Compare without holding up the game thread.
+    std::shared_ptr<const MenuView> previous;
+    {
+        const std::lock_guard lock(impl_->mailbox);
+        previous = impl_->menu_view;
+    }
+    if (!previous || *previous == view) return;
     auto snapshot = std::make_shared<const MenuView>(std::move(view));
     const std::lock_guard lock(impl_->mailbox);
-    impl_->menu_view = std::move(snapshot);
+    if (impl_->active.load()) impl_->menu_view = std::move(snapshot);
 }
 
 bool GameBridge::menu_open() const {
-    return impl_->menu_is_open.load();
+    return impl_->menu_surface.load() != Impl::MenuSurface::closed;
+}
+
+bool GameBridge::public_browser_visible() const {
+    return impl_->menu_surface.load() == Impl::MenuSurface::browser;
 }
 
 bool GameBridge::title_menu_ready() const {
@@ -8091,6 +8145,13 @@ bool GameBridge::request_server_save(ServerSaveCommand command) {
     if (impl_->server_save_commands.size() >= 8) return false;
     impl_->server_save_commands.push_back(std::move(command));
     return true;
+}
+
+void GameBridge::cancel_server_launch(std::uint64_t request) {
+    const std::lock_guard lock(impl_->mailbox);
+    std::erase_if(impl_->server_save_commands, [request](const ServerSaveCommand& command) {
+        return command.operation == ServerSaveOperation::launch && command.request == request;
+    });
 }
 
 std::optional<ServerSaveResult> GameBridge::take_server_save_result() {
@@ -8202,8 +8263,25 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
         return;
     }
     impl_->session_running.store(connected);
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (!connected || !authority.map) authority = {};
+    std::shared_ptr<const EnemyView> snapshot;
+    if (authority.remote && view.map == authority.map) {
+        {
+            const std::lock_guard lock(impl_->mailbox);
+            snapshot = impl_->desired_enemies;
+        }
+        // Motion and immutable cosmetic details can change independently of the roster revision.
+        const auto same_row = [](const EnemyVisual& a, const EnemyVisual& b) {
+            return a.id == b.id && a.pose == b.pose && a.health == b.health && a.animation == b.animation &&
+                   a.vine_aim == b.vine_aim && a.moth_variant == b.moth_variant && a.presentation == b.presentation &&
+                   a.carry == b.carry && a.carry_visit == b.carry_visit && a.flight_angles == b.flight_angles &&
+                   a.spawn_anchor == b.spawn_anchor && a.mesh == b.mesh;
+        };
+        if (!snapshot || snapshot->map != view.map || !std::ranges::equal(snapshot->enemies, view.enemies, same_row)) {
+            snapshot = std::make_shared<const EnemyView>(view);
+        }
+    }
+    const std::lock_guard lock(impl_->mailbox);
     if (auto& death = impl_->player_death; death && death->owner_enemies &&
         (!connected || (authority.map && (authority.map != death->map || !authority.capture ||
                                           authority.generation != death->generation)))) {
@@ -8223,7 +8301,7 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
         impl_->pending_enemy_restore = restore_seed;
         impl_->accepted_enemy_restore = true;
     }
-    impl_->desired_enemies = connected ? view : EnemyView{};
+    impl_->desired_enemies.swap(snapshot); // Release the old strings after unlocking.
     if (!connected || !host || impl_->enemy_host != host || impl_->enemy_authority_map != host_map) {
         impl_->local_spawn_notices.clear();
         impl_->incoming_projectiles.clear();
@@ -8398,14 +8476,22 @@ std::optional<LootView> GameBridge::take_local_loot() {
 }
 
 void GameBridge::publish_loot(const LootView& view) {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (!view.map) impl_->desired_loot.reset();
-    else if (!impl_->desired_loot || impl_->desired_loot->map != view.map || impl_->desired_loot->items != view.items ||
-             impl_->desired_loot->depleted_mines != view.depleted_mines ||
-             impl_->desired_loot->depleted_gathers != view.depleted_gathers ||
-             impl_->desired_loot->harvested_plants != view.harvested_plants) {
-        impl_->desired_loot = std::make_shared<LootView>(view);
+    std::shared_ptr<const LootView> previous;
+    {
+        const std::lock_guard lock(impl_->mailbox);
+        if (!view.map) {
+            previous.swap(impl_->desired_loot);
+            return;
+        }
+        previous = impl_->desired_loot;
     }
+    // Keep string comparisons and allocation for the full pickup window outside the shared lock.
+    if (previous && previous->map == view.map && previous->items == view.items &&
+        previous->depleted_mines == view.depleted_mines && previous->depleted_gathers == view.depleted_gathers &&
+        previous->harvested_plants == view.harvested_plants) return;
+    auto snapshot = std::make_shared<const LootView>(view);
+    const std::lock_guard lock(impl_->mailbox);
+    if (impl_->active.load()) impl_->desired_loot = std::move(snapshot);
 }
 
 void GameBridge::request_loot(bool interaction_key) {

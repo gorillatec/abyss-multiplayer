@@ -605,24 +605,25 @@ class GuestEnemyView {
 
     /// Stops ordinary spawners before inspecting any local enemies they already created.
     bool update_spawners(AActor* player, UWorld* world) {
-        std::erase_if(spawners_, [world](const SavedSpawner& saved) {
+        std::unordered_set<AActor*> retained; // Native pointers live only for this game-thread sweep.
+        retained.reserve(spawners_.size());
+        std::erase_if(spawners_, [&](const SavedSpawner& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
             if (usable(actor) && guest_paused_spawner(actor, world)) {
                 if (actor->IsActorTickEnabled()) {
                     actor->SetActorTickEnabled(false);
                 }
+                retained.insert(actor);
                 return false;
             }
             restore_spawner(saved);
             return true;
         });
         return for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* actor) {
-            if (!guest_paused_spawner(actor, world) || std::any_of(spawners_.begin(), spawners_.end(),
-                [actor](const SavedSpawner& saved) { return saved.actor.Get() == actor; })) {
-                return;
-            }
+            if (retained.contains(actor) || !guest_paused_spawner(actor, world)) return;
             const auto identity = enemy_identity(actor); // Uses the stock weak reference allocator.
             if (identity.Get() == actor) {
+                retained.insert(actor);
                 spawners_.push_back({identity, actor->IsActorTickEnabled()});
                 actor->SetActorTickEnabled(false);
             }
@@ -664,6 +665,8 @@ public:
             return;
         }
         const Api api; // Reflection remains bounded by the low-rate encounter scan.
+        std::unordered_set<AActor*> retained; // Only actors that passed every live lease check can skip reclassification.
+        retained.reserve(saved_.size());
         std::erase_if(saved_, [&](const Saved& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
             auto* controller = object_field(actor, L"Controller");
@@ -672,16 +675,19 @@ public:
                 (!saved.brain_locked || api.paused(saved.brain).value_or(false)) &&
                 components_of(actor, controller) == saved.components &&
                 ticks_stopped(api, saved, actor, static_cast<AActor*>(controller)) &&
-                enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true)) return false;
+                enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true)) {
+                retained.insert(actor);
+                return false;
+            }
             restore(api, saved);
             return true;
         });
 
         if (!for_each_enemy(player, world, [&](AActor* actor) {
-            if ((ordinary_enemy(actor, world) || view_only_silkfang(actor, world)) &&
-                std::none_of(saved_.begin(), saved_.end(), [&](const Saved& saved) { return saved.actor.Get() == actor; })) {
-                suppress(api, actor);
-            }
+            if (retained.contains(actor) || !(ordinary_enemy(actor, world) || view_only_silkfang(actor, world))) return;
+            const auto prior = saved_.size();
+            suppress(api, actor);
+            if (saved_.size() > prior) retained.insert(actor);
         })) clear();
     }
 

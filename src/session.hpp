@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -31,6 +32,7 @@ struct PeerRestore {
 struct PeerRestoreResult {
     PeerId peer{}; ///< Steam identity that completed its pending named-slot command.
     bool restored{}; ///< Native location and any supplied gauges were applied.
+    bool interrupted{}; ///< Travel or expiry retired the command and a fresh sample is now writable.
 };
 
 /// Independent reliable visual state for an authenticated native Party slot.
@@ -194,6 +196,10 @@ public:
     /// Removes the borrowed message after it is sent or intentionally dropped.
     void finish_packet();
 
+    /// Drains ready peers in order. Returns only recipients that must be disconnected.
+    std::set<PeerId> drain_packets(std::uint64_t now, std::size_t budget,
+                                   const std::function<bool(const SessionPacket&)>& send);
+
     /// Signals that reliable state can no longer be queued and the session must end.
     bool overflowed() const;
 
@@ -214,7 +220,6 @@ private:
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
         CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
-        std::uint16_t companion_sequence{}; // Last moved batch across this player's current slots.
     };
 
     /// Keeps a small sliding window of unique detection requests per peer.
@@ -230,6 +235,9 @@ private:
         bool reserve(std::uint64_t placement, std::uint64_t now);
     };
 
+    /// A rejected native load protects its disk seed, while interrupted travel can resume on fresh input.
+    enum class CheckpointState { writable, restoring, awaiting_sample, failed };
+
     /// A host-assigned appearance ID distinguishes reconnects and map re-entry.
     struct Guest {
         Presence presence{};
@@ -237,7 +245,8 @@ private:
         std::optional<PlayerCheckpoint> checkpoint{};
         std::optional<PlayerVitals> vitals{}; // Survives travel until this guest disconnects.
         std::uint32_t pending_restore_serial{}; // Only this outstanding named command can be acknowledged.
-        bool checkpoint_blocked{}; // A failed restore must preserve the loaded disk record until rejoin.
+        std::uint64_t restore_deadline{}; // Bound the wait for a terminal response from this guest.
+        CheckpointState checkpoint_state{CheckpointState::writable};
         std::uint32_t enemy_revision{}; // Last enemy roster queued for this map visit.
         std::uint32_t first_enemy_revision{}; // Earliest roster sent in the current host world.
         std::uint32_t enemy_owner_generation{}; // Last map assignment sent to this visit.
@@ -248,6 +257,7 @@ private:
         std::uint32_t last_pvp_attack{}; // One victim per authenticated stock swing.
         std::optional<std::uint64_t> pvp_attack_at{};
         std::uint64_t pose_at{}; // Arrival time of the latest authenticated position.
+        bool pose_confirmed{}; // A reliable baseline or settlement already reached this viewer stream.
         std::uint64_t action_at{}; // Arrival time of this swing, excluding rate updates.
         std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
         std::uint32_t damage_serial{}; // Host-issued event order for this connected viewer.
@@ -266,6 +276,7 @@ private:
         std::uint16_t sequence{}; // Orders motion within the current revision.
         std::uint64_t motion_tick{}; // Sequence expanded across 16-bit wraps.
         std::array<std::uint64_t, MaxSharedEnemies> pose_ticks{}; // Last applied motion per roster row.
+        std::array<std::uint32_t, MaxSharedEnemies> health_versions{}; // Independently ordered HP within a roster.
         std::uint64_t received_at{}; // Local time of the latest accepted batch.
     };
 
@@ -297,10 +308,12 @@ private:
     static bool changed(const Pose& old_pose, const Pose& new_pose);
 
     /// Bounds the outbox and retains each latest replaceable snapshot per peer and subject.
-    void enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0,
+    bool enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0,
                  std::uint32_t enemy = 0);
     /// Sends a reliable command scoped to the connected guest's current map visit.
     bool queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint, bool teleport);
+    /// Accepts only a newly validated playable map or post-timeout movement as the next checkpoint.
+    void sample_guest_checkpoint(PeerId peer, Guest& guest);
 
     /// Handles the controlled pawn entering a different map or leaving gameplay.
     void change_map(MapId map, const Pose& pose, std::uint32_t level = 0,
@@ -311,6 +324,8 @@ private:
 
     /// Sends a movement sample or a reliable final pose after movement stops.
     void send_local_pose(const Pose& pose, bool reliable);
+    /// Several interactions sampled together share one ordered position report to the host.
+    void send_interaction_pose();
 
     struct ModChannel;
     void receive_mod_channel(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
@@ -324,9 +339,10 @@ private:
     void publish_local_companions(const CompanionRoster& samples);
     /// Forwards one changed slot or one combined motion sample to viewers sharing map and campaign.
     void forward_companions(PeerId subject, const Presence& presence, std::uint32_t appearance,
-                            std::optional<std::size_t> slot, bool reliable);
+                            std::optional<std::size_t> slot, bool reliable, std::uint8_t motion_mask = 0);
     void send_companions(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, const Presence& presence,
-                         std::uint32_t appearance, std::optional<std::size_t> slot, bool reliable);
+                         std::uint32_t appearance, std::optional<std::size_t> slot, bool reliable,
+                         std::uint8_t motion_mask = 0);
     /// Sends one slot's reliable cosmetic state to an authenticated same-world viewer.
     void send_companion_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, const Presence& presence,
                                std::uint32_t appearance, std::size_t slot, CompanionDetail detail);
@@ -341,6 +357,11 @@ private:
     /// Sends an appearance or movement sample tagged with both map generations.
     void send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject,
                      const Presence& presence, std::uint32_t appearance, bool entering, bool reliable);
+
+    /// Replaces a pending unreliable row or retires it before a reliable stop or hide.
+    void queue_motion(PeerId viewer, std::uint32_t epoch, std::uint32_t appearance, const Presence* sample);
+    /// Validates the entire batch, then advances each matching appearance independently.
+    void receive_motion(const std::uint8_t* bytes, std::size_t size);
 
     /// Removes a specific appearance from a viewer.
     void hide_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subject, std::uint32_t appearance);
@@ -378,6 +399,9 @@ private:
     /// Sends the whole reliable roster or only the indicated motion rows.
     void send_enemies(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch, bool roster,
                       std::uint32_t motion_rows = 0, std::uint32_t generation = 0, std::uint16_t relay_sequence = 0);
+    /// Sends changed living HP values with the same owner, map, and roster scope as motion.
+    void send_enemy_health(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
+                           std::uint32_t rows, std::uint32_t generation);
     /// Sends one enemy's animation, with an absent action clearing the previous one.
     void send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy,
                            std::uint32_t generation = 0);
@@ -483,7 +507,7 @@ private:
     bool queued_named_restore_{}; // Cross-map party teleports do not acknowledge a saved slot.
     std::uint32_t peer_restore_serial_{}; // Commands advance on the host and reject replays on a guest.
     std::uint32_t active_peer_restore_{}; // Guest command currently applying natively.
-    std::map<PeerId, bool> peer_restore_results_; // Latest matched acknowledgments awaiting persistence handling.
+    std::map<PeerId, PeerRestoreResult> peer_restore_results_; // Latest outcome awaiting persistence handling.
     bool pvp_enabled_{};
     std::uint32_t pvp_revision_{}, pvp_damage_serial_{}, submitted_pvp_attack_{};
     std::vector<PvpStrike> pvp_strikes_; // Host checks contacts live. Guests receive only their approved damage.
@@ -504,8 +528,9 @@ private:
     /// Timing is local to each sender. A reliable settlement repairs any dropped tail packet.
     std::uint64_t last_motion_ms_{};
     bool pending_settlement_{};
+    bool interaction_pose_sent_{}; // Cleared on each fresh game sample.
     std::uint64_t companion_motion_ms_{}; // Last outgoing companion motion sample, independent of player movement.
-    bool companion_settlement_{}; // A final reliable pose is needed after optional movement.
+    std::array<std::uint64_t, MaxStockCompanions> companion_settle_at_{}; // Reliable repair deadline per moved slot.
     std::optional<PlayerVitals> reported_vitals_; // Guest's last queued native stats.
     std::shared_ptr<const PlayerStockCheckpoint> reported_stock_; // Last inventory and profile sent to the host.
     std::optional<PlayerLiveCheckpoint> reported_live_; // Last reported condition and movement flags.
@@ -597,8 +622,10 @@ private:
     std::map<ModChannelKey, ModChannel> mod_channels_;
     std::uint32_t mod_channel_generation_{};
 
-    /// Bounded FIFO with a terminal flag for reliable backpressure.
+    /// One ordered outbox with independent backpressure for each recipient.
     std::deque<Pending> outbox_;
+    std::map<PeerId, std::uint64_t> blocked_since_;
+    std::set<PeerId> overloaded_;
     bool overflowed_{};
 };
 

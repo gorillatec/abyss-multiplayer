@@ -934,8 +934,13 @@ inline bool stock_enemy_mesh(std::string_view path) {
            same_stock_name(path.substr(slash + 1, dot - slash - 1), path.substr(dot + 1));
 }
 
+/// The Deep challenge reuses a character body. This is never a general enemy or corpse mesh.
+inline constexpr std::string_view DeepOzenMesh =
+    "/Game/MadeInAbyss/Characters/0041Ozen/Meshes/SK_0041_Body.SK_0041_Body";
+
 /// Resolves the authored animation family for the stock enemy mesh.
 inline std::string_view stock_enemy_animation_family(std::string_view mesh) {
+    if (mesh == DeepOzenMesh) return "/Game/MadeInAbyss/Enemies/1650Ozen";
     constexpr std::string_view Hammerbeak =
         "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
     constexpr std::string_view RareManToyer =

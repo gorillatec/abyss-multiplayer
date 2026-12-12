@@ -976,12 +976,11 @@ std::optional<HeldStanceSamples> stance_samples(UObject* blend, UObject* skeleto
     return samples;
 }
 
-/// Loads a BlendSpace only from a validated stock key supplied by the mod.
-std::optional<HeldStanceSamples> held_stance_samples(std::string_view stance, UObject* skeleton, std::int32_t count) {
+/// Resolve a validated relative key beneath the stock Seeker BlendSpaces folder.
+UObject* seeker_blend(std::string_view stance) {
     std::string path(SeekerBlendRoot);
     path.append(stance).append(".").append(stance.substr(stance.find('/') + 1));
-    auto* blend = load_typed_asset(path, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
-    return stance_samples(blend, skeleton, count);
+    return load_typed_asset(path, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
 }
 
 /// Selects idle, walk or jog from the stock combined blend space or validated split pair.
@@ -990,12 +989,12 @@ UObject* held_locomotion_clip(std::string_view stance, Gait gait, UObject* skele
         return nullptr;
     }
     const bool split = stance.ends_with(IdleWalkSuffix);
-    const auto samples = held_stance_samples(stance, skeleton, split ? 2 : 3);
+    const auto samples = stance_samples(seeker_blend(stance), skeleton, split ? 2 : 3);
     if (!samples) {
         return nullptr;
     }
     if (split && gait == Gait::jog) {
-        const auto run = held_stance_samples(held_run_key(stance), skeleton, 2);
+        const auto run = stance_samples(seeker_blend(held_run_key(stance)), skeleton, 2);
         return run && (*run)[0].second == (*samples)[0].second ? (*run)[1].second : nullptr;
     }
     return (*samples)[static_cast<std::size_t>(gait)].second;
@@ -1013,6 +1012,27 @@ UObject* animation_object(UObject* object, const wchar_t* path) {
     object->ProcessEvent(query, frame.data());
     auto* value = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
     return usable(value) ? value : nullptr;
+}
+
+/// Update a stock single-node blend in place so changing speed never resets the step phase.
+bool set_blend_input(UObject* mesh, float speed, std::optional<float> rate = {}) {
+    auto* animation = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+    auto* call = function(L"/Script/Engine.AnimSingleNodeInstance:SetBlendSpaceInput", 1, 16);
+    using Vector = std::array<float, 3>;
+    auto* input = call ? scalar(call, L"InBlendInput", L"StructProperty", sizeof(Vector), call->GetParmsSize()) : nullptr;
+    if (!animation || !input || animation->GetClassPrivate() != call->GetOuterPrivate() ||
+        static_cast<FStructProperty*>(input)->GetStruct().Get() != find(L"/Script/CoreUObject.Vector")) return false;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *input->ContainerPtrToValuePtr<Vector>(frame.data()) = {speed, 0.0f, 0.0f};
+    animation->ProcessEvent(call, frame.data());
+    if (rate) {
+        auto* setter = function(L"/Script/Engine.AnimSingleNodeInstance:SetPlayRate", 1, 8);
+        auto* value = setter ? scalar(setter, L"InPlayRate", L"FloatProperty", sizeof(float), setter->GetParmsSize()) : nullptr;
+        if (!value || setter->GetOuterPrivate() != animation->GetClassPrivate()) return false;
+        *value->ContainerPtrToValuePtr<float>(frame.data()) = *rate;
+        animation->ProcessEvent(setter, frame.data());
+    }
+    return true;
 }
 
 /// Observes the active montage's playhead or rate.
@@ -1123,42 +1143,27 @@ UObject* capture_wall_clip(AnimRow state, UObject* anim, UObject* skeleton) {
     return clip;
 }
 
-/// Chooses the stock loop from the same BlendSpace and speed input as the local Seeker graph.
-UObject* capture_locomotion_clip(AActor* player, bool stationary) {
+/// Read the actual graph input instead of snapping low movement to an entire walk or sprint.
+UObject* capture_locomotion_clip(AActor* player, Stride& stride) {
     auto* mesh = object_field(player, L"Mesh");
     auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
     auto* seeker = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAnimSeekerBase"));
     auto* skeleton = object_field(object_field(mesh, L"SkeletalMesh"), L"Skeleton");
-    if (!anim || !usable(seeker) || !anim->IsA(seeker) || !skeleton) {
-        return nullptr;
-    }
+    if (!anim || !usable(seeker) || !anim->IsA(seeker) || !skeleton) return nullptr;
+
     const AnimRow state{anim->GetClassPrivate(), anim};
     const auto motion = seeker_motion(state);
-    if (motion == SeekerMotion::wall) {
-        return capture_wall_clip(state, anim, skeleton);
-    }
+    if (motion == SeekerMotion::wall) return capture_wall_clip(state, anim, skeleton);
+
     const auto speed = animation_field<float>(state, L"Speed", L"FloatProperty");
-    if (!speed || !std::isfinite(*speed)) {
-        return nullptr;
-    }
+    if (!speed || !std::isfinite(*speed)) return nullptr;
     const auto weight = animation_field<float>(state, L"Normal_IdleWalkRunWeight", L"FloatProperty");
     const auto normal = weight && *weight >= 0.5f ? L"Normal_IdleWalk_B" : L"Normal_IdleWalk_A";
-    const auto source = motion == SeekerMotion::dash ? L"Dash_IdleRun" : normal;
-    const auto samples = stance_samples(object_field(anim, source), skeleton);
-    if (!samples || samples->front().first != 0.0f) {
-        return nullptr;
-    }
-    const auto& poses = *samples;
-    std::size_t sample = 0; // The authored neutral pose is always at zero input.
-    // A room selection can leave the animation graph's Speed on its last walking sample.
-    if (!stationary && *speed > 0.025f) {
-        if (!poses[1].second) {
-            return nullptr;
-        }
-        sample = poses[2].second && *speed >= (poses[1].first + poses[2].first) * 0.5f ? 2 : 1;
-    }
-    auto* clip = poses[sample].second;
-    return action_length(clip) ? clip : nullptr;
+    auto* blend = object_field(anim, motion == SeekerMotion::dash ? L"Dash_IdleRun" : normal);
+    if (!blend || object_field(blend, L"Skeleton") != skeleton) return nullptr;
+    stride.speed = *speed;
+    stride.rate = animation_field<float>(state, L"AnimPlayRate", L"FloatProperty").value_or(1.0f);
+    return blend;
 }
 
 /// One stock sequence currently evaluated by the local montage.
@@ -1482,6 +1487,7 @@ bool grounded_step_cycle(std::string_view path) {
 /// A held pose still carries its reliable loop. Retire footsteps so the peer can use its stock idle.
 void settle_locomotion(LocalPlayer& player) {
     player.pose.velocity = {};
+    player.pose.stride = {};
     if (player.locomotion_animation && grounded_step_cycle(*player.locomotion_animation))
         player.locomotion_animation.reset();
 }
@@ -1492,6 +1498,7 @@ bool upright_player_loop(const RemotePlayer& peer, const Pose& presented) {
         std::abs(presented.velocity.z) > 10.0f) return false;
     constexpr std::string_view prefix = "/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_";
     const std::string_view path = *peer.locomotion_animation;
+    if (player_blend_key(path)) return true;
     if (!path.starts_with(prefix)) return false;
     const auto suffix = path.substr(prefix.size());
     const auto dot = suffix.find('.');
@@ -2085,6 +2092,7 @@ struct Proxy {
     std::array<FWeakObjectPtr, static_cast<std::size_t>(MeshSlot::count)> parts; // Cosmetic followers.
     std::shared_ptr<const CharacterAppearance> assets; // The outfit applied to the current visual.
     FWeakObjectPtr clip; // The looping asset currently used by the body.
+    std::optional<Stride> applied_stride; // Only present while a ground BlendSpace owns the body.
     std::shared_ptr<const ActionAnimation> action; // Last received action descriptor.
     ActionPlayback playback; // Local visual-only pose sampler.
     MontagePlayback montage; // Private slot used for engine-blended remote poses.
@@ -5041,10 +5049,10 @@ struct GameBridge::Impl {
     ULONGLONG next_class_lookup{};
     ULONGLONG next_outfit_sample{}; // Avoid inspecting components on every movement frame.
     std::shared_ptr<const CharacterAppearance> outfit; // Reused until visible equipment changes.
-    FWeakObjectPtr captured_locomotion_clip; // Cached stock movement loop selected by the active graph.
+    EffectIdentity captured_locomotion_clip; // Live asset identity, including assets without a weak serial.
     std::shared_ptr<const std::string> locomotion_animation; // Reused until the stock locomotion loop changes.
     ULONGLONG next_locomotion_sample{}; // Bounds reflected locomotion lookups.
-    ULONGLONG last_motion_at{}; ///< Preserve the current gait through brief zero-speed turns.
+    Stride sampled_stride{}; ///< Latest inputs sampled from the active animation graph.
     std::shared_ptr<const ActionAnimation> captured_action; // Reused until an action transition.
     EffectIdentity capture_montage; // Distinguishes montages that share a stock sequence.
     EffectIdentity capture_sequence; // Keeps one action instance even when a stock asset has no weak serial.
@@ -5127,28 +5135,23 @@ struct GameBridge::Impl {
         return outfit;
     }
 
-    /// Publishes a stock loop change independently of equipment and one-shot actions.
-    std::shared_ptr<const std::string> local_locomotion_animation(AActor* actor, const Velocity& velocity, ULONGLONG now) {
-        constexpr ULONGLONG SettleMs = 150; // Longer than the pose buffer's prediction and correction interval.
-        if (velocity != Velocity{}) last_motion_at = now;
+    /// Only an asset change needs a reliable update. The two graph inputs follow the pose.
+    std::shared_ptr<const std::string> local_locomotion_animation(AActor* actor, Pose& pose, ULONGLONG now) {
         if (now >= next_locomotion_sample) {
-            next_locomotion_sample = now + 32;
-            if (auto* clip = capture_locomotion_clip(actor, now - last_motion_at >= SettleMs); !clip) {
+            next_locomotion_sample = now + 16;
+            sampled_stride = {};
+            auto* clip = capture_locomotion_clip(actor, sampled_stride);
+            if (!clip) {
                 locomotion_animation.reset();
-                captured_locomotion_clip = FWeakObjectPtr{};
-            } else if (captured_locomotion_clip.Get() != clip || !locomotion_animation) {
-                auto path = action_path(clip);
-                if (path.empty()) {
-                    locomotion_animation.reset();
-                    captured_locomotion_clip = FWeakObjectPtr{};
-                } else {
-                    if (!locomotion_animation || *locomotion_animation != path) {
-                        locomotion_animation = std::make_shared<const std::string>(std::move(path));
-                    }
-                    captured_locomotion_clip = clip;
-                }
+                captured_locomotion_clip = {};
+            } else if (!captured_locomotion_clip.matches(clip)) {
+                auto key = held_stance_key(clip);
+                if (!player_blend_key(key)) key = action_path(clip); // Directional wall clip.
+                locomotion_animation = key.empty() ? nullptr : std::make_shared<const std::string>(std::move(key));
+                captured_locomotion_clip = EffectIdentity(clip);
             }
         }
+        pose.stride = pose.velocity == Velocity{} ? Stride{} : sampled_stride;
         return locomotion_animation;
     }
 
@@ -5806,9 +5809,9 @@ struct GameBridge::Impl {
         outfit.reset();
         next_outfit_sample = 0;
         locomotion_animation.reset();
-        captured_locomotion_clip = FWeakObjectPtr{};
+        captured_locomotion_clip = {};
         next_locomotion_sample = 0;
-        last_motion_at = 0;
+        sampled_stride = {};
         captured_action.reset();
         capture_montage = {};
         capture_sequence = {};
@@ -6080,7 +6083,8 @@ struct GameBridge::Impl {
             LocalPlayer restored{map, pose, level, campaign, local_appearance(actor, pose, now),
                                  local_held_item(actor, now), local_action_animation(actor, now),
                                  local_effects(actor, now), local_health(actor, now),
-                                 local_locomotion_animation(actor, pose.velocity, now), sampled_vitals};
+                                 nullptr, sampled_vitals};
+            restored.locomotion_animation = local_locomotion_animation(actor, restored.pose, now);
             restored.stock = sampled_stock;
             restored.live = sampled_live;
             finish_restore(request->generation, std::move(restored), now, gauges_restored && stock_restored && live_restored);
@@ -6107,8 +6111,35 @@ struct GameBridge::Impl {
     }
 
 
-    /// Presents stock actions on the owned replica, with a velocity-driven fallback gait.
-    void animate(Proxy& proxy, AActor* actor, Velocity velocity, ULONGLONG now,
+    /// Keep one compatible stock ground blend bound through speed changes and reversals.
+    static bool play_stride(Proxy& proxy, AActor* actor, std::string_view key, Stride input) {
+        const bool start = !proxy.applied_stride || proxy.gait_stance != key;
+        if (!start && proxy.applied_stride->speed == input.speed && proxy.applied_stride->rate == input.rate)
+            return true;
+        auto* body = object_field(actor, L"SkeletalMeshComponent");
+        if (!body) return false;
+        if (start) {
+            auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
+            auto* asset = seeker_blend(key);
+            const auto samples = skeleton ? stance_samples(asset, skeleton) : std::nullopt;
+            if (!samples || samples->front().first != 0.0f || !(*samples)[1].second ||
+                !play(body, asset)) return false;
+            // Single-node playback replaces the private montage slot and its paused track.
+            proxy.montage = {};
+            proxy.gait.reset();
+            proxy.step_cycle.reset();
+            proxy.clip = asset;
+            proxy.gait_stance = key;
+        }
+        const bool rate_changed = start || proxy.applied_stride->rate != input.rate;
+        if (!set_blend_input(body, input.speed, rate_changed ? std::optional{input.rate} : std::nullopt))
+            return false;
+        proxy.applied_stride = input;
+        return true;
+    }
+
+    /// Evaluate the buffered stride on the same timeline as the remote body.
+    void animate(Proxy& proxy, AActor* actor, const Pose& pose, ULONGLONG now,
                  const std::shared_ptr<const ActionAnimation>& action, const HeldItemAppearance* held,
                  const std::string* locomotion) {
         const auto current_phase = [&] {
@@ -6123,6 +6154,7 @@ struct GameBridge::Impl {
             }
         };
         auto gait_blend_ms = DefaultActionBlendMs; // A completed action can supply its authored fade duration.
+        const bool leaving_action = !action && proxy.playback.length > 0.0f;
         /// A rate or loop update for the same playback continues from its local phase.
         if (action && proxy.action && action != proxy.action && proxy.playback.length > 0.0f &&
             action->instance == proxy.action->instance && action->asset == proxy.action->asset &&
@@ -6159,6 +6191,7 @@ struct GameBridge::Impl {
                 const auto length = action_length(clip);
                 if (length && body && skeleton && action->clip_start < action_clip_end(*action, *length) &&
                     object_field(clip, L"Skeleton") == skeleton) {
+                    proxy.applied_stride.reset();
                     const auto phase = action_pose_time(*action, *length, 0);
                     if (play_montage(body, proxy.montage, clip, *length, phase, now)) {
                         proxy.playback.length = *length;
@@ -6207,26 +6240,50 @@ struct GameBridge::Impl {
             }
             proxy.playback = {};
         }
-        const auto speed = std::hypot(velocity.x, velocity.y);
+        const std::string_view stock_path = locomotion ? std::string_view(*locomotion) : std::string_view{};
+        const bool ground = player_blend_key(stock_path);
+        // Preserve the authored fade back from an action before releasing the montage slot.
+        const bool try_blend = ground && !leaving_action && now >= proxy.montage.blend_until && now >= proxy.next_clip_attempt;
+        if (try_blend) {
+            if (play_stride(proxy, actor, stock_path, pose.stride)) return;
+            proxy.next_clip_attempt = now + 500;
+        }
+        if (proxy.applied_stride) {
+            proxy.applied_stride.reset();
+            proxy.clip = FWeakObjectPtr{};
+        }
+        const auto speed = std::hypot(pose.velocity.x, pose.velocity.y);
         const auto previous = proxy.gait.value_or(Gait::idle);
         /// Hysteresis prevents a noisy velocity from restarting loops near a threshold.
         const auto gait = speed < (previous == Gait::idle ? 22.0f : 12.0f) ? Gait::idle :
                           speed > (previous == Gait::jog ? 220.0f : 265.0f) ? Gait::jog : Gait::walk;
         const std::string_view stance = held ? std::string_view(held->stance) : std::string_view{};
-        const std::string_view stock_path = locomotion ? std::string_view(*locomotion) : std::string_view{};
         const auto gait_state = stock_path.empty() ? stance : stock_path;
         const bool same_gait = proxy.gait == gait && proxy.gait_stance == gait_state;
         if (proxy.gait && (same_gait || now < proxy.montage.blend_until || now < proxy.next_clip_attempt)) {
             advance_loop();
             return;
         }
-        if (now < proxy.next_clip_attempt) {
+        if (!try_blend && now < proxy.next_clip_attempt) {
             return;
         }
         auto* body = object_field(actor, L"SkeletalMeshComponent");
         auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
         auto* clip = stock_action_path(stock_path) ?
             load_typed_asset(stock_path, L"/Script/Engine.AnimSequence", L"AnimSequence") : nullptr;
+        // The outgoing action's slot accepts a sequence only. Fade to the closest pose in this same stance.
+        if (leaving_action && ground && skeleton) {
+            if (const auto samples = stance_samples(seeker_blend(stock_path), skeleton)) {
+                float nearest = 2.0f; // The normalized speed axis spans zero to one.
+                for (const auto& [input, sample] : *samples) {
+                    const auto delta = std::abs(input - pose.stride.speed);
+                    if (sample && delta < nearest) {
+                        nearest = delta;
+                        clip = sample;
+                    }
+                }
+            }
+        }
         auto length = skeleton && object_field(clip, L"Skeleton") == skeleton ? action_length(clip) : std::nullopt;
         const bool stock_loop = length.has_value();
         if (!length) {
@@ -6325,7 +6382,7 @@ struct GameBridge::Impl {
         const auto& face = look.parts[static_cast<std::size_t>(MeshSlot::face)];
         proxy.masculine = face.asset ? face.asset->GetName().ends_with(L"_M") :
                                       look.asset->GetName().ends_with(L"_M");
-        animate(proxy, actor, peer.pose.velocity, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
+        animate(proxy, actor, peer.pose, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
         for (std::size_t index = 1; index < look.parts.size(); ++index) {
             if (look.parts[index].asset) {
                 proxy.parts[index] = spawn_part(world, type, component, aligned(peer.pose, display_offset), look.parts[index]);
@@ -6471,7 +6528,7 @@ struct GameBridge::Impl {
                 sync_name_tag(proxy, actor, world, pose, camera,
                               name == name_roster.end() ? nullptr : name->display_name, now);
             }
-            animate(proxy, actor, next.velocity, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
+            animate(proxy, actor, next, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
             const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
             if (log && effects_started.particle && !logged_remote_particle) {
                 logged_remote_particle = true;
@@ -7211,7 +7268,7 @@ struct GameBridge::Impl {
             current.held_item = local_held_item(actor, now);
             current.action_animation = local_action_animation(actor, now);
             current.effects = local_effects(actor, now);
-            current.locomotion_animation = local_locomotion_animation(actor, pose.velocity, now);
+            current.locomotion_animation = local_locomotion_animation(actor, current.pose, now);
             // A room choice can remain open after the initial sequence stops owning the pawn.
             if (stock_menu_flag(controller, L"bIsChgMapBusy")) settle_locomotion(current);
             current.companions = companion_capture.sample(actor, now);

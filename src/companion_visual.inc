@@ -93,20 +93,6 @@ class CompanionDisplay {
         return nullptr;
     }
 
-    /// Supplies normalized motion to the owned stock single-node animation instance.
-    static bool set_blend_input(UObject* mesh, std::uint8_t percent) {
-        auto* animation = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
-        auto* call = function(L"/Script/Engine.AnimSingleNodeInstance:SetBlendSpaceInput", 1, 16);
-        using Vector = std::array<float, 3>;
-        auto* input = call ? scalar(call, L"InBlendInput", L"StructProperty", sizeof(Vector), call->GetParmsSize()) : nullptr;
-        if (!animation || !input || animation->GetClassPrivate() != call->GetOuterPrivate() ||
-            static_cast<FStructProperty*>(input)->GetStruct().Get() != find(L"/Script/CoreUObject.Vector")) return false;
-        alignas(16) std::array<std::byte, 16> frame{};
-        *input->ContainerPtrToValuePtr<Vector>(frame.data()) = {percent * 0.01f, 0.0f, 0.0f};
-        animation->ProcessEvent(call, frame.data());
-        return true;
-    }
-
     /// A compatible authored blend and whether its speed axis includes a moving pose.
     struct StockBlend {
         UObject* asset{};
@@ -360,7 +346,7 @@ class CompanionDisplay {
             replica.locomotion = sample.locomotion;
         }
         const auto percent = movement_percent(replica, pose);
-        if (mesh && set_blend_input(mesh, percent)) {
+        if (mesh && set_blend_input(mesh, percent * 0.01f)) {
             replica.restore_blend = false;
             replica.blend_percent = percent;
         } else {

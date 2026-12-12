@@ -2,6 +2,7 @@
 #include "session.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -668,18 +669,83 @@ void sends_a_prompt_stop() {
     net.flush();
     require(peer_pose(net.sessions[B], A).velocity.x == 200, "forwarded motion carries velocity");
 
-    net.sessions[A].update(sample(First, 16), 33);
+    auto stopped = sample(First, 16);
+    stopped.pose.stride = {0.6f, 1.25f}; // A door prompt can leave the graph one frame behind the pawn.
+    net.sessions[A].update(stopped, 33);
     require(!net.sessions[A].next_packet(), "stop still obeys the send limit");
-    net.sessions[A].update(sample(First, 16), 34);
+    net.sessions[A].update(stopped, 34);
     const auto stop = take(net.sessions[A]);
     require(stop.reliable, "stop takes the next send slot reliably");
     deliver(net.sessions[Host], A, stop);
     net.flush();
     const auto final_pose = peer_pose(net.sessions[B], A);
     require(final_pose.x == 16 && final_pose.velocity.x == 0, "peer sees stopped authoritative pose");
+    require(final_pose.stride.speed == 0, "stopping clears a stale graph stride");
 
-    net.sessions[A].update(sample(First, 16), 400);
+    net.sessions[A].update(stopped, 400);
     require(!net.sessions[A].next_packet(), "stop does not repeat while idle");
+}
+
+// Only a change of stock BlendSpace needs a reliable update. Reversals fit the regular pose.
+void replicates_player_stride() {
+    Network net{A, B};
+    auto& owner = net.sessions.at(A);
+    auto& host = net.sessions.at(Host);
+    auto& viewer = net.sessions.at(B);
+    auto player = sample(First);
+    for (auto& entry : net.sessions) entry.second.update(player, 0);
+    net.flush();
+
+    for (const auto key : {"Default/BS_Seeker_F_IdleWalkRun_Bkpk", "Default/BS_Seeker_F_IdleRun"}) {
+        player.locomotion_animation = std::make_shared<const std::string>(key);
+        owner.update(player, 1);
+        const auto detail = take(owner);
+        require(detail.reliable && !owner.next_packet(), "a new ground blend sends one reliable detail");
+        auto invalid = detail;
+        invalid.bytes.back() = 'X'; // Neither suffix is a stock blend name after this edit.
+        deliver(host, A, invalid);
+        require(!host.next_packet(), "the host rejects an invalid blend key");
+        deliver(host, A, detail);
+        const auto forwarded = take(host);
+        require(forwarded.reliable && forwarded.peer == B && !host.next_packet(), "one reliable blend per viewer");
+        deliver(viewer, Host, forwarded);
+        const auto remote = visible(viewer, A);
+        require(remote && remote->locomotion_animation && *remote->locomotion_animation == key,
+                "the viewer keeps the authored blend key");
+    }
+
+    auto invalid_action = std::make_shared<ActionAnimation>();
+    invalid_action->asset = *player.locomotion_animation;
+    invalid_action->instance = 1;
+    invalid_action->clip_end = 1.0f;
+    player.action_animation = invalid_action;
+    player.locomotion_animation = std::make_shared<const std::string>("Default/../BS_Seeker_F_IdleRun");
+    owner.update(player, 2);
+    require(!owner.next_packet(), "relative traversal and blend keys in action slots are rejected");
+    player.action_animation.reset();
+    player.locomotion_animation = std::make_shared<const std::string>("Default/BS_Seeker_F_IdleRun");
+
+    for (const float direction : {1.0f, -1.0f}) {
+        player.pose.x = 8.0f * direction;
+        player.pose.yaw = 137.456f * direction;
+        player.pose.velocity.x = 240.0f * direction;
+        player.pose.stride = direction > 0 ? Stride{0.5f, 1.34f} : Stride{0.25f, 0.75f};
+        owner.update(player, direction > 0 ? 17 : 34);
+        const auto motion = take(owner);
+        require(!motion.reliable && motion.bytes.size() == 35 && !owner.next_packet(), "stride adds no guest traffic");
+        deliver(host, A, motion);
+        const auto forwarded = take(host);
+        require(!forwarded.reliable && forwarded.peer == B && forwarded.bytes.size() == 39 && !host.next_packet(),
+                "a reversal fits the existing forwarded pose");
+        deliver(viewer, Host, forwarded);
+        for (const auto* endpoint : {&host, &viewer}) {
+            const auto pose = peer_pose(*endpoint, A);
+            require(std::abs(std::remainder(pose.yaw - 137.46f * direction, 360.0f)) < 0.001f &&
+                    pose.velocity.x == player.pose.velocity.x, "heading rounds to hundredths without changing velocity");
+            require(std::abs(pose.stride.speed - (direction > 0 ? 128.0f : 64.0f) / 255.0f) < 0.0001f &&
+                    pose.stride.rate == (direction > 0 ? 86.0f : 48.0f) / 64.0f, "host and viewer decode the same stride");
+        }
+    }
 }
 
 // A full second of available motion uses 60 slots without accumulating rounding drift.
@@ -5893,6 +5959,7 @@ int main() {
     shares_companion_appearance();
     shares_stock_companion_capsules();
     sends_a_prompt_stop();
+    replicates_player_stride();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();
     routes_party_teleports_and_slot_restores();

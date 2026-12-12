@@ -66,7 +66,8 @@ constexpr std::string_view EffectRoot = "/Game/MadeInAbyss/Effects/"; // Cooked 
 /// Allow one motion or stop update in each 60 Hz time slot.
 constexpr std::uint64_t MotionRateHz = 60;
 constexpr std::size_t MotionHeader = 1 + sizeof(std::uint32_t); // Opcode and viewer map epoch.
-constexpr std::size_t MotionRowBytes = sizeof(std::uint32_t) + sizeof(std::uint16_t) + 7 * sizeof(float);
+constexpr std::size_t PlayerPoseBytes = 6 * sizeof(float) + sizeof(std::uint16_t) + 2; // XYZ, velocity, yaw, speed, rate.
+constexpr std::size_t MotionRowBytes = sizeof(std::uint32_t) + sizeof(std::uint16_t) + PlayerPoseBytes;
 static_assert(MotionHeader + MaxGuests * MotionRowBytes <= MaxSessionPayload);
 constexpr std::uint64_t CompanionMotionHz = 20; // The stock supporters need less frequent samples than player movement.
 constexpr std::uint64_t SettleIntervalMs = 200;
@@ -238,6 +239,11 @@ bool valid_locomotion_animation(std::string_view path) {
            path.find("/Animations/", Root.size() - 1) != std::string_view::npos &&
            path.find("//") == std::string_view::npos && slash != std::string_view::npos && dot > slash + 1 &&
            path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+}
+
+/// A player can also send a short ground BlendSpace key. Action sequences cannot.
+bool valid_player_loop(std::string_view path) {
+    return player_blend_key(path) || valid_locomotion_animation(path);
 }
 
 /// Outfits use only stock character and item folders.
@@ -484,6 +490,15 @@ void append_pose(std::vector<std::uint8_t>& bytes, const Pose& pose) {
     }
 }
 
+/// Keep the 28-byte player pose. A heading in hundredths of a degree leaves two bytes for animation.
+void append_player_pose(std::vector<std::uint8_t>& bytes, const Pose& pose) {
+    for (const float axis : {pose.x, pose.y, pose.z, pose.velocity.x, pose.velocity.y, pose.velocity.z})
+        append_scalar(bytes, axis);
+    append(bytes, static_cast<std::uint16_t>(18000 + std::lround(std::remainder(pose.yaw, 360.0f) * 100)));
+    append(bytes, static_cast<std::uint8_t>(std::lround(pose.stride.speed * 255)));
+    append(bytes, static_cast<std::uint8_t>(std::lround(pose.stride.rate * 64)));
+}
+
 /// Validates the stock visual kind and the measured launch point without sanitizing invalid motion.
 bool valid_projectile_spawn(const StockProjectileSpawn& spawn) {
     const auto& pose = spawn.pose;
@@ -701,6 +716,19 @@ public:
                scalar(value.velocity.z, VelocityLimit);
     }
 
+    /// Decode only the player format. Stationary peers cannot keep running after a stop.
+    bool player_pose(Pose& value) {
+        std::uint16_t heading{}; // Centidegrees offset by 180 degrees.
+        std::uint8_t speed{}, rate{}; // Blend axis and playback multiplier.
+        if (!scalar(value.x, CoordinateLimit) || !scalar(value.y, CoordinateLimit) ||
+            !scalar(value.z, CoordinateLimit) || !scalar(value.velocity.x, VelocityLimit) ||
+            !scalar(value.velocity.y, VelocityLimit) || !scalar(value.velocity.z, VelocityLimit) ||
+            !read(heading) || heading > 36000 || !read(speed) || !read(rate)) return false;
+        value.yaw = (heading - 18000) / 100.0f;
+        value.stride = has_velocity(value) ? Stride{speed / 255.0f, rate / 64.0f} : Stride{};
+        return true;
+    }
+
     /// Rejects trailing data after a packet is decoded.
     bool empty() const { return size_ == 0; }
 
@@ -912,7 +940,7 @@ bool read_locomotion_animation(Reader& reader, std::shared_ptr<const std::string
         return changed;
     }
     std::string path; // Resolve the asset on the receiving game thread.
-    if (!reader.text(path) || !reader.empty() || !valid_locomotion_animation(path) || (output && *output == path)) {
+    if (!reader.text(path) || !reader.empty() || !valid_player_loop(path) || (output && *output == path)) {
         return false;
     }
     output = std::make_shared<const std::string>(std::move(path));
@@ -1370,6 +1398,12 @@ std::optional<Pose> Session::valid_sample(Pose pose) {
         !valid_scalar(pose.velocity.z, VelocityLimit)) {
         pose.velocity = {};
     }
+    if (!has_velocity(pose) || !std::isfinite(pose.stride.speed) || !std::isfinite(pose.stride.rate)) {
+        pose.stride = {};
+    } else {
+        pose.stride.speed = std::clamp(pose.stride.speed, 0.0f, 1.0f);
+        pose.stride.rate = std::clamp(pose.stride.rate, 0.0f, 255.0f / 64);
+    }
     return pose;
 }
 
@@ -1498,6 +1532,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
     if (pending_settlement_ && (stopped || (!moving && elapsed >= SettleIntervalMs))) {
         auto settled = *pose;
         settled.velocity = {};
+        settled.stride = {};
         send_local_pose(settled, true);
         last_motion_ms_ = now_ms;
         pending_settlement_ = false;
@@ -1584,7 +1619,7 @@ void Session::send_map() {
     if (local_.map) {
         append(bytes, local_.level);
         append(bytes, static_cast<std::uint8_t>(local_.campaign));
-        append_pose(bytes, local_.pose);
+        append_player_pose(bytes, local_.pose);
     } else if (retry_enemy_map_) {
         append(bytes, assigned_enemy_generation_); // Only the current delegated owner can reserve this assignment.
     }
@@ -1629,7 +1664,7 @@ void Session::send_local_pose(const Pose& pose, bool reliable) {
         auto bytes = packet(Kind::movement);
         append(bytes, local_.epoch);
         append(bytes, local_.sequence);
-        append_pose(bytes, local_.pose);
+        append_player_pose(bytes, local_.pose);
         enqueue(host_peer_, reliable, std::move(bytes), local_id_);
     }
 }
@@ -1860,7 +1895,7 @@ void Session::send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subj
     append(bytes, subject);
     append(bytes, appearance);
     append(bytes, presence.sequence);
-    append_pose(bytes, presence.pose);
+    append_player_pose(bytes, presence.pose);
     enqueue(viewer, reliable, std::move(bytes), subject);
     if (entering) {
         send_assets(viewer, viewer_epoch, subject, presence, appearance);
@@ -1903,7 +1938,7 @@ void Session::queue_motion(PeerId viewer, std::uint32_t epoch, std::uint32_t app
         if (!sample) return;
         append(bytes, appearance);
         append(bytes, sample->sequence);
-        append_pose(bytes, sample->pose);
+        append_player_pose(bytes, sample->pose);
         return;
     }
     if (!sample) return;
@@ -1912,7 +1947,7 @@ void Session::queue_motion(PeerId viewer, std::uint32_t epoch, std::uint32_t app
     append(bytes, epoch);
     append(bytes, appearance);
     append(bytes, sample->sequence);
-    append_pose(bytes, sample->pose);
+    append_player_pose(bytes, sample->pose);
     enqueue(viewer, false, std::move(bytes));
 }
 
@@ -1930,7 +1965,7 @@ void Session::receive_motion(const std::uint8_t* bytes, std::size_t size) {
     const auto count = reader.remaining() / MotionRowBytes;
     for (std::size_t i = 0; i < count; ++i) {
         auto& row = rows[i];
-        if (!reader.read(row.appearance) || !row.appearance || !reader.read(row.sequence) || !reader.pose(row.pose)) return;
+        if (!reader.read(row.appearance) || !row.appearance || !reader.read(row.sequence) || !reader.player_pose(row.pose)) return;
         for (std::size_t j = 0; j < i; ++j) if (rows[j].appearance == row.appearance) return;
     }
     for (std::size_t i = 0; i < count; ++i) {
@@ -2037,7 +2072,7 @@ void Session::publish_local_details(const LocalPlayer& player) {
     }
     const auto& gait = player.locomotion_animation;
     const auto clip = gait && !gait->empty() ? gait : nullptr;
-    if (changed_detail(local_.locomotion_animation, clip) && (!clip || valid_locomotion_animation(*clip))) {
+    if (changed_detail(local_.locomotion_animation, clip) && (!clip || valid_player_loop(*clip))) {
         local_.locomotion_animation = clip;
         forward_detail(local_id_, local_, local_appearance_, Detail::locomotion_animation);
     }
@@ -4691,7 +4726,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         std::uint8_t campaign{};
         if (!reliable || !newer_epoch(epoch, guest.presence.epoch) || !reader.read(next.map) ||
             (next.map && (!reader.read(next.level) || next.level > 1000 || !reader.read(campaign) ||
-                          campaign > static_cast<std::uint8_t>(Campaign::deep) || !reader.pose(next.pose)))) {
+                          campaign > static_cast<std::uint8_t>(Campaign::deep) || !reader.player_pose(next.pose)))) {
             return;
         }
         std::uint32_t retry_generation{};
@@ -4766,7 +4801,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         std::uint16_t sequence{};
         Pose pose{};
         if (!reader.read(sequence) || !newer(sequence, guest.presence.sequence) ||
-            !reader.pose(pose) || !reader.empty()) {
+            !reader.player_pose(pose) || !reader.empty()) {
             return;
         }
         // Refresh authoritative reach even when the observers already have this exact reliable pose.
@@ -5104,7 +5139,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         return;
     }
     Presence next{local_.map, appearance};
-    if (!reader.read(next.sequence) || !reader.pose(next.pose) || !reader.empty()) {
+    if (!reader.read(next.sequence) || !reader.player_pose(next.pose) || !reader.empty()) {
         return;
     }
     if (kind == Kind::appear) {

@@ -1691,12 +1691,25 @@ std::string action_voice_path(std::int32_t index, AActor* listener, bool masculi
     return "/Game/MadeInAbyss/Sounds/CueVoice/" + std::string(japanese ? "ja/" : "en/") + bank + wave + "." + wave;
 }
 
+/// The ground, wall and rope sequences carry the same impact with different timing and offsets.
+bool mining_action(std::string_view path) {
+    if (path.ends_with("_Bkpk")) path.remove_suffix(5); // Backpack variant of the same strike.
+    return path.starts_with("/Game/MadeInAbyss/Characters/Seeker/Animations/") &&
+           (path.ends_with("_Pickel_Dig") || path.ends_with("_Pickel_Dig2"));
+}
+
+/// Wall Dig2 stores its two markers one float apart. Match the playback clock's millisecond precision.
+float mining_impact_time(float seconds) {
+    return std::round(seconds * 1000.0f) / 1000.0f;
+}
+
 /// Reads audio cues without executing animation notifies on the remote actor.
 void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAnimation& action,
                         AActor* listener, bool masculine) {
     constexpr auto movement_sound = 0; // SDK EActionSeKind.
     constexpr auto damage_sound = 3;
     constexpr auto weapon_sound = 4;
+    constexpr auto gimmick_sound = 5; // EActionSeKind::ACTION_GIMMICK.
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
     const auto end = action_clip_end(action, playback.length);
     std::size_t count = 0;
@@ -1736,6 +1749,8 @@ void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAni
                     continue;
                 }
                 cue.weapon = *weapon;
+            } else if (kind == gimmick_sound) {
+                if (*id != 2 || !mining_action(action.asset)) continue;
             } else if ((kind != damage_sound || *id > 5) &&
                        (kind != movement_sound || (*id != 0 && *id != 4))) {
                 continue;
@@ -1749,7 +1764,7 @@ void read_action_sounds(ActionPlayback& playback, UObject* clip, const ActionAni
         }
         if ((cue.kind >= 0 || !cue.asset.empty()) && std::isfinite(cue.volume) && cue.volume > 0.0f && cue.volume <= 4.0f &&
             std::isfinite(cue.pitch) && cue.pitch > 0.0f && cue.pitch <= 4.0f) {
-            cue.at = *time;
+            cue.at = cue.kind == gimmick_sound ? mining_impact_time(*time) : *time;
             playback.sounds[count++] = std::move(cue);
         }
     }
@@ -2345,8 +2360,9 @@ bool valid_remote_effect(const CharacterEffect& effect) {
         !std::isfinite(effect.trail_width) || effect.trail_width < 0.0f || effect.trail_width > 10.0f) {
         return false;
     }
-    const bool silkfang_root = effect.anchor == EffectAnchor::body && effect.socket == "@00" &&
-        effect.trail_start.empty() && effect.trail_end.empty() && stock_silkfang_burst(effect.asset);
+    const bool notify_root = effect.anchor == EffectAnchor::body && effect.socket == "@00" &&
+        effect.trail_start.empty() && effect.trail_end.empty() &&
+        (stock_silkfang_burst(effect.asset) || effect.asset == StockMiningDebris);
     constexpr std::string_view RegEffects = "/Game/MadeInAbyss/Effects/Character/Reg/";
     std::string_view reg_asset = effect.asset;
     const bool reg_socket = effect.anchor == EffectAnchor::body && effect.trail_start.empty() &&
@@ -2358,7 +2374,7 @@ bool valid_remote_effect(const CharacterEffect& effect) {
                 (effect.socket == "base-R-Forearm" && reg_asset == "PS_Reg_Atk5_01.PS_Reg_Atk5_01");
         }();
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
-        if (name == &effect.socket && (silkfang_root || reg_socket || uses_stock_root_socket(effect) ||
+        if (name == &effect.socket && (notify_root || reg_socket || uses_stock_root_socket(effect) ||
                                        uses_stock_curse_socket(effect) || uses_stock_poison_socket(effect))) {
             continue;
         }
@@ -2576,6 +2592,7 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
         effect.asset = item_name(particle->GetPathName());
         const bool allowed = silkfang_shot ? stock_silkfang_burst(effect.asset) :
             std::string_view(effect.asset).starts_with(StockItemEffects) || effect.asset == StockAssaultParticle ||
+            (effect.asset == StockMiningDebris && mining_action(action.asset)) ||
             (extra_stock && extra_stock(effect.asset));
         if (!allowed) {
             continue;
@@ -2593,7 +2610,8 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
                 attached = scalar(data.type, L"Attached", L"BoolProperty", sizeof(std::uint32_t), extent);
             }
             const bool detached = attached && !static_cast<FBoolProperty*>(attached)->GetPropertyValueInContainer(notify);
-            playback.particles[count++] = ActionParticle{std::move(effect), *at, detached};
+            const float when = effect.asset == StockMiningDebris ? mining_impact_time(*at) : *at;
+            playback.particles[count++] = ActionParticle{std::move(effect), when, detached};
         }
     }
 }

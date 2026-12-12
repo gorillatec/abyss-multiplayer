@@ -1714,6 +1714,41 @@ void routes_authored_swing_bursts_only_through_actions() {
             "the route matches only the exact stock package and object");
 }
 
+/// A guest's excavation reaches the host and a same-map viewer as a single action.
+void mining_feedback_uses_action_only() {
+    Network net{A, B, C};
+    auto miner = sample(First);
+    for (auto peer : {Host, A, B, C}) net.sessions[peer].update(sample(peer == C ? Second : First), 0);
+    net.flush();
+
+    CharacterEffect debris;
+    debris.asset = StockMiningDebris;
+    debris.socket = "@00";
+    debris.instance = 1;
+    require(authored_swing_burst(debris.asset) && !uses_stock_root_socket(debris),
+            "the local animation owns debris without allowing a remote root emitter");
+    const std::string path = "/Game/MadeInAbyss/Characters/Seeker/Animations/WallClimb/"
+                             "A_Seeker_C_WallClimb_Pickel_Dig.A_Seeker_C_WallClimb_Pickel_Dig";
+    for (unsigned strike : {1u, 2u}) {
+        miner.action_animation = std::make_shared<ActionAnimation>(ActionAnimation{path, strike, 0, 1, 0, 4.0f / 3.0f});
+        net.sessions[A].update(miner, strike * 100);
+        const auto action = take(net.sessions[A]);
+        require(action.reliable && action.peer == Host && !net.sessions[A].next_packet(),
+                "one reliable action per dig and no separate effect packet");
+        deliver(net.sessions[Host], A, action);
+        net.flush();
+        for (auto peer : {Host, B}) {
+            const auto remote = visible(net.sessions[peer], A);
+            require(remote && remote->action_animation && remote->action_animation->instance == strike &&
+                    remote->action_animation->asset == path && !remote->effects,
+                    "both viewers get the exact repeated clip without a duplicate particle");
+        }
+        require(!visible(net.sessions[C], A) && !visible(net.sessions[A], A), "no distant or local mining replay");
+        net.sessions[A].update(miner, strike * 100 + 20);
+        require(!net.sessions[A].next_packet(), "no mining playhead updates");
+    }
+}
+
 // Stock item bursts and audited blood particles can attach to the stock root socket.
 void replicates_stock_root_socket() {
     Network net{A, B};
@@ -6379,6 +6414,7 @@ int main() {
     replicates_held_items_and_actions();
     replicates_cosmetic_effects();
     routes_authored_swing_bursts_only_through_actions();
+    mining_feedback_uses_action_only();
     shares_companion_combat_details();
     replicates_stock_root_socket();
     coalesces_cosmetic_backlog();

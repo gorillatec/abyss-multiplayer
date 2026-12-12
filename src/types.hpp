@@ -718,7 +718,7 @@ struct LootBodyTransform {
     }
 };
 
-/// Stock overlap primitive in world centimeters, independent of the rendered mesh.
+/// Stock overlap volume in world centimetres. Carcasses use an enclosing sphere before the mesh query.
 struct LootReach {
     std::array<float, 3> offset{}; ///< The collision center relative to the authoritative anchor, in world axes.
     float radius{}; ///< A zero radius marks a display-only source.
@@ -897,8 +897,9 @@ inline bool close_to_loot(const Pose& player, const LootVisual& item) {
     return overlaps_loot(player, loot_forward(player), item);
 }
 
-/// Selects the nearest anchor among overlapping claimable host sources.
-inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player) {
+/// Only nearby carcasses need an exact physics query. A missed body cannot mask another pickup.
+template<class TouchesCarcass>
+inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player, TouchesCarcass touches) {
     if (view.map != map) return 0;
     const auto forward = loot_forward(player);
     float closest{};
@@ -906,10 +907,10 @@ inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& p
     for (const auto& item : view.items) {
         if (!overlaps_loot(player, forward, item)) continue;
         const auto distance = loot_distance_squared(player, item.pose);
-        if (!id || distance <= closest) {
-            closest = distance;
-            id = item.id;
-        }
+        if (id && distance > closest) continue;
+        if (item.kind == LootKind::corpse && !touches(item)) continue;
+        closest = distance;
+        id = item.id;
     }
     return id;
 }

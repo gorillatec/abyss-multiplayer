@@ -3607,6 +3607,8 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
 
 /// Reads and presents host-owned enemy state without constructing a gameplay enemy on guests.
 class EnemyMirror {
+    /// The display mesh is either a live blocker, a projectile target, or a nonblocking pickup.
+    enum class Collision { pawn, bird, carcass };
     BirdAttackPoses bird_poses_; ///< Mesh lean is sampled by the existing bird movement stream.
     /// Preserve Unreal's world-space pitch and roll on the stock bird mesh.
     static std::array<std::uint8_t, 2> flight_angles(const std::array<float, 3>& rotation) {
@@ -4296,9 +4298,12 @@ private:
     void present_corpse(AActor* actor, Replica& replica, const LootVisual& corpse,
                         float blend, ULONGLONG now, GameBridge::Log log) {
         replica.death_appearance.update(actor, now, corpse.fade_ms, !corpse.fade_ms, log);
+        if (corpse.fade_ms && actor->GetActorEnableCollision()) actor->SetActorEnableCollision(false);
         if (!replica.corpse_checked) {
             replica.corpse_checked = true;
-            auto* mesh = object_field(object_field(actor, L"SkeletalMeshComponent"), L"SkeletalMesh");
+            auto* body = object_field(actor, L"SkeletalMeshComponent");
+            auto* mesh = object_field(body, L"SkeletalMesh");
+            if (!corpse.fade_ms) bind_carcass(actor, body, mesh);
             const auto& assets = replica.presentation;
             auto* clip = assets && stock_enemy_animation(replica.mesh, assets->death) ?
                 load_typed_asset(assets->death, L"/Script/Engine.AnimSequence", L"AnimSequence") : nullptr;
@@ -4629,12 +4634,19 @@ private:
         }
     }
 
-    /// Uses stock physics shapes for ordinary enemy movement collision and to receive shots on the Corpse-Weeper.
-    static bool bind_enemy_pawn_collision(AActor* actor, UObject* body, UObject* mesh, bool bird) {
+public:
+    /// Dead visuals answer object queries without blocking movement or triggering local pickup scripts.
+    static void bind_carcass(AActor* actor, UObject* body, UObject* mesh) {
+        if (body && mesh) bind_enemy_collision(actor, body, mesh, Collision::carcass);
+    }
+
+private:
+    /// Use the shipped physics asset for both the living enemy and its dismantleable body.
+    static bool bind_enemy_collision(AActor* actor, UObject* body, UObject* mesh, Collision mode) {
         auto* physics = object_field(mesh, L"PhysicsAsset");
         auto* physics_type = static_cast<UClass*>(find(L"/Script/Engine.PhysicsAsset"));
         if (!physics || !usable(physics_type) || !physics->IsA(physics_type)) return false;
-        constexpr std::uint8_t Pawn = 2; // Stock MIA_EnemyCapsule object type.
+        constexpr std::uint8_t WorldStatic = 0, Pawn = 2;
         constexpr std::uint8_t PawnPlayer = 29, PawnCharacter = 30; // Stock GameTraceChannel16 and 17.
         constexpr std::uint8_t EnemyBody = 20, DynamicItem = 23; // Stock MIA_EnemyMesh and firearm round channels.
         constexpr std::uint8_t Ignore = 0, Block = 2; // UE4.25 ECollisionResponse.
@@ -4655,8 +4667,9 @@ private:
             body->ProcessEvent(call, frame.data());
             return true;
         };
+        const auto object_type = mode == Collision::carcass ? WorldStatic : mode == Collision::bird ? EnemyBody : Pawn;
         if (!set(L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels", L"NewResponse", Ignore) ||
-            !set(L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", bird ? EnemyBody : Pawn)) return false;
+            !set(L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", object_type)) return false;
 
         auto* overlap = function(L"/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents", 1, 8);
         if (!overlap || !body->IsA(static_cast<UClass*>(overlap->GetOuterPrivate()))) return false;
@@ -4672,8 +4685,8 @@ private:
         auto* change = channel ? field(response, L"NewResponse") : nullptr;
         if (!change) return false;
         for (const auto collision_channel : {Pawn, PawnPlayer, PawnCharacter, DynamicItem}) {
-            // The bird follows the owner's pose unswept and needs a block only for the projectile query channel.
-            if (bird ? collision_channel != DynamicItem : collision_channel == DynamicItem) continue;
+            // Carcasses ignore all channels. Birds block only the projectile query channel.
+            if (mode == Collision::carcass || (mode == Collision::bird) != (collision_channel == DynamicItem)) continue;
             frame.fill(std::byte{});
             *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = collision_channel;
             *change->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = Block;
@@ -4744,7 +4757,8 @@ private:
                 const bool plant = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
                 if (!plant && !enemy.animation) bind_idle(body, mesh, enemy.mesh);
                 if (enemy.health.current > 0.0f && enemy.mesh != DeepOzenMesh) {
-                    const bool collision = bind_enemy_pawn_collision(actor, body, mesh, enemy.mesh == StockCorpseWeeperMesh);
+                    const auto mode = enemy.mesh == StockCorpseWeeperMesh ? Collision::bird : Collision::pawn;
+                    const bool collision = bind_enemy_collision(actor, body, mesh, mode);
                     if (log && stock_silkfang_mesh(enemy.mesh)) {
                         log(collision ? "Guest Silkfang stock movement collision enabled." :
                                         "Guest Silkfang stock movement collision unavailable.");
@@ -7743,9 +7757,6 @@ struct GameBridge::Impl {
             auto* controller = object_field(player, L"Controller");
             if (controller && !stock_menu_flag(controller, L"bShowedMenu") &&
                 !stock_menu_flag(controller, L"bOpenedSystemMenu") && !stock_menu_flag(controller, L"bIsEventPlay")) {
-                const auto nearby = nearest_loot(*view, map, pose);
-                const auto item = std::find_if(view->items.begin(), view->items.end(),
-                    [nearby](const LootVisual& row) { return row.id == nearby; });
                 auto* interaction = object_field(player, L"GimmickInteraction");
                 auto* current = object_field(interaction, L"CurrentGimmick");
                 const bool stock = !interaction || (current && !loot_native.suppressed_loot(current));
@@ -7762,6 +7773,12 @@ struct GameBridge::Impl {
                     }
                     return;
                 }
+                std::optional<std::vector<UObject*>> contacts; // Query only when at least one body is nearby.
+                const auto nearby = stock ? 0u : nearest_loot(*view, map, pose, [&](const LootVisual& row) {
+                    if (!contacts) contacts = SharedLootNative::carcass_contacts(player, pose);
+                    return loot_display.touches_carcass(world, row, enemy_mirror, *contacts);
+                });
+                const auto item = std::ranges::find(view->items, nearby, &LootVisual::id);
                 loot_prompt.update(player, nearby, item == view->items.end() ? LootKind::ground : item->kind, stock);
                 const bool selected_prompt = prompted && prompted == nearby;
                 const auto claim = shortcut || (!stock && (interact_key || selected_prompt)) ? nearby : 0;
@@ -7790,7 +7807,9 @@ struct GameBridge::Impl {
                     }
                     const auto dx = item->pose.x - pose.x;
                     const auto dy = item->pose.y - pose.y;
-                    if (!ore && std::hypot(dx, dy) > 1.0f) {
+                    // A carcass anchor can be behind the player while their box touches the tail.
+                    // Keep the valid heading through the cut so the host checks the same contact.
+                    if (!ore && item->kind != LootKind::corpse && std::hypot(dx, dy) > 1.0f) {
                         player->K2_SetActorRotation({0, std::atan2(dy, dx) / DegreesToRadians, 0}, true);
                     }
                     loot_action = LootAction{claim, *animation,

@@ -200,6 +200,19 @@ class SharedLootDisplay {
     }
 
 public:
+    /// The same host row can be a newly killed enemy or a body loaded on rejoin.
+    bool touches_carcass(UWorld* world, const LootVisual& item, const EnemyMirror& enemies,
+                         std::span<UObject* const> contacts) const {
+        if (contacts.empty()) return false;
+        auto* actor = item.enemy ? enemies.visual_enemy(item.enemy, world) : nullptr;
+        if (!actor) {
+            const auto found = display_.find(item.id);
+            if (found == display_.end() || found->second.kind != LootKind::corpse) return false;
+            actor = static_cast<AActor*>(found->second.actor.Get());
+        }
+        return SharedLootNative::stock_corpse_reachable(actor, contacts);
+    }
+
     /// Reconciles display-only loot actors with the authoritative same-map roster.
     void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies,
               const SharedLootNative& native, ULONGLONG now, GameBridge::Log log) {
@@ -231,6 +244,7 @@ public:
                 }
                 if (carve_loot(entry->second.kind)) {
                     const bool corpse = entry->second.kind == LootKind::corpse;
+                    if (corpse && (!item || item->fade_ms) && actor->GetActorEnableCollision()) actor->SetActorEnableCollision(false);
                     death.update(actor, now, item ? item->fade_ms : 0, corpse && item && !item->fade_ms, log,
                                  corpse ? MaxCorpseFadeMs : MaxFishFadeMs);
                 }
@@ -541,6 +555,7 @@ private:
             ready = spawn_remote_effect(marker_slot, actor, effect);
         } else if (ready && item.kind == LootKind::corpse) {
             ready = corpse_pose(component, mesh, item.mesh);
+            if (ready) EnemyMirror::bind_carcass(actor, component, mesh);
         } else if (ready && item.kind == LootKind::ore) {
             ready = apply_ore_scale(component);
         }

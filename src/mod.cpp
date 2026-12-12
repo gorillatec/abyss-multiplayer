@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.99");
+        ModVersion = STR("0.1.100");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -173,13 +173,7 @@ public:
             }
         }
         if (steam_ready_) {
-            if (leave) {
-                joining_public_ = false;
-                public_join_failed_ = false;
-                cancel_server_launch();
-                persist_native_save();
-                transport_.leave();
-            }
+            if (leave) leave_session();
             transport_.tick();
             sync_role();
             receive_events();
@@ -202,7 +196,7 @@ public:
         const auto pvp_contact = session_.pvp_enabled() ? game_.take_pvp_contact() : std::nullopt;
         GameBridge::RetryHold retry;
         auto local = game_.local_player(&retry);
-        service_server_saves(local);
+        service_server_saves();
         if (transport_.lobby_server_id() && game_.title_menu_ready() && !game_.server_save_active() &&
             (role_ == SessionRole::host || guest_save_ready_)) {
             transport_.leave();
@@ -364,7 +358,7 @@ private:
         std::optional<HostedServer> source; ///< Set while duplicating an existing hosted world.
         PeerId guest_host{}; ///< Set when booting the local guest's copy of a remote world.
         bool invite{};
-        bool fork_current{}; ///< Copy the playable pawn when starting a brand-new server.
+        bool create_only{}; ///< Never open an occupied slot for a newly allocated server.
         bool flushing{}; ///< Wait for the previous native world before replacing its slot.
     };
 
@@ -381,12 +375,12 @@ private:
         view.hosting = hosting;
         view.public_game = hosting && transport_.is_public_lobby();
         view.active_server = hosted_ ? hosted_->id : 0;
-        view.busy = transport_.lobby_pending() || pending_server_save_.has_value() || restoring_;
+        view.busy = transport_.lobby_pending() || pending_server_save_.has_value() || restoring_ || returning_;
         view.host_world_ready = hosting && positions_.has_value() && local && !restoring_;
         view.can_change_rules = hosting && (hosted_.has_value() || view.host_world_ready);
         const bool playable = local && local->campaign != Campaign::unknown;
         view.can_create = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
-                          (playable || game_.title_menu_ready()) && !restoring_ && !pending_server_save_;
+                          (playable || game_.title_menu_ready()) && !view.busy;
         view.can_start_server = view.can_create;
         view.server_name = hosted_ ? wide_name(hosted_->name) : transport_.lobby_name();
         if (view.server_name.empty() && positions_) view.server_name = wide_name(positions_->server_name());
@@ -409,7 +403,7 @@ private:
         view.can_invite = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
                           !transport_.lobby_full() && (hosting || view.can_create);
         view.can_browse_public = steam_ready_ && role_ == SessionRole::idle && !view.busy;
-        view.pending_invite = steam_ready_ && !transport_.lobby_pending() && role_ == SessionRole::idle &&
+        view.pending_invite = steam_ready_ && !view.busy && role_ == SessionRole::idle &&
                               transport_.has_pending_invite();
         view.joining_public = joining_public_;
         view.public_join_failed = public_join_failed_;
@@ -461,7 +455,7 @@ private:
     bool queue_world_launch(PendingServerSave pending) {
         const auto id = transport_.local_id();
         const bool active = game_.server_save_active();
-        if (pending_server_save_ || restoring_ || (!active && (pending.flushing || hosted_))) return false;
+        if (pending_server_save_ || restoring_ || returning_ || (!active && (pending.flushing || hosted_))) return false;
         pending.request = ++next_server_save_request_;
         if (active && !pending.flushing) {
             pending.flushing = true;
@@ -473,10 +467,10 @@ private:
             const auto owner = pending.guest_host ? pending.guest_host : id;
             const auto slot = server_save_slot(id, owner, pending.target.id);
             if (!save_locations() || !game_.request_server_save({ServerSaveOperation::launch, slot, {},
-                    pending.target.campaign, pending.fork_current, pending.request})) return false;
+                    pending.target.campaign, pending.create_only, pending.request})) return false;
             if (!pending.guest_host) {
                 transport_.leave();
-                sync_role();
+                sync_role(true); // This leave is part of a switch, not an exit to the title.
             }
             game_.request_menu(false, true);
         }
@@ -485,9 +479,9 @@ private:
     }
 
     /// Queues an isolated native load before advertising the hosted world to Steam.
-    bool launch_hosted_server(HostedServer server, bool fork_current, bool invite) {
+    bool launch_hosted_server(HostedServer server, bool create_only, bool invite) {
         if (!server_store_ || transport_.lobby_pending() || role_ == SessionRole::guest) return false;
-        return queue_world_launch({0, std::move(server), {}, 0, invite, fork_current});
+        return queue_world_launch({0, std::move(server), {}, 0, invite, create_only});
     }
 
     /// A late completion must never start or rejoin a lobby after Leave.
@@ -497,7 +491,7 @@ private:
         pending_server_save_.reset();
     }
 
-    /// Publishes a created world only after the native game has loaded or copied its dedicated save.
+    /// Publish only after the game opens the new server's own campaign.
     void create_hosted_server(std::string_view name, bool public_lobby, bool invite,
                               const std::optional<LocalPlayer>& local) {
         if (!server_store_ || pending_server_save_ || (!local && !game_.title_menu_ready())) return;
@@ -505,22 +499,20 @@ private:
         const auto preferences = active_profile(campaign);
         auto server = server_store_->create(name, campaign, public_lobby, preferences.pvp_enabled(),
                                              preferences.carry_dead_enabled());
-        if (!server || !launch_hosted_server(*server, local.has_value(), invite)) {
+        if (!server || !launch_hosted_server(*server, true, invite)) {
             write_log("Could not prepare an isolated multiplayer server save.");
         }
     }
 
     /// Resumes a remote world's local save only after the host's Steam socket is authenticated.
-    void launch_guest_save(const std::optional<LocalPlayer>& local) {
-        if (role_ != SessionRole::guest || !guest_host_ || guest_save_ready_ || pending_server_save_) return;
+    void launch_guest_save() {
+        if (role_ != SessionRole::guest || !guest_host_ || guest_save_ready_ || pending_server_save_ || returning_) return;
         const auto server_id = transport_.lobby_server_id();
         if (!server_id) {
-            if (local) guest_save_ready_ = true; // Existing in-game join route for older hosts.
-            else if (game_.title_menu_ready()) {
-                write_log("This host must start a server with a dedicated save before title-screen joining.");
-                transport_.leave();
-                sync_role();
-            }
+            write_log("The host did not provide a multiplayer save ID. Leaving the current character unchanged.");
+            public_join_failed_ = true;
+            transport_.leave();
+            sync_role();
             return;
         }
         HostedServer target;
@@ -535,8 +527,14 @@ private:
     }
 
     /// Finishes one validated native-save transaction and preserves unrelated lobby state.
-    void service_server_saves(const std::optional<LocalPlayer>& local) {
+    void service_server_saves() {
         while (const auto result = game_.take_server_save_result()) {
+            if (result->operation == ServerSaveOperation::return_title) {
+                returning_ = false;
+                write_log(result->success ? "Multiplayer session closed. Returned to title." :
+                                            "Could not safely return to title. Retry with F8.");
+                continue;
+            }
             if (result->operation == ServerSaveOperation::persist && !result->request) {
                 if (!result->success) write_log("Could not write the current multiplayer world to its native save.");
                 continue;
@@ -570,6 +568,7 @@ private:
                 else {
                     write_log("Could not load the dedicated guest save.");
                     public_join_failed_ = true;
+                    if (game_.server_save_active()) request_title_return();
                     transport_.leave();
                     sync_role();
                 }
@@ -578,12 +577,12 @@ private:
                 write_log("Could not start the saved multiplayer world.");
             }
         }
-        launch_guest_save(local);
+        launch_guest_save();
     }
 
     /// Persists the currently loaded multiplayer slot without touching any numbered game save.
     bool persist_native_save() {
-        if (!game_.server_save_active() || pending_server_save_ || restoring_) return false;
+        if (!game_.server_save_active() || pending_server_save_ || restoring_ || returning_) return false;
         if (game_.request_server_save({ServerSaveOperation::persist, {}, {}, Campaign::unknown, false, 0})) return true;
         write_log("Could not queue a native multiplayer save.");
         return false;
@@ -608,19 +607,32 @@ private:
         } else hosted_->runtime_seconds = previous;
     }
 
+    /// A single queued exit covers the hotkey, the menu and a guest losing their host.
+    void request_title_return() {
+        if (returning_) return;
+        game_.request_menu(false, true);
+        returning_ = game_.request_server_save({ServerSaveOperation::return_title, {}, {}});
+        if (!returning_) write_log("Could not queue the return to title. Retry with F8.");
+    }
+
+    /// Cancel a pending connection without sending a single-player game back to the title.
+    void leave_session() {
+        joining_public_ = public_join_failed_ = false;
+        const bool starting = pending_server_save_ && !pending_server_save_->source;
+        cancel_server_launch();
+        if (game_.server_save_active() || starting) request_title_return();
+        transport_.leave();
+        sync_role();
+    }
+
     /// Evaluates one local menu command using the current Steam role and gameplay snapshot.
     void apply_menu(const MenuCommand& command, const std::optional<LocalPlayer>& local, std::uint64_t now) {
         const auto id = transport_.local_id();
         if (command.action == MenuAction::leave) {
-            cancel_server_launch();
-            if (role_ != SessionRole::idle) {
-                persist_native_save();
-                transport_.leave();
-                sync_role();
-                game_.request_menu(false, true);
-            }
+            leave_session();
             return;
         }
+        if (returning_ || pending_server_save_) return;
         if (command.action == MenuAction::invite) {
             if (steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest && !transport_.lobby_full()) {
                 if (role_ == SessionRole::host) transport_.host_or_invite();
@@ -925,9 +937,12 @@ private:
     }
 
     /// Starts a fresh gameplay roster when a new Steam role takes effect.
-    void sync_role() {
+    void sync_role(bool switching_server = false) {
         const auto role = session_role(transport_.role());
         if (role != role_) {
+            if (role == SessionRole::idle && !switching_server && game_.server_save_active() &&
+                (role_ == SessionRole::host || guest_save_ready_ || pending_server_save_))
+                request_title_return();
             cancel_server_launch();
             /// Record the lobby role before the current map's simulation assignment is known.
             game_.set_spawn_role(role == SessionRole::host, false);
@@ -1055,6 +1070,7 @@ private:
     std::optional<PendingServerSave> pending_server_save_; // One native load or copy at a time.
     PeerId guest_host_{}; // Set only for the authenticated connection to the lobby host.
     bool guest_save_ready_{}; // Admission waits until the guest's isolated world has loaded.
+    bool returning_{}; // Reject new menu actions until title travel finishes or fails.
     std::uint64_t hosted_since_{}; // Monotonic anchor for the current total play time.
     std::uint64_t next_server_save_request_{};
     std::uint64_t next_native_save_{};

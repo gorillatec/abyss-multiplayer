@@ -2,21 +2,23 @@
 class NativeServerSave {
 public:
     bool active() const noexcept { return active_.load(); }
+    bool loading() const { return launch_.has_value(); }
     UObject* instance() const { return instance_.Get(); }
     /// Only the game thread uses this to keep Continue out of an active server load.
     bool leaving_title() const { return launch_ && launch_->from_title; }
 
-    /// A host checkpoint must not skip character creation or the first quest briefing.
-    bool in_opening() const {
+    /// The first stock save comes after character setup, before the first descent briefing.
+    bool in_opening(bool creation_only = false) const {
         auto* game = instance();
         auto* field = game_property(game, L"PlayEventNo", L"IntProperty", sizeof(std::int32_t));
         if (!field) return false;
         const auto event = *field->ContainerPtrToValuePtr<std::int32_t>(game);
-        const int first_descent = campaign_ == Campaign::hello ? 100210 : 200210;
-        return event >= opening_event(campaign_) && event < first_descent;
+        const bool hello = campaign_ == Campaign::hello;
+        const int end = creation_only ? (hello ? 100120 : 200120) : (hello ? 100210 : 200210);
+        return event >= opening_event(campaign_) && event < end;
     }
 
-    /// Captures the current world or loads the server's own native snapshot.
+    /// The server slot alone selects an existing character or the campaign opening.
     std::optional<bool> launch(UWorld* world, ServerSaveCommand command, bool playable, GameBridge::Log log) {
         const auto fail = [log](const char* reason) {
             if (log) log(reason);
@@ -29,24 +31,22 @@ public:
         if (command.campaign != Campaign::deep && command.campaign != Campaign::hello)
             return fail("Server save launch: the lobby advertised an unknown campaign.");
         const bool title_world = title(world);
+        if (!title_world && !playable && !active())
+            return fail("Server save launch: wait for the title screen or a playable world.");
         if (active() && command.slot == slot_ && !title_world) {
+            if (command.create_only) return fail("Server save launch: this server is already open.");
             if (campaign_ != command.campaign || player_campaign(world) != campaign_)
                 return fail("Server save launch: the loaded campaign differs from the lobby campaign.");
             return true;
         }
         const auto exists = slot_exists(command.slot);
         if (!exists) return fail("Server save launch: native save-slot lookup was unavailable.");
-        if (*exists && command.fork_current) return fail("Server save launch: the new copy already has a native save.");
+        if (*exists && command.create_only) return fail("Server save launch: the new server already has a native save.");
         auto* loaded = *exists ? read_slot(command.slot) : nullptr;
         if (*exists && !loaded) return fail("Server save launch: the dedicated slot could not be read as a stock save.");
         if (loaded && !save_matches(loaded, command.campaign))
             return fail("Server save launch: the dedicated save header differs from the lobby campaign.");
 
-        const bool copy_current = !loaded && playable && !title_world;
-        if (command.fork_current && !copy_current)
-            return fail("Server save launch: no playable local pawn was available to copy.");
-        if (!loaded && !copy_current && !title_world)
-            return fail("Server save launch: wait for playable gameplay or join from title to start a blank save.");
         auto* mode = game_bool(game, L"bIsHelloMode");
         auto* have_save = game_bool(game, L"bIsSaveData");
         auto* index = game_property(game, L"TitleIndex", L"IntProperty", sizeof(std::int32_t));
@@ -54,18 +54,16 @@ public:
             return fail("Server save launch: stock mode or title save properties were unavailable.");
         const bool old_hello = mode->GetPropertyValueInContainer(game);
         const bool hello = command.campaign == Campaign::hello;
-        if (copy_current && old_hello != hello)
-            return fail("Server save launch: the current campaign differs from the lobby. Join from title to start a separate save.");
 
         const auto header = loaded ? save_location(loaded) : std::optional<SaveLocation>{};
         if (loaded && !header) return fail("Server save launch: the dedicated save had no valid map or event header.");
-        auto* current = !copy_current ? game_property(game, L"CurrentSaveGame", L"ObjectProperty", sizeof(UObject*)) : nullptr;
-        auto* map = !copy_current ? game_property(game, L"PlayMapNo", L"IntProperty", sizeof(std::int32_t)) : nullptr;
-        if (!copy_current && (!map || !current))
+        auto* current = game_property(game, L"CurrentSaveGame", L"ObjectProperty", sizeof(UObject*));
+        auto* map = game_property(game, L"PlayMapNo", L"IntProperty", sizeof(std::int32_t));
+        if (!map || !current)
             return fail("Server save launch: stock loaded-save fields were unavailable.");
 
-        const bool fresh = !loaded && !copy_current;
-        if (current && *current->ContainerPtrToValuePtr<UObject*>(game))
+        const bool fresh = !loaded;
+        if (*current->ContainerPtrToValuePtr<UObject*>(game))
             return fail("Server save launch: another native save is still in progress.");
         auto* previous = fresh ? game_property(game, L"PrevMapNo", L"IntProperty", sizeof(int)) : nullptr;
         auto* point = fresh ? game_property(game, L"PrevMapPoint", L"IntProperty", sizeof(int)) : nullptr;
@@ -78,12 +76,12 @@ public:
         if (fresh && (!keep || !success || !previous || !point || !story))
             return fail("Server save launch: stock InitializeNewGame was unavailable or had unexpected parameters.");
         // The retail title starts both campaigns at Belchero. Orth is only a saved destination.
-        const std::int32_t target = fresh ? 80 : (header && header->map ? header->map : 60);
-        if (!copy_current && !supported_level(target)) return fail("Server save launch: unsupported destination.");
-        auto* travel = !copy_current ? instance_event(game, L"ChangeLevel", 1, 8) : nullptr;
+        const std::int32_t target = fresh ? 80 : (header->map ? header->map : 60);
+        if (!supported_level(target)) return fail("Server save launch: unsupported destination.");
+        auto* travel = instance_event(game, L"ChangeLevel", 1, 8);
         auto* destination = travel ? scalar(travel, L"MapNo", L"IntProperty", sizeof(std::int32_t),
                                             travel->GetParmsSize()) : nullptr;
-        if (!copy_current && !destination)
+        if (!destination)
             return fail("Server save launch: stock ChangeLevel was unavailable or had unexpected parameters.");
         if (!install_guards(log)) return false;
 
@@ -112,16 +110,6 @@ public:
             if (usable(game)) mode->SetPropertyValueInContainer(game, old_hello);
             active_.store(was_active);
         };
-        if (copy_current) {
-            // A first-time guest already playing uses a dedicated copy of their existing pawn.
-            if (!persist(world, log)) {
-                roll_back();
-                return false;
-            }
-            if (log) log("Server save launch: copied the compatible playable world into its dedicated slot.");
-            return true;
-        }
-
         // Arm the guard before the title's initializer can issue any nested save calls.
         launch_ = PendingLaunch{command.request, FWeakObjectPtr{world}, game_time_ms() + 30000,
                                 static_cast<std::uint32_t>(target), fresh, title_world};
@@ -175,6 +163,10 @@ public:
         if (!expected.empty() && slot_ != expected) {
             if (log) log("Server save cancelled because the active multiplayer slot changed.");
             return false;
+        }
+        if (active() && !launch_ && in_opening(true)) {
+            if (log) log("No snapshot taken before the first campaign save point.");
+            return true;
         }
         auto* game = instance_.Get();
         auto* make = function(L"/Script/MadeInAbyss.MIAGameInstance:MakeSaveData", 1, 8);
@@ -259,12 +251,6 @@ public:
         }
         if (title_world) release();
         return std::nullopt;
-    }
-
-    /// Lobby leave does not turn a still-loaded multiplayer world into a single-player save.
-    bool detach(UWorld* world) {
-        if (active() && !launch_ && title(world)) release();
-        return true;
     }
 
 private:
@@ -407,6 +393,8 @@ private:
     }
 
     bool save_current(UObject* game) const {
+        // A late callback from the outgoing pawn must never write to the next server's file.
+        if (launch_ && game->GetWorld() == launch_->source.Get()) return false;
         auto* save = object_field(game, L"CurrentSaveGame");
         return save_matches(save, campaign_) && write_slot(save, slot_);
     }

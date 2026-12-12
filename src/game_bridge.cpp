@@ -171,7 +171,7 @@ bool stock_menu_flag(UObject* controller, const wchar_t* name) {
 }
 
 /// Queries or sets the local world's pause through Unreal's supported gameplay entry points.
-std::optional<bool> stock_pause(AActor* local, std::optional<bool> desired = std::nullopt) {
+std::optional<bool> stock_pause(UObject* local, std::optional<bool> desired = std::nullopt) {
     auto* call = desired ? function(L"/Script/Engine.GameplayStatics:SetGamePaused", 3, 16, true) :
                            function(L"/Script/Engine.GameplayStatics:IsGamePaused", 2, 16, true);
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
@@ -192,6 +192,34 @@ std::optional<bool> stock_pause(AActor* local, std::optional<bool> desired = std
     }
     library->ProcessEvent(call, frame.data());
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+}
+
+/// Follow the stock system menu's absolute title travel, even when the pause screen owns input.
+bool open_stock_title(UWorld* world) {
+    auto* open = function(L"/Script/Engine.GameplayStatics:OpenLevel", 4, 48, true);
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    if (!open || !usable(library) || open->GetOuterPrivate() != library->GetClassPrivate()) return false;
+    const auto bytes = open->GetParmsSize();
+    auto* context = scalar(open, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), bytes);
+    auto* name = scalar(open, L"LevelName", L"NameProperty", sizeof(FName), bytes);
+    auto* absolute = scalar(open, L"bAbsolute", L"BoolProperty", 1, bytes);
+    auto* options = scalar(open, L"Options", L"StrProperty", sizeof(FString), bytes);
+    if (!context || !name || !absolute || !options) return false;
+    alignas(16) std::array<std::byte, 48> frame{};
+    *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = world;
+    *name->ContainerPtrToValuePtr<FName>(frame.data()) = FName(L"/Game/MadeInAbyss/Maps/Title/Title", FNAME_Add);
+    static_cast<FBoolProperty*>(absolute)->SetPropertyValueInContainer(frame.data(), true);
+    options->InitializeValue_InContainer(frame.data());
+    if (stock_pause(world).value_or(false)) stock_pause(world, false);
+    auto* screen = function(L"/Script/LoadingScreen.LibLoadingScreen:PlayLoadingScreen", 2, 8, true);
+    auto* loading = find(L"/Script/LoadingScreen.Default__LibLoadingScreen");
+    if (screen && usable(loading) && screen->GetOuterPrivate() == loading->GetClassPrivate()) {
+        alignas(8) std::array<std::byte, 8> args{}; // bPlayUntilStopped=false, PlayTime=0.
+        loading->ProcessEvent(screen, args.data());
+    }
+    library->ProcessEvent(open, frame.data());
+    options->DestroyValue_InContainer(frame.data());
+    return true;
 }
 
 /// Only route to numbered playable packages from the shipping map table.
@@ -4881,6 +4909,9 @@ struct GameBridge::Impl {
     std::shared_ptr<const MenuView> menu_view = std::make_shared<const MenuView>(); // Safe before Steam is ready.
     std::vector<MenuCommand> menu_commands; // Completed clicks waiting for the session owner.
     std::vector<ServerSaveCommand> server_save_commands; // Operations run only on Unreal's game thread.
+    ULONGLONG exit_deadline{}; // Wait for an active stock save or travel before leaving the world.
+    std::uint64_t exit_request{}; // Request to acknowledge when the stock title is reached.
+    bool title_dispatched{}; // Open the title exactly once per exit.
     std::vector<ServerSaveResult> server_save_results; // Native completions for the lobby and roster.
     std::atomic<ULONGLONG> menu_toggle_until{0}; // F6 expires while stock gameplay is paused.
     std::atomic<bool> menu_close{false}; // Explicit menu close, including F8.
@@ -6856,6 +6887,28 @@ struct GameBridge::Impl {
         return usable(owner) ? owner : nullptr;
     }
 
+    /// Keep the save guard active until the title has replaced the multiplayer world.
+    std::optional<bool> finish_server_exit(UWorld* world) {
+        if (!native_server_save.active()) return true;
+        const auto now = game_time_ms();
+        if (now >= exit_deadline) return false;
+        auto* game = native_server_save.instance();
+        if (title_dispatched || native_server_save.loading() || !usable(world) || !game ||
+            object_field(game, L"CurrentSaveGame")) return std::nullopt;
+        // Do not overwrite a valid character with an unfinished introduction or a death scene.
+        auto* player = static_cast<AActor*>(pawn_identity.Get());
+        auto* controller = object_field(player, L"Controller");
+        const bool playing = controller && !native_server_save.in_opening(true) &&
+                             player->GetWorld() == world && PeerHealthHud::living(player) &&
+                             !scripted_placement(world, controller, now);
+        if (playing && !native_server_save.persist(world, log)) return false;
+        if (!playing && log) log("Leaving during a transition. Keeping the last completed multiplayer save.");
+        menu_pause_suppressed = false;
+        if (!open_stock_title(world)) return false;
+        title_dispatched = true;
+        return std::nullopt;
+    }
+
     /// Saves against the actual native world, including the Orth and title menus without a pawn.
     void pump_server_save() {
         auto* context = native_server_save.instance();
@@ -6863,11 +6916,20 @@ struct GameBridge::Impl {
         if (!context) context = pawn_identity.Get();
         auto* world = context ? context->GetWorld() : nullptr;
         auto completed = native_server_save.update(world, log);
+        if (exit_deadline) {
+            const auto result = finish_server_exit(world);
+            if (result) {
+                exit_deadline = 0;
+                title_dispatched = false;
+                const std::lock_guard lock(mailbox);
+                server_save_results.push_back({ServerSaveOperation::return_title, exit_request, *result});
+            }
+        }
         std::optional<ServerSaveCommand> command;
         {
             const std::lock_guard lock(mailbox);
             if (completed) server_save_results.push_back(*completed);
-            if (server_save_commands.empty() || server_save_results.size() >= 8) return;
+            if (exit_deadline || server_save_commands.empty() || server_save_results.size() >= 8) return;
             if (!usable(world) && server_save_commands.front().operation == ServerSaveOperation::launch) return;
             command = std::move(server_save_commands.front());
             server_save_commands.erase(server_save_commands.begin());
@@ -6889,11 +6951,21 @@ struct GameBridge::Impl {
                 const bool playable = map && pawn && pawn->GetWorld() == world && controller &&
                                       object_field(controller, L"Pawn") == pawn && locally_controlled(controller);
                 result = native_server_save.launch(world, std::move(*command), playable, log);
+                if (!result && playable) {
+                    // The stock travel Blueprint needs an unpaused tick to finish the fade.
+                    menu_pause_suppressed = false;
+                    if (stock_pause(world).value_or(false)) stock_pause(world, false);
+                    const std::lock_guard lock(mailbox);
+                    local.reset();
+                }
                 break;
             }
             case ServerSaveOperation::persist: result = native_server_save.persist(world, log, command->slot); break;
             case ServerSaveOperation::duplicate: result = native_server_save.duplicate(world, *command, log); break;
-            case ServerSaveOperation::detach: result = native_server_save.detach(world); break;
+            case ServerSaveOperation::return_title:
+                exit_request = request;
+                exit_deadline = game_time_ms() + 45000;
+                break;
             }
         } catch (...) {
             // Resolve the request so a failed engine call cannot strand all future saves.
@@ -7149,8 +7221,8 @@ struct GameBridge::Impl {
             if (restore_request) {
                 return;
             }
-            // Keep the existing map lease and last playable pose while a sequence owns placement.
-            if (!scripted) {
+            // Do not publish the departing pawn as the character in the new server.
+            if (!scripted && !native_server_save.loading()) {
                 local = std::move(current);
                 local_at = now;
             } else if (local) {

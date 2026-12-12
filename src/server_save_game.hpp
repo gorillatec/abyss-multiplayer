@@ -32,14 +32,14 @@ inline std::wstring server_save_slot(PeerId local, PeerId host, std::uint64_t se
 }
 
 /// Commands submitted by the session pump and serviced on Unreal's game thread.
-enum class ServerSaveOperation { launch, persist, duplicate, detach };
+enum class ServerSaveOperation { launch, persist, duplicate, return_title };
 
 struct ServerSaveCommand {
     ServerSaveOperation operation{};
     std::wstring slot; ///< Dedicated source or launch slot.
     std::wstring destination; ///< A new dedicated slot when duplicating.
     Campaign campaign{Campaign::deep}; ///< The selected lobby's stock story mode.
-    bool fork_current{}; ///< A new host may copy their current native world into a new slot.
+    bool create_only{}; ///< New Server must never open an already occupied slot.
     std::uint64_t request{}; ///< Correlates the asynchronous result.
 };
 

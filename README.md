@@ -15,9 +15,9 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 ## Play
 
 1. Choose **Multiplayer** on the title screen or in the pause menu, or press **F6**. **Join Invite** accepts a pending Steam invite. Otherwise, select a public server on the right and confirm **Join**.
-2. Joining from the title screen loads your character for that server. New characters start with the game's opening at Belchero Orphanage. In Deep in Abyss, complete character creation and the briefing with Nat or Shiggy to receive **Into the Abyss** before your first descent.
+2. Joining loads your character for that server, even if you're already playing. Save any single-player progress before switching. First-time players start at Belchero Orphanage. In Deep in Abyss, complete character creation and the briefing with Nat or Shiggy to receive **Into the Abyss** before your first descent.
 3. Meet on the same map in the same campaign. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
-4. Once connected, press **F6** to see the party. **Exit Menu** returns to the game. Choose **Leave Lobby** or press **F8** to disconnect. If the host leaves, the session ends.
+4. Once connected, press **F6** to see the party. **Exit Menu** closes the menu. **Leave Lobby** or **F8** returns you to the title screen. If the host leaves, everyone returns to the title screen. During a cutscene or character creation, the last completed save is kept.
 
 Use the mouse or the game's menu controls. The default keyboard bindings are **W A S D** to move, **Enter** to select, and **Space** or **Backspace** to go back. **Escape** dismisses the topmost dialog or page.
 
@@ -41,7 +41,7 @@ The host saves player checkpoints by Steam account. They include location, facin
 
 ### Host controls
 
-- **New Server** starts a public or invite-only lobby. **Load Server** lists your previously hosted worlds by last hosted time. Select a world to start it, change its options, duplicate it, or delete it.
+- **New Server** starts fresh in a public or invite-only lobby. To copy a world, choose **Load Server**, select a world and choose **Duplicate**. The list shows your most recently hosted worlds first.
 - Use **Load Server** for hosted worlds and **Continue** for ordinary campaign saves. The party's health bars, overhead names and map icons hide during story scenes.
 - While hosting, open **F6** for **Invite Friends**, **Checkpoints**, and the player list. **Multiplayer Options** lets you change visibility, set PvP, or switch worlds. You can also open it from the game's Settings.
 - Under **Checkpoints**, enter an optional name and choose **New Save** to save the party. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.

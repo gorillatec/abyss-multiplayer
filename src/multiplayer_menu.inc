@@ -757,7 +757,7 @@ private:
             const auto operation = new_public_ ? MenuAction::new_public_server : MenuAction::new_server;
             auto name = menu_ui::name_text(entry_);
             if (view_->connected)
-                confirm(choice, operation, L"Start a new server?", L"Your current lobby will close.", L"Start Server", std::move(name));
+                confirm(choice, operation, L"Start a new server?", L"Your current lobby will close. The new server starts with a fresh character.", L"Start Server", std::move(name));
             else send(operation, 0, std::move(name));
             return;
         }
@@ -787,7 +787,11 @@ private:
         case Control::server_visibility: send(MenuAction::toggle_server_visibility, id); return;
         case Control::server_pvp: send(MenuAction::toggle_server_pvp, id); return;
         case Control::invite: send(MenuAction::invite); return;
-        case Control::leave: confirm(choice, MenuAction::leave, L"Leave lobby?", view_->server_name, L"Leave"); return;
+        case Control::leave:
+            confirm(choice, MenuAction::leave, view_->hosting ? L"Stop hosting?" : L"Leave lobby?",
+                    view_->hosting ? L"End the session and return everyone to the title screen."
+                                   : L"Return to the title screen.", L"Leave");
+            return;
         case Control::new_slot: send(MenuAction::save, 0, menu_ui::name_text(entry_)); return;
         case Control::save:
             if (id) confirm(choice, MenuAction::save, L"Replace checkpoint?", slot_name(id), L"Save Game");

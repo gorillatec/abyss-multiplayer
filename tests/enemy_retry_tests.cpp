@@ -72,4 +72,20 @@ int main() {
     forest.front().original_present = false;
     forest.push_back(saved);
     require(!forest_lottery_retry(forest, b, bird, 1), "two saved Forest birds cannot claim one new resident");
+
+    EnemyView roster{10}, pending;
+    forest[1].enemy.id = 51;
+    forest.push_back(survivor(52, 0, 0, a, bird));
+    forest[0].original_present = true;
+    retain_pending_enemies(roster, pending, forest, 0);
+    require(pending.map == 10 && pending.enemies.size() == 1 && pending.enemies.front().id == 51 &&
+            roster.enemies.size() == 1 && roster.enemies.front().id == 51,
+            "no visual duplicate of a surviving pawn and no resurrection of a dead one");
+    roster.enemies.resize(MaxSharedEnemies - 1);
+    retain_pending_enemies(roster, pending, forest, 1);
+    require(pending.enemies.empty() && roster.enemies.size() == MaxSharedEnemies - 1,
+            "a pending visual cannot displace a restored actor from a full roster");
+    roster = EnemyView{11};
+    retain_pending_enemies(roster, pending, {}, 0);
+    require(pending.map == 11 && pending.enemies.empty(), "travel clears the previous map's pending display");
 }

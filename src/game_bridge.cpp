@@ -3697,6 +3697,7 @@ class EnemyMirror {
         float sound_phase{-1.0f}; // Last phase considered for audio.
         std::shared_ptr<const ActionAnimation> corpse_animation; // Terminal pose if the death used multiple clips.
         bool corpse_checked{}; // Resolve the terminal clip once when ownership passes to loot.
+        bool suspended_collision{}; ///< A waiting visual must not block movement without a living actor.
         EnemyDeathAppearance death_appearance; // Local rendering of stock corpse material curves.
         float pitch{}, roll{}; // Interpolated orientation of a flying Corpse-Weeper.
         FWeakObjectPtr ozen_face{}; // The 0041 character has a separate skeletal face.
@@ -3738,7 +3739,7 @@ public:
         EnemyView view{map, {}};
         view.enemies.reserve(MaxSharedEnemies);
         prepare_retry(world, map, now);
-        report_import_expiry(now, log);
+        report_pending_retry(now, log);
         if (captured_.map == map) {
             for (auto& previous : captured_.enemies) {
                 const auto source = std::find_if(sources_.begin(), sources_.end(),
@@ -3829,26 +3830,13 @@ public:
                 nearest.pop_back();
             }
         });
-        if (!enumerated) {
-            if (!survivors_.empty()) {
-                view.enemies.clear();
-                if (now < retry_show_until_) {
-                    for (const auto& row : survivors_) view.enemies.push_back(row.enemy);
-                }
-                captured_ = view;
-                return view; // Retain the original weak bindings while the native world is initializing.
-            }
-            sources_.clear();
-            captured_ = {};
-            return {};
-        }
-        if (now < retry_show_until_) {
-            for (const auto& saved : survivors_) {
-                if (view.enemies.size() == MaxSharedEnemies) break;
-                view.enemies.push_back(saved.enemy);
-            }
-            if (nearest.size() > MaxSharedEnemies - view.enemies.size()) nearest.resize(MaxSharedEnemies - view.enemies.size());
-        }
+        // A failed census during streaming is not an empty world.
+        if (!enumerated && captured_.map == map) return captured_;
+        const auto restored = std::count_if(nearest.begin(), nearest.end(),
+            [](const Candidate& row) { return row.distance < 0; }); // Rebound residents and scripted encounters.
+        retain_pending_enemies(view, pending_retry_, survivors_, restored);
+        if (nearest.size() > MaxSharedEnemies - view.enemies.size()) nearest.resize(MaxSharedEnemies - view.enemies.size());
+        if (!enumerated) return captured_ = view;
         retry_stock_spawn(world, now);
         for (auto& candidate : nearest) {
             const auto moth = capture_moth_variant(candidate.actor, candidate.mesh);
@@ -4083,7 +4071,7 @@ public:
 
     /// Draws inert stock meshes for the enemy view supplied by the remote owner.
     void show(UWorld* world, MapId map, const EnemyView& view, const LootView* loot,
-              ULONGLONG now, bool delegated, GameBridge::Log log, std::uint32_t bound_ozen = 0) {
+              ULONGLONG now, bool delegated, GameBridge::Log log, std::uint32_t bound_ozen = 0, bool pending = false) {
         const auto& desired = view.enemies;
         const auto visible = [map, &view, bound_ozen](const EnemyVisual& enemy) {
             return map == view.map && finite(enemy.pose) && (enemy.mesh != DeepOzenMesh ||
@@ -4144,6 +4132,7 @@ public:
                 if (now >= next_spawn_ && (retry == spawn_retries_.end() || now >= retry->second)) {
                     next_spawn_ = now + 150; // Spread cold asset loads across frames.
                     if (spawn(world, enemy, log)) {
+                        if (pending) set_pending_collision(replicas_.at(enemy.id), true);
                         spawn_retries_.erase(enemy.id);
                         report_encounter(log, delegated ? "Viewer displayed guest map owner" : "Guest displayed host",
                                          enemy.mesh, enemy.id, enemy.moth_variant);
@@ -4159,6 +4148,7 @@ public:
                 continue;
             }
             auto& replica = found->second;
+            if (pending != replica.suspended_collision) set_pending_collision(replica, pending);
             if (enemy.presentation != replica.presentation) {
                 const float prior_distance = replica.presentation ? replica.presentation->max_draw_distance : 0.0f;
                 const float next_distance = enemy.presentation ? enemy.presentation->max_draw_distance : 0.0f;
@@ -4231,6 +4221,14 @@ public:
         }
     }
 
+    /// Only restore collision that this placeholder suspended before a same-map handoff.
+    static void set_pending_collision(Replica& replica, bool pending) {
+        auto* actor = static_cast<AActor*>(replica.actor.Get());
+        if (!usable(actor) || (pending && !actor->GetActorEnableCollision())) return;
+        actor->SetActorEnableCollision(!pending);
+        replica.suspended_collision = pending;
+    }
+
     /// A verified retry retains weak source identities. Ordinary travel and session teardown discard them.
     void clear(bool keep_retry = false, bool keep_replicas = false) {
         bird_poses_.tick(nullptr, game_time_ms());
@@ -4251,8 +4249,9 @@ public:
             retry_map_ = 0;
             retry_held_ = false;
             imported_retry_ = false;
-            retry_show_until_ = 0;
+            retry_report_at_ = 0;
         }
+        pending_retry_ = {};
         captured_ = {};
         next_animation_sample_ = 0;
         last_pose_slot_ = 0;

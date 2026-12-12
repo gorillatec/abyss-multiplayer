@@ -188,6 +188,7 @@ public:
         return player && world && player->GetWorld() == world ? player : nullptr;
     }
     bool available() const { return interactive(); }
+    bool suspended() const { return panel_visibility_.has_value(); }
 
     /// Hide only the panel polled by PCControls while the multiplayer overlay owns input.
     void suspend_panel(bool suspend) {

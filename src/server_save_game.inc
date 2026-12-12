@@ -3,6 +3,8 @@ class NativeServerSave {
 public:
     bool active() const noexcept { return active_.load(); }
     UObject* instance() const { return instance_.Get(); }
+    /// Only the game thread uses this to keep Continue out of an active server load.
+    bool leaving_title() const { return launch_ && launch_->from_title; }
 
     /// Captures the current world or loads the server's own native snapshot.
     std::optional<bool> launch(UWorld* world, ServerSaveCommand command, bool playable, GameBridge::Log log) {
@@ -47,30 +49,30 @@ public:
 
         const auto header = loaded ? save_location(loaded) : std::optional<SaveLocation>{};
         if (loaded && !header) return fail("Server save launch: the dedicated save had no valid map or event header.");
-        auto* ready = loaded ? game_bool(game, L"bSaveLoadCompleted") : nullptr;
         auto* current = !copy_current ? game_property(game, L"CurrentSaveGame", L"ObjectProperty", sizeof(UObject*)) : nullptr;
-        auto* map = loaded ? game_property(game, L"PlayMapNo", L"IntProperty", sizeof(std::int32_t)) : nullptr;
-        auto* event = loaded ? game_property(game, L"PlayEventNo", L"IntProperty", sizeof(std::int32_t)) : nullptr;
-        if (loaded && (!ready || !current || !map || !event))
+        auto* map = !copy_current ? game_property(game, L"PlayMapNo", L"IntProperty", sizeof(std::int32_t)) : nullptr;
+        if (!copy_current && (!map || !current))
             return fail("Server save launch: stock loaded-save fields were unavailable.");
 
         const bool fresh = !loaded && !copy_current;
-        if (fresh && (!current || *current->ContainerPtrToValuePtr<UObject*>(game)))
-            return fail("Server save launch: the title has a pending native save. Wait for it to finish.");
+        if (current && *current->ContainerPtrToValuePtr<UObject*>(game))
+            return fail("Server save launch: another native save is still in progress.");
+        auto* previous = fresh ? game_property(game, L"PrevMapNo", L"IntProperty", sizeof(int)) : nullptr;
+        auto* point = fresh ? game_property(game, L"PrevMapPoint", L"IntProperty", sizeof(int)) : nullptr;
         auto* initialize = fresh ? instance_event(game, L"InitializeNewGame", 2, 8) : nullptr;
         auto* keep = initialize ? scalar(initialize, L"bKeepPlayTime", L"BoolProperty", 1,
                                          initialize->GetParmsSize()) : nullptr;
         auto* success = initialize ? scalar(initialize, L"ReturnValue", L"BoolProperty", 1,
                                             initialize->GetParmsSize()) : nullptr;
-        if (fresh && (!keep || !success))
+        if (fresh && (!keep || !success || !previous || !point))
             return fail("Server save launch: stock InitializeNewGame was unavailable or had unexpected parameters.");
-        const bool go_to_orth = fresh || (header && !header->map);
-        auto* orth = go_to_orth ? instance_event(game, L"GoToOrth", 0, 0) : nullptr;
-        if (go_to_orth && !orth) return fail("Server save launch: stock GoToOrth was unavailable.");
-        auto* travel = header && header->map ? instance_event(game, L"ChangeLevel", 1, 8) : nullptr;
+        // GoToOrth updates expedition state. ChangeLevel actually opens the map, including Orth (60).
+        const std::int32_t target = header && header->map ? header->map : 60;
+        if (!copy_current && !supported_level(target)) return fail("Server save launch: unsupported destination.");
+        auto* travel = !copy_current ? instance_event(game, L"ChangeLevel", 1, 8) : nullptr;
         auto* destination = travel ? scalar(travel, L"MapNo", L"IntProperty", sizeof(std::int32_t),
                                             travel->GetParmsSize()) : nullptr;
-        if (header && header->map && !destination)
+        if (!copy_current && !destination)
             return fail("Server save launch: stock ChangeLevel was unavailable or had unexpected parameters.");
         if (!install_guards(log)) return false;
 
@@ -110,7 +112,8 @@ public:
         }
 
         // Arm the guard before the title's initializer can issue any nested save calls.
-        launch_ = PendingLaunch{command.request, FWeakObjectPtr{world}, game_time_ms() + 30000, fresh};
+        launch_ = PendingLaunch{command.request, FWeakObjectPtr{world}, game_time_ms() + 30000,
+                                static_cast<std::uint32_t>(target), fresh, title_world};
         mode->SetPropertyValueInContainer(game, hello);
         alignas(16) std::array<std::byte, 8> frame{};
         if (fresh) {
@@ -130,22 +133,28 @@ public:
                 roll_back();
                 return fail("Server save launch: a blank save in the requested campaign could not be verified.");
             }
-            if (log) log("Server save launch: starting a blank multiplayer character in Orth.");
-        }
-        if (loaded) {
-            *current->ContainerPtrToValuePtr<UObject*>(game) = loaded;
-            have_save->SetPropertyValueInContainer(game, true);
-            ready->SetPropertyValueInContainer(game, true);
-            *map->ContainerPtrToValuePtr<std::int32_t>(game) = header->map;
-            *event->ContainerPtrToValuePtr<std::int32_t>(game) = header->event;
-            // ASEventLevelActor::OnLevelLoaded applies CurrentSaveGame after the new pawn starts.
-            if (header->map) {
-                *destination->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = header->map;
-                game->ProcessEvent(travel, frame.data());
-                return std::nullopt;
+            *previous->ContainerPtrToValuePtr<int>(game) = 0;
+            *point->ContainerPtrToValuePtr<int>(game) = 0;
+            if (log) log("Creating a new multiplayer character and opening Orth.");
+        } else {
+            // Restore the game instance before travel. The level script restores the pawn afterwards.
+            if (!apply_profile(game, loaded) || game_instance(world) != game ||
+                player_campaign(world) != command.campaign || object_field(game, L"CurrentSaveGame") != loaded ||
+                (header->map && *map->ContainerPtrToValuePtr<std::int32_t>(game) != target)) {
+                if (usable(game) && object_field(game, L"CurrentSaveGame") == loaded) {
+                    if (auto* cleanup = function(L"/Script/MadeInAbyss.MIAGameInstance:CleanupSaveData", 0, 0))
+                        game->ProcessEvent(cleanup, nullptr);
+                }
+                roll_back();
+                return fail("Server save launch: the native loader could not restore the dedicated character.");
             }
+            have_save->SetPropertyValueInContainer(game, true);
+            if (log) log("Opening this player's saved multiplayer world.");
         }
-        game->ProcessEvent(orth, nullptr);
+        *map->ContainerPtrToValuePtr<std::int32_t>(game) = target;
+        frame.fill(std::byte{});
+        *destination->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = target;
+        game->ProcessEvent(travel, frame.data());
         return std::nullopt;
     }
 
@@ -200,7 +209,7 @@ public:
     }
 
     /// Native return to title is the only point where numbered single-player saves resume.
-    std::optional<ServerSaveResult> update(UWorld* world, GameBridge::Log log) {
+    std::optional<ServerSaveResult> update(UWorld* world, GameBridge::Log log, UObject* orth_panel = nullptr) {
         if (!active()) return std::nullopt;
         const bool live_world = usable(world);
         const bool title_world = title(world);
@@ -214,15 +223,28 @@ public:
         if (launch_) {
             const auto elapsed = game_time_ms() >= launch_->deadline;
             const bool destination_world = live_world && world != launch_->source.Get() && !title_world &&
-                                           world->GetPathName().starts_with(MapDirectory);
-            const bool arrived = destination_world && player_campaign(world) == campaign_ &&
-                (!launch_->fresh || (game_instance(world) == instance_.Get() &&
-                                     world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Orth/")));
+                                           game_instance(world) == instance_.Get();
+            const auto path = destination_world ? world->GetPathName() : std::wstring{};
+            const auto package = std::wstring_view(path).substr(0, path.find(L'.'));
+            const bool matched = destination_world && package.starts_with(MapDirectory) &&
+                travel_level(package) == launch_->target && player_campaign(world) == campaign_;
+            // ApplyLoadData clears CurrentSaveGame after the pawn and world have consumed it.
+            const bool arrived = matched && (launch_->fresh
+                ? usable(orth_panel) && orth_panel->GetWorld() == world
+                : !object_field(instance_.Get(), L"CurrentSaveGame"));
             if (!arrived && !elapsed) return std::nullopt;
             const auto request = launch_->request;
+            const bool fresh = launch_->fresh;
             launch_.reset();
-            if (arrived) return ServerSaveResult{ServerSaveOperation::launch, request, true};
-            if (log) log(destination_world ? "Server save launch timed out: the destination map or campaign did not match."
+            if (arrived) {
+                // Orth skips the stock autosave on a first visit from the title.
+                const bool saved = !fresh || persist(world, log);
+                if (saved && log) log(fresh ? "New multiplayer save created in Orth." : "Multiplayer save destination reached.");
+                return ServerSaveResult{ServerSaveOperation::launch, request, saved};
+            }
+            if (log) log(matched && fresh ? "Server save launch timed out waiting for the Orth menu." :
+                         matched ? "Server save launch timed out waiting for the saved player to finish loading." :
+                         destination_world ? "Server save launch timed out: the destination map or campaign did not match."
                                            : "Server save launch timed out: the native game did not reach the destination.");
             if (title_world) release();
             return ServerSaveResult{ServerSaveOperation::launch, request, false};
@@ -242,7 +264,9 @@ private:
         std::uint64_t request{};
         FWeakObjectPtr source;
         ULONGLONG deadline{};
-        bool fresh{}; ///< A new title character must reach Orth before joining the session.
+        std::uint32_t target{}; ///< Exact map expected from the dedicated profile or the Orth default.
+        bool fresh{}; ///< Wait for the town panel before serializing a new character.
+        bool from_title{}; ///< The stock title menu must not start another save in parallel.
     };
 
     struct SaveLocation {
@@ -357,6 +381,18 @@ private:
         return SaveLocation{*map->ContainerPtrToValuePtr<std::uint8_t>(header.data), scenario};
     }
 
+    /// The stock LoadGame completion applies the full game-instance data and fires OnLoadCompleted.
+    static bool apply_profile(UObject* game, UObject* save) {
+        auto* apply = function(L"/Script/MadeInAbyss.MIAGameInstance:ApplyLevelSaveData", 0, 0);
+        auto* ready = game_bool(game, L"bSaveLoadCompleted");
+        auto* field = game_property(game, L"CurrentSaveGame", L"ObjectProperty", sizeof(UObject*));
+        if (!apply || !ready || !field || !usable(save)) return false;
+        ready->SetPropertyValueInContainer(game, false);
+        *field->ContainerPtrToValuePtr<UObject*>(game) = save;
+        game->ProcessEvent(apply, nullptr);
+        return ready->GetPropertyValueInContainer(game);
+    }
+
     bool save_current(UObject* game) const {
         auto* save = object_field(game, L"CurrentSaveGame");
         return save_matches(save, campaign_) && write_slot(save, slot_);
@@ -422,16 +458,9 @@ private:
                 success = self->save_current(receiver);
             } else {
                 auto* save = read_slot(self->slot_);
-                auto* field = game_property(receiver, L"CurrentSaveGame", L"ObjectProperty", sizeof(UObject*));
-                auto* map = game_property(receiver, L"PlayMapNo", L"IntProperty", sizeof(std::int32_t));
-                auto* event = game_property(receiver, L"PlayEventNo", L"IntProperty", sizeof(std::int32_t));
                 const auto location = save_matches(save, self->campaign_) ? save_location(save) : std::nullopt;
-                if (field && map && event && location) {
-                    *field->ContainerPtrToValuePtr<UObject*>(receiver) = save;
-                    *map->ContainerPtrToValuePtr<std::int32_t>(receiver) = location->map;
-                    *event->ContainerPtrToValuePtr<std::int32_t>(receiver) = location->event;
-                    success = true;
-                }
+                if (location && (!location->map || supported_level(location->map)) && apply_profile(receiver, save))
+                    return; // Already completed by the engine exactly once.
             }
             if (auto* complete_flag = game_bool(receiver, L"bSaveLoadCompleted")) {
                 complete_flag->SetPropertyValueInContainer(receiver, true);

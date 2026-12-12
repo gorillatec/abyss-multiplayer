@@ -6692,6 +6692,9 @@ struct GameBridge::Impl {
         const auto thread = game_thread.load();
         if (!active.load() || !event || (thread && thread != GetCurrentThreadId()) ||
             receiver != title_multiplayer.root() || multiplayer_menu.visible()) return false;
+        static const FName key_down(L"OnKeyDown", FNAME_Add);
+        if (native_server_save.leaving_title() && event->GetNamePrivate() == key_down)
+            return handle_stock_options_reply(event, frame);
         bool activate{};
         const bool consumed = title_multiplayer.before_key(receiver, event, frame, activate);
         if (activate) open_title_multiplayer();
@@ -6783,6 +6786,14 @@ struct GameBridge::Impl {
         }
         auto* root = title_multiplayer.root();
         auto* owner = title_owner();
+        if (root && native_server_save.leaving_title()) {
+            // The stock load dialog cannot share a pending multiplayer save transaction.
+            if (multiplayer_menu.visible()) multiplayer_menu.close();
+            menu_surface.store(MenuSurface::closed);
+            menu_toggle_until.store(0);
+            title_multiplayer.suspend_panel(true);
+            return;
+        }
         if (settings_visible) return;
         if (root) {
             if (!owner || !title_multiplayer.available()) return;
@@ -6790,7 +6801,7 @@ struct GameBridge::Impl {
             owner = orth_menu_owner();
         }
         if (!owner) return;
-        const bool was_open = multiplayer_menu.visible();
+        const bool was_open = multiplayer_menu.visible() || (root && title_multiplayer.suspended());
         tick_multiplayer_menu(owner);
         if (root) title_multiplayer.suspend_panel(multiplayer_menu.visible());
         if (!was_open || multiplayer_menu.visible()) return;
@@ -6828,7 +6839,7 @@ struct GameBridge::Impl {
         if (!context) context = title_owner();
         if (!context) context = pawn_identity.Get();
         auto* world = context ? context->GetWorld() : nullptr;
-        auto completed = native_server_save.update(world, log);
+        auto completed = native_server_save.update(world, log, orth_selector.Get());
         std::optional<ServerSaveCommand> command;
         {
             const std::lock_guard lock(mailbox);

@@ -13,8 +13,9 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 ## Play
 
 1. Choose **Multiplayer** on the title screen or in the pause menu, or press **F6**. **Join Invite** accepts a pending Steam invite. Otherwise, select a public server on the right and confirm **Join**.
-2. Load the same campaign and meet on the same map. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
-3. Once connected, press **F6** to see the party. **Exit Menu** returns to the game. Choose **Leave Lobby** or press **F8** to disconnect. If the host leaves, the session ends.
+2. When joining from the title screen, wait for your multiplayer character to load automatically. The first time you join a server, you start in Orth. On later visits the game loads your own save for that server. Leave **Continue** for single-player games.
+3. Meet on the same map in the same campaign. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
+4. Once connected, press **F6** to see the party. **Exit Menu** returns to the game. Choose **Leave Lobby** or press **F8** to disconnect. If the host leaves, the session ends.
 
 Use the mouse or the game's menu controls. The default keyboard bindings are **W A S D** to move, **Enter** to select, and **Space** or **Backspace** to go back. **Escape** dismisses the topmost dialog or page.
 

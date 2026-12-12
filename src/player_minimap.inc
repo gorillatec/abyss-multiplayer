@@ -13,7 +13,8 @@ class PlayerMinimap {
     std::unordered_map<PeerId, PlayerMapMarker> markers_;
     FWeakObjectPtr canvas_;
     MapId map_{};
-    ULONGLONG next_update_{};
+    Point east_{}, north_{}; ///< Atlas displacement for one world centimetre along X and Y.
+    float range_{}; ///< Radius available to the center of a portrait.
 
     void hide_markers() {
         for (auto& [peer, marker] : markers_) marker.clear();
@@ -119,14 +120,35 @@ class PlayerMinimap {
         }
     };
 
+    /// Sample the stock linear XY projection once per layout refresh. Its translation cancels
+    /// for relative positions, so no Blueprint calls or UE pointers are needed per peer.
+    bool calibrate(UObject* minimap, UObject* plate) {
+        auto* slot = coordinate_guide(object_field(minimap, L"MapAtlas"));
+        const auto radius = number<float>(plate, L"DistanceEdge", L"FloatProperty");
+        const float inset = 0.5f * std::hypot(PlayerMapStampSize[0], PlayerMapStampSize[1]);
+        Projection projection;
+        if (!slot || !radius || !std::isfinite(*radius) || *radius <= inset || !projection.bind(minimap, slot)) return false;
+        constexpr float span = 10000.0f; // A 100 m sample avoids subtracting nearly identical map coordinates.
+        const auto zero = projection.point({});
+        const auto x = projection.point({span, 0, 0});
+        const auto y = projection.point({0, span, 0});
+        if (!zero || !x || !y) return false;
+        for (std::size_t i = 0; i < 2; ++i) {
+            east_[i] = ((*x)[i] - (*zero)[i]) / span;
+            north_[i] = ((*y)[i] - (*zero)[i]) / span;
+        }
+        range_ = *radius - inset;
+        return true;
+    }
+
 public:
     void clear() {
         hide_markers();
         map_ = 0;
-        next_update_ = 0;
     }
 
-    void update(AActor* local_player, MapId map, std::span<const PlayerMapPin> pins) {
+    /// Follow the rendered characters and the stock compass angle on every gameplay frame.
+    void update(AActor* local_player, MapId map, const Pose& origin, std::span<const PlayerMapPin> pins, bool refresh) {
         if (!usable(local_player) || !map || pins.empty()) {
             clear();
             return;
@@ -135,41 +157,28 @@ public:
             clear();
             map_ = map;
         }
-        const auto now = game_time_ms();
-        if (now < next_update_) return;
-        next_update_ = now + 32;
-
         auto* hud = object_field(object_field(local_player, L"Controller"), L"WBP_HUDLayout");
         auto* minimap = object_field(hud, L"WBP_MiniMap");
         auto* plate = object_field(minimap, L"WBP_MiniMapIconPlate_Foreground");
         // Indoor scenes and cutscenes may have no map. Don't resolve absent UI Blueprints.
-        if (!plate || minimap->GetClassPrivate() != class_at(MinimapClass) ||
-            plate->GetClassPrivate() != class_at(IconPlateClass) || stock_menu_flag(minimap, L"bUnknownArea")) {
+        if (!plate || stock_menu_flag(minimap, L"bUnknownArea")) {
             hide_markers();
             return;
         }
         auto* canvas = object_field(plate, L"IconCanvasPanel");
         auto* tree = object_field(plate, L"WidgetTree");
-        auto* slot = coordinate_guide(object_field(minimap, L"MapAtlas"));
         const auto angle = getter<float>(object_field(minimap, L"MapAtlasParent"),
             L"/Script/UMG.Widget:GetRenderTransformAngle", L"FloatProperty");
-        const auto radius = number<float>(plate, L"DistanceEdge", L"FloatProperty");
-        const float border_inset = 0.5f * std::hypot(PlayerMapStampSize[0], PlayerMapStampSize[1]);
-        Projection projection;
-        if (!canvas || !tree || !slot || !angle || !std::isfinite(*angle) ||
-            !radius || !(*radius > border_inset) || !std::isfinite(*radius) ||
-            !projection.bind(minimap, slot)) {
+        const bool replacing = canvas_.Get() != canvas;
+        if (!canvas || !tree || !angle || !std::isfinite(*angle) ||
+            ((replacing || refresh) && (minimap->GetClassPrivate() != class_at(MinimapClass) ||
+                plate->GetClassPrivate() != class_at(IconPlateClass) || !calibrate(minimap, plate)))) {
             hide_markers();
             return;
         }
-        if (canvas_.Get() != canvas) {
+        if (replacing) {
             hide_markers();
             canvas_ = canvas;
-        }
-        const auto own = projection.point(actor_pose(local_player));
-        if (!own) {
-            hide_markers();
-            return;
         }
         // The foreground plate stays upright while the atlas parent rotates for either compass setting.
         const float sine = std::sin(*angle * DegreesToRadians), cosine = std::cos(*angle * DegreesToRadians);
@@ -177,11 +186,9 @@ public:
         std::size_t count = 0;
         for (const auto& pin : pins) {
             if (!pin.peer || count == drawn.size()) continue;
-            const auto map_position = projection.point(pin.pose);
-            if (!map_position) continue;
-            const float dx = (*map_position)[0] - (*own)[0];
-            const float dy = (*map_position)[1] - (*own)[1];
-            if (std::hypot(dx, dy) > *radius - border_inset) continue;
+            const float x = pin.pose.x - origin.x, y = pin.pose.y - origin.y;
+            const float dx = x * east_[0] + y * north_[0], dy = x * east_[1] + y * north_[1];
+            if (dx * dx + dy * dy > range_ * range_) continue;
             const Point center{dx * cosine - dy * sine, dx * sine + dy * cosine};
             if (markers_[pin.peer].place(canvas, tree, center, PlayerMapStampSize, pin.texture)) drawn[count++] = pin.peer;
         }

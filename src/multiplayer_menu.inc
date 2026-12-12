@@ -592,9 +592,9 @@ private:
             option_label(L"Visibility", 237);
             action(Control::server_visibility, public_server ? L"Public" : L"Invite-only", 679, 237, 265,
                    id != 0 && !view_->busy, Style::normal, id);
-            option_label(L"Player vs. player", 302);
+            option_label(L"PVP", 302);
             const bool pvp = saved ? saved->pvp : view_->pvp_enabled;
-            rule_button_ = action(saved ? Control::server_pvp : Control::pvp, pvp ? L"PvP on" : L"PvP off",
+            rule_button_ = action(saved ? Control::server_pvp : Control::pvp, L"",
                                   679, 302, 265, editable && !view_->busy, Style::normal, id);
             update_rule(pvp, false);
         }
@@ -1129,7 +1129,7 @@ private:
     /// The host rule keeps its stock background and fades between muted and enabled.
     void update_rule(bool enabled, bool animate) {
         if (!rule_button_) return;
-        caption(buttons_.at(rule_button_).content, enabled ? L"PvP on" : L"PvP off");
+        caption(buttons_.at(rule_button_).content, enabled ? L"Enabled" : L"Disabled");
         fade_from_ = fade_value_;
         fade_to_ = enabled ? 1.0f : 0.0f;
         fade_start_ = animate ? game_time_ms() : 0;

@@ -45,7 +45,7 @@ The host saves player checkpoints by Steam account. They include location, facin
 - Under **Checkpoints**, enter an optional name and choose **New Save** to save the party. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.
 - Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Click your own player row to heal yourself. Heal refills a living character's health, stamina, and hunger and clears stock harmful conditions.
 - Open **Multiplayer Options** to **Teleport everyone** or review the **Banned list**. Bans follow Steam accounts across the host's lobbies and game restarts.
-- **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The same artwork fades between gray for **PvP off** and green for **PvP on**.
+- Set **PVP** to **Enabled** to allow combat with the stock Pickel and Machete while players share the host's map. It defaults to **Disabled**. The game remembers the host's choice across lobbies.
 - **Invite Friends** opens Steam's invite dialog. When you open it without a lobby, the mod creates an invite-only world first.
 
 Checkpoints record active Abyss Curse and wall-climb states. A saved climb resumes at a stock landing position. The game reassesses the curse during play and rebuilds hired companions during normal map loading. Story and quest progression remain in the stock campaign save.

@@ -66,7 +66,8 @@ public:
                 if (e.applied) set_lean(e, 0.0f);
                 return true;
             }
-            const bool attack = e.observed && now - e.observed <= 180;
+            // A solo owner observes montages on the 200 ms census. A real end still clears observed immediately.
+            const bool attack = e.observed && now - e.observed <= 350;
             const auto angle = attack ? body_angle(bird, mesh) : std::nullopt;
             const float dt = static_cast<float>(now - e.updated) / 1000.0f;
             e.updated = now;

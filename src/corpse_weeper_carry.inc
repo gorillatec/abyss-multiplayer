@@ -124,8 +124,7 @@ private:
     EffectIdentity bird_track_; ///< Only the approach or lift montage actually started here.
     Pose destination_; ///< The ordinary flight controller steers toward this world-space location.
     Pose patrol_, run_in_; ///< Pre-dive patrol point and the high end of the sloping attack path.
-    Pose course_target_, strike_aim_, target_center_; ///< Committed waypoints and the last tracked target.
-    ULONGLONG strike_aim_until_{}; ///< Holds the aim briefly while the stock talons animate.
+    Pose course_target_, target_center_; ///< Last course sample and the real target for retry decisions.
     float run_length_{}, flight_yaw_{}; ///< The movement capsule stays upright; the stock dive animation supplies the lean.
     BirdFlightProgress progress_;
     BirdCarryCourse carry_course_; ///< Planned only on the map owner during a grip.
@@ -244,7 +243,7 @@ private:
             replanned_ = true;
             ++first_lane_;
             lane_ready_ = lining_up_ = diving_ = false;
-            next_course_ = strike_aim_until_ = 0;
+            next_course_ = 0;
             reset_leg();
             return;
         }
@@ -321,8 +320,9 @@ private:
         const float bearing_range = std::hypot(look_x, look_y);
         const float turn = !level_out && bearing_range > 10.0f ?
             std::remainder(std::atan2(look_y, look_x) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
-        const bool turning = bearing_range > 150.0f && std::abs(turn) > 55.0f;
-        const float arrival = strike_until_ ? 45.0f : 40.0f;
+        const bool attacking = approach_target_.victim && (diving_ || strike_until_);
+        const bool turning = bearing_range > 150.0f && std::abs(turn) > (attacking ? 105.0f : 55.0f);
+        const float arrival = strike_until_ ? BirdStrikeArrival : 40.0f;
         const bool arrived = level_out || range <= arrival;
         if (arrived) progress_.reset();
         else if (!progress_.update(at, destination_, turning, now, arrival)) {
@@ -341,10 +341,10 @@ private:
         if (turning || arrived) {
             brake_bird(bird);
         } else {
-            constexpr float SlowRange = 160.0f;
-            const bool final_approach = approach_target_.victim && (diving_ || strike_until_);
-            const bool slowed = final_approach && range < SlowRange &&
-                slow_approach(bird, {dx / range, dy / range, dz / range}, std::max(0.25f, range / SlowRange));
+            const float strength = std::clamp(range / 200.0f, 0.25f, 1.0f);
+            const float turn_scale = bearing_range > 150.0f ? std::clamp((110.0f - std::abs(turn)) / 55.0f, 0.2f, 1.0f) : 1.0f;
+            const bool slowed = attacking && strength * turn_scale < 1.0f &&
+                slow_approach(bird, {dx / range, dy / range, dz / range}, strength * turn_scale);
             if (!slowed) {
                 std::memcpy(goal->ContainerPtrToValuePtr<void>(frame.data()), point.data(), sizeof(point));
                 *radius->ContainerPtrToValuePtr<float>(frame.data()) = arrival;
@@ -427,6 +427,7 @@ private:
 
 public:
     bool has_victim() const { return victim_end_ != 0; }
+    bool approaching() const { return approach_target_.victim || natural_close_until_; }
 
     /// A clear lift earns a fresh route history. A contact with no room to lift backs off the same target.
     void record_pickup(BirdCarry target, ULONGLONG now, bool lifted) {
@@ -602,7 +603,7 @@ public:
             pursuing_ = false;
             patrol_ = at; // Recover near the strike, even after crossing the map to reach it.
             reset_leg();
-            const auto strike = strike_origin(*target);
+            const auto strike = volume->entry_goal(target->center, *root_height, target->half_height);
             const float dx = target->center.x - at.x, dy = target->center.y - at.y;
             run_length_ = std::hypot(dx, dy);
             run_in_ = at;
@@ -646,12 +647,8 @@ public:
             reset_leg();
         }
         // Lead the native controller along a descent that flattens as the real toes reach the capsule.
-        if (now >= strike_aim_until_) {
-            strike_aim_ = strike_origin(*target);
-            strike_aim_until_ = now + 125;
-        }
-        const Pose strike_goal = strike_aim_;
-        destination_ = strike_goal;
+        const auto intercept = bird_intercept(at, target->center);
+        destination_ = volume->strike_origin(at, *root_height, intercept, target->half_height);
         const auto dx = destination_.x - at.x, dy = destination_.y - at.y;
         const float horizontal = std::hypot(dx, dy);
         constexpr float Lead = 260.0f;
@@ -662,22 +659,23 @@ public:
             destination_.z += std::max(0.0f, run_in_.z - destination_.z) * remaining * remaining;
         }
         const float toe_gap = bird_talon_gap_squared(volume->center, target->center, target->radius, target->half_height);
+        const bool swinging = diving_ && volume->in_dive_window(at, target->center, *root_height, target->half_height);
         // The stock movement capsule is wider than the talons. Open the target pair before they touch.
         const float closing = 300.0f + target->radius;
-        if (toe_gap <= closing * closing && !strike_ignore_.acquire(bird, target->contact_pawn)) {
+        if ((swinging || toe_gap <= closing * closing) && !strike_ignore_.acquire(bird, target->contact_pawn)) {
             cancel_approach(); return {};
         }
-        if (!strike_until_ && volume->can_begin_strike(at, strike_origin(*target), toe_gap)) {
+        if (!strike_until_ && (swinging || volume->can_begin_strike(at, strike_origin(*target), toe_gap))) {
             if (!bird_montage(bird, Strike)) { cancel_approach(); return {}; }
             strike_until_ = now + 1300;
-            strike_aim_until_ = 0; // The stock strike changes the talon's offset for the committed pass.
             reset_leg();
         } else if (!strike_until_ && !diving_) {
             // Even a short descent uses the authored flight pose until the claws are in range.
             if (!bird_montage(bird, Dive)) { cancel_approach(); return {}; }
             diving_ = true;
         }
-        const Pose facing = volume->facing_point(at, target->center);
+        if (strike_until_) destination_ = volume->closing_step(at, destination_);
+        const Pose facing = volume->facing_point(at, intercept);
         if (!steer(bird, now, bystanders, &facing)) retry_approach(now);
         return {};
     }
@@ -776,7 +774,7 @@ public:
         close_until_ = pursuit_until_ = approach_until_ = strike_until_ = returning_until_ = 0;
         diving_ = lining_up_ = pulling_out_ = pursuing_ = false;
         lane_ready_ = replanned_ = false;
-        next_course_ = strike_aim_until_ = 0;
+        next_course_ = 0;
         approach_target_ = {};
         steering_at_ = 0;
         flight_speed_.release();

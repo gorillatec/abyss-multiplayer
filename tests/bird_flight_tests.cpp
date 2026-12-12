@@ -223,12 +223,63 @@ void honors_contact_tolerance() {
     BirdFlightProgress progress;
     require(progress.update(start, goal, false, 100) && progress.update(start, goal, false, 900),
             "a stock waypoint can settle inside the ordinary arrival radius");
-    require(progress.update(start, goal, false, 1000, 10) && !progress.update(start, goal, false, 1650, 10),
+    require(progress.update(start, goal, false, 1000, BirdStrikeArrival) &&
+            !progress.update(start, goal, false, 1650, BirdStrikeArrival),
             "a strike that stops outside its tighter contact radius is still stalled");
     progress.reset();
-    require(progress.update(start, goal, false, 2000, 10) && progress.update(contact, goal, false, 2700, 10) &&
-             progress.update(contact, goal, false, 3400, 10),
+    require(progress.update(start, goal, false, 2000, BirdStrikeArrival) &&
+            progress.update(contact, goal, false, 2700, BirdStrikeArrival) &&
+            progress.update(contact, goal, false, 3400, BirdStrikeArrival),
             "actual arrival at the strike radius clears the timer and can hold contact");
+
+    // The previous 45 cm stopping radius could brake while the talons still missed by 4 cm.
+    const Pose prey{0, 0, 58};
+    const BirdTalonVolume claws{{0, 0, 200}, 80};
+    const Pose high{0, 0, 300};
+    const auto reach = claws.radius + 30;
+    const auto aim = claws.strike_origin(high, 200, prey, 58);
+    require(bird_talon_gap_squared(claws.center, prey, 30, 58) > reach * reach &&
+            high.z - aim.z > BirdStrikeArrival, "keep descending until the real attack volume can reach the player");
+}
+
+void leads_only_the_flight_path() {
+    const Pose bird{0, 0, 400};
+    Pose target{600, 0, 58};
+    require(bird_intercept(bird, target) == target, "stationary players have no artificial offset");
+    target.velocity = {0, 450, 200};
+    const auto led = bird_intercept(bird, target);
+    require(led.y > 0 && led.y <= 50 && led.z == target.z && target.y == 0,
+            "lead a crossing player horizontally without moving the collision sample");
+    target.velocity.y = -450;
+    require(bird_intercept(bird, target).y == -led.y, "a reversal does not keep aiming at the old point");
+    target.velocity = {3000, 4000, 0};
+    require(loot_distance_squared(bird_intercept(bird, target), target) <= 2501,
+            "large velocities cannot pull the bird into a distant lane");
+    target.velocity.x = std::numeric_limits<float>::infinity();
+    require(bird_intercept(bird, target) == target, "discard unusable velocity samples");
+}
+
+/// Map 10, body half-height 200 cm. During the dive the attack sphere trails the root.
+void starts_before_the_talons_swing_forward() {
+    const Pose prey{};
+    const Pose inbound{258, 0, 437, 180};
+    const BirdTalonVolume tucked{{363, 0, 185}, 80};
+    const auto entry = tucked.entry_goal(prey, 200, 58);
+    require(entry.x == prey.x && entry.y == prey.y && entry.z > 200,
+            "do not reject a clear approach because a tree is beyond the target");
+    const auto gap = bird_talon_gap_squared(tucked.center, prey, 30, 58);
+    require(!tucked.can_begin_strike(inbound, tucked.strike_origin(inbound, 200, prey, 58), gap) &&
+            tucked.in_dive_window(inbound, prey, 200, 58) && gap > 110 * 110,
+            "begin the stock animation while the trailing claws are still outside contact");
+    require(!tucked.in_dive_window({258, 0, 437, 0}, prey, 200, 58) &&
+            !tucked.in_dive_window({258, 0, 650, 180}, prey, 200, 58) &&
+            !tucked.in_dive_window({550, 0, 400, 180}, prey, 200, 58),
+            "do not commit with the player behind the bird, too low or too far away");
+    const Pose near{160, 0, 395};
+    const auto through = tucked.closing_step(inbound, {-110, -160, 350});
+    require(tucked.closing_step(inbound, near) == near && through.x > prey.x &&
+            std::abs(std::sqrt(loot_distance_squared(inbound, through)) - 160.0f) < 0.01f,
+            "the strike checks a short body segment without chasing an animated foot through an obstacle");
 }
 
 /// Exercise the measured stock talon pose and the original forward-flight pose at both update rates.
@@ -316,6 +367,8 @@ int main() {
     retries_current_targets();
     bounded_progress();
     honors_contact_tolerance();
+    leads_only_the_flight_path();
+    starts_before_the_talons_swing_forward();
     limits_attack_lean();
     pursues_distant_targets();
     const Pose pickup{0, 100, 80}, toes{100, 300, 180};

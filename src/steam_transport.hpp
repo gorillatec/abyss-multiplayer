@@ -118,6 +118,9 @@ public:
     /// Returns the local authenticated Steam identity, or zero before startup.
     PeerId local_id() const;
 
+    /// Reads the signed-in player's current display name, including before a lobby exists.
+    std::wstring local_name() const;
+
     /// Resolves a current lobby member's Steam display name on the transport thread.
     std::shared_ptr<const std::wstring> display_name(PeerId peer);
 

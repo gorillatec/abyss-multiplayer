@@ -1153,6 +1153,11 @@ std::vector<BannedPlayer> SteamTransport::banned_players() const { return impl_-
 TransportRole SteamTransport::role() const { return impl_->role_; }
 PeerId SteamTransport::local_id() const { return impl_->local_id_; }
 
+std::wstring SteamTransport::local_name() const {
+    const auto* name = impl_->friends_ ? impl_->friends_->GetPersonaName() : nullptr;
+    return name ? decode_persona_name(name) : std::wstring{};
+}
+
 std::shared_ptr<const std::wstring> SteamTransport::display_name(PeerId peer) {
     return impl_->display_name(peer);
 }

@@ -341,6 +341,7 @@ public:
             const auto choice = std::exchange(click_, std::nullopt);
             const auto direction = std::exchange(direction_, std::uint8_t{});
             const auto cancel = std::exchange(back_requested_, false);
+            if (page_ == Page::home && (direction || choice || hover_)) manual_home_focus_ = true;
             if (view_ != view) sync(view);
             if (!visible()) return;
             auto* hovered = std::exchange(hover_, nullptr);
@@ -548,9 +549,8 @@ private:
 
         place(page_panel_, label(L"Public Servers", 21), 417, 184, 337, 42);
         const bool invite = state.pending_invite && !state.joining_public;
-        const bool joinable = can_join();
-        rail(Control::join, invite ? L"Join Invite" : L"Join", 0,
-             invite || (joinable && !state.public_lobbies.empty()));
+        const bool joinable = can_join(state);
+        rail(Control::join, invite ? L"Join Invite" : L"Join", 0, invite || joinable);
         rail(Control::show_load, L"Load Server", 1);
         rail(Control::show_new, L"New Server", 2, state.can_create);
         rail(Control::show_options, L"Multiplayer Options", 3);
@@ -579,9 +579,10 @@ private:
         browser_status();
     }
 
-    bool can_join() const {
-        return !view_->connected && !view_->joining_public && view_->can_browse_public &&
-               (view_->public_search == MenuLobbySearch::ready || view_->public_search == MenuLobbySearch::searching);
+    /// A cached lobby becomes selectable as soon as Steam starts or completes a search.
+    static bool can_join(const MenuView& view) {
+        return !view.connected && !view.joining_public && view.can_browse_public && !view.public_lobbies.empty() &&
+               (view.public_search == MenuLobbySearch::ready || view.public_search == MenuLobbySearch::searching);
     }
 
     /// Keep status changes independent from the rows while Steam refreshes the same results.
@@ -1048,7 +1049,7 @@ private:
             return v.public_lobbies != old.public_lobbies || v.pending_invite != old.pending_invite ||
                    v.can_create != old.can_create || v.joining_public != old.joining_public ||
                    v.can_browse_public != old.can_browse_public ||
-                   (v.public_search == MenuLobbySearch::failed) != (old.public_search == MenuLobbySearch::failed);
+                   can_join(v) != can_join(old);
         case Page::create: return v.can_create != old.can_create;
         case Page::load: return v.hosted_servers != old.hosted_servers || v.can_create != old.can_create ||
                                 v.can_start_server != old.can_start_server || v.busy != old.busy;
@@ -1073,6 +1074,7 @@ private:
         if (snapshot->public_join_failed) joining_ = false;
         if (old->connected != snapshot->connected || old->hosting != snapshot->hosting) {
             page_ = embedded_ ? Page::options : Page::home;
+            manual_home_focus_ = false;
             history_.clear();
             draft_.clear();
             rebuild();
@@ -1085,13 +1087,14 @@ private:
             if (entry_) draft_ = menu_ui::name_text(entry_);
             const float scroll = menu_ui::list_scroll_offset(list_);
             Choice saved = return_to_;
-            const auto selected = buttons_.find(cursor_);
+            const auto selected = buttons_.find(page_ == Page::home && hover_ ? hover_ : cursor_);
             if (!popup_) saved = selected != buttons_.end()
                 ? Choice{selected->second.control, selected->second.id} : Choice{Control::back};
             const bool was_editing = editing();
             const auto prior = pending_;
             rebuild();
-            if (prior && prior->action == MenuAction::join_public && can_join() && public_lobby(prior->selection)) {
+            if (page_ == Page::home && !manual_home_focus_) focus(page_focus_);
+            else if (prior && prior->action == MenuAction::join_public && can_join(*view_) && public_lobby(prior->selection)) {
                 activate({Control::join_public, prior->selection});
             } else if (was_editing && entry_) focus(entry_);
             else restore_selection(saved, scroll);
@@ -1177,6 +1180,7 @@ private:
                 close();
                 return false;
             }
+            if (page_ == Page::home) keyboard_pointer_ = menu_ui::pointer_position(controller);
             focus(page_focus_);
             if (on_landing_page()) search();
             return true;
@@ -1233,6 +1237,7 @@ private:
     UObject* back_button_{};
     UObject* default_focus_{};
     UObject* page_focus_{};
+    bool manual_home_focus_{}; ///< Follow the first enabled rail action until the player takes control.
     UObject* cursor_{}; ///< Current keyboard or pointer selection on the active page.
     UObject* hover_{}; ///< Pending hover on this page, processed after Slate dispatch.
     UObject* flower_{}; ///< One decorative marker owned by the visible list.

@@ -127,6 +127,7 @@ class CompanionCapture {
         FWeakObjectPtr body{}; // The live component selected for the packet's body mesh.
         ULONGLONG next_outfit{};
         FWeakObjectPtr held_mesh{}; // Exact visible stock mesh behind the published tool.
+        FWeakObjectPtr locomotion{}; ///< Last active AI blend, even when its path was unsupported.
         std::optional<HeldItemAppearance> pending_grip; // Offsets settle before another descriptor is sent.
         ULONGLONG next_held{};
         EffectIdentity montage{}, sequence{}; // The actual stock action segment on this companion.
@@ -217,41 +218,60 @@ class CompanionCapture {
         return finite(pose) ? std::optional(pose) : std::nullopt;
     }
 
-    /// Uses the existing stock outfit capture, adding named parts that have different slot names.
-    static CharacterAppearance companion_outfit(AActor* actor, FWeakObjectPtr& body, bool reg) {
+    /// Read the same visible, socket-aware outfit as a player. No second scan for named gear.
+    static CharacterAppearance companion_outfit(AActor* actor, FWeakObjectPtr& body) {
         const auto look = appearance(actor, actor_pose(actor));
         CharacterAppearance outfit{};
-        body = FWeakObjectPtr{};
+        body = look.source;
         outfit.meshes[0] = mesh_path(look.asset);
-        if (outfit.meshes[0].empty()) return outfit;
-        for (std::size_t slot = 1; slot < look.parts.size(); ++slot) outfit.meshes[slot] = mesh_path(look.parts[slot].asset);
-
-        auto* primary = object_field(actor, L"Mesh");
-        if (primary && primary->GetOuterPrivate() == actor && object_field(primary, L"SkeletalMesh") == look.asset &&
-            visible_part(primary)) body = primary;
-        auto& hair = outfit.meshes[static_cast<std::size_t>(MeshSlot::hair)];
-        auto& hat = outfit.meshes[static_cast<std::size_t>(MeshSlot::hat)];
-        auto* skeleton = object_field(look.asset, L"Skeleton");
-        auto* type = static_cast<UClass*>(find(MeshComponentClass));
-        if (!skeleton || !usable(type) || (body.Get() && !hair.empty() && !hat.empty())) return outfit;
-        const auto parts = actor->K2_GetComponentsByClass(type);
-        if (parts.Num() < 0 || parts.Num() > 32) return outfit;
-        UObject* reg_helmet{}; // Named stock hat uses its own skeleton on the head socket.
-        for (auto* component : parts) {
-            auto* mesh = usable(component) && component->GetOuterPrivate() == actor ? object_field(component, L"SkeletalMesh") : nullptr;
-            if (!mesh || !visible_part(component)) continue;
-            if (reg && hat.empty() && mesh->GetPathName() ==
-                L"/Game/MadeInAbyss/Characters/0020Reg/Meshes/SK_0020_Helmet.SK_0020_Helmet") reg_helmet = component;
-            if (object_field(mesh, L"Skeleton") != skeleton) continue;
-            if (!body.Get() && mesh == look.asset) body = component;
-            const auto name = mesh->GetName();
-            if (hair.empty() && name == L"SK_0010_HairBkpk") hair = mesh_path(mesh);
-        }
-        if (reg_helmet && body.Get() && object_field(reg_helmet, L"AttachParent") == body.Get()) {
-            const auto socket = animation_field<FName>({reg_helmet->GetClassPrivate(), reg_helmet}, L"AttachSocketName", L"NameProperty");
-            if (socket && socket->ToString() == L"base-Head") hat = mesh_path(object_field(reg_helmet, L"SkeletalMesh"));
-        }
+        for (std::size_t i = 1; i < look.parts.size(); ++i) outfit.meshes[i] = mesh_path(look.parts[i].asset);
         return outfit;
+    }
+
+    /// The AI graph's active locomotion is independent of the character database's portrait blend.
+    static void sample_locomotion(AActor* actor, UObject* body, Slot& slot, CompanionSample& row) {
+        const bool equipped = stock_menu_flag(actor, L"bWeaponEquipped");
+        auto* anim = object_field(actor, L"RefAnimAI");
+        if (!anim) anim = object_field(body, L"AnimScriptInstance");
+        auto* blend = object_field(anim, equipped ? L"IdleWalkRunWeapon" : L"IdleWalkRun");
+        if (!blend) {
+            auto* set = object_field(actor, equipped ? L"HumanWeaponSet" : L"HumanBareHandsSet");
+            blend = object_field(set, equipped ? L"EquipedIdleWalkRun" : L"IdleWalkRun"); // Retail spelling.
+        }
+        if (!blend && !equipped) blend = object_field(actor, L"IdleWalkRunAsset");
+        if (blend && slot.locomotion.Get() == blend) return;
+        slot.locomotion = blend;
+        row.locomotion.reset();
+        if (!blend) return;
+        constexpr std::string_view root = "/Game/MadeInAbyss/Characters/";
+        const auto path = item_name(blend->GetPathName());
+        if (!companion_blend_path(path)) return;
+        const std::string_view key = std::string_view(path).substr(root.size(), path.find('.') - root.size());
+        if (valid_companion_locomotion(key)) row.locomotion = std::make_shared<const std::string>(key);
+    }
+
+    /// A drawn arrow is a separate stock mesh. Only its visible, mounted state belongs to the tool.
+    static void sample_attachment(UObject* tool, CompanionSample& row) {
+        const auto* children = tool && row.held_item && row.held_item->skeletal ? effect_children(tool) : nullptr;
+        if (children) {
+            const auto* items = static_cast<UObject* const*>(children->GetData());
+            static const FName mount(L"MuzzleSocket", FNAME_Add);
+            for (int i = 0; i < children->Num(); ++i) {
+                auto* part = items[i];
+                auto* mesh = object_field(part, L"StaticMesh");
+                if (!mesh || part->GetOuterPrivate() != tool->GetOuterPrivate() ||
+                    animation_field<FName>({part->GetClassPrivate(), part}, L"AttachSocketName", L"NameProperty") != mount ||
+                    !visible_part(part)) continue;
+                HeldItemAppearance item{};
+                item.mesh = item_name(mesh->GetPathName());
+                item.socket = "MuzzleSocket";
+                if (!stock_item_mesh(item.mesh) || !component_offset(part, tool, mount, item) || !valid_held_item(item)) continue;
+                if (!row.attachment || !same_held_visual(*row.attachment, item))
+                    row.attachment = std::make_shared<const HeldItemAppearance>(std::move(item));
+                return;
+            }
+        }
+        row.attachment.reset();
     }
 
     /// Samples held equipment independently of movement and reuses its description while the grip is stable.
@@ -260,6 +280,7 @@ class CompanionCapture {
         slot.next_held = now + (row.action_animation ? 67 : 100);
         auto* body = slot.body.Get();
         if (!usable(body)) body = object_field(actor, L"Mesh");
+        sample_locomotion(actor, body, slot, row);
         UObject* mesh{};
         auto current = usable(body) ? capture_held_item(actor, &mesh, body) : std::nullopt;
         slot.held_mesh = mesh;
@@ -277,6 +298,7 @@ class CompanionCapture {
         } else {
             slot.pending_grip = std::move(current);
         }
+        sample_attachment(mesh, row);
     }
 
     /// Publishes a fresh descriptor only when the stock montage segment restarts or its timing changes.
@@ -498,7 +520,7 @@ public:
             }
             if (now >= slot.next_outfit) {
                 slot.next_outfit = now + OutfitInterval;
-                auto outfit = companion_outfit(actor, slot.body, row.stock_id == 2);
+                auto outfit = companion_outfit(actor, slot.body);
                 if (!outfit.meshes[0].empty() && (!row.assets || !(*row.assets == outfit))) {
                     row.assets = std::make_shared<const CharacterAppearance>(std::move(outfit));
                 }

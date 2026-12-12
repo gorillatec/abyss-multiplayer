@@ -21,7 +21,7 @@ enum class Kind : std::uint8_t {
     companion_roster, companion_motion, companion_action, companion_effects, enemy_presentation, companion_held_item,
     peer_teleport, peer_restore, pvp_rule, pvp_contact, pvp_damage, peer_restore_result, peer_heal,
     player_details = PlayerDetailsOpcode, enemy_owner, owned_enemy, bird_shot, bird_body, bird_body_rule,
-    enemy_spawn_anchor, enemy_handoff_ready,
+    enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
     enemy_health = 0xD2
@@ -649,7 +649,7 @@ bool loot_packet(Kind kind) {
 
 /// Identifies stock companion state for one authenticated player's appearance.
 constexpr std::array<Kind, static_cast<std::size_t>(CompanionDetail::count)> CompanionDetailKinds{
-    Kind::companion_action, Kind::companion_effects, Kind::companion_held_item
+    Kind::companion_action, Kind::companion_effects, Kind::companion_held_item, Kind::companion_locomotion
 };
 
 /// Associates each cosmetic opcode with only its own per-slot revision channel.
@@ -846,8 +846,14 @@ std::shared_ptr<const CharacterAppearance> read_assets(Reader& reader) {
     return reader.empty() && !assets->meshes[0].empty() ? assets : nullptr;
 }
 
+/// Keep a companion's optional static prop bound to a checked mount on its current skeletal item.
+bool valid_attachment(const std::shared_ptr<const HeldItemAppearance>& parent, const HeldItemAppearance& item) {
+    return parent && parent->skeletal && !item.skeletal && item.socket == "MuzzleSocket" &&
+           item.stance.empty() && valid_item(item);
+}
+
 /// Reads item state atomically so a malformed message cannot clear existing equipment.
-bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output) {
+bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output, bool allow_child = false) {
     if (reader.empty()) {
         const bool changed = static_cast<bool>(output);
         output.reset();
@@ -866,7 +872,7 @@ bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output
         }
     }
     item->skeletal = skeletal != 0;
-    if (!reader.text(item->stance, MaxHeldStanceLength) || !reader.empty() ||
+    if (!reader.text(item->stance, MaxHeldStanceLength) || (!allow_child && !reader.empty()) ||
         !valid_item(*item) || (output && *output == *item)) {
         return false;
     }
@@ -1031,10 +1037,17 @@ bool read_companion_detail(Reader& reader, CompanionDetail detail, CompanionRost
         std::shared_ptr<const CharacterEffects> next;
         if (!reader.empty() && !read_effects(reader, next)) return false;
         sample.effects = std::move(next);
+    } else if (detail == CompanionDetail::locomotion) {
+        std::string key;
+        if (!reader.empty() && (!reader.text(key, MaxCompanionLocomotion) || !reader.empty() ||
+                                !valid_companion_locomotion(key))) return false;
+        sample.locomotion = key.empty() ? nullptr : std::make_shared<const std::string>(std::move(key));
     } else {
-        std::shared_ptr<const HeldItemAppearance> next;
-        if (!reader.empty() && !read_item(reader, next)) return false;
+        std::shared_ptr<const HeldItemAppearance> next, child;
+        if (!reader.empty() && !read_item(reader, next, true)) return false;
+        if (!reader.empty() && (!read_item(reader, child) || !child || !valid_attachment(next, *child))) return false;
         sample.held_item = std::move(next);
+        sample.attachment = std::move(child);
     }
     details[slot][channel] = revision;
     return true;
@@ -1677,6 +1690,7 @@ void Session::send_companions(PeerId viewer, std::uint32_t viewer_epoch, PeerId 
     if (slot) {
         const auto& sample = presence.companions[*slot];
         if (sample.held_item) send_companion_detail(viewer, viewer_epoch, subject, presence, appearance, *slot, CompanionDetail::held_item);
+        if (sample.locomotion) send_companion_detail(viewer, viewer_epoch, subject, presence, appearance, *slot, CompanionDetail::locomotion);
         if (sample.action_animation) send_companion_detail(viewer, viewer_epoch, subject, presence, appearance, *slot, CompanionDetail::action);
         if (sample.effects) send_companion_detail(viewer, viewer_epoch, subject, presence, appearance, *slot, CompanionDetail::effects);
     }
@@ -1708,7 +1722,12 @@ void Session::send_companion_detail(PeerId viewer, std::uint32_t viewer_epoch, P
     const auto& sample = presence.companions[slot];
     if (detail == CompanionDetail::action) append_action(bytes, sample.action_animation);
     else if (detail == CompanionDetail::effects) append_effects(bytes, sample.effects);
-    else append_item(bytes, sample.held_item);
+    else if (detail == CompanionDetail::locomotion) {
+        if (sample.locomotion) append_text(bytes, *sample.locomotion);
+    } else {
+        append_item(bytes, sample.held_item);
+        if (sample.held_item) append_item(bytes, sample.attachment);
+    }
     enqueue(viewer, true, std::move(bytes), subject, static_cast<std::uint32_t>(slot));
 }
 
@@ -1769,8 +1788,16 @@ void Session::publish_local_companions(const CompanionRoster& samples) {
                 }
             }
             const auto& item = raw.held_item;
-            if (changed_detail(current.held_item, item) && (!item || valid_item(*item))) {
+            const auto& blend = raw.locomotion;
+            if (changed_detail(current.locomotion, blend) && (!blend || valid_companion_locomotion(*blend))) {
+                current.locomotion = blend;
+                advance(detail_revisions[static_cast<std::size_t>(CompanionDetail::locomotion)]);
+                if (same_slot) forward_companion_detail(local_id_, local_, local_appearance_, slot, CompanionDetail::locomotion);
+            }
+            if ((changed_detail(current.held_item, item) || changed_detail(current.attachment, raw.attachment)) &&
+                (!item || valid_item(*item)) && (!raw.attachment || valid_attachment(item, *raw.attachment))) {
                 current.held_item = item;
+                current.attachment = raw.attachment;
                 advance(detail_revisions[static_cast<std::size_t>(CompanionDetail::held_item)]);
                 if (same_slot) forward_companion_detail(local_id_, local_, local_appearance_, slot, CompanionDetail::held_item);
             }

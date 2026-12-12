@@ -82,6 +82,9 @@ On the copied Map 10 saves, damage a shared enemy and leave both players near it
 
 ## Stock companions
 
+- On Map 01, compare Tiare, Dorothea and Raoul across both screens. Check hats, lamps, red whistles, hair, and each tool as the companion equips it, attacks, then puts it away. Compare their idle, walking and jogging with Riko, Nat and Marulk on the other account. Check Riko's glasses and both of her hair variants. Reg's helmet should remain attached when he turns or moves.
+- Switch to a different map and return. A late viewer should see the current equipment and movement stance, including a visible prop attached to a held item. Dismissing a companion must remove all of its accessories.
+
 - Bring a stock companion on each copied save, then join on the same playable map and story mode. Check that both companions appear on each screen, show their stock appearance, and follow the player who brought them. Repeat with the same stock companion on both saves.
 - Watch Jiruo draw, swing, and put away his stock pickaxe. Check the remote grip, trail, and reflected weapon when the companion is present in a scoped mirror. Check Reg’s helmet and wrists while idle, walking, and attacking. Walk into the other player’s standing companion and confirm it blocks movement, then leave or dismiss it and confirm the blocker clears.
 - Have one player leave the map, come back, and disconnect. Only that player's companion should disappear with them and return on rejoin. Dismiss a companion while staying in the session and verify its remote copy disappears.

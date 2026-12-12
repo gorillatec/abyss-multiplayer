@@ -421,6 +421,97 @@ void sparse_companion_motion() {
             "reordered slot removal does not discard an unrelated follower's newest pose");
 }
 
+// Companion cosmetics and gait change independently of the unreliable pose.
+void shares_companion_appearance() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto& late = net.sessions[C];
+    auto player = sample(First);
+    auto& follower = player.companions[0];
+    follower = companion(9, 1, 100);
+    auto outfit = std::make_shared<CharacterAppearance>(*follower.assets);
+    outfit->meshes[static_cast<std::size_t>(MeshSlot::glasses)] =
+        "/Game/MadeInAbyss/Characters/0010Riko/Meshes/SK_0010_Glasses.SK_0010_Glasses";
+    outfit->meshes[static_cast<std::size_t>(MeshSlot::headlamp)] =
+        "/Game/MadeInAbyss/Characters/Seeker/Meshes/Hat/SK_3301Headlamp_OFF.SK_3301Headlamp_OFF";
+    outfit->meshes[static_cast<std::size_t>(MeshSlot::whistle)] =
+        "/Game/MadeInAbyss/Characters/Seeker/Meshes/Whistle/SK_4307Whistle.SK_4307Whistle";
+    follower.assets = outfit;
+    const auto idle = std::make_shared<const std::string>("Seeker/BlendSpaces/Default/BS_Seeker_M_IdleWalkRun");
+    follower.locomotion = idle;
+    host.update(sample(First), 0);
+    owner.update(player, 0);
+    viewer.update(sample(First), 0);
+    late.update(sample(Second), 0);
+    net.flush();
+    const auto first = visible(viewer, A)->companions[0];
+    require(first.locomotion && *first.locomotion == *idle && *first.assets == *outfit &&
+            !visible(late, A), "the current companion outfit and stance arrive only in the same map");
+    follower.locomotion = std::make_shared<const std::string>("Seeker/BlendSpaces/Machete/BS_Seeker_M_Machete_IdleWalkRun");
+    owner.update(player, 10);
+    const auto blend = take(owner);
+    require(blend.reliable && !owner.next_packet() && blend.bytes.size() == 15 + follower.locomotion->size(),
+            "one stock stance change sends one reliable key");
+    auto invalid = blend;
+    invalid.bytes.back() = '.';
+    deliver(host, A, invalid);
+    invalid = blend;
+    invalid.reliable = false;
+    deliver(host, A, invalid);
+    require(!host.next_packet() && *visible(host, A)->companions[0].locomotion == *idle,
+            "malformed or unreliable stances leave the previous blend intact");
+    deliver(host, A, blend);
+    net.flush();
+    require(*visible(viewer, A)->companions[0].locomotion == *follower.locomotion, "host relays the active AI stance");
+    follower.locomotion = std::make_shared<const std::string>(*follower.locomotion);
+    owner.update(player, 11);
+    require(!owner.next_packet(), "unchanged blend and worn items never repeat");
+    follower.pose.x += 9;
+    owner.update(player, 50);
+    const auto movement = take(owner);
+    require(!movement.reliable && movement.bytes.size() == 40, "gear and gait add no pose bytes");
+    deliver(host, A, movement);
+    late.update(sample(First), 51);
+    net.flush();
+    const auto joined = visible(late, A)->companions[0];
+    require(joined.locomotion && *joined.locomotion == *follower.locomotion && *joined.assets == *outfit,
+            "the current companion gear and stance reach late viewers");
+    follower.locomotion.reset();
+    owner.update(player, 52);
+    net.flush();
+    deliver(host, A, blend);
+    require(!visible(viewer, A)->companions[0].locomotion && !host.next_packet(), "a stale blend cannot revive a cleared stance");
+
+    auto bow = std::make_shared<HeldItemAppearance>();
+    bow->mesh = "/Game/MadeInAbyss/Items/4389Bow/SK_4389Bow.SK_4389Bow";
+    bow->socket = "WeaponSocketL";
+    bow->skeletal = true;
+    auto child = std::make_shared<HeldItemAppearance>();
+    child->mesh = "/Game/MadeInAbyss/Items/3201Arrow/S_3201Arrow.S_3201Arrow";
+    child->socket = "MuzzleSocket";
+    follower.held_item = bow;
+    follower.attachment = child;
+    owner.update(player, 61);
+    const auto equipped = take(owner);
+    require(equipped.reliable && !owner.next_packet(), "equipped item and its visible child form one event");
+    auto partial = equipped;
+    partial.bytes.pop_back();
+    deliver(host, A, partial);
+    require(!visible(host, A)->companions[0].held_item && !host.next_packet(), "a partial attachment rejects the whole event");
+    deliver(host, A, equipped);
+    net.flush();
+    const auto drawn = visible(viewer, A)->companions[0];
+    require(drawn.held_item && *drawn.held_item == *bow && drawn.attachment && *drawn.attachment == *child,
+            "the second visual follows the same authenticated slot as its parent");
+    follower.attachment.reset();
+    owner.update(player, 70);
+    net.flush();
+    const auto released = visible(viewer, A)->companions[0];
+    require(released.held_item && !released.attachment, "clearing a transient child preserves its parent");
+}
+
 // Carries one stock held tool on its owner's authenticated slot without changing movement packets.
 void shares_stock_companion_tools() {
     Network net{A, B, C};
@@ -5797,6 +5888,7 @@ int main() {
     streams_stock_companion_motion();
     sparse_companion_motion();
     shares_stock_companion_tools();
+    shares_companion_appearance();
     shares_stock_companion_capsules();
     sends_a_prompt_stop();
     sends_sixty_movement_updates_per_second();

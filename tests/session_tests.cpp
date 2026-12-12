@@ -1696,6 +1696,43 @@ void shares_companion_combat_details() {
     require(!visible(viewer, A), "world travel retires companion details and blocks late delivery");
 }
 
+/// One supporter's timed curse clears while Reg's airborne loop continues independently.
+void clears_carried_companion_effect() {
+    Network net{A, B};
+    auto party = sample(First);
+    party.companions[0] = companion(2, 1, 60);
+    party.companions[1] = companion(3, 1, 90);
+    net.sessions[Host].update(sample(First), 0);
+    net.sessions[B].update(sample(First), 0);
+    auto& owner = net.sessions[A];
+    owner.update(party, 0);
+    net.flush();
+
+    const auto loop = std::make_shared<ActionAnimation>(ActionAnimation{
+        "/Game/MadeInAbyss/Characters/0025Reg/Animations/A_0025_Jump_Loop.A_0025_Jump_Loop",
+        1, 0, 1, 0, 0.13354f, 0, true});
+    CharacterEffect symptom;
+    symptom.asset = StockCurseVomit;
+    symptom.socket = "base-Neck";
+    symptom.instance = 1;
+    party.companions[0].action_animation = loop;
+    party.companions[1].effects = std::make_shared<CharacterEffects>(CharacterEffects{{symptom}});
+    owner.update(party, 50);
+    net.flush();
+    require(visible(net.sessions[B], A)->companions[1].effects != nullptr, "the human symptom reaches a viewer");
+    owner.update(party, 200);
+    require(!owner.next_packet(), "a repeating fall pose does not need a new action message");
+    party.companions[1].effects.reset();
+    owner.update(party, 550);
+    net.flush();
+    for (auto viewer : {Host, B}) {
+        const auto remote = visible(net.sessions[viewer], A);
+        require(remote && !remote->companions[0].effects && !remote->companions[1].effects &&
+                remote->companions[0].action_animation && *remote->companions[0].action_animation == *loop,
+                "the timed effect clears on both viewers without resetting the other companion");
+    }
+}
+
 // The action channel owns the bursts that otherwise replay after the swing ends.
 void routes_authored_swing_bursts_only_through_actions() {
     require(authored_swing_burst("/Game/MadeInAbyss/Effects/Item/Machete/PS_Slash.PS_Slash"),
@@ -6447,6 +6484,7 @@ int main() {
     routes_authored_swing_bursts_only_through_actions();
     mining_feedback_uses_action_only();
     shares_companion_combat_details();
+    clears_carried_companion_effect();
     replicates_stock_root_socket();
     coalesces_cosmetic_backlog();
     replicates_session_health();

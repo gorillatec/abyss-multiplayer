@@ -418,6 +418,9 @@ public:
     /// Matches a previously discovered genuine native local supporter still in its assigned Party slot.
     bool owns(const UObject* actor) const { return owned_slot(actor).has_value(); }
 
+    /// The already sampled local party, including the current action of each living supporter.
+    const CompanionRoster& roster() const { return roster_; }
+
     /// Copies the native Party slot identity before the stock companion finishes its death event.
     bool describe_death(const UObject* actor, BirdBody& body) const {
         const auto slot = owned_slot(actor);

@@ -6,6 +6,7 @@
 #include "player_checkpoint_codec.hpp"
 #include "action_timing.hpp"
 #include "pose_buffer.hpp"
+#include "pvp_threats.hpp"
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -1886,19 +1887,23 @@ bool component_offset(UObject* component, UObject* parent, FName socket, Visual&
     return true;
 }
 
-/// Captures the stock visible hand attachment and optionally verifies a companion's exact rendered body.
-std::optional<HeldItemAppearance> capture_held_item(AActor* player, UObject** captured_mesh = nullptr,
-                                                  UObject* companion_body = nullptr) {
-    if (captured_mesh) *captured_mesh = nullptr;
+/// Some stock pawns expose their single item manager only through the component list.
+UObject* holding_manager(AActor* player) {
     auto* manager = object_field(player, L"HoldingItemManagerComponent");
     auto* manager_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent"));
-    if (!usable(manager_type)) {
-        return std::nullopt;
-    }
+    if (!usable(manager_type)) return nullptr;
     if (!manager || !manager->IsA(manager_type)) {
         const auto components = player->K2_GetComponentsByClass(manager_type);
         manager = components.Num() == 1 && usable(components[0]) ? components[0] : nullptr;
     }
+    return manager;
+}
+
+/// Captures the stock visible hand attachment and optionally verifies a companion's exact rendered body.
+std::optional<HeldItemAppearance> capture_held_item(AActor* player, UObject** captured_mesh = nullptr,
+                                                  UObject* companion_body = nullptr) {
+    if (captured_mesh) *captured_mesh = nullptr;
+    auto* manager = holding_manager(player);
     auto* item_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItemBase"));
     auto* skeletal_type = static_cast<UClass*>(find(MeshComponentClass));
     if (!usable(item_type) || !usable(skeletal_type) ||
@@ -3453,7 +3458,7 @@ struct StockMeleeSphere {
 
 /// Reads the same active weapon sphere the stock attack notify owns.
 std::optional<StockMeleeSphere> stock_melee_sphere(AActor* player) {
-    auto* manager = object_field(player, L"HoldingItemManagerComponent");
+    auto* manager = holding_manager(player);
     auto* item = object_field(manager, L"CurrentHoldingItem");
     auto* melee = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase"));
     if (!usable(item) || !usable(melee) || !item->IsA(melee) || object_field(item, L"Owner") != player ||
@@ -4824,6 +4829,7 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
 #include "shared_loot_guest.inc"
 #include "shared_loot_animation.inc"
 #include "companion_capture.inc"
+#include "pvp_supporters.inc"
 #include "companion_visual.inc"
 #include "player_reflections.inc"
 #include "player_checkpoint_native.inc"
@@ -4874,7 +4880,11 @@ struct GameBridge::Impl {
     std::atomic<std::uint32_t> pvp_rule{};
     PeerId pvp_local_id{}; // Shared under the mailbox lock.
     bool pvp_host{};
-    std::uint32_t last_pvp_attack{}; // The game thread reports at most one contact per swing.
+    std::atomic<std::uint32_t> last_pvp_attack{}; // Only an accepted swing is consumed.
+    PvpSupporters pvp_supporters; // Game-thread threat deadlines and temporary supporter targets.
+    StockMeleeSphere previous_pvp_sphere{}; // Previous active frame for swept contact.
+    ULONGLONG previous_pvp_at{};
+    std::uint32_t previous_pvp_swing{}; // A sweep must stay inside one action.
     std::optional<PvpContact> pvp_contact;
     ULONGLONG pvp_contact_until{};
     struct TimedPvpStrike {
@@ -5841,6 +5851,8 @@ struct GameBridge::Impl {
 
     /// Clears the previous map even if a network frame is still in flight.
     void clear_world(std::optional<PlayerDeath> retry = {}) {
+        pvp_supporters.clear();
+        previous_pvp_sphere = {};
         clear_bird_pursuits();
         for (auto& entry : fallen_allies) entry.second.clear();
         fallen_allies.clear();
@@ -6556,16 +6568,20 @@ struct GameBridge::Impl {
         return usable(body) && body->GetWorld() == world ? body : nullptr;
     }
 
-    /// Samples player contact from the retail weapon and settles only host-approved native damage.
+    /// Sample stock contacts locally. Only the host can settle a hit between two parties.
     void update_pvp(AActor* player, UWorld* world, const std::vector<RemotePlayer>& remotes,
                     std::uint32_t attack, ULONGLONG now) {
         const auto rule = pvp_rule.load();
-        if (!rule || remotes.empty() || !sampled_health || sampled_health->current <= 0.0f) return;
-        auto* controller = object_field(player, L"Controller");
-        if (!controller || enemy_flag(controller, L"bIsEventPlay").value_or(true)) return;
-        std::vector<TimedPvpStrike> strikes;
+        auto* controller = rule ? object_field(player, L"Controller") : nullptr;
+        if (!rule || remotes.empty() || !sampled_health || sampled_health->current <= 0 || !controller ||
+            enemy_flag(controller, L"bIsEventPlay").value_or(true)) {
+            if (!pvp_supporters.threats.empty()) pvp_supporters.clear();
+            previous_pvp_sphere = {};
+            return;
+        }
         PeerId local_id{};
         bool hosting{};
+        std::vector<TimedPvpStrike> strikes;
         {
             const std::lock_guard lock(mailbox);
             if (pvp_rule.load() != rule) return;
@@ -6573,55 +6589,129 @@ struct GameBridge::Impl {
             hosting = pvp_host;
             strikes.swap(pvp_incoming);
         }
-        const auto body_for = [&](PeerId id, std::uint32_t appearance) -> AActor* {
-            if (id == local_id) return player;
-            const auto peer = std::ranges::find(remotes, id, &RemotePlayer::peer);
-            return peer != remotes.end() && peer->appearance == appearance ? pvp_body(world, *peer) : nullptr;
+        auto& threats = pvp_supporters.threats;
+        const bool scan = pvp_supporters.ready(rule, now);
+        if (!threats.empty()) {
+            threats.expire(now, [&](PeerId owner, std::uint32_t visit) {
+                return owner == local_id || std::ranges::any_of(remotes, [&](const auto& peer) {
+                    return peer.peer == owner && peer.appearance == visit && peer.map == map && peer.combat_alive;
+                });
+            });
+            if (threats.empty()) {
+                pvp_supporters.clear();
+                pvp_supporters.ready(rule, now);
+            }
+        }
+        const auto sphere = attack && attack != last_pvp_attack ? stock_melee_sphere(player) : std::nullopt;
+        if (!sphere) previous_pvp_sphere = {};
+        if (!sphere && strikes.empty() && !scan) return;
+
+        // Resolve only live actor identities. Slot indices alone are not stable across replacements.
+        std::array<PvpFighter, MaxPlayers * (1 + MaxStockCompanions)> storage;
+        std::size_t count{};
+        const auto add_party = [&](PeerId owner, const RemotePlayer* peer, const CompanionRoster& roster) {
+            const auto visit = peer ? peer->appearance : 0;
+            auto* pawn = peer ? pvp_body(world, *peer) : player;
+            if (!pawn) return;
+            storage[count++] = {owner, visit, 0, 0, pawn, peer ? peer->pose : actor_pose(player)};
+            for (std::size_t i = 0; i < roster.size(); ++i) {
+                const auto& member = roster[i];
+                if (!member.instance || !member.capsule) continue;
+                const auto slot = static_cast<std::uint8_t>(i + 1);
+                auto* body = peer ? companion_display.swoop_target(*peer, i).first :
+                                    companion_capture.party_pawn(slot, member.instance);
+                if (!usable(body) || body->GetWorld() != world) continue;
+                const auto& offset = member.capsule->offset;
+                auto center = aligned(member.pose, {offset[0], offset[1], offset[2]});
+                if (!peer) center = actor_pose(body);
+                storage[count++] = {owner, visit, slot, member.instance, body, center, &member};
+            }
+        };
+        add_party(local_id, nullptr, companion_capture.roster());
+        for (const auto& peer : remotes) {
+            if (count + 1 + MaxStockCompanions > storage.size()) break;
+            add_party(peer.peer, &peer, peer.companions);
+        }
+        const std::span<const PvpFighter> party{storage.data(), count};
+        const auto resolve = [&](PeerId owner, std::uint32_t visit, std::uint8_t slot, std::uint32_t instance) {
+            return std::ranges::find_if(party, [&](const PvpFighter& unit) {
+                return unit.owner == owner && (owner == local_id || unit.appearance == visit) &&
+                       unit.slot == slot && unit.instance == instance;
+            });
+        };
+        // Ignore the invisible enemy-combat pawns at the endpoints, never scenery or walls.
+        const auto blocker = [&](const PvpFighter& unit) -> AActor* {
+            if (unit.slot || unit.owner == local_id) return nullptr;
+            const auto proxy = guest_targets.active_target(unit.owner);
+            return proxy && proxy->map == map && proxy->appearance == unit.appearance ? proxy->pawn : nullptr;
+        };
+        const auto apply = [&](const PvpFighter& from, const PvpFighter& to, const PvpStrike& strike) {
+            if (pvp_rule.load() != rule) return false;
+            const auto& start = strike.origin;
+            const auto end = to.center;
+            const auto range = std::hypot(start.x - end.x, start.y - end.y, start.z - end.z);
+            const bool ranged = from.supporter && from.supporter->stock_id == 10;
+            if (!std::isfinite(range) || range > (ranged ? 1300.f : 325.f)) return false;
+            if (hosting && !stock_visibility(player, {start.x, start.y, start.z}, {end.x, end.y, end.z},
+                    std::array{player, from.body, to.body, blocker(from), blocker(to)})) return false;
+            if (to.owner == local_id) {
+                if (to.slot) {
+                    if (!pvp_supporters.damage(to.body, from.body, start, strike.damage)) return false;
+                } else if (!apply_stock_point_damage(to.body, from.body, nullptr, start, strike.damage)) return false;
+                if (!to.slot) next_health_sample = 0;
+                if (log) log(to.slot ? "PvP strike reduced a local companion's native health." :
+                                       "PvP strike reduced the local player's native health.");
+                return true;
+            }
+            if (!hosting) return false;
+            const std::lock_guard lock(mailbox);
+            if (pvp_rule.load() != rule || pvp_approved.size() >= MaxPendingPartyHits) return false;
+            pvp_approved.push_back({strike, now + PvpLifetime});
+            return true;
         };
         for (const auto& pending : strikes) {
             const auto& strike = pending.strike;
-            const auto& contact = strike.contact;
-            if (now >= pending.expires || contact.rule != rule || contact.map != map ||
-                contact.target == strike.attacker || pvp_rule.load() != rule) continue;
-            auto* source = body_for(strike.attacker, strike.attacker_appearance);
-            auto* victim = body_for(contact.target, contact.appearance);
-            if (!source || !victim) continue;
-            if (hosting && !reachable_enemy(player, source == player ? nullptr : source, victim, strike.origin)) continue;
-            if (victim == player) {
-                const auto current = actor_pose(player);
-                if (!finite(current) || std::hypot(current.x - strike.origin.x, current.y - strike.origin.y,
-                                                   current.z - strike.origin.z) > 325.0f) continue;
-                if (pvp_rule.load() == rule &&
-                    apply_stock_point_damage(player, source, nullptr, strike.origin, strike.damage)) {
-                    next_health_sample = 0;
-                    if (log) log("PvP strike reduced the local player's native health.");
-                }
-            } else if (hosting) {
-                const std::lock_guard lock(mailbox);
-                if (pvp_rule.load() == rule && pvp_approved.size() < MaxPendingPartyHits) pvp_approved.push_back(pending);
-            }
+            const auto& c = strike.contact;
+            if (now >= pending.expires || c.rule != rule || c.map != map || c.target == strike.attacker) continue;
+            const auto from = resolve(strike.attacker, strike.attacker_appearance, c.source_slot, c.source_instance);
+            const auto to = resolve(c.target, c.appearance, c.target_slot, c.target_instance);
+            if (from != party.end() && to != party.end() && apply(*from, *to, strike)) threats.record(strike, now);
         }
-
-        if (!attack || attack == last_pvp_attack) return;
-        const auto sphere = stock_melee_sphere(player);
+        if (scan && !threats.empty()) {
+            pvp_supporters.update(party, local_id, hosting, now, [&](const PvpFighter& from, const PvpFighter& to,
+                                                                    const PvpThreat& threat, std::uint32_t swing) {
+                const PvpContact hit{map, to.owner, threat.attacker_visit, swing, rule, to.slot, to.instance,
+                                     from.slot, from.instance};
+                constexpr float SupportDamage = 25.f; // Restrict supporter PvP damage to basic melee offense.
+                apply(from, to, {hit, from.owner, threat.defender_visit, from.center, SupportDamage});
+            });
+        }
         if (!sphere) return;
-        const RemotePlayer* victim{};
+        auto midpoint = sphere->center;
+        const auto& prior = previous_pvp_sphere;
+        if (attack == previous_pvp_swing && prior.item == sphere->item && now - previous_pvp_at <= 50 &&
+            std::hypot(prior.center[0] - midpoint[0], prior.center[1] - midpoint[1], prior.center[2] - midpoint[2]) <= 120.f) {
+            for (std::size_t i = 0; i < midpoint.size(); ++i) midpoint[i] = (midpoint[i] + prior.center[i]) * .5f;
+        }
+        previous_pvp_sphere = *sphere;
+        previous_pvp_swing = attack;
+        previous_pvp_at = now;
+        const PvpFighter* victim{};
         float nearest = sphere->radius * sphere->radius;
-        for (const auto& peer : remotes) {
-            auto* body = pvp_body(world, peer);
-            const auto box = body ? actor_box(body) : std::nullopt;
+        for (const auto& other : party) {
+            if (other.owner == local_id) continue;
+            const auto box = actor_box(other.body);
             if (!box) continue;
-            const float distance = box_distance_squared(*box, sphere->center);
-            if (distance < nearest || (victim && distance == nearest && peer.peer < victim->peer)) {
-                victim = &peer;
+            const float distance = std::min(box_distance_squared(*box, sphere->center), box_distance_squared(*box, midpoint));
+            if (distance <= nearest && (!victim || distance < nearest)) {
+                victim = &other;
                 nearest = distance;
             }
         }
         if (victim) {
             const std::lock_guard lock(mailbox);
-            if (pvp_rule.load() == rule) {
-                last_pvp_attack = attack;
-                pvp_contact = PvpContact{map, victim->peer, victim->appearance, attack, rule};
+            if (pvp_rule.load() == rule && attack != last_pvp_attack) {
+                pvp_contact = PvpContact{map, victim->owner, victim->appearance, attack, rule, victim->slot, victim->instance};
                 pvp_contact_until = now + PvpLifetime;
             }
         }
@@ -7425,8 +7515,8 @@ struct GameBridge::Impl {
                                    actor->GetActorEnableCollision() && !stock_menu_flag(actor, L"bIsDisabled");
         present(actor, world, pose, remotes, now, party_contact);
         if (!party_hud_hidden) update_player_map(actor, remotes, now);
-        update_pvp(actor, world, remotes, attack, now);
         companion_display.show(actor, world, map, pose, remotes, now, log, party_contact);
+        update_pvp(actor, world, remotes, attack, now);
         player_reflections.update(actor, world, proxies, companion_display, now);
         auto bound_ozen = guest_enemy_view.bind_ozen(actor, world,
             host && level == 19 && campaign == Campaign::deep && enemies.map == map ? enemies : empty_enemies, now, log);
@@ -8041,6 +8131,7 @@ struct GameBridge::Impl {
             return true;
         }
         if (receiver == pawn_hint && receiver == pawn_identity.Get()) {
+            pvp_supporters.clear(); // The owner's defeat ends every local retaliation order.
             bool corrected{};
             if (relayed_death_enemy_ && relayed_death_pawn_.Get() == receiver) {
                 try { corrected = apply_enemy_death_cause(static_cast<AActor*>(receiver), relayed_death_enemy_); }
@@ -8471,6 +8562,7 @@ void GameBridge::stop() {
         const auto tick = std::exchange(impl_->callbacks.front(), Hook::ERROR_ID);
         if (tick != Hook::ERROR_ID) impl_->cleanup_tick.store(tick);
     } else if (thread) {
+        impl_->pvp_supporters.clear();
         impl_->multiplayer_menu.close();
         impl_->pause_multiplayer.clear();
         impl_->title_multiplayer.clear();
@@ -8851,6 +8943,7 @@ std::vector<EnemyHit> GameBridge::take_local_enemy_hits() {
 void GameBridge::publish_pvp(std::uint32_t rule, PeerId local_id, bool hosting, std::vector<PvpStrike> strikes) {
     const std::lock_guard lock(impl_->mailbox);
     if (impl_->pvp_rule.load() != rule || impl_->pvp_local_id != local_id || impl_->pvp_host != hosting) {
+        impl_->last_pvp_attack = 0;
         impl_->pvp_contact.reset();
         impl_->pvp_incoming.clear();
         impl_->pvp_approved.clear();
@@ -8871,6 +8964,13 @@ std::optional<PvpContact> GameBridge::take_pvp_contact() {
     const std::lock_guard lock(impl_->mailbox);
     auto contact = std::exchange(impl_->pvp_contact, std::nullopt);
     return game_time_ms() < impl_->pvp_contact_until ? contact : std::nullopt;
+}
+
+void GameBridge::accept_pvp_contact(const PvpContact& contact) {
+    const std::lock_guard lock(impl_->mailbox);
+    if (contact.rule != impl_->pvp_rule.load()) return;
+    impl_->last_pvp_attack = contact.attack;
+    if (impl_->pvp_contact && impl_->pvp_contact->attack == contact.attack) impl_->pvp_contact.reset();
 }
 
 std::vector<PvpStrike> GameBridge::take_approved_pvp_strikes() {

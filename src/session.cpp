@@ -24,8 +24,18 @@ enum class Kind : std::uint8_t {
     enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
-    enemy_health = 0xD2, party_roles, party_command
+    enemy_health = 0xD2, party_roles, party_command, pvp_party_contact, pvp_party_damage
 };
+
+/// A separate opcode prevents a truncated companion hit from becoming a player hit.
+constexpr bool pvp_intent(Kind kind) {
+    return kind == Kind::pvp_contact || kind == Kind::pvp_party_contact;
+}
+
+/// Both damage formats share rule, disconnect and map-change cleanup.
+constexpr bool pvp_receipt(Kind kind) {
+    return kind == Kind::pvp_damage || kind == Kind::pvp_party_damage;
+}
 
 static_assert(static_cast<std::uint8_t>(Kind::join) == PlayerJoinOpcode &&
               static_cast<std::uint8_t>(Kind::peer_restore) == PlayerRestoreOpcode &&
@@ -353,8 +363,21 @@ unsigned stock_melee_item_id(const HeldItemAppearance* item) {
     return item_id;
 }
 
+/// Only the shipped charge releases and their movement phases count, never wind-ups or QTE clips.
+bool charged_pvp_clip(std::string_view path, bool pickax) {
+    constexpr std::string_view pick = "/Game/MadeInAbyss/Characters/Seeker/Animations/Pickel/A_Seeker_C_Pickel_ChargeAttack_";
+    constexpr std::string_view blade = "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_Charge_Atk";
+    const auto prefix = pickax ? pick : blade;
+    if (path.substr(0, prefix.size()) != prefix) return false;
+    const auto suffix = path.substr(prefix.size());
+    if (pickax && (suffix == "Swing_Bkpk" || suffix == "1_Move" || suffix == "2_Move" || suffix == "3_Move")) return true;
+    if (!pickax && (suffix == "_Swing_Bkpk" || suffix == "_Swing" || suffix == "_Move" || suffix == "4_Move")) return true;
+    return suffix.size() == 7 && suffix.front() >= (pickax ? '1' : '2') && suffix.front() <= '7' &&
+           suffix.substr(1) == "_Swing";
+}
+
 /// Validates a stock Pickel or Machete swing against the authored held mesh and base offense.
-float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance* item) {
+float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance* item, bool pvp = false) {
     if (!action || action->looping || action->play_rate <= 0.0f) return 0.0f;
     const auto item_id = stock_melee_item_id(item);
     if (!item_id) return 0.0f;
@@ -369,10 +392,10 @@ float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance
         "/Game/MadeInAbyss/Characters/Seeker/Animations/Pickel/A_Seeker_C_Pickel_Attack_" :
         "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_Atk";
     const auto dot = path.find('.');
-    if (path.substr(0, prefix.size()) != prefix || dot == std::string_view::npos || dot <= prefix.size() ||
-        path.substr(prefix.rfind('/') + 1, dot - prefix.rfind('/') - 1) != path.substr(dot + 1)) {
-        return 0.0f;
-    }
+    const auto name = path.rfind('/') + 1;
+    if (dot == path.npos || dot <= name || path.substr(name, dot - name) != path.substr(dot + 1)) return 0.0f;
+    if (pvp && charged_pvp_clip(path.substr(0, dot), pickax)) return BaseOffense[item_id - 4396];
+    if (path.substr(0, prefix.size()) != prefix || dot <= prefix.size()) return 0.0f;
     const auto suffix = path.substr(prefix.size(), dot - prefix.size());
     const char combo = suffix.front();
     const auto stage = suffix.substr(1);
@@ -763,6 +786,49 @@ private:
     const std::uint8_t* bytes_;
     std::size_t size_;
 };
+
+/// Only companion events append a slot pair and one lifetime per occupied slot.
+void append_pvp_party(std::vector<std::uint8_t>& bytes, const PvpContact& hit) {
+    static_assert(MaxStockCompanions < 16, "Each stock Party slot fits one nibble");
+    if (!hit.target_slot && !hit.source_slot) return;
+    append(bytes, static_cast<std::uint8_t>(hit.target_slot | (hit.source_slot << 4)));
+    if (hit.target_slot) append(bytes, hit.target_instance);
+    if (hit.source_slot) append(bytes, hit.source_instance);
+}
+
+/// Guests can report hitting a supporter but never originate attacks from one.
+bool read_pvp_party(Reader& reader, Kind kind, PvpContact& hit) {
+    if (kind == Kind::pvp_contact || kind == Kind::pvp_damage) return reader.empty();
+    std::uint8_t slots{}; // Low nibble is the defender, high nibble the attacker.
+    if (!reader.read(slots) || !slots) return false;
+    hit.target_slot = slots & 15;
+    hit.source_slot = slots >> 4;
+    return hit.target_slot <= MaxStockCompanions && hit.source_slot <= MaxStockCompanions &&
+           (!hit.target_slot || (reader.read(hit.target_instance) && hit.target_instance)) &&
+           (!hit.source_slot || (kind == Kind::pvp_party_damage && reader.read(hit.source_instance) && hit.source_instance)) &&
+           reader.empty();
+}
+
+/// A stock supporter's capsule disappears on death or while stock collision is disabled.
+bool pvp_participant(const CompanionRoster& party, std::uint8_t slot, std::uint32_t instance) {
+    if (!slot) return !instance;
+    if (slot > party.size() || !instance) return false;
+    const auto& member = party[slot - 1];
+    return member.stock_id && member.instance == instance && member.capsule && valid_companion_capsule(*member.capsule);
+}
+
+/// Test reach against the actual victim's capsule center rather than their party leader.
+bool pvp_reach(const Pose& origin, const Pose& owner, const CompanionRoster& party, const PvpContact& hit) {
+    if (!pvp_participant(party, hit.target_slot, hit.target_instance)) return false;
+    if (!hit.target_slot) return in_melee_reach(origin, owner, PvpReach);
+    const auto& member = party[hit.target_slot - 1];
+    const auto& offset = member.capsule->offset;
+    const auto angle = member.pose.yaw * 0.01745329252f;
+    const Pose center{member.pose.x + offset[0] * std::cos(angle) - offset[1] * std::sin(angle),
+                      member.pose.y + offset[0] * std::sin(angle) + offset[1] * std::cos(angle),
+                      member.pose.z + offset[2]};
+    return in_melee_reach(origin, center, PvpReach);
+}
 
 /// A companion adds its instance only to an active, reliable grab or rescue.
 void append_captive(std::vector<std::uint8_t>& bytes, const BirdCarry& carry) {
@@ -1171,7 +1237,7 @@ void Session::on_peer_left(PeerId peer) {
         return pending.packet.peer == peer || (pending.subject == peer &&
                (!pending.packet.reliable || replaceable_state_packet(pending.packet.bytes) ||
                 companion_packet(static_cast<Kind>(pending.packet.bytes.front())) ||
-                pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::pvp_damage)));
+                pvp_receipt(static_cast<Kind>(pending.packet.bytes.front()))));
     }), outbox_.end());
     if (role_ == SessionRole::host) {
         peer_restore_results_.erase(peer);
@@ -1714,7 +1780,7 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     companion_settle_at_.fill(0);
     outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [this, holding, returning](const Pending& pending) {
         const auto kind = static_cast<Kind>(pending.packet.bytes.front());
-        return kind == Kind::peer_teleport || kind == Kind::pvp_contact || kind == Kind::pvp_damage ||
+        return kind == Kind::peer_teleport || pvp_intent(kind) || pvp_receipt(kind) ||
                (role_ == SessionRole::guest && kind == Kind::owned_enemy) ||
                (pending.subject == local_id_ && companion_packet(kind));
     }), outbox_.end());
@@ -3653,7 +3719,7 @@ void Session::set_pvp_enabled(bool enabled) {
     pvp_strikes_.clear();
     outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
         const auto kind = static_cast<Kind>(pending.packet.bytes.front());
-        return kind == Kind::pvp_rule || kind == Kind::pvp_damage;
+        return kind == Kind::pvp_rule || pvp_receipt(kind);
     }), outbox_.end());
     for (const auto& member : guests_) send_pvp_rule(member.first);
 }
@@ -3675,10 +3741,12 @@ const Session::Presence* Session::pvp_presence(PeerId peer, std::uint32_t appear
 
 bool Session::accept_pvp_contact(const PvpContact& contact, PeerId attacker, std::uint32_t appearance,
                                  const Pose& origin, float damage) {
-    if (contact.target == attacker || damage <= 0.0f || pvp_strikes_.size() >= MaxPendingPvp ||
+    if (contact.target == attacker || contact.source_slot || contact.source_instance ||
+        damage <= 0.0f || pvp_strikes_.size() >= MaxPendingPvp ||
         !pvp_presence(attacker, appearance)) return false;
     const auto* target = pvp_presence(contact.target, contact.appearance);
-    if (!target || !in_melee_reach(origin, contact.target == local_id_ ? *latest_local_pose_ : target->pose, PvpReach)) {
+    if (!target || !pvp_reach(origin, contact.target == local_id_ ? *latest_local_pose_ : target->pose,
+                              target->companions, contact)) {
         return false;
     }
     pvp_strikes_.push_back({contact, attacker, appearance, origin, damage});
@@ -3687,10 +3755,11 @@ bool Session::accept_pvp_contact(const PvpContact& contact, PeerId attacker, std
 
 bool Session::submit_pvp_contact(const PvpContact& contact) {
     if (!pvp_enabled_ || overflowed_ || contact.rule != pvp_revision_ || !contact.map || contact.map != local_.map ||
-        !contact.target || contact.target == local_id_ || !contact.appearance || !latest_local_pose_ ||
+        !contact.target || contact.target == local_id_ || contact.source_slot || contact.source_instance ||
+        !contact.appearance || !latest_local_pose_ ||
         !local_health_ || local_health_->current <= 0.0f || !newer_epoch(contact.attack, submitted_pvp_attack_) ||
         !local_.action_animation || local_.action_animation->instance != contact.attack) return false;
-    const float damage = stock_melee_damage(local_.action_animation.get(), local_.held_item.get());
+    const float damage = stock_melee_damage(local_.action_animation.get(), local_.held_item.get(), true);
     if (!damage) return false;
     if (role_ == SessionRole::host) {
         if (!accept_pvp_contact(contact, local_id_, local_appearance_, *latest_local_pose_, damage)) return false;
@@ -3699,15 +3768,16 @@ bool Session::submit_pvp_contact(const PvpContact& contact) {
         const auto target = replicas_.find(contact.target);
         if (!admitted_ || host == replicas_.end() || host->second.map != local_.map || target == replicas_.end() ||
             target->second.map != local_.map || target->second.epoch != contact.appearance ||
-            !in_melee_reach(*latest_local_pose_, target->second.pose, PvpReach)) return false;
+            !pvp_reach(*latest_local_pose_, target->second.pose, target->second.companions, contact)) return false;
         // Place the attacker at the contact before the host reads this reliable intent.
         send_interaction_pose();
-        auto bytes = packet(Kind::pvp_contact);
+        auto bytes = packet(contact.target_slot ? Kind::pvp_party_contact : Kind::pvp_contact);
         append(bytes, local_.epoch);
         append(bytes, contact.rule);
         append(bytes, contact.target);
         append(bytes, contact.appearance);
         append(bytes, contact.attack);
+        append_pvp_party(bytes, contact);
         enqueue(host_peer_, true, std::move(bytes));
         if (overflowed_) return false;
     }
@@ -3725,10 +3795,10 @@ void Session::receive_pvp_contact(PeerId peer, Guest& guest, const std::uint8_t*
     if (!reader.read(epoch) || epoch != guest.presence.epoch ||
         !reader.read(contact.rule) || contact.rule != pvp_revision_ ||
         !reader.read(contact.target) || !reader.read(contact.appearance) ||
-        !reader.read(contact.attack) || !reader.empty() ||
+        !reader.read(contact.attack) || !read_pvp_party(reader, static_cast<Kind>(bytes[0]), contact) ||
         !newer_epoch(contact.attack, guest.last_pvp_attack) || contact.attack != guest.latest_action ||
         !guest.presence.action_animation || guest.presence.action_animation->instance != contact.attack) return;
-    const auto damage = stock_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get());
+    const auto damage = stock_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get(), true);
     if (accept_pvp_contact(contact, peer, guest.appearance, guest.presence.pose, damage)) {
         guest.last_pvp_attack = contact.attack;
         guest.pvp_attack_at = now_ms_;
@@ -3744,9 +3814,13 @@ bool Session::send_pvp_damage(const PvpStrike& strike) {
     if (role_ != SessionRole::host || overflowed_ || outbox_.size() >= HostOutboxLimit ||
         !pvp_enabled_ || contact.rule != pvp_revision_ ||
         contact.map != local_.map || contact.target == local_id_ || contact.target == strike.attacker ||
-        !pvp_presence(strike.attacker, strike.attacker_appearance) || !pvp_presence(contact.target, contact.appearance) ||
         !valid_scalar(strike.damage, MaxPvpDamage) || strike.damage <= 0.0f || !valid_sample(strike.origin)) return false;
-    auto bytes = packet(Kind::pvp_damage);
+    const auto* attacker = pvp_presence(strike.attacker, strike.attacker_appearance);
+    const auto* victim = pvp_presence(contact.target, contact.appearance);
+    if (!attacker || !victim ||
+        !pvp_participant(attacker->companions, contact.source_slot, contact.source_instance) ||
+        !pvp_participant(victim->companions, contact.target_slot, contact.target_instance)) return false;
+    auto bytes = packet(contact.target_slot || contact.source_slot ? Kind::pvp_party_damage : Kind::pvp_damage);
     append(bytes, guests_.at(contact.target).presence.epoch);
     append(bytes, contact.map);
     append(bytes, contact.rule);
@@ -3756,6 +3830,7 @@ bool Session::send_pvp_damage(const PvpStrike& strike) {
     append(bytes, strike.attacker_appearance);
     append_pose(bytes, strike.origin);
     append_scalar(bytes, strike.damage);
+    append_pvp_party(bytes, contact);
     return enqueue(contact.target, true, std::move(bytes), strike.attacker);
 }
 
@@ -3771,11 +3846,14 @@ void Session::receive_pvp_damage(const std::uint8_t* bytes, std::size_t size) {
         !reader.read(strike.contact.target) || strike.contact.target != local_id_ ||
         !reader.read(strike.attacker) || strike.attacker == local_id_ ||
         !reader.read(strike.attacker_appearance) || !strike.attacker_appearance ||
-        !reader.pose(strike.origin) || !reader.scalar(strike.damage, MaxPvpDamage) || strike.damage <= 0.0f || !reader.empty()) return;
+        !reader.pose(strike.origin) || !reader.scalar(strike.damage, MaxPvpDamage) || strike.damage <= 0.0f ||
+        !read_pvp_party(reader, static_cast<Kind>(bytes[0]), strike.contact)) return;
     const auto host = replicas_.find(host_peer_);
     const auto attacker = replicas_.find(strike.attacker);
     if (host == replicas_.end() || host->second.map != local_.map || attacker == replicas_.end() ||
-        attacker->second.map != local_.map || attacker->second.epoch != strike.attacker_appearance) return;
+        attacker->second.map != local_.map || attacker->second.epoch != strike.attacker_appearance ||
+        !pvp_participant(attacker->second.companions, strike.contact.source_slot, strike.contact.source_instance) ||
+        !pvp_participant(local_.companions, strike.contact.target_slot, strike.contact.target_instance)) return;
     pvp_damage_serial_ = serial;
     pvp_strikes_.push_back(strike);
 }
@@ -4792,11 +4870,11 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         return;
     }
     if (enemy_packet(kind) || kind == Kind::enemy_owner || kind == Kind::enemy_damage || kind == Kind::shared_hit_effect ||
-        kind == Kind::peer_teleport || kind == Kind::peer_restore || kind == Kind::pvp_rule || kind == Kind::pvp_damage ||
+        kind == Kind::peer_teleport || kind == Kind::peer_restore || kind == Kind::pvp_rule || pvp_receipt(kind) ||
         kind == Kind::peer_heal || kind == Kind::silkfang_trap || projectile_packet(kind)) {
         return;
     }
-    if (kind == Kind::pvp_contact) {
+    if (pvp_intent(kind)) {
         if (reliable) receive_pvp_contact(peer, guest, bytes, size);
         return;
     }
@@ -4899,12 +4977,12 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
             const auto opcode = queued_kind(pending.packet.bytes);
             return (companion_packet(opcode) && (pending.subject == peer || pending.packet.peer == peer)) ||
-                   (opcode == Kind::pvp_damage && pending.subject == peer) ||
+                   (pvp_receipt(opcode) && pending.subject == peer) ||
                    (pending.packet.peer == peer &&
                     (enemy_packet(opcode) || opcode == Kind::motion_batch || opcode == Kind::enemy_owner ||
                      opcode == Kind::enemy_handoff_ready || opcode == Kind::enemy_damage ||
                      opcode == Kind::shared_hit_effect || opcode == Kind::silkfang_trap ||
-                     opcode == Kind::peer_teleport || opcode == Kind::peer_restore || opcode == Kind::pvp_damage ||
+                     opcode == Kind::peer_teleport || opcode == Kind::peer_restore || pvp_receipt(opcode) ||
                      opcode == Kind::peer_heal || opcode == Kind::mod_channel ||
                      loot_packet(opcode) || projectile_packet(opcode)));
         }), outbox_.end());
@@ -5022,7 +5100,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         party_revision_ = revision;
         return;
     }
-    if (kind == Kind::stock_spawn_request || kind == Kind::pvp_contact || kind == Kind::peer_restore_result ||
+    if (kind == Kind::stock_spawn_request || pvp_intent(kind) || kind == Kind::peer_restore_result ||
         kind == Kind::player_details) return;
     if (kind == Kind::join && reliable && !received_join_) {
         if (reader.empty()) {
@@ -5075,7 +5153,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             pvp_enabled_ = enabled != 0;
             pvp_strikes_.clear();
             outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
-                return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::pvp_contact);
+                return pvp_intent(static_cast<Kind>(pending.packet.bytes.front()));
             }), outbox_.end());
         }
         return;
@@ -5095,7 +5173,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         receive_bird_shot(host_peer_, bytes, size, reliable);
         return;
     }
-    if (kind == Kind::pvp_damage) {
+    if (pvp_receipt(kind)) {
         if (reliable) receive_pvp_damage(bytes, size);
         return;
     }

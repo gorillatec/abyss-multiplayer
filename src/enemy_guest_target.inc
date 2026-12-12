@@ -177,6 +177,7 @@ std::optional<float> stock_kill_z(UWorld* world) {
 
 /// Gives one admitted guest an invisible native target while preserving the real local pawn.
 class EnemyGuestTargetLease {
+    friend class PvpSupporters; // Reuse native movement isolation on a private target.
     friend class EnemyGuestTargets;
     friend class CorpseWeeperCarry; // Reuse the checked movement ignore for the carrying bird only.
     friend class BirdStrikeIgnore; // The closing talon strike temporarily ignores only its chosen pawn.

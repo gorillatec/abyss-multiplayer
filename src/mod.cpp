@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.111");
+        ModVersion = STR("0.1.112");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -209,10 +209,6 @@ public:
         if (role_ != SessionRole::guest || guest_save_ready_) {
             if (auto checkpoint = session_.take_restore()) begin_restore(*checkpoint, false, true);
         }
-        if (!restoring_) {
-            if (const auto request = session_.take_peer_restore()) begin_restore(request->checkpoint, request->same_map_only);
-        }
-        if (const auto map = session_.take_heal(); map && !restoring_) game_.request_heal(*map);
         for (const auto& result : session_.take_peer_restore_results()) {
             if (result.restored || result.interrupted) protected_checkpoints_.erase(result.peer);
             else write_log("A guest could not apply their checkpoint. Their saved slot is still available.");
@@ -220,6 +216,22 @@ public:
         for (const auto& command : game_.take_menu_commands()) {
             apply_menu(command, local, now);
         }
+        // Apply both host and delegated actions on the same pump, after any role revocations.
+        while (const auto request = session_.take_moderation()) {
+            if (role_ != SessionRole::host || !transport_.peer_connected(request->target)) continue;
+            if (request->action == PartyAction::kick)
+                write_log(transport_.kick(request->target) ? "Guest kicked." : "Could not kick the guest.");
+            else if (request->action == PartyAction::ban)
+                write_log(transport_.ban(request->target) ? "Guest banned." : "Could not ban the guest.");
+        }
+        if (!restoring_) {
+            if (const auto request = session_.take_peer_restore()) {
+                game_.request_menu(false, true);
+                begin_restore(request->checkpoint, request->same_map_only);
+            }
+        }
+        if (const auto map = session_.take_heal(); map && !restoring_)
+            game_.request_heal(*map, role_ == SessionRole::host);
         if (steam_ready_ && role_ == SessionRole::idle && !joining_public_ && !transport_.lobby_pending() &&
             now >= next_public_search_ && game_.public_browser_visible()) {
             next_public_search_ = now + PublicSearchIntervalMs;
@@ -236,14 +248,13 @@ public:
                 if (restore_admission_) session_.complete_restore(*result);
                 else session_.complete_peer_restore(*result);
                 restore_admission_ = false;
-                local = game_.local_player(&retry);
                 if (role_ == SessionRole::host) {
                     if (*result) protected_checkpoints_.erase(transport_.local_id());
                 }
                 write_log(*result ? "Saved player checkpoint restored." : "Saved player checkpoint could not be fully restored.");
-            } else {
-                local.reset();
             }
+            // Same-map teleports retain a stationary pose. Actual travel clears the bridge's local pawn.
+            local = game_.local_player(&retry);
         }
         observe_map(local ? local->map : 0);
         const auto send_loot_grants = [&] {
@@ -388,12 +399,16 @@ private:
         if (hosting) view.server_name += transport_.is_public_lobby() ? L"  ·  Public" : L"  ·  Invite-only";
         const auto id = transport_.local_id();
         const auto host = hosting ? id : session_.host_id();
+        view.admin = session_.is_admin(id);
+        view.party_ready = playable && !view.busy;
         auto members = transport_.lobby_members();
         if (members.empty() && id) members.push_back(id);
         for (const auto member : members) {
             const auto name = transport_.display_name(member);
+            const bool manageable = member != id && session_.party_guest(member) &&
+                                    (hosting ? transport_.peer_connected(member) : view.admin);
             view.players.push_back({member, name ? *name : member == id ? L"You" : L"Steam player", member == host,
-                                    member == id, hosting && member != id && transport_.peer_connected(member)});
+                                    member == id, manageable, session_.is_admin(member)});
         }
         if (view.players.size() > 1) {
             std::stable_sort(view.players.begin(), view.players.end(), [](const auto& left, const auto& right) {
@@ -662,15 +677,26 @@ private:
             }
             return;
         }
-        if (command.action == MenuAction::kick || command.action == MenuAction::ban) {
-            if (role_ == SessionRole::host) {
-                if (command.action == MenuAction::kick) {
-                    write_log(transport_.kick(command.selection) ? "Guest kicked." : "Could not kick the guest.");
-                } else {
-                    write_log(transport_.ban(command.selection) ? "Guest banned." : "Could not ban the guest.");
-                }
-            }
+        if (command.action == MenuAction::grant_admin || command.action == MenuAction::revoke_admin) {
+            const bool grant = command.action == MenuAction::grant_admin;
+            if (role_ == SessionRole::host && transport_.peer_connected(command.selection) &&
+                session_.set_admin(command.selection, grant))
+                write_log(grant ? "Admin access granted for this connection." : "Admin access revoked.");
             return;
+        }
+        // Only these six player actions are available to a guest with a host-issued role.
+        const auto party = [&](PartyAction action) {
+            if (!local || restoring_ || !session_.request_party_action(action, command.selection))
+                write_log("Player action unavailable for this target or map.");
+        };
+        switch (command.action) {
+        case MenuAction::teleport: return party(PartyAction::bring);
+        case MenuAction::teleport_to_player: return party(PartyAction::visit);
+        case MenuAction::teleport_all: return party(PartyAction::bring_all);
+        case MenuAction::heal: return party(PartyAction::heal);
+        case MenuAction::kick: return party(PartyAction::kick);
+        case MenuAction::ban: return party(PartyAction::ban);
+        default: break;
         }
         const bool public_host = command.action == MenuAction::new_public_server;
         if ((public_host || command.action == MenuAction::new_server) && steam_ready_ && !transport_.lobby_pending()) {
@@ -812,26 +838,6 @@ private:
                 write_log("Removed a named checkpoint from the save list.");
             } else {
                 write_log("Could not remove the selected checkpoint.");
-            }
-            break;
-        case MenuAction::teleport:
-        case MenuAction::teleport_all: {
-            const auto target = command.action == MenuAction::teleport ? std::optional<PeerId>(command.selection) : std::nullopt;
-            const auto count = session_.teleport_to_host(target);
-            if (count) {
-                char message[64];
-                std::snprintf(message, sizeof(message), "Teleport requested for %zu player(s).", count);
-                write_log(message);
-            } else {
-                write_log("No eligible guests are ready to teleport in the current campaign.");
-            }
-            break;
-        }
-        case MenuAction::heal:
-            if (command.selection == id) {
-                game_.request_heal(local->map, true);
-            } else {
-                write_log(session_.heal_peer(command.selection) ? "Guest healing requested." : "The guest could not be healed.");
             }
             break;
         case MenuAction::carry_dead: {

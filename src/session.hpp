@@ -22,10 +22,20 @@ struct SessionPacket {
     std::vector<std::uint8_t> bytes;
 };
 
-/// An authenticated host command to move one guest after admission.
+/// The complete set of player actions an admin can request from the host.
+enum class PartyAction : std::uint8_t { bring, visit, bring_all, heal, kick, ban };
+
+/// A checked removal for the host's Steam transport, keyed by authenticated accounts.
+struct Moderation {
+    PartyAction action{}; ///< Kick or ban.
+    PeerId target{}; ///< Connected guest to remove.
+    PeerId issuer{}; ///< Host or admin to recheck before removal.
+};
+
+/// An authenticated host command to move a player after admission.
 struct PeerRestore {
     PlayerCheckpoint checkpoint; ///< Destination and optional saved gauges.
-    bool same_map_only{}; ///< A party teleport never starts native map travel.
+    bool same_map_only{}; ///< Prevent same-map moves from following a player into a later map.
 };
 
 /// Outcome reported by the authenticated recipient of a named checkpoint load.
@@ -167,6 +177,16 @@ public:
     std::optional<PlayerCheckpoint> take_restore();
     /// Releases guest publication after the game has completed or declined the restore.
     void complete_restore(bool restored);
+    /// Grant or revoke an authenticated guest's role for this connection. Host only.
+    bool set_admin(PeerId guest, bool enabled);
+    /// Whether this account is a delegated admin in the current party.
+    bool is_admin(PeerId peer) const;
+    /// Only connected guests in the host's roster can be selected for moderation.
+    bool party_guest(PeerId peer) const { return party_roles_.count(peer) != 0; }
+    /// Hosts act locally. Admins send a reliable intent with no caller ID or coordinates.
+    bool request_party_action(PartyAction action, PeerId target = 0);
+    /// Consume a still-authorized kick or ban on the host pump.
+    std::optional<Moderation> take_moderation();
     /// Queues a positional teleport for one guest, or all guests sharing the host's campaign.
     std::size_t teleport_to_host(std::optional<PeerId> target = std::nullopt);
     /// Sends one connected guest their checkpoint from a slot selected by the host.
@@ -245,6 +265,8 @@ private:
         std::optional<PlayerCheckpoint> checkpoint{};
         std::optional<PlayerVitals> vitals{}; // Survives travel until this guest disconnects.
         std::uint32_t pending_restore_serial{}; // Only this outstanding named command can be acknowledged.
+        std::uint32_t last_party_command{}; // Reject duplicate reliable intents on this connection.
+        std::uint64_t next_party_command{}; // Bound bursts of delegated actions.
         std::uint64_t restore_deadline{}; // Bound the wait for a terminal response from this guest.
         CheckpointState checkpoint_state{CheckpointState::writable};
         std::uint32_t enemy_revision{}; // Last enemy roster queued for this map visit.
@@ -312,6 +334,16 @@ private:
                  std::uint32_t enemy = 0);
     /// Sends a reliable command scoped to the connected guest's current map visit.
     bool queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint, bool teleport);
+    /// Send the current membership only when delegation is active or the last grant ended.
+    void publish_party_roles(bool changed = false);
+    /// Apply the same targeting rules to the menu and authenticated incoming requests.
+    bool permitted(PeerId issuer, PartyAction action, PeerId target) const;
+    /// Execute one authorized action, resolving all destinations on the host.
+    bool execute_party_action(PeerId issuer, PartyAction action, PeerId target);
+    /// Resolve an active pawn without importing another player's inventory or gauges.
+    std::optional<PlayerCheckpoint> party_destination(PeerId player) const;
+    /// Move eligible guests to the named host or admin.
+    std::size_t bring_guests(PeerId issuer, std::optional<PeerId> target);
     /// Accepts only a newly validated playable map or post-timeout movement as the next checkpoint.
     void sample_guest_checkpoint(PeerId peer, Guest& guest);
 
@@ -498,6 +530,10 @@ private:
     SessionRole role_{SessionRole::idle};
     PeerId local_id_{};
     PeerId host_peer_{};
+    std::map<PeerId, bool> party_roles_; // Admitted Steam guests and their session-only grants.
+    std::uint32_t party_revision_{}; // Invalidate pending intents on membership and role changes.
+    std::uint32_t party_command_{}; // Guest-side monotonically increasing intent ID.
+    std::deque<Moderation> moderation_; // At most one pending removal per guest.
     bool admitted_{}; // The guest may publish a map only after host admission or restore.
     bool received_join_{}; // A second join message cannot replace an in-flight checkpoint.
     std::optional<PlayerCheckpoint> restore_{};

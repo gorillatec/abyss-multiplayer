@@ -102,8 +102,9 @@ class PlayerMapPortraits {
     }
 
     /// Build the allowed primitive set from already visible replica components in this world.
-    static std::array<UObject*, HeadSlots.size()> head_meshes(UWorld* world, const Proxy& proxy) {
-        std::array<UObject*, HeadSlots.size()> meshes{};
+    static auto head_meshes(UWorld* world, const Proxy& proxy) {
+        // Glasses and lamps have sparse equipment indices beyond the six portrait parts.
+        std::array<UObject*, static_cast<std::size_t>(MeshSlot::count)> meshes{};
         auto* body_actor = static_cast<AActor*>(proxy.actor.Get());
         if (!usable(body_actor) || body_actor->GetWorld() != world) return meshes;
         for (const auto slot : HeadSlots) {
@@ -121,17 +122,19 @@ class PlayerMapPortraits {
         auto meshes = head_meshes(world, proxy);
         auto* face = meshes[static_cast<std::size_t>(MeshSlot::face)];
         if (!face) return nullptr;
-        for (std::size_t i = 1; i < meshes.size(); ++i) {
+        for (const auto slot : HeadSlots) {
+            if (slot == MeshSlot::body) continue;
+            const auto i = static_cast<std::size_t>(slot);
             if (mesh_path(object_field(meshes[i], L"SkeletalMesh")) != peer.appearance_assets->meshes[i])
                 return nullptr;
         }
         const auto head = FName(L"base-Head", FNAME_Find);
         ItemTransform sample{};
         if (!has_item_socket(face, head) || !item_world_transform(face, head, sample)) return nullptr;
-        const float yaw = peer.pose.yaw * DegreesToRadians;
+        const float yaw = proxy.pose.yaw * DegreesToRadians;
         const auto& head_location = sample.Translation;
         Pose viewpoint{head_location.X + std::cos(yaw) * 130.0f, head_location.Y + std::sin(yaw) * 130.0f,
-                      head_location.Z + 10.0f, peer.pose.yaw + 180.0f};
+                      head_location.Z + 10.0f, proxy.pose.yaw + 180.0f};
         if (!finite(viewpoint)) return nullptr;
 
         auto* actor = static_cast<AActor*>(camera_.Get());

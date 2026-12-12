@@ -2134,6 +2134,7 @@ struct Proxy {
     std::optional<float> standing_mesh_z; // Stock relative Z for exact upright ground loops.
     float display_mesh_z{}; // Last offset applied to the visual, independent of its movement capsule.
     PoseBuffer motion; // Buffered authoritative samples for render-frame presentation.
+    FWeakObjectPtr map_portrait; ///< Borrowed from the map's head cache until the appearance changes.
     std::uint32_t appearance{};
     ULONGLONG renewed{};
 };
@@ -5165,7 +5166,7 @@ struct GameBridge::Impl {
     PlayerMapPortraits player_map_portraits_; ///< Locally rendered head icons shared by both maps.
     PlayerMinimap player_minimap_; ///< Same-map icons on the stock HUD.
     PlayerDetailMap player_detail_map_; ///< Same-map icons on the stock detail map.
-    ULONGLONG next_player_map_{}; ///< Keeps map widget updates off the frame-rate replication path.
+    ULONGLONG next_player_map_{}; ///< Portrait maintenance, atlas calibration and full map refresh only.
     CompanionCapture companion_capture; // Only the local player's stock party can publish companions.
     CompanionDisplay companion_display; // Remote companions are visual actors owned by this bridge.
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
@@ -6480,11 +6481,13 @@ struct GameBridge::Impl {
         for (auto& [peer, proxy] : proxies) retire_name_tag(proxy.name_tag);
     }
 
-    /// Show only authenticated same-map peers using their existing pose and stock appearance.
-    void update_player_map(AActor* local_player, const std::vector<RemotePlayer>& peers, ULONGLONG now) {
-        if (now < next_player_map_) return;
-        next_player_map_ = now + 50;
-        player_map_portraits_.prune(peers);
+    /// Draw the minimap from the poses presented this frame. Reuse portraits between UI refreshes.
+    void update_player_map(AActor* local_player, const Pose& origin, const std::vector<RemotePlayer>& peers, ULONGLONG now) {
+        const bool refresh = now >= next_player_map_;
+        if (refresh) {
+            next_player_map_ = now + 50;
+            player_map_portraits_.prune(peers);
+        }
         std::array<PlayerMapPin, MaxGuests> pins{};
         std::size_t count{};
         for (const auto& peer : peers) {
@@ -6493,12 +6496,16 @@ struct GameBridge::Impl {
             const auto replica = proxies.find(peer.peer);
             const bool current = replica != proxies.end() && replica->second.appearance == peer.appearance &&
                                  usable(replica->second.actor.Get());
+            if (current && refresh) {
+                auto& proxy = replica->second;
+                proxy.map_portrait = player_map_portraits_.texture(local_player, peer, proxy, now);
+            }
             pins[count++] = {peer.peer, current ? replica->second.pose : peer.pose,
-                current ? player_map_portraits_.texture(local_player, peer, replica->second, now) : nullptr};
+                             current ? replica->second.map_portrait.Get() : nullptr};
         }
         const auto visible = std::span<const PlayerMapPin>(pins).first(count);
-        player_minimap_.update(local_player, map, visible);
-        player_detail_map_.update(local_player, map, visible);
+        player_minimap_.update(local_player, map, origin, visible, refresh);
+        if (refresh || visible.empty()) player_detail_map_.update(local_player, map, visible);
     }
 
     /// Interpolates the last received transform and expires invisible peers.
@@ -7560,7 +7567,7 @@ struct GameBridge::Impl {
         const bool party_contact = shared_menu_world && !remotes.empty() && now >= contact_after &&
                                    actor->GetActorEnableCollision() && !stock_menu_flag(actor, L"bIsDisabled");
         present(actor, world, pose, remotes, now, party_contact);
-        if (!party_hud_hidden) update_player_map(actor, remotes, now);
+        if (!party_hud_hidden) update_player_map(actor, pose, remotes, now);
         companion_display.show(actor, world, map, pose, remotes, now, log, party_contact);
         update_pvp(actor, world, remotes, attack, now);
         player_reflections.update(actor, world, proxies, companion_display, now);

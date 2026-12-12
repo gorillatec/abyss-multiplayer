@@ -2095,8 +2095,7 @@ struct PlayerNameTag {
     FWeakObjectPtr actor; // Only this locally spawned text actor may be changed.
     std::shared_ptr<const std::wstring> display_name; // Last name successfully assigned to the actor.
     ULONGLONG next_spawn{}; // Bounds failed spawn or text binding retries.
-    ULONGLONG next_bounds{}; // Rechecks a moving replica's height at low cadence.
-    float height{150.0f}; // Offset from the replica origin until bounds are available.
+    FName head{}; ///< Validated once for this replica's mesh when the label enters view.
 };
 
 #include "player_collision.inc"
@@ -2195,7 +2194,7 @@ bool configure_name_tag(UObject* component) {
     return true;
 }
 
-/// Stock actor bounds used by name placement and melee contact checks.
+/// Stock actor bounds used for melee contact checks.
 struct ActorBox {
     std::array<float, 3> center{};
     std::array<float, 3> extent{};
@@ -2221,18 +2220,23 @@ std::optional<ActorBox> actor_box(AActor* actor) {
     return box;
 }
 
-/// Updates name height at a lower rate than camera-facing placement.
-void update_name_tag_height(PlayerNameTag& tag, AActor* body, float body_z, ULONGLONG now) {
-    if (now < tag.next_bounds) {
-        return;
+/// Follow the visible head, independent of particle bounds, carried poses and capsule offsets.
+Pose name_tag_position(AActor* body, PlayerNameTag& tag) {
+    auto* mesh = object_field(body, L"SkeletalMeshComponent");
+    if (!usable(tag.actor.Get()) && mesh) {
+        static const FName head(L"base-Head", FNAME_Add);
+        tag.head = has_item_socket(mesh, head) ? head : FName{};
     }
-    tag.next_bounds = now + 125;
-    if (const auto box = actor_box(body)) {
-        const auto height = box->center[2] + box->extent[2] - body_z;
-        if (height > 0.0f && height < 350.0f) {
-            tag.height = height + 12.0f;
-        }
+    ItemTransform socket{};
+    if (mesh && tag.head != FName{} && item_world_transform(mesh, tag.head, socket)) {
+        const auto& p = socket.Translation;
+        // Match the stock Seeker's normal standing gap from the head pivot, including hat clearance.
+        const Pose above{p.X, p.Y, p.Z + 40.0f};
+        if (finite(above)) return above;
     }
+    auto fallback = actor_pose(body);
+    fallback.z += 132.0f; // Standing label measured from the visible mesh root.
+    return fallback;
 }
 
 /// Places one local label above the body and turns its positive X axis toward the camera.
@@ -2248,13 +2252,10 @@ void sync_name_tag(Proxy& proxy, AActor* body, UWorld* world, Pose local, const 
         retire_name_tag(tag);
         return;
     }
-    const auto at = aligned(proxy.pose, proxy.offset);
-    update_name_tag_height(tag, body, at.z, now);
-    const auto label_z = at.z + tag.height;
+    if (!usable(actor) && now < tag.next_spawn) return;
+    const auto at = name_tag_position(body, tag);
+    const auto label_z = at.z;
     if (!usable(actor)) {
-        if (now < tag.next_spawn) {
-            return;
-        }
         tag.next_spawn = now + 1000;
         auto* type = static_cast<UClass*>(find(L"/Script/Engine.TextRenderActor"));
         actor = usable(type) ? spawn_actor(world, type, {at.x, at.y, label_z, 0.0f}) : nullptr;
@@ -6599,12 +6600,12 @@ struct GameBridge::Impl {
                 }
             }
             proxy.collision.update(proxy.pose, pose, contact && peer.combat_alive);
+            animate(proxy, actor, next, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
             if (!party_hud_hidden) {
                 const auto name = std::ranges::find(name_roster, peer.peer, &PeerHealth::peer);
                 sync_name_tag(proxy, actor, world, pose, camera,
                               name == name_roster.end() ? nullptr : name->display_name, now);
             }
-            animate(proxy, actor, next, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
             const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
             if (log && effects_started.particle && !logged_remote_particle) {
                 logged_remote_particle = true;

@@ -48,13 +48,15 @@ public:
         const auto header = loaded ? save_location(loaded) : std::optional<SaveLocation>{};
         if (loaded && !header) return fail("Server save launch: the dedicated save had no valid map or event header.");
         auto* ready = loaded ? game_bool(game, L"bSaveLoadCompleted") : nullptr;
-        auto* current = loaded ? game_property(game, L"CurrentSaveGame", L"ObjectProperty", sizeof(UObject*)) : nullptr;
+        auto* current = !copy_current ? game_property(game, L"CurrentSaveGame", L"ObjectProperty", sizeof(UObject*)) : nullptr;
         auto* map = loaded ? game_property(game, L"PlayMapNo", L"IntProperty", sizeof(std::int32_t)) : nullptr;
         auto* event = loaded ? game_property(game, L"PlayEventNo", L"IntProperty", sizeof(std::int32_t)) : nullptr;
         if (loaded && (!ready || !current || !map || !event))
             return fail("Server save launch: stock loaded-save fields were unavailable.");
 
         const bool fresh = !loaded && !copy_current;
+        if (fresh && (!current || *current->ContainerPtrToValuePtr<UObject*>(game)))
+            return fail("Server save launch: the title has a pending native save. Wait for it to finish.");
         auto* initialize = fresh ? instance_event(game, L"InitializeNewGame", 2, 8) : nullptr;
         auto* keep = initialize ? scalar(initialize, L"bKeepPlayTime", L"BoolProperty", 1,
                                          initialize->GetParmsSize()) : nullptr;
@@ -89,11 +91,12 @@ public:
         active_.store(true);
 
         auto roll_back = [&] {
+            launch_.reset();
             slot_ = old_slot;
             campaign_ = old_campaign;
             instance_ = old_instance;
             owner_thread_ = old_thread;
-            mode->SetPropertyValueInContainer(game, old_hello);
+            if (usable(game)) mode->SetPropertyValueInContainer(game, old_hello);
             active_.store(was_active);
         };
         if (copy_current) {
@@ -106,18 +109,29 @@ public:
             return true;
         }
 
+        // Arm the guard before the title's initializer can issue any nested save calls.
+        launch_ = PendingLaunch{command.request, FWeakObjectPtr{world}, game_time_ms() + 30000, fresh};
         mode->SetPropertyValueInContainer(game, hello);
         alignas(16) std::array<std::byte, 8> frame{};
         if (fresh) {
+            // This retail override calls its native parent, applies campaign defaults, then
+            // returns literal false. WBP_TitleLayout ignores that value and continues.
+            constexpr auto retail = L"/Game/MadeInAbyss/Core/GameModes/BP_MIAGameInstance.BP_MIAGameInstance_C";
+            const bool stock_override = !initialize->HasAnyFunctionFlags(FUNC_Native) &&
+                initialize->GetOuterPrivate() == game->GetClassPrivate() && game->GetClassPrivate() == find(retail);
             static_cast<FBoolProperty*>(keep)->SetPropertyValueInContainer(frame.data(), false);
             game->ProcessEvent(initialize, frame.data());
-            if (!static_cast<FBoolProperty*>(success)->GetPropertyValueInContainer(frame.data())) {
+            if (!stock_override && !static_cast<FBoolProperty*>(success)->GetPropertyValueInContainer(frame.data())) {
                 roll_back();
-                return fail("Server save launch: stock InitializeNewGame declined to start a blank save.");
+                return fail("Server save launch: InitializeNewGame declined to start a blank save.");
             }
+            if (game_instance(world) != game || player_campaign(world) != command.campaign ||
+                *current->ContainerPtrToValuePtr<UObject*>(game)) {
+                roll_back();
+                return fail("Server save launch: a blank save in the requested campaign could not be verified.");
+            }
+            if (log) log("Server save launch: starting a blank multiplayer character in Orth.");
         }
-        // Keep the native guard while the title dissolves and stock scenario scripts begin autosaving.
-        launch_ = PendingLaunch{command.request, FWeakObjectPtr{world}, game_time_ms() + 30000};
         if (loaded) {
             *current->ContainerPtrToValuePtr<UObject*>(game) = loaded;
             have_save->SetPropertyValueInContainer(game, true);
@@ -201,12 +215,14 @@ public:
             const auto elapsed = game_time_ms() >= launch_->deadline;
             const bool destination_world = live_world && world != launch_->source.Get() && !title_world &&
                                            world->GetPathName().starts_with(MapDirectory);
-            const bool arrived = destination_world && player_campaign(world) == campaign_;
+            const bool arrived = destination_world && player_campaign(world) == campaign_ &&
+                (!launch_->fresh || (game_instance(world) == instance_.Get() &&
+                                     world->GetPathName().starts_with(L"/Game/MadeInAbyss/Maps/Orth/")));
             if (!arrived && !elapsed) return std::nullopt;
             const auto request = launch_->request;
             launch_.reset();
             if (arrived) return ServerSaveResult{ServerSaveOperation::launch, request, true};
-            if (log) log(destination_world ? "Server save launch timed out: the destination campaign did not match."
+            if (log) log(destination_world ? "Server save launch timed out: the destination map or campaign did not match."
                                            : "Server save launch timed out: the native game did not reach the destination.");
             if (title_world) release();
             return ServerSaveResult{ServerSaveOperation::launch, request, false};
@@ -226,6 +242,7 @@ private:
         std::uint64_t request{};
         FWeakObjectPtr source;
         ULONGLONG deadline{};
+        bool fresh{}; ///< A new title character must reach Orth before joining the session.
     };
 
     struct SaveLocation {

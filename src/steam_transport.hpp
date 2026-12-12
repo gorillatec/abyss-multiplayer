@@ -63,7 +63,7 @@ public:
     bool host_or_invite(bool show_invites = true, std::string_view name = {},
                         bool public_lobby = false, bool pvp = false, std::uint64_t server_id = 0,
                         Campaign campaign = Campaign::deep);
-    /// Reports a recent Steam invitation to a compatible lobby.
+    /// Reports a recent invitation for this app. Lobby admission verifies protocol and owner.
     bool has_pending_invite() const;
     /// Accepts the newest pending invitation while idle.
     bool join_pending_invite();

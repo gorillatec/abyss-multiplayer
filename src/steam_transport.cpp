@@ -89,11 +89,11 @@ struct PersonaLabel {
     Clock::time_point next_request{}; // Throttles unresolved requests to Steam.
 };
 
-/// One recent invitation delivered by Steam, qualified after its metadata arrives.
+/// A Steam invitation is actionable for this app. Admission still checks protocol and owner.
 struct PendingInvite {
     PeerId lobby{};
     Clock::time_point expires{};
-    bool compatible{};
+    bool available{};
 };
 
 /// Parses a bounded decimal Steam or server ID from lobby metadata.
@@ -280,14 +280,17 @@ struct SteamTransport::Impl {
 
     /// Queues a new invitation without acting on the player's behalf.
     void on_invite(LobbyInvite_t* info) {
-        if (info && CGameID(info->m_ulGameID).AppID() == GameAppId) {
-            post({SignalKind::invite, info->m_ulSteamIDLobby, info->m_ulSteamIDUser});
-        }
+        if (!info) return;
+        const auto app = CGameID(info->m_ulGameID).AppID();
+        if (app && app != GameAppId) return;
+        Signal signal{SignalKind::invite, info->m_ulSteamIDLobby, info->m_ulSteamIDUser};
+        signal.success = app == GameAppId;
+        post(signal);
     }
 
     /// Tracks metadata updates for invited lobbies, excluding lobby member updates.
     void on_lobby_data(LobbyDataUpdate_t* info) {
-        if (info && info->m_ulSteamIDLobby == info->m_ulSteamIDMember) {
+        if (info && (!info->m_ulSteamIDMember || info->m_ulSteamIDLobby == info->m_ulSteamIDMember)) {
             Signal signal{SignalKind::lobby_data, info->m_ulSteamIDLobby};
             signal.success = info->m_bSuccess != 0;
             post(signal);
@@ -536,7 +539,7 @@ struct SteamTransport::Impl {
         }
     }
 
-    /// Records only exact-app Steam lobby invitations with plausible identities.
+    /// A private invitation can arrive before the guest can read its lobby metadata.
     void remember_invite(const Signal& signal) {
         const CSteamID lobby(signal.id);
         const CSteamID sender(signal.subject);
@@ -545,31 +548,41 @@ struct SteamTransport::Impl {
         forget_invite(signal.id);
         const auto* marker = matchmaking_->GetLobbyData(lobby, LobbyKey);
         const bool known = marker && *marker;
-        if (known && std::strcmp(marker, LobbyVersion) != 0) return;
+        if (known && std::strcmp(marker, LobbyVersion) != 0) {
+            log("Steam invite ignored because the multiplayer versions differ.");
+            return;
+        }
         if (invites_.size() >= MaxInvites) invites_.pop_front();
-        invites_.push_back({signal.id, Clock::now() + InviteLifetime, known});
+        const bool available = signal.success || known;
+        invites_.push_back({signal.id, Clock::now() + InviteLifetime, available});
         watch_invites();
-        if (!matchmaking_->RequestLobbyData(lobby) && !known) forget_invite(signal.id);
+        if (available) log("Steam lobby invite received. Join Invite is available while idle.");
+        else if (matchmaking_->RequestLobbyData(lobby)) log("Steam invite has no app ID. Checking the lobby protocol.");
+        else forget_invite(signal.id);
     }
 
-    /// Drops unavailable or unrelated lobbies and reveals an invitation once verified.
+    /// Missing metadata is different from a known incompatible protocol.
     void update_invite(const Signal& signal) {
         const auto invite = std::find_if(invites_.begin(), invites_.end(), [&](const auto& row) {
             return row.lobby == signal.id;
         });
         if (invite == invites_.end()) return;
-        if (!signal.success || !is_compatible_lobby(CSteamID(signal.id))) {
+        const auto* marker = matchmaking_->GetLobbyData(CSteamID(signal.id), LobbyKey);
+        if (!signal.success || (marker && *marker && std::strcmp(marker, LobbyVersion) != 0)) {
             forget_invite(signal.id);
             return;
         }
-        invite->compatible = true;
+        if (!invite->available && marker && *marker) {
+            invite->available = true;
+            log("Steam lobby invite verified. Join Invite is available while idle.");
+        }
     }
 
     /// Picks the latest qualified invitation without queuing or consuming it.
     PeerId pending_invite_lobby() const {
         const auto now = Clock::now();
         const auto found = std::find_if(invites_.rbegin(), invites_.rend(), [now](const auto& row) {
-            return row.compatible && now < row.expires;
+            return row.available && now < row.expires;
         });
         return found == invites_.rend() ? 0 : found->lobby;
     }
@@ -578,8 +591,9 @@ struct SteamTransport::Impl {
     bool join_pending_invite() {
         const auto lobby = pending_invite_lobby();
         if (!lobby || role_ != TransportRole::idle || request_ != Request::none) return false;
+        if (!join_lobby(lobby)) return false;
         forget_invite(lobby);
-        return join_lobby(lobby);
+        return true;
     }
 
     /// Starts joining only while idle so a late invite cannot disrupt a game.
@@ -930,7 +944,10 @@ struct SteamTransport::Impl {
                 finish_join(signal);
                 break;
             case SignalKind::join_requested:
-                if (!overflow && join_lobby(signal.id)) forget_invite(signal.id);
+                if (!overflow && join_lobby(signal.id)) {
+                    log("Steam passed an accepted lobby invite. Joining directly.");
+                    forget_invite(signal.id);
+                }
                 break;
             case SignalKind::invite:
                 if (!overflow) remember_invite(signal);
@@ -1073,7 +1090,7 @@ struct SteamTransport::Impl {
     std::map<PeerId, std::wstring> banned_; // Applied before new Steam connections are admitted.
     std::set<PeerId> kicked_; // Transient removals until the accounts leave this lobby.
     std::deque<TransportEvent> events_;
-    std::deque<PendingInvite> invites_; // Recent invitations, with Steam metadata verified before being offered.
+    std::deque<PendingInvite> invites_; // Bounded invitations from this app or a verified lobby.
 
     /// Public discovery has no socket or session role until a row is joined.
     PublicLobbySearch public_search_{PublicLobbySearch::idle};

@@ -574,15 +574,17 @@ class EnemyGuestTargetLease {
         return enemy_identity(helper);
     }
 
-    /// Verifies that the stock holding manager and any equipped actors belong to this pawn.
-    static bool independent_items(AActor* target, AActor* host) {
+    /// Equipment is spawned as separate actors, outside the hidden combat pawn's component list.
+    static bool hide_owned_items(AActor* target, AActor* host) {
         auto* manager = object_field(target, L"HoldingItemManagerComponent");
         auto* host_manager = object_field(host, L"HoldingItemManagerComponent");
         if (!manager || manager == host_manager || manager->GetOuterPrivate() != target) return false;
         for (const auto* field : {L"CurrentHoldingItem", L"CurrentHeadLightItem", L"CurrentWhistleItem"}) {
-            auto* item = object_field(manager, field);
-            if (item && (item == object_field(host_manager, field) || item->GetWorld() != target->GetWorld() ||
-                         animation_object(item, L"/Script/Engine.Actor:GetOwner") != target)) return false;
+            auto* item = static_cast<AActor*>(object_field(manager, field));
+            if (!item) continue;
+            if (item == object_field(host_manager, field) || item->GetWorld() != target->GetWorld() ||
+                object_field(item, L"Owner") != target) return false;
+            if (enemy_flag(item, L"bHidden") == false) item->SetActorHiddenInGame(true);
         }
         return true;
     }
@@ -761,7 +763,7 @@ class EnemyGuestTargetLease {
         if (state_ == State::destroying || now < next_census_) return;
         next_census_ = now + CensusInterval;
         if (!usable(target) || !usable(mode) || target->GetWorld() != mode->GetWorld() ||
-            !independent_storage(target, host, true) || !independent_items(target, host) ||
+            !independent_storage(target, host, true) || !hide_owned_items(target, host) ||
             object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return;
         /// A stock modular load can still finish while the old target is in a Blackboard.
@@ -807,7 +809,7 @@ class EnemyGuestTargetLease {
         if (retry_placement) placement.z += RetryClearance;
         auto* target = spawn(host, world, placement, floor);
         if (target) admission_stage_ = "stock item ownership";
-        if (target && independent_items(target, host)) {
+        if (target && hide_owned_items(target, host)) {
             admission_stage_ = "host capsule movement ignore";
             const auto existing = ignores_target(capsule, target);
             if (existing && !*existing) {
@@ -905,6 +907,8 @@ public:
         } else {
             lease_until_ = now + LeaseGrace;
         }
+        // Equipment can finish loading after admission. A swap must not interrupt combat.
+        hide_owned_items(target->pawn, host);
         if (!hide_visuals(target->pawn) || !isolate_movement(target->pawn) || !set_pose(target->pawn, peer->pose)) {
             refuse_presence(failures);
             clear(now, failures);

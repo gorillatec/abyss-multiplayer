@@ -102,6 +102,8 @@ public:
     /// Transfers the authenticated PvP rule and strikes to the game thread.
     void publish_pvp(std::uint32_t rule, PeerId local_id, bool hosting, std::vector<PvpStrike> strikes);
     std::optional<PvpContact> take_pvp_contact();
+    /// Mark a sampled swing consumed only after the network session accepts it.
+    void accept_pvp_contact(const PvpContact& contact);
     std::vector<PvpStrike> take_approved_pvp_strikes();
     /// Moves confirmed melee feedback between the native damage call and the attacking guest.
     std::vector<HostEnemyHitConfirmation> take_host_hit_confirmations();

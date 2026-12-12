@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.115");
+        ModVersion = STR("0.1.116");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -266,7 +266,7 @@ public:
         for (const auto& body : game_.take_bird_bodies()) session_.report_bird_body(body);
         session_.update(local, now, retry.host_loot, retry.enemy_map != 0);
         if (session_.pvp_enabled()) {
-            if (pvp_contact) session_.submit_pvp_contact(*pvp_contact);
+            if (pvp_contact && session_.submit_pvp_contact(*pvp_contact)) game_.accept_pvp_contact(*pvp_contact);
             for (const auto& strike : game_.take_approved_pvp_strikes()) session_.send_pvp_damage(strike);
         }
         game_.publish_pvp(local ? session_.pvp_rule() : 0, transport_.local_id(), role_ == SessionRole::host,
@@ -779,6 +779,7 @@ private:
                 active_profile(saved.campaign).save_pvp(saved.pvp);
                 session_.set_pvp_enabled(saved.pvp);
                 transport_.set_lobby_pvp(saved.pvp);
+                write_log(saved.pvp ? "PvP enabled." : "PvP disabled.");
             } else {
                 active_profile(saved.campaign).save_carry_dead(saved.carry_dead);
                 session_.set_carry_dead(saved.carry_dead);

@@ -508,11 +508,15 @@ struct GuestEnemyHit {
     bool machete{}; ///< Weapon family validated against the active stock swing.
 };
 
-/// Local stock weapon contact with a rendered player's current appearance.
+/// A stock hit against another player or one specific member of their party.
 struct PvpContact {
     MapId map{};
-    PeerId target{};
+    PeerId target{}; ///< The defending Steam account.
     std::uint32_t appearance{}, attack{}, rule{};
+    std::uint8_t target_slot{}; ///< Zero means the player. Stock supporter slots begin at one.
+    std::uint32_t target_instance{}; ///< Reject a hit after the target companion changes.
+    std::uint8_t source_slot{}; ///< Only the host can authorize a retaliating supporter.
+    std::uint32_t source_instance{}; ///< The attacker's current supporter identity.
 };
 
 /// The host supplies both identities, the attack origin and stock weapon offense.

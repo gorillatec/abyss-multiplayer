@@ -49,7 +49,8 @@ The host saves player checkpoints by Steam account. They include location, facin
 - **Heal** refills health, stamina and hunger and clears harmful conditions on a living player. Pick your own row to heal yourself.
 - Choose **Make Admin** to give a guest party controls until they disconnect or you select **Remove Admin**. Admins can heal anyone and teleport to anyone. They can bring, kick or ban regular guests. **Teleport everyone** brings eligible guests to the admin who uses it. Only the host can grant roles, unban players, change settings or manage saves.
 - Open **Options** to **Teleport everyone** or review the **Banned list**. Bans follow Steam accounts across the host's lobbies and game restarts.
-- Set **PVP** to **Enabled** to allow combat with the stock Pickel and Machete while players share the host's map. It defaults to **Disabled**. The game remembers the host's choice across lobbies.
+- Set **PVP** to **Enabled** for normal and charged Pickel and Machete attacks against other players and their companions on the host's map. PvP starts disabled and remembers the host's choice.
+- Hitting someone or their companion makes their companions fight you and your party for **10 seconds**. Another player hit restarts that party's timer. Companion counterattacks don't extend it. Switch PvP off to stop retaliation.
 - **Invite Friends** opens Steam's invite dialog. When you open it without a lobby, the mod creates an invite-only world first.
 
 Checkpoints record active Abyss Curse and wall-climb states. A saved climb resumes at a stock landing position. The game reassesses the curse during play and rebuilds hired companions during normal map loading. Story and quest progression remain in the stock campaign save.

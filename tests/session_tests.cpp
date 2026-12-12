@@ -1,5 +1,6 @@
 #include "mod_channel_mailbox.hpp"
 #include "session.hpp"
+#include "pvp_threats.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -2687,6 +2688,52 @@ LocalPlayer melee_player(std::uint32_t instance, bool pickax = false) {
     return player;
 }
 
+// Only a player hit renews that player's threat, including a hit on a different supporter.
+void times_party_threats() {
+    const auto reach = [](const std::string& path) {
+        return supporter_attack_reach("/Game/MadeInAbyss/Characters/" + path + "." + path.substr(path.rfind('/') + 1));
+    };
+    require(reach("Seeker/Animations/Machete/A_Seeker_C_Machete_Atk1_Swing") == 175 &&
+            reach("Seeker/Animations/Pickel/A_Seeker_C_Pickel_Attack_1_Bkpk") == 175 &&
+            reach("0025Reg/Animations/A_0025_Btl_Atk5_Swing") == 300 &&
+            reach("Seeker/Animations/Bow/A_Seeker_C_Bow_Aim_Shot") == 1200,
+            "the host recognizes released stock supporter attacks");
+    require(!reach("Seeker/Animations/Machete/A_Seeker_C_Machete_Atk1_Move") &&
+            !reach("Seeker/Animations/Pickel/A_Seeker_C_Pickel_Attack_9_Swing") &&
+            !reach("Seeker/Animations/Bow/A_Seeker_C_Bow_Aim_Charge") &&
+            !reach("Other/Animations/A_0025_Btl_Atk1_Swing"),
+            "movement, winding up and foreign assets do not cause a counterattack");
+    PvpThreats threats;
+    const auto present = [](PeerId, std::uint32_t) { return true; };
+    PvpStrike hit{{First, B, 3, 1, 1}, A, 2, {}, 25};
+    threats.record(hit, 1000);
+    hit.attacker = C;
+    threats.record(hit, 1500);
+    threats.expire(10999, present);
+    require(threats.find(B,A) && threats.find(B,C) && !threats.find(A,B), "defense is directional and lasts ten seconds");
+    hit.attacker = A;
+    hit.contact.target_slot = 2;
+    hit.contact.target_instance = 44;
+    threats.record(hit, 10999);
+    threats.expire(11500, present);
+    require(threats.find(B,A) && !threats.find(B,C), "a supporter hit only extends the matching attacker's timer");
+    hit.contact.source_slot = 1;
+    hit.contact.source_instance = 12;
+    threats.record(hit, 18000);
+    threats.expire(20998, present);
+    require(threats.find(B,A), "the second hit starts a fresh ten seconds");
+    threats.expire(20999, present);
+    require(threats.empty(), "a supporter counterattack cannot keep combat alive past the deadline");
+    hit.contact.source_slot = 0;
+    hit.contact.source_instance = 0;
+    threats.record(hit, 22000);
+    threats.expire(22001, [](PeerId peer, std::uint32_t visit) { return peer != A || visit == 4; });
+    require(threats.empty(), "rejoining with a new appearance does not inherit a prior fight");
+    threats.record(hit, 24000);
+    threats.clear();
+    require(threats.empty(), "turning PvP off immediately ends retaliation");
+}
+
 void routes_stock_pvp() {
     Network net{A, B, C};
     auto& host = net.sessions[Host];
@@ -2721,6 +2768,7 @@ void routes_stock_pvp() {
             "one stock swing reports only one target of its current appearance");
     deliver(host, A, take(guest)); // The one reliable position refresh.
     const auto intent = take(guest);
+    require(intent.reliable && intent.bytes.size() == 25, "player-only contact retains its original wire size");
     auto forged = intent;
     forged.bytes.push_back(30);
     deliver(host, A, forged);
@@ -2738,7 +2786,8 @@ void routes_stock_pvp() {
     require(!victim.send_pvp_damage(approved.front()) && host.send_pvp_damage(approved.front()),
             "only the host can send a native damage confirmation");
     const auto damage = take(host);
-    require(damage.peer == B && damage.reliable, "damage is addressed only to the validated victim");
+    require(damage.peer == B && damage.reliable && damage.bytes.size() == 73,
+            "player-only damage retains its original wire size and recipient");
     deliver(victim, A, damage);
     deliver(guest, Host, damage);
     deliver(other_map, Host, damage);
@@ -2767,6 +2816,10 @@ void routes_stock_pvp() {
             "a host's stock weapon can strike a guest");
     const auto host_swing = host.take_pvp_strikes();
     require(host_swing.size() == 1 && host_swing.front().attacker == Host, "hosted swings use the host's real identity");
+    require(host.send_pvp_damage(host_swing.front()), "the host can deliver its approved swing");
+    net.flush();
+    const auto from_host = victim.take_pvp_strikes();
+    require(from_host.size() == 1 && from_host.front().attacker == Host, "guest receives the host's strike once");
     host.set_pvp_enabled(false);
     require(!host.send_pvp_damage(host_swing.front()), "turning PvP off cancels an uncommitted approval");
     net.flush();
@@ -2775,6 +2828,113 @@ void routes_stock_pvp() {
     net.flush();
     require(host.pvp_rule() != rule && !host.send_pvp_damage(host_swing.front()),
             "enabling PvP again keeps old approvals invalid");
+}
+
+// A charged player swing hits a nearby supporter even when the leader is out of reach.
+void routes_party_pvp(PeerId attacker, PeerId defender, bool pickax) {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& sender = net.sessions[attacker];
+    auto& victim = net.sessions[defender];
+    auto swinging = melee_player(1, pickax);
+    auto charge = std::make_shared<ActionAnimation>(*swinging.action_animation);
+    charge->asset = pickax ?
+        "/Game/MadeInAbyss/Characters/Seeker/Animations/Pickel/A_Seeker_C_Pickel_ChargeAttack_1_Swing.A_Seeker_C_Pickel_ChargeAttack_1_Swing" :
+        "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_Charge_Atk_Swing.A_Seeker_C_Machete_Charge_Atk_Swing";
+    swinging.action_animation = charge;
+    auto party = sample(First, 700);
+    swinging.health = party.health = PlayerHealth{100, 100};
+    const CompanionCapsule capsule{30, 60, {0, 0, 60}};
+    party.companions[0] = companion(1, 32, 100);
+    party.companions[0].capsule = capsule;
+    swinging.companions[1] = companion(2, 17, 25);
+    swinging.companions[1].capsule = capsule;
+    for (auto& [id, endpoint] : net.sessions) endpoint.update(id == attacker ? swinging : party, 100);
+    host.set_pvp_enabled(true);
+    net.flush();
+    const auto view = visible(sender, defender);
+    require(view && view->companions[0].instance == 32, "the defending supporter is present");
+    PvpContact hit{First, defender, view->appearance, 1, host.pvp_rule(), 1, 32};
+    auto bad = hit;
+    bad.target_instance++;
+    require(!sender.submit_pvp_contact(bad), "stale supporter target rejected");
+    bad = hit;
+    bad.source_slot = 2;
+    bad.source_instance = 17;
+    require(!sender.submit_pvp_contact(bad), "player intent cannot originate companion attacks");
+    require(sender.submit_pvp_contact(hit), "charge connects with a nearby companion");
+    if (attacker != Host) {
+        deliver(host, attacker, take(sender)); // Reliable swing position.
+        const auto intent = take(sender);
+        require(intent.reliable && intent.bytes.size() == 30, "one supporter adds five contact bytes");
+        auto forged = intent;
+        forged.bytes[25] = 0x20; // Fabricate a source instead of a target.
+        deliver(host, attacker, forged);
+        forged.bytes.resize(25);
+        deliver(host, attacker, forged);
+        require(host.take_pvp_strikes().empty(), "forged or truncated party intents cannot become player hits");
+        deliver(host, attacker, intent);
+    }
+    const auto accepted = host.take_pvp_strikes();
+    require(accepted.size() == 1 && accepted[0].attacker == attacker && accepted[0].contact.target_slot == 1 &&
+            accepted[0].contact.target_instance == 32 && accepted[0].damage == (pickax ? 30 : 25),
+            "the host validates the target and derives charge offense");
+    if (defender == Host) return; // Host applies the strike locally.
+    net.flush();
+    auto strike = accepted.front();
+    require(host.send_pvp_damage(strike), "host can deliver a confirmed supporter hit");
+    const auto receipt = take(host);
+    require(receipt.peer == defender && receipt.reliable && receipt.bytes.size() == 78, "supporter damage is private");
+    auto truncated = receipt;
+    truncated.bytes.resize(73);
+    deliver(victim, Host, truncated);
+    require(victim.take_pvp_strikes().empty(), "missing supporter identity never falls back to its owner");
+    deliver(victim, Host, receipt);
+    const auto received = victim.take_pvp_strikes();
+    require(received.size() == 1 && received[0].contact.target_instance == 32, "damage retains the intended supporter");
+
+    // Simulate the host's approval of both kinds of retaliation target.
+    party.pose.x = 125;
+    victim.update(party, 200);
+    net.flush();
+    strike.contact.source_slot = 2;
+    strike.contact.source_instance = 18;
+    require(!host.send_pvp_damage(strike), "stale retaliation source rejected");
+    strike.contact.source_instance = 17;
+    strike.origin = swinging.companions[1].pose;
+    for (const bool supporter : {false, true}) {
+        strike.contact.target_slot = supporter ? 1 : 0;
+        strike.contact.target_instance = supporter ? 32 : 0;
+        require(host.send_pvp_damage(strike), "current companion can retaliate");
+        const auto reply = take(host);
+        require(reply.bytes.size() == (supporter ? 82u : 78u), "only occupied supporter slots add IDs");
+        deliver(victim, Host, reply);
+        const auto hits = victim.take_pvp_strikes();
+        require(hits.size() == 1 && hits[0].contact.source_slot == 2 && hits[0].contact.source_instance == 17 &&
+                hits[0].contact.target_slot == strike.contact.target_slot, "reprisal preserves both participants");
+    }
+    require(host.send_pvp_damage(strike), "queue a hit before supporter replacement");
+    const auto old = take(host);
+    ++party.companions[0].instance;
+    victim.update(party, 300);
+    deliver(victim, Host, old);
+    net.flush();
+    require(victim.take_pvp_strikes().empty() && !host.send_pvp_damage(strike), "both endpoints reject a stale target");
+    strike.contact.target_instance++;
+    require(host.send_pvp_damage(strike), "queue a hit before a map visit changes");
+    const auto previous_visit = take(host);
+    victim.update(std::nullopt, 400);
+    victim.update(party, 500);
+    net.flush();
+    deliver(victim, Host, previous_visit);
+    require(victim.take_pvp_strikes().empty() && !host.send_pvp_damage(strike), "old visit cannot receive delayed damage");
+    const auto new_view = visible(host, defender);
+    require(new_view.has_value(), "new visit in view");
+    strike.contact.appearance = new_view->appearance;
+    require(host.send_pvp_damage(strike), "queue one last valid reprisal");
+    host.set_pvp_enabled(false);
+    net.flush();
+    require(victim.take_pvp_strikes().empty() && !host.send_pvp_damage(strike), "PvP off discards queued party damage");
 }
 
 void deep_ozen_challenge() {
@@ -6220,6 +6380,10 @@ int main() {
     validates_enemy_hit_intents();
     deep_ozen_challenge();
     routes_stock_pvp();
+    times_party_threats();
+    routes_party_pvp(Host, A, true);
+    routes_party_pvp(A, Host, false);
+    routes_party_pvp(A, B, false);
     replicates_enemy_actions();
     replicates_audited_enemy_assets();
     replicates_enemy_presentation();

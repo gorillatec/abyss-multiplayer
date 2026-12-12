@@ -5094,9 +5094,11 @@ void shares_stock_pickup_assets() {
         "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat", here.pose, {}, 0, TestPickupReach};
     const LootVisual pluck{6, LootKind::gather_pluck, 0,
         "/Game/MadeInAbyss/Maps/Gimmicks/056/S_Gm056.S_Gm056", here.pose, {}, 0, TestPickupReach};
+    // Netherworld Gate placement 11 has a tilted mesh offset from the actual interaction anchor.
     const LootVisual take_out{7, LootKind::gather_take_out, 0,
         "/Game/MadeInAbyss/Items/4372BrokenInformShip/S_4372BrokenInformShip.S_4372BrokenInformShip", here.pose,
-        LootBodyTransform{{-31.124f, 9.629f, 0}, {}}, 0, TestPickupReach};
+        LootBodyTransform{{here.pose.x - 30.6511f, here.pose.y + 9.6289f, here.pose.z + 5.4046f},
+                          {-10.f, 0.f, 0.f}}, 0, TestPickupReach};
     const LootVisual bait_mesh{8, LootKind::gather_bait, 0,
         "/Game/MadeInAbyss/Maps/Gimmicks/047/S_Gm047.S_Gm047", here.pose, {}, 0, TestPickupReach};
     const LootVisual fecal{9, LootKind::ground_take_out, 0, std::string(StockFecalMesh), here.pose, {}, 0, TestPickupReach};

@@ -608,6 +608,7 @@ struct GuestSpawnRequest {
 
 /// Shared loot uses a compact reliable roster separate from movement.
 inline constexpr std::size_t MaxSharedLoot = 128; // Maximum loot sources in one guest's view.
+inline constexpr float LootViewRangeCm = 6000.f; ///< Stock collecting mesh distance, shared by discovery and display.
 inline constexpr std::size_t MaxHostLootSources = MaxPlayers * MaxSharedLoot; // Leaves room for players in different areas.
 inline constexpr std::size_t MaxHostLootPayload = 64 * 1024; // Only reliable host loot snapshots and deltas.
 inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display window does not enlarge claim queues.

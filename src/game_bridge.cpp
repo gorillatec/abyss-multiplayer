@@ -4960,6 +4960,7 @@ struct GameBridge::Impl {
     FWeakObjectPtr orth_selector; // The stock destination menu that owns keyboard focus in Orth.
     int settings_key_index{-1}; // Stock cursor recorded before Settings handles one key.
     bool stock_hud_hidden{}; // Follows the current local HUD's explicit hide/show events.
+    bool party_hud_hidden{}; // A sequence can hide the stock HUD without animating its extra gauges.
     std::vector<PeerHealth> name_roster; // Reuses display names from the local Steam health roster.
     std::optional<PlayerHealth> sampled_health; // Last valid local character reading.
     std::optional<PlayerVitals> sampled_vitals; // Last complete checkpoint snapshot of the local gauges.
@@ -5760,6 +5761,7 @@ struct GameBridge::Impl {
         next_melee_contact = 0;
         health_hud.clear();
         stock_hud_hidden = false;
+        party_hud_hidden = false;
         name_roster.clear();
         sampled_health.reset();
         sampled_vitals.reset();
@@ -5875,6 +5877,11 @@ struct GameBridge::Impl {
         }
         if (!request) {
             return false;
+        }
+        if (level == 80 && native_server_save.in_opening()) {
+            if (log) log("Keeping the player in the stock opening instead of applying a multiplayer checkpoint.");
+            finish_restore(request->generation, std::nullopt, now);
+            return true;
         }
         if (now >= request->deadline || (campaign != Campaign::unknown &&
             campaign != request->checkpoint.campaign)) {
@@ -6223,6 +6230,19 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Release only multiplayer UI on a cutscene boundary, leaving stock gauges and remote actors alone.
+    void hide_party_hud(bool hidden) {
+        if (party_hud_hidden == hidden) return;
+        party_hud_hidden = hidden;
+        next_health_hud = next_player_map_ = 0;
+        if (!hidden) return;
+        health_hud.clear();
+        name_roster.clear();
+        player_minimap_.clear();
+        player_detail_map_.clear();
+        for (auto& [peer, proxy] : proxies) retire_name_tag(proxy.name_tag);
+    }
+
     /// Show only authenticated same-map peers using their existing pose and stock appearance.
     void update_player_map(AActor* local_player, const std::vector<RemotePlayer>& peers, ULONGLONG now) {
         if (now < next_player_map_) return;
@@ -6330,9 +6350,11 @@ struct GameBridge::Impl {
                 }
             }
             proxy.collision.update(proxy.pose, pose, contact && peer.combat_alive);
-            const auto name = std::ranges::find(name_roster, peer.peer, &PeerHealth::peer);
-            sync_name_tag(proxy, actor, world, pose, camera,
-                          name == name_roster.end() ? nullptr : name->display_name, now);
+            if (!party_hud_hidden) {
+                const auto name = std::ranges::find(name_roster, peer.peer, &PeerHealth::peer);
+                sync_name_tag(proxy, actor, world, pose, camera,
+                              name == name_roster.end() ? nullptr : name->display_name, now);
+            }
             animate(proxy, actor, next.velocity, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
             const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
             if (log && effects_started.particle && !logged_remote_particle) {
@@ -6495,6 +6517,7 @@ struct GameBridge::Impl {
                     static const FName start(L"ASSequenceStart", FNAME_Add);
                     static const FName placed(L"ASResetLocationInfo", FNAME_Add);
                     const auto& name = event->GetNamePrivate();
+                    if (name == start) hide_party_hud(true);
                     if (name == start || name == placed) suspend_party_contact(game_time_ms());
                 }
                 return;
@@ -6839,7 +6862,7 @@ struct GameBridge::Impl {
         if (!context) context = title_owner();
         if (!context) context = pawn_identity.Get();
         auto* world = context ? context->GetWorld() : nullptr;
-        auto completed = native_server_save.update(world, log, orth_selector.Get());
+        auto completed = native_server_save.update(world, log);
         std::optional<ServerSaveCommand> command;
         {
             const std::lock_guard lock(mailbox);
@@ -6988,6 +7011,7 @@ struct GameBridge::Impl {
         }
         if (map && !settings_tab.selected() && !pause_overlay) tick_multiplayer_menu(controller);
         const bool scripted = map && shared_menu_world && scripted_placement(world, controller, now);
+        hide_party_hud(scripted || stock_hud_hidden);
         if (scripted) {
             if (now >= contact_after) suspend_party_contact(now);
             contact_after = now + RestorePawnReady;
@@ -7032,7 +7056,7 @@ struct GameBridge::Impl {
         if (shared_menu_world && !scripted && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
         current.stock = sampled_stock;
         current.live = sampled_live;
-        const bool refresh_health_hud = now >= next_health_hud;
+        const bool refresh_health_hud = !party_hud_hidden && now >= next_health_hud;
         std::vector<RemotePlayer> remotes;
         std::vector<GuestSpawnRequest> spawn_requests;
         std::vector<StockProjectileEvent> remote_projectiles;
@@ -7169,7 +7193,7 @@ struct GameBridge::Impl {
         const bool party_contact = shared_menu_world && !remotes.empty() && now >= contact_after &&
                                    actor->GetActorEnableCollision() && !stock_menu_flag(actor, L"bIsDisabled");
         present(actor, world, pose, remotes, now, party_contact);
-        update_player_map(actor, remotes, now);
+        if (!party_hud_hidden) update_player_map(actor, remotes, now);
         update_pvp(actor, world, remotes, attack, now);
         companion_display.show(actor, world, map, pose, remotes, now, log, party_contact);
         player_reflections.update(actor, world, proxies, companion_display, now);
@@ -7803,7 +7827,7 @@ struct GameBridge::Impl {
             }
             record_fallen(static_cast<AActor*>(receiver));
             stock_hud_hidden = true;
-            health_hud.clear();
+            hide_party_hud(true);
             bool hold_enemies{};
             {
                 const std::lock_guard<std::mutex> lock(mailbox);
@@ -7838,14 +7862,13 @@ struct GameBridge::Impl {
         auto* controller = object_field(player, L"Controller");
         if (!controller || object_field(controller, L"Pawn") != player || !locally_controlled(controller)) return;
         if (controller_event) {
-            constexpr auto Stock = L"/Game/MadeInAbyss/Core/GameModes/BP_AbyssPlayerController.BP_AbyssPlayerController_C";
-            if (receiver != controller || event->GetOuterPrivate() != find(Stock)) return;
+            if (receiver != controller || !menu_ui::is_a(controller, L"/Script/MadeInAbyss.MIAPlayerController")) return;
         } else {
             constexpr auto Stock = L"/Game/MadeInAbyss/UI/HUD/WBP_HUDLayout.WBP_HUDLayout_C";
             if (receiver != object_field(controller, L"WBP_HUDLayout") || event->GetOuterPrivate() != find(Stock)) return;
         }
         stock_hud_hidden = hidden;
-        if (hidden) health_hud.clear();
+        if (hidden) hide_party_hud(true);
     }
 
     /// Binds the known game-thread hooks without moving retained engine handles across threads.

@@ -1,7 +1,9 @@
 
 # Abyss Multiplayer
 
-Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an invite-only lobby or join a public one. A lobby holds up to 16 players, including the host. The mod is still in testing, so back up your saves before playing.
+Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an invite-only lobby or join a public one. A lobby holds up to 16 players, including the host.
+
+**Save warning** — Use a separate save folder for multiplayer testing. The game can still write a numbered autosave during story events. Back up your campaign saves before playing.
 
 ## Install
 
@@ -13,7 +15,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 ## Play
 
 1. Choose **Multiplayer** on the title screen or in the pause menu, or press **F6**. **Join Invite** accepts a pending Steam invite. Otherwise, select a public server on the right and confirm **Join**.
-2. When joining from the title screen, wait for your multiplayer character to load automatically. The first time you join a server, you start in Orth. On later visits the game loads your own save for that server. Leave **Continue** for single-player games.
+2. Joining from the title screen loads your character for that server. New characters start with the game's opening at Belchero Orphanage. In Deep in Abyss, complete character creation and the briefing with Nat or Shiggy to receive **Into the Abyss** before your first descent.
 3. Meet on the same map in the same campaign. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
 4. Once connected, press **F6** to see the party. **Exit Menu** returns to the game. Choose **Leave Lobby** or press **F8** to disconnect. If the host leaves, the session ends.
 
@@ -40,7 +42,7 @@ The host saves player checkpoints by Steam account. They include location, facin
 ### Host controls
 
 - **New Server** starts a public or invite-only lobby. **Load Server** lists your previously hosted worlds by last hosted time. Select a world to start it, change its options, duplicate it, or delete it.
-- Opening a server from the title screen loads your copy of that multiplayer world's save. A new player starts from a fresh save at Orth. Multiplayer worlds appear in **Load Server** and ordinary campaign saves appear in the game's Continue menu.
+- Use **Load Server** for hosted worlds and **Continue** for ordinary campaign saves. The party's health bars, overhead names and map icons hide during story scenes.
 - While hosting, open **F6** for **Invite Friends**, **Checkpoints**, and the player list. **Multiplayer Options** lets you change visibility, set PvP, or switch worlds. You can also open it from the game's Settings.
 - Under **Checkpoints**, enter an optional name and choose **New Save** to save the party. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.
 - Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Click your own player row to heal yourself. Heal refills a living character's health, stamina, and hunger and clears stock harmful conditions.

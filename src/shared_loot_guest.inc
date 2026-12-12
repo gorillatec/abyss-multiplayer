@@ -1,7 +1,7 @@
 /// Displays stock host loot without running a second copy of the pickup Blueprint.
 class SharedLootDisplay {
-    static constexpr float SpawnRange = 3600.0f; // Stream nearby replicas before their stock interaction can be reached.
-    static constexpr float KeepRange = 4200.0f; // Prevent source churn at the streaming boundary.
+    static constexpr float SpawnRange = LootViewRangeCm;
+    static constexpr float KeepRange = SpawnRange + 600.f; ///< Retain nearby actors across small changes in distance.
 
     /// One local stock pickup, with a material clock only used for carcasses.
     struct Display {
@@ -257,7 +257,6 @@ public:
                 entry = display_.erase(entry);
             }
         }
-        std::erase_if(unavailable_, [&](const auto id) { return !find_item(id); });
         if (now >= renew_at_) {
             renew_at_ = now + 3000;
             for (const auto& [id, entry] : display_) {
@@ -272,17 +271,27 @@ public:
         }
         if (now < spawn_at_) return;
         spawn_at_ = now + 100; // Avoid searching or loading all the meshes on every frame.
+        std::erase_if(retry_at_, [&](const auto& retry) { return !find_item(retry.first); });
         const LootVisual* nearest_source{};
+        const LootVisual* retry_source{}; // Give new items priority over a failed or still-streaming asset.
+        auto oldest = now;
         float nearest_distance = SpawnRange * SpawnRange;
         for (const auto& item : view.items) {
             if (item.fade_ms) continue; // An unseen corpse must not pop into existence just to fade.
             const auto distance = distance_from(item, player);
             if (distance >= nearest_distance) continue;
-            if (display_.contains(item.id) || std::find(unavailable_.begin(), unavailable_.end(), item.id) != unavailable_.end() ||
-                mirrored(item)) continue;
+            if (display_.contains(item.id) || mirrored(item)) continue;
+            if (const auto retry = retry_at_.find(item.id); retry != retry_at_.end()) {
+                if (retry->second <= oldest) {
+                    oldest = retry->second;
+                    retry_source = &item;
+                }
+                continue;
+            }
             nearest_source = &item;
             nearest_distance = distance;
         }
+        if (!nearest_source) nearest_source = retry_source;
         if (!nearest_source) return;
         if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
             const auto identity = enemy_identity(actor);
@@ -291,11 +300,12 @@ public:
                 if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
                 show_pickup_sparkle(actor, visual, *nearest_source, now);
                 display_.emplace(nearest_source->id, std::move(visual));
+                retry_at_.erase(nearest_source->id);
                 return;
             }
             actor->K2_DestroyActor();
         }
-        unavailable_.push_back(nearest_source->id); // A failed stock asset must not block nearby replicas.
+        retry_at_[nearest_source->id] = now + 1500;
     }
 
     /// Presents the host's exact collected look even if this save has no native plant at that spot.
@@ -358,7 +368,7 @@ public:
             if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) actor->K2_DestroyActor();
         }
         display_.clear();
-        unavailable_.clear();
+        retry_at_.clear();
         for (auto& [placement, entry] : harvested_) retire_harvested(entry);
         harvested_.clear();
         harvest_retry_.clear();
@@ -514,26 +524,25 @@ private:
         const auto placement = visual_pose(item);
         const auto& [point, rotation] = placement;
         const Pose pose{point[0], point[1], point[2], rotation[1]};
-        auto* actor = (mesh || marker) && usable(type) ? spawn_actor(world, type, pose) : nullptr;
+        auto* actor = (mesh || marker) && usable(type) ? spawn_actor(world, type, pose, true) : nullptr;
         if (!usable(actor)) return nullptr;
         actor->SetActorEnableCollision(false);
         actor->SetActorTickEnabled(false);
-        if (item.body && !place(actor, placement)) {
-            actor->K2_DestroyActor();
-            return nullptr;
-        }
         auto* component = object_field(actor, skeletal_actor ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
-        bool ready{};
-        if (marker && component && item.mesh == StockBaitMarker && make_movable(component)) {
+        // AStaticMeshActor starts static. Bind first so UE accepts the full pitch and roll on slopes.
+        bool ready = component && (marker ? item.mesh == StockBaitMarker && make_movable(component) :
+            skeletal ? bind_mesh(component, mesh) : bind_item_static_mesh(component, mesh));
+        if (ready && item.body) ready = place(actor, placement);
+        if (ready && marker) {
             CharacterEffect effect;
             effect.asset = item.mesh;
             effect.instance = item.id;
             RemoteEffectSlot marker_slot;
             ready = spawn_remote_effect(marker_slot, actor, effect);
-        } else if (component && mesh) {
-            ready = (skeletal ? bind_mesh(component, mesh) : bind_item_static_mesh(component, mesh)) &&
-                (item.kind != LootKind::corpse || corpse_pose(component, mesh, item.mesh)) &&
-                (item.kind != LootKind::ore || apply_ore_scale(component));
+        } else if (ready && item.kind == LootKind::corpse) {
+            ready = corpse_pose(component, mesh, item.mesh);
+        } else if (ready && item.kind == LootKind::ore) {
+            ready = apply_ore_scale(component);
         }
         if (ready && renew(actor)) return actor;
         actor->K2_DestroyActor();
@@ -550,7 +559,7 @@ private:
     }
 
     std::unordered_map<std::uint32_t, Display> display_; // Only host roster entries may create displays.
-    std::vector<std::uint32_t> unavailable_; // Failed stock assets are not reloaded every frame.
+    std::unordered_map<std::uint32_t, ULONGLONG> retry_at_; ///< One retry deadline per missing roster visual.
     std::unordered_map<std::uint64_t, HarvestedDisplay> harvested_;
     std::unordered_map<std::uint64_t, ULONGLONG> harvest_retry_; // Bounded retries while stock packages stream in.
     ULONGLONG renew_at_{};

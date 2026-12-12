@@ -12,7 +12,7 @@ class SharedLootNative {
     static constexpr auto FecalClass =
         L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_OttobusFecal.BP_GM_OttobusFecal_C";
     static constexpr ULONGLONG SampleInterval = 250;
-    static constexpr float ViewRange = 6000.0f; // Discover world loot up to 60 m from a same-map player.
+    static constexpr float ViewRange = LootViewRangeCm;
 
     /// Keeps the separate native stock records distinct even when they share one display kind.
     enum class SourceKind { corpse, drop, gather, placed, fish, fruit, explorer_pack, ore };

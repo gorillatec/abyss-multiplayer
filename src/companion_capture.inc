@@ -147,6 +147,13 @@ class CompanionCapture {
     ULONGLONG next_sample_{};
     std::uint32_t generation_{}; // Never reuse an instance as a slot is retired or the world changes.
 
+    /// Discard stale supporters during transitions without resetting the current pawn's sample timer.
+    void clear_party() {
+        roster_ = {};
+        slots_ = {};
+        mode_ = FWeakObjectPtr{};
+    }
+
     /// Matches the full cooked named AI class, including its generated object.
     static bool named_class(std::wstring_view path, std::wstring_view stem) {
         const auto consume = [&](std::wstring_view prefix) {
@@ -449,7 +456,7 @@ public:
         auto* controller = object_field(pawn, L"Controller");
         auto* type = static_cast<UClass*>(find(SupporterBase));
         if (!controller || object_field(controller, L"Pawn") != pawn || !locally_controlled(controller) || !usable(type)) {
-            clear();
+            clear_party();
             return {};
         }
         auto* mode = static_cast<AActor*>(mode_.Get());
@@ -460,7 +467,7 @@ public:
         const auto* party = stock_party_slots(mode);
         const auto* entries = party ? static_cast<UObject* const*>(party->GetData()) : nullptr;
         if (!entries || entries[0] != pawn) {
-            clear();
+            clear_party();
             return {};
         }
 
@@ -515,9 +522,7 @@ public:
 
     /// Releases cached identities and snapshots on departure, preserving instance uniqueness.
     void clear() {
-        roster_ = {};
-        slots_ = {};
-        mode_ = FWeakObjectPtr{};
+        clear_party();
         owner_ = nullptr;
         world_ = nullptr;
         next_sample_ = 0;

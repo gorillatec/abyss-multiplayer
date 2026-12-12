@@ -383,8 +383,7 @@ class EnemyGuestTargetLease {
         auto* mesh = stock_player_mesh(target);
         auto* skeleton = object_field(source, L"CurrentSkeleton");
         if (!mesh || !skeleton || object_field(object_field(mesh, L"SkeletalMesh"), L"Skeleton") != skeleton) return false;
-        auto* call = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimInstanceClass", 1, 8);
-        if (!call) call = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimClass", 1, 8);
+        auto* call = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimClass", 1, 8);
         auto* value = call && call->GetOuterPrivate() == mesh->GetClassPrivate() ?
             scalar(call, L"NewClass", L"ClassProperty", sizeof(UClass*), call->GetParmsSize()) : nullptr;
         if (!value) return false;

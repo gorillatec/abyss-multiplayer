@@ -31,6 +31,7 @@
 #include <Unreal/UFunction.hpp>
 #include <Unreal/UObjectArray.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
@@ -99,9 +100,14 @@ bool usable(UObject* object) {
            !object->HasAnyFlags(flags);
 }
 
-/// Looks up a loaded engine object without loading packages or creating assets.
-UObject* find(const wchar_t* path) {
-    return UObjectGlobals::StaticFindObject(nullptr, nullptr, path);
+/// Shipped assets use full paths. An unloaded optional asset is a normal miss, so avoid
+/// UE4SS's fallback scan of every UObject. A fresh lookup still sees later streamed levels.
+UObject* find(const wchar_t* path, UClass* exact_type = nullptr) {
+    if (!path || !*path) return nullptr;
+    if (std::wstring_view{path}.starts_with(L"/Game/") && UnrealInitializer::ShouldUseHashTables()) {
+        return FUObjectHashTables::StaticFindObjectByPath(exact_type, path, exact_type != nullptr);
+    }
+    return UObjectGlobals::StaticFindObject(exact_type, nullptr, path, exact_type != nullptr);
 }
 
 /// Validates the reflected scalar used by a small POD invocation.
@@ -623,7 +629,7 @@ UObject* load_typed_asset(std::string_view path, const wchar_t* class_path, std:
         return nullptr;
     }
     /// An exact class lookup bypasses UE4SS's untyped object cache after travel.
-    auto* asset = UObjectGlobals::StaticFindObject(type, nullptr, name.c_str(), true);
+    auto* asset = find(name.c_str(), type);
     if (usable(asset) && asset->IsA(type)) {
         return asset;
     }
@@ -2982,11 +2988,9 @@ class PeerHealthHud {
     static UObject* panel_for(UObject* controller) {
         auto* hud = object_field(controller, L"WBP_HUDLayout");
         auto* base_gauge = object_field(hud, L"WBP_NPCHPGauge0");
-        auto* gauge_type = find(GaugeClass);
+        if (!base_gauge || base_gauge->GetClassPrivate() != find(GaugeClass)) return nullptr;
         auto* panel_type = static_cast<UClass*>(find(L"/Script/UMG.VerticalBox"));
-        if (!base_gauge || base_gauge->GetClassPrivate() != gauge_type || !usable(panel_type)) {
-            return nullptr;
-        }
+        if (!usable(panel_type)) return nullptr;
         auto* panel = animation_object(base_gauge, L"/Script/UMG.Widget:GetParent");
         return panel && panel->IsA(panel_type) ? panel : nullptr;
     }

@@ -787,11 +787,6 @@ public:
             }
             return distance;
         };
-        const auto* corpse_type = find(CorpseClass);
-        const auto* fish_type = find(FilletClass);
-        const auto* apple_type = find(DroppedAppleClass);
-        const auto* gather_type = find(GatheringClass);
-        const auto* bait_type = find(BaitGatheringClass);
         static const FName stone_mine(L"BP_GM_MiningPoint_C", FNAME_Add);
         static const FName crystal_mine(L"BP_GM_MiningPoint_Crystal_C", FNAME_Add);
         static const FName new_mine(L"BP_GM_NewMiningPoint_C", FNAME_Add);
@@ -804,8 +799,11 @@ public:
             bool depleted{};
         };
         std::vector<GatherObservation> gather_observations;
-        // Stock ancestry is identical for all instances of a class in this game-thread sweep.
-        std::unordered_map<UClass*, FloorFamily> floor_classes;
+        // Classify only classes present in this sweep. No global searches for absent pickup types.
+        struct PickupClass {
+            bool carcass{}, fishing{}, apple{}, backpack{}, gathering{}, supported{};
+        };
+        std::unordered_map<UClass*, PickupClass> classes;
         const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
             auto* type = actor->GetClassPrivate();
             const auto name = type->GetNamePrivate();
@@ -840,11 +838,23 @@ public:
                 }
                 return;
             }
-            const bool carcass = type == corpse_type;
-            const bool fishing = type == fish_type;
-            const bool backpack = explorer_pack_name(type);
-            const auto* parent = type->GetSuperClass();
-            const bool gathering = parent && (parent == gather_type || parent == bait_type);
+            auto [entry, added] = classes.try_emplace(type);
+            if (added) {
+                auto& kind = entry->second;
+                const auto path = type->GetPathName();
+                kind.carcass = path == CorpseClass;
+                kind.fishing = path == FilletClass;
+                kind.apple = path == DroppedAppleClass;
+                kind.backpack = explorer_pack_name(type);
+                if (auto* parent = type->GetSuperClass()) {
+                    const auto base = parent->GetPathName();
+                    kind.gathering = base == GatheringClass || base == BaitGatheringClass;
+                }
+                kind.supported = kind.carcass || kind.fishing || kind.apple || kind.backpack || kind.gathering ||
+                                 floor_family(type) != FloorFamily::none;
+            }
+            const auto& [carcass, fishing, apple, backpack, gathering, supported] = entry->second;
+            if (!supported) return;
             if (backpack || gathering) {
                 if (const auto slot = collecting_slot(actor)) {
                     const auto [owner, first] = collecting_slots.try_emplace(*slot, actor);
@@ -872,17 +882,12 @@ public:
                 }
             }
             if (!carcass) {
-                if (!fishing && !gathering && !backpack && type != apple_type) {
-                    auto [entry, added] = floor_classes.try_emplace(type);
-                    if (added) entry->second = floor_family(type);
-                    if (entry->second == FloorFamily::none) return;
-                }
                 if (!enemy_flag(actor, L"bInteractable").value_or(false) &&
                     !(known && (fishing || gathering || backpack) && object_field(actor, L"InteractingCharacter"))) return;
                 // Gathering and tree fruit availability comes from the host's stock records.
-                if (!gathering && type != apple_type && enemy_flag(actor, L"bHidden").value_or(true)) return;
+                if (!gathering && !apple && enemy_flag(actor, L"bHidden").value_or(true)) return;
                 if (!gathering && !fishing && stock_number(actor, L"InteractionPhase") == 2) {
-                    auto* scene = pickup_scene(actor, type == apple_type ? L"PhysicsCollisionLogic" : L"DefaultSceneRoot");
+                    auto* scene = pickup_scene(actor, apple ? L"PhysicsCollisionLogic" : L"DefaultSceneRoot");
                     if (scene && enemy_flag(scene, L"bVisible") == false) return;
                 }
             }

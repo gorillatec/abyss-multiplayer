@@ -36,8 +36,9 @@ class PlayerMinimap {
 
     /// Read the same atlas coordinate guide widget that the Blueprint reads every time it draws its icons.
     static UObject* coordinate_guide(UObject* atlas) {
+        if (!atlas) return nullptr;
         auto* atlas_type = class_at(AtlasClass);
-        if (!atlas || !atlas_type || !atlas->IsA(atlas_type)) return nullptr;
+        if (!atlas_type || !atlas->IsA(atlas_type)) return nullptr;
         auto* guide = atlas->GetFunctionByNameInChain(L"GetMapCoordinateGuide");
         if (!usable(guide) || guide->GetOuterPrivate() != atlas_type || guide->GetNumParms() != 1 || guide->GetParmsSize() != 8)
             return nullptr;
@@ -140,9 +141,13 @@ public:
 
         auto* hud = object_field(object_field(local_player, L"Controller"), L"WBP_HUDLayout");
         auto* minimap = object_field(hud, L"WBP_MiniMap");
-        auto* type = class_at(MinimapClass);
         auto* plate = object_field(minimap, L"WBP_MiniMapIconPlate_Foreground");
-        auto* plate_type = class_at(IconPlateClass);
+        // Indoor scenes and cutscenes may have no map. Don't resolve absent UI Blueprints.
+        if (!plate || minimap->GetClassPrivate() != class_at(MinimapClass) ||
+            plate->GetClassPrivate() != class_at(IconPlateClass) || stock_menu_flag(minimap, L"bUnknownArea")) {
+            hide_markers();
+            return;
+        }
         auto* canvas = object_field(plate, L"IconCanvasPanel");
         auto* tree = object_field(plate, L"WidgetTree");
         auto* slot = coordinate_guide(object_field(minimap, L"MapAtlas"));
@@ -151,11 +156,9 @@ public:
         const auto radius = number<float>(plate, L"DistanceEdge", L"FloatProperty");
         const float border_inset = 0.5f * std::hypot(PlayerMapStampSize[0], PlayerMapStampSize[1]);
         Projection projection;
-        if (!minimap || !type || minimap->GetClassPrivate() != type ||
-            !plate || !plate_type || plate->GetClassPrivate() != plate_type ||
-            !canvas || !tree || !slot || !angle || !std::isfinite(*angle) ||
+        if (!canvas || !tree || !slot || !angle || !std::isfinite(*angle) ||
             !radius || !(*radius > border_inset) || !std::isfinite(*radius) ||
-            stock_menu_flag(minimap, L"bUnknownArea") || !projection.bind(minimap, slot)) {
+            !projection.bind(minimap, slot)) {
             hide_markers();
             return;
         }

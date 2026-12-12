@@ -4874,12 +4874,12 @@ std::optional<bool> checkpoint_player_tag(AActor* actor, const wchar_t* name);
 #include "shared_glass_rocks.inc"
 #include "shared_loot_native.inc"
 #include "shared_loot_guest.inc"
-#include "shared_loot_animation.inc"
 #include "companion_capture.inc"
 #include "pvp_supporters.inc"
 #include "companion_visual.inc"
 #include "player_reflections.inc"
 #include "player_checkpoint_native.inc"
+#include "shared_loot_animation.inc"
 #include "player_colors.inc"
 #include "player_checkpoint_live.inc"
 #include "player_status_particles.inc"
@@ -5003,6 +5003,7 @@ struct GameBridge::Impl {
         ULONGLONG expires_at{}; // Releases movement if native playback stalls.
     };
     LootMovementLock loot_movement; // Owns one stock controller input lock.
+    MiningHand mining_hand; ///< Temporary equipment belongs to this guest's excavation only.
     std::optional<LootAction> loot_action; // At most one local loot interaction at a time.
     std::optional<LootView> host_loot; // Mailbox snapshot from the latest checked world scan.
     std::shared_ptr<const LootView> desired_loot; // Mailbox snapshot from the authenticated host.
@@ -5497,6 +5498,10 @@ struct GameBridge::Impl {
 
     /// Releases only the movement lock owned by the shared interaction.
     void cancel_loot_action() {
+        if (mining_hand.active()) {
+            mining_hand.restore();
+            next_held_sample = next_stock_sample = 0;
+        }
         loot_movement.release();
         loot_action.reset();
     }
@@ -7290,7 +7295,7 @@ struct GameBridge::Impl {
     /// Samples native checkpoint values off the movement path.
     void sample_checkpoint_details(AActor* actor, ULONGLONG now) {
         PlayerCheckpoint samples;
-        if (now >= next_stock_sample) {
+        if (now >= next_stock_sample && !mining_hand.active()) {
             next_stock_sample = now + 1250;
             samples.stock = capture_player_stock(actor);
             if (samples.stock && valid_player_details(samples) && !same_stock_checkpoint(samples.stock, sampled_stock)) {
@@ -7829,18 +7834,18 @@ struct GameBridge::Impl {
                         return;
                     }
                     const bool ore = item->kind == LootKind::ore;
-                    const bool locked = loot_movement.acquire(player);
-                    if (!locked && !ore) return;
-                    const auto animation = locked ? play_stock_loot_animation(player, item->kind) : std::nullopt;
-                    if (!animation) {
-                        if (locked) loot_movement.release();
-                        if (ore) {
-                            // The host still checks reach, equipment and the live deposit when playback is unavailable.
-                            const std::lock_guard<std::mutex> lock(mailbox);
-                            local_loot_request = claim;
-                        } else if (log) {
-                            log("Guest pickup could not start its stock animation.");
+                    if (!loot_movement.acquire(player)) return;
+                    if (ore) {
+                        if (!mining_hand.equip(player)) {
+                            cancel_loot_action();
+                            return;
                         }
+                        next_held_sample = 0; // Send the pick through the existing reliable hand update.
+                    }
+                    const auto animation = play_stock_loot_animation(player, item->kind);
+                    if (!animation) {
+                        cancel_loot_action();
+                        if (log) log("Guest pickup could not start its stock animation.");
                         return;
                     }
                     const auto dx = item->pose.x - pose.x;

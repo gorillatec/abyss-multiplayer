@@ -212,18 +212,23 @@ bool set_money(UObject* instance, std::int32_t* current, std::int32_t saved) {
     return *current == saved;
 }
 
+/// Change the actor in hand without consuming an item or changing the ring selection.
+bool change_hand(AActor* actor, std::int32_t item) {
+    auto* manager = object_field(actor, L"HoldingItemManagerComponent");
+    auto* change = function(L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent:ChangeHoldingItem", 1, 8);
+    if (!manager || manager->GetOuterPrivate() != actor || !change ||
+        !manager->IsA(static_cast<UClass*>(change->GetOuterPrivate()))) return false;
+    alignas(16) std::array<std::byte, 8> frame{};
+    auto* id = stock_int({change, frame.data(), change->GetParmsSize()}, L"ItemId");
+    if (!id) return false;
+    *id = item;
+    manager->ProcessEvent(change, frame.data());
+    return usable(actor) && held_item_id(actor) == item;
+}
+
 /// Uses the stock selector to refresh the weapon or handheld object after inventory changes.
 bool select_item(AActor* actor, UObject* status, std::int32_t item) {
-    if (item <= 0) {
-        if (held_item_id(actor) == 0) return true;
-        auto* manager = object_field(actor, L"HoldingItemManagerComponent");
-        auto* clear = function(L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent:ChangeHoldingItem", 1, 8);
-        if (!manager || !clear || !manager->IsA(static_cast<UClass*>(clear->GetOuterPrivate()))) return false;
-        alignas(16) std::array<std::byte, 8> frame{};
-        if (!stock_int({clear, frame.data(), clear->GetParmsSize()}, L"ItemId")) return false;
-        manager->ProcessEvent(clear, frame.data()); // Stock event actors also use ID 0 for bare hands.
-        return held_item_id(actor) == 0;
-    }
+    if (item <= 0) return held_item_id(actor) == 0 || change_hand(actor, 0);
     if (item == selected_item(actor, status)) return true;
     auto* select = function(L"/Script/MadeInAbyss.MIACharacterStatus:ChangeSelectItemById", 2, 16);
     if (!status || !select || !status->IsA(static_cast<UClass*>(select->GetOuterPrivate()))) return false;

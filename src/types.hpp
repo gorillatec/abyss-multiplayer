@@ -849,6 +849,9 @@ struct LootView {
 /// Mining completions retain a separate bound around the authored rock.
 inline constexpr float MiningClaimReachCm = 250.0f;
 
+/// Stock pick IDs accepted by both the guest's hand swap and the host's ore check.
+inline constexpr bool mining_pick(std::int32_t id) { return id >= 4396 && id <= 4402; }
+
 /// Measures distance from a pickup's interaction anchor.
 inline float loot_distance_squared(const Pose& player, const Pose& anchor) {
     const auto x = player.x - anchor.x, y = player.y - anchor.y, z = player.z - anchor.z;

@@ -81,6 +81,10 @@ struct MenuView {
     std::vector<MenuPublicLobby> public_lobbies;
     MenuLobbySearch public_search{};
     bool connected{};
+    bool hosting{}; ///< Only the active host can manage a party.
+    bool public_game{}; ///< The visibility currently applied by Steam.
+    bool busy{}; ///< A save, lobby transition, or restore is pending.
+    std::uint64_t active_server{}; ///< The active hosted save cannot be deleted.
     bool can_create{};
     bool can_invite{};
     bool host_world_ready{};

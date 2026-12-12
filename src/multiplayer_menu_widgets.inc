@@ -201,9 +201,38 @@ bool set_invite_star(UObject* image) {
         "/Game/MadeInAbyss/Maps/Title/Textures/SPR_TitleBGStar.SPR_TitleBGStar", {}, false);
 }
 
+/// Use the native bitfield setter so neighboring input flags retain their authored values.
+bool input_flag(UObject* widget, const wchar_t* name, bool value) {
+    if (!usable(widget)) return false;
+    auto* field = scalar(widget, name, L"BoolProperty", 1, widget->GetClassPrivate()->GetPropertiesSize());
+    if (!field) return false;
+    static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(widget, value);
+    return true;
+}
+
+/// The stock settings tabs use different Slate tints for idle and focused buttons.
+struct ButtonTints {
+    std::array<float, 4> normal;
+    std::array<float, 4> focused;
+};
+
+/// Colors only the backing brush, leaving the button label's ink independent.
+bool tint_button_brush(const StructStorage& brush, const std::array<float, 4>& color) {
+    const auto tint = struct_storage(brush.type, brush.data, brush.type->GetStructureSize(),
+                                     L"TintColor", L"/Script/SlateCore.SlateColor");
+    if (!tint.type) return false;
+    const auto size = tint.type->GetStructureSize();
+    auto* value = scalar(tint.type, L"SpecifiedColor", L"StructProperty", sizeof(color), size);
+    auto* rule = scalar(tint.type, L"ColorUseRule", L"ByteProperty", sizeof(std::uint8_t), size);
+    if (!value || !rule) return false;
+    std::memcpy(value->ContainerPtrToValuePtr<void>(tint.data), color.data(), sizeof(color));
+    *rule->ContainerPtrToValuePtr<std::uint8_t>(tint.data) = 0; // UseColor_Specified.
+    return true;
+}
+
 /// Assigns an authored atlas sprite to each requested state of a native button.
 bool set_button_art(UObject* button, std::string_view normal, std::string_view focus,
-                    std::array<float, 4> margins, bool slot) {
+                    std::array<float, 4> margins, bool slot, const ButtonTints* tints = nullptr) {
     if (!is_a(button, L"/Script/UMG.Button")) {
         return false;
     }
@@ -233,24 +262,18 @@ bool set_button_art(UObject* button, std::string_view normal, std::string_view f
             *draw->ContainerPtrToValuePtr<std::uint8_t>(target.data) = 0; // Let Slate dim the normal brush.
             continue;
         }
-        const auto sprite = state == L"Normal" || state == L"Disabled" ? normal : focus;
-        if (!stock_brush(target, sprite, margins, !slot)) {
-            return false;
-        }
+        const bool idle = state == L"Normal" || state == L"Disabled";
+        if (!stock_brush(target, idle ? normal : focus, margins, !slot)) return false;
+        if (tints && !tint_button_brush(target, idle ? tints->normal : tints->focused)) return false;
     }
     return true;
 }
 
-/// The regular stock option tab is shared by action buttons and the PvP effect.
+/// Stock Settings tab brushes also serve as the fallback for title artwork.
 constexpr std::string_view OptionTab = "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateNml.SPR_OptionTabPlateNml";
 constexpr std::string_view OptionTabHighlight =
     "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateFocus.SPR_OptionTabPlateFocus";
 constexpr std::array<float, 4> OptionTabMargins{.16f, .18f, .16f, .18f};
-
-/// Uses the exact same tab artwork on both visual layers of the PvP control.
-bool set_option_tab_image(UObject* image) {
-    return stock_brush(image_brush(image), OptionTab, OptionTabMargins);
-}
 
 /// Preserves the game's option-tab artwork for the action buttons.
 bool set_button_style(UObject* button, bool focused = false) {
@@ -258,11 +281,15 @@ bool set_button_style(UObject* button, bool focused = false) {
                           OptionTabMargins, false);
 }
 
-/// Uses the rectangular save-menu artwork for both lists, including empty rows.
-bool set_slot_style(UObject* button, bool selectable) {
-    constexpr std::string_view idle = "/Game/MadeInAbyss/UI/Save/Textures/SPR_SaveSlot01.SPR_SaveSlot01";
-    constexpr std::string_view focus = "/Game/MadeInAbyss/UI/Save/Textures/SPR_SaveSlot02.SPR_SaveSlot02";
-    return set_button_art(button, idle, selectable ? focus : idle, {}, true);
+/// The retail options screen uses one parchment strip per setting or selectable row.
+constexpr auto OptionPaper = "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionItemPlate.SPR_OptionItemPlate";
+bool set_option_paper(UObject* image) { return stock_brush(image_brush(image), OptionPaper, {}, false); }
+
+/// Preserve the paper texture when the selected row brightens.
+bool set_slot_style(UObject* button, bool selectable, bool selected = false) {
+    constexpr std::array<float, 4> plain{1,1,1,1}, focus{1.4f,1.55f,.55f,1};
+    const ButtonTints tints{selected ? focus : plain, selectable ? focus : plain};
+    return set_button_art(button, OptionPaper, OptionPaper, {}, true, &tints);
 }
 
 /// Keeps the label inside the artwork using UE4.25's native button-slot padding.
@@ -385,6 +412,73 @@ bool set_cursor_visible(UObject* controller, bool visible) {
     }
     field->SetPropertyValueInContainer(controller, visible);
     return true;
+}
+
+/// Passes a string to a reflected text parameter using UE4.25's FText lifetime and size.
+bool send_text(UObject* widget, UFunction* call, const wchar_t* parameter, const wchar_t* label) {
+    if (!usable(widget) || !call || call->GetParmsSize() > 32) return false;
+    auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
+    auto* library = find(L"/Script/Engine.Default__KismetTextLibrary");
+    auto* input = convert ? scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize()) : nullptr;
+    auto* output = text_parameter(convert, L"ReturnValue");
+    auto* text = text_parameter(call, parameter);
+    if (!input || !output || !text || !usable(library) || library->GetClassPrivate() != convert->GetOuterPrivate()) {
+        return false;
+    }
+    const FString source{label};
+    alignas(16) std::array<std::byte, 48> conversion{};
+    alignas(16) std::array<std::byte, 32> frame{};
+    input->InitializeValue_InContainer(conversion.data());
+    output->InitializeValue_InContainer(conversion.data());
+    input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(conversion.data()), &source);
+    library->ProcessEvent(convert, conversion.data());
+    text->InitializeValue_InContainer(frame.data());
+    text->CopyCompleteValue(text->ContainerPtrToValuePtr<void>(frame.data()),
+                            output->ContainerPtrToValuePtr<void>(conversion.data()));
+    widget->ProcessEvent(call, frame.data());
+    text->DestroyValue_InContainer(frame.data());
+    output->DestroyValue_InContainer(conversion.data());
+    input->DestroyValue_InContainer(conversion.data());
+    return true;
+}
+
+/// Uses the resident retail footer so the game chooses the current keyboard or pad glyphs.
+UObject* create_help_line(UObject* controller) {
+    auto* line = create_shell(controller, L"/Game/MadeInAbyss/Art/UI/WBP_HelpLine.WBP_HelpLine_C");
+    if (!line || !is_a(object_field(line, L"HelpPanel"), L"/Script/UMG.HorizontalBox")) return nullptr;
+
+    // These are Blueprint events implemented by the concrete widget, not native UMG setters.
+    const auto event = [line](const wchar_t* name, unsigned count, unsigned capacity) -> UFunction* {
+        auto* call = line->GetFunctionByNameInChain(name);
+        return usable(call) && call->GetOuterPrivate() == line->GetClassPrivate() &&
+            call->GetNumParms() == count && call->GetParmsSize() <= capacity ? call : nullptr;
+    };
+    auto* clear = event(L"ClearHelp", 0, 0);
+    auto* cursor = event(L"AddCursorHelp", 1, sizeof(float));
+    auto* spacer = event(L"AddHelpSpacer", 1, sizeof(float));
+    auto* button = event(L"AddHelpButton", 2, 2);
+    auto* label = event(L"AddColorHelpText", 2, 32);
+    if (!clear || !cursor || !spacer || !button || !label ||
+        !scalar(cursor, L"SpaceX", L"FloatProperty", sizeof(float), cursor->GetParmsSize()) ||
+        !scalar(spacer, L"SpaceX", L"FloatProperty", sizeof(float), spacer->GetParmsSize())) return nullptr;
+    auto* icon = scalar(button, L"ButtonIconId", L"EnumProperty", 1, button->GetParmsSize());
+    if (!icon || !scalar(button, L"bNotConv", L"BoolProperty", 1, button->GetParmsSize()) ||
+        !scalar(label, L"bOffCol", L"BoolProperty", 1, label->GetParmsSize())) return nullptr;
+
+    // WBP_HelpLine implements AddColorHelpText but inherits the empty AddHelpText event.
+    line->ProcessEvent(clear, nullptr);
+    float gap = 0;
+    line->ProcessEvent(cursor, &gap);
+    if (!send_text(line, label, L"HelpText", L"Move Cursor")) return nullptr;
+    gap = 16;
+    for (const auto id : {26, 27}) { // EButtonIconId::OK and Cancel, with keyboard conversion enabled.
+        line->ProcessEvent(spacer, &gap);
+        std::array<std::byte, 2> frame{};
+        *icon->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = static_cast<std::uint8_t>(id);
+        line->ProcessEvent(button, frame.data());
+        if (!send_text(line, label, L"HelpText", id == 26 ? L"OK" : L"Back")) return nullptr;
+    }
+    return line;
 }
 
 } // namespace menu_ui

@@ -79,6 +79,10 @@ On Map 10, wait at least ten seconds before retrying. Let the guest stay near th
 
 ### Enemy ownership after death
 
+1. Use three copied profiles in one area. Leave the host on the death screen for 20 seconds. Have one survivor draw an enemy's attention and the other hit it, mine a rock and collect an item. Check damage, projectiles, the remaining HP and one inventory award.
+2. Leave the lobby host elsewhere and repeat with three guests. Have the first replacement leave before the original owner returns. Watch for duplicates, paused animals and hits from the previous fight. Check the host's own enemies stayed active.
+3. Rejoin the saved server from the title screen while the host is still loading. Check that the returning character keeps the correct campaign, inventory and last playable position. An unrelated server and the single-player slots should be unchanged.
+
 On the copied Map 10 saves, damage a shared enemy and leave both players near it. Let the map owner die. Check that the surviving player's game resumes native simulation with the same animal ID, position, and remaining health. Have the lobby host respawn or travel into the guest-led map and check that enemy simulation moves to the host while the same animal stays visible. Check that a second return keeps the same ownership. Repeat with the owner alone on the map.
 
 ### Other combat checks

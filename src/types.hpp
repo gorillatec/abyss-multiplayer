@@ -633,6 +633,13 @@ inline constexpr std::size_t MaxHostLootSources = MaxPlayers * MaxSharedLoot; //
 inline constexpr std::size_t MaxHostLootPayload = 64 * 1024; // Only reliable host loot snapshots and deltas.
 inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display window does not enlarge claim queues.
 inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session codec and transport size check.
+inline constexpr std::uint8_t MapEventOpcode = 0xD7;
+inline constexpr std::size_t MapEventHeader = 1 + sizeof(std::uint32_t) + sizeof(PeerId);
+
+/// Only a reliable stock loot roster can exceed the small message limit on a delegated map.
+inline bool routed_loot(const std::uint8_t* data, std::size_t size) {
+    return size > MapEventHeader && data[0] == MapEventOpcode && data[MapEventHeader] == LootRosterOpcode;
+}
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.

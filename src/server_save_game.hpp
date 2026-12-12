@@ -7,6 +7,16 @@
 
 namespace abyss {
 
+/// Only route to playable packages from the shipping map table.
+constexpr bool supported_level(std::uint32_t level) noexcept {
+    return (level >= 1 && level <= 50 && level != 27 && level != 36) || level == 60 || level == 80;
+}
+
+/// A zero PlayLocation in a stock save header opens Orth. It is not a playable network level.
+constexpr bool valid_server_save_location(std::uint8_t location, std::int32_t event) noexcept {
+    return event >= 0 && event <= 10000000 && (!location || supported_level(location));
+}
+
 /// Stock campaign saves use numbered slots. Only accept canonical IDs in our own namespace.
 inline bool valid_server_save_slot(std::wstring_view slot) noexcept {
     constexpr std::wstring_view prefix = L"AbyssMP_";
@@ -42,6 +52,9 @@ struct ServerSaveCommand {
     bool create_only{}; ///< New Server must never open an already occupied slot.
     std::uint64_t request{}; ///< Correlates the asynchronous result.
     std::wstring character_name{}; ///< Local suggestion for the first Deep character on this server.
+
+    /// Only periodic writes may be skipped. A switch must always receive its flush result.
+    bool automatic() const noexcept { return operation == ServerSaveOperation::persist && !request; }
 };
 
 struct ServerSaveResult {

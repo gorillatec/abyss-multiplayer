@@ -31,7 +31,7 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "65"; // PvP contacts can identify an exact native party slot.
+constexpr char LobbyVersion[] = "66"; // A delegated map owner can also run combat and pickups.
 constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned by the active host.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 constexpr char LobbyPublicKey[] = "abyss_multiplayer_public";
@@ -904,7 +904,8 @@ struct SteamTransport::Impl {
                     /// A guest's only ready connection is the verified Steam lobby host.
                     const bool host_loot = role_ == TransportRole::guest && reliable && bytes[0] == LootRosterOpcode;
                     const bool checkpoint = reliable && large_player_checkpoint_packet(bytes[0], role_ == TransportRole::guest);
-                    if (static_cast<std::size_t>(size) <= (host_loot ? MaxHostLootPayload :
+                    if (static_cast<std::size_t>(size) <= (reliable && routed_loot(bytes, size) ? MaxHostLootPayload + MapEventHeader :
+                                                         host_loot ? MaxHostLootPayload :
                                                          checkpoint ? MaxPlayerCheckpointPacket : MaxPayload)) {
                         events_.push_back({TransportEventKind::message, entry.second.peer,
                                            {bytes, bytes + size}, reliable});
@@ -1046,7 +1047,8 @@ struct SteamTransport::Impl {
         }
         const bool host_loot = role_ == TransportRole::host && reliable && data[0] == LootRosterOpcode;
         const bool checkpoint = reliable && large_player_checkpoint_packet(data[0], role_ == TransportRole::host);
-        if (size > (host_loot ? MaxHostLootPayload : checkpoint ? MaxPlayerCheckpointPacket : MaxPayload)) {
+        if (size > (reliable && routed_loot(data, size) ? MaxHostLootPayload + MapEventHeader :
+                    host_loot ? MaxHostLootPayload : checkpoint ? MaxPlayerCheckpointPacket : MaxPayload)) {
             return false;
         }
         const auto entry = find_peer(peer);

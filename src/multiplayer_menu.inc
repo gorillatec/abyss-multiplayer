@@ -501,6 +501,21 @@ private:
         return paper && menu_ui::set_parchment(paper) && place(panel, paper, x, y, w, h);
     }
 
+    /// Keep each warning color consistent between the action list and its confirmation.
+    static Style action_style(Control control) {
+        if (control == Control::delete_server || control == Control::delete_slot || control == Control::ban)
+            return Style::danger;
+        return control == Control::kick ? Style::amber : Style::normal;
+    }
+
+    /// Tint the bright stock floral plate. The dark green plate has too little red for a warning.
+    static void tint_warning(UObject* widget, Style style, bool selected) {
+        const Color shade = style == Style::danger
+            ? (selected ? Color{1, .10f, .85f, 1} : Color{.30f, .008f, .38f, 1})
+            : (selected ? Color{1, .46f, .30f, 1} : Color{.54f, .10f, .15f, 1});
+        menu_ui::set(widget, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty", shade);
+    }
+
     /// Each button has one native binding. Decorative children never own the click.
     UObject* button(Control control, const std::wstring& name, bool allowed = true,
                     std::uint64_t id = 0, Style style = Style::normal, UObject* content = nullptr) {
@@ -511,12 +526,9 @@ private:
         auto* text = content ? nullptr : label(name, 16, style == Style::primary ? Black : Ivory, 1);
         auto* slot = menu_ui::add(widget, content ? content : text);
         if (!slot) return nullptr;
-        if (row || warning) menu_ui::set_slot_style(widget);
-        else menu_ui::set_button_style(widget, style == Style::primary, false);
-        if (warning) {
-            const Color shade = style == Style::danger ? Color{.66f,.055f,.034f,1} : Color{.94f,.34f,.07f,1};
-            menu_ui::set(widget, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty", shade);
-        }
+        if (row) menu_ui::set_slot_style(widget);
+        else menu_ui::set_button_style(widget, warning || style == Style::primary, false);
+        if (warning) tint_warning(widget, style, false);
         menu_ui::set_button_padding(slot, content ? Color{} : Color{12, 3, 12, 3});
         menu_ui::set(slot, L"/Script/UMG.ButtonSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                      L"ByteProperty", std::uint8_t{0});
@@ -807,28 +819,28 @@ private:
         const auto y = std::clamp(list_top_ + offset + 26, 48.0f, Height - height - 48);
         const auto x = list_right_ - 340;
         begin_popup(choice, x, y, 340, height);
-        auto option = [&](int index, Control op, const wchar_t* name, bool allowed = true, Style style = Style::normal) {
-            return action(op, name, x + 37, y + 26 + static_cast<float>(index) * 54, 266, allowed, style, choice.id);
+        auto option = [&](int index, Control op, const wchar_t* name, bool allowed = true) {
+            return action(op, name, x + 37, y + 26 + static_cast<float>(index) * 54, 266, allowed, action_style(op), choice.id);
         };
         if (choice.control == Control::pick_server) {
             option(0, Control::start_server, L"Start Server", view_->can_start_server);
             option(1, Control::server_options, L"Server Options");
             option(2, Control::duplicate_server, L"Duplicate", !view_->busy);
-            option(3, Control::delete_server, L"Delete", !view_->busy && view_->active_server != choice.id, Style::danger);
+            option(3, Control::delete_server, L"Delete", !view_->busy && view_->active_server != choice.id);
         } else if (player) {
             if (self) option(0, Control::heal, L"Heal");
             else {
                 option(0, Control::teleport, L"Teleport to me");
                 option(1, Control::heal, L"Heal");
-                option(2, Control::kick, L"Kick", true, Style::amber);
-                option(3, Control::ban, L"Ban", true, Style::danger);
+                option(2, Control::kick, L"Kick");
+                option(3, Control::ban, L"Ban");
             }
         } else {
             option(0, Control::save, L"Save Game");
             if (!empty) {
                 option(1, Control::load, L"Load Game");
                 option(2, Control::duplicate, L"Duplicate");
-                option(3, Control::delete_slot, L"Delete", true, Style::danger);
+                option(3, Control::delete_slot, L"Delete");
             }
         }
         option(self || empty ? 1 : 4, Control::cancel, L"Back");
@@ -875,7 +887,7 @@ private:
         menu_ui::set(body, L"/Script/UMG.TextBlock:SetAutoWrapText", L"InAutoTextWrap", L"BoolProperty", true);
         place(popup_, body, 322, 292, 436, 62);
         auto* cancel = action(Control::cancel, L"Back", 331, 370, 185, true, joining ? Style::normal : Style::primary);
-        auto* accept = action(Control::confirm, verb, 550, 370, 194, true, joining ? Style::primary : Style::normal);
+        auto* accept = action(Control::confirm, verb, 550, 370, 194, true, joining ? Style::primary : action_style(source.control));
         focus(joining ? accept : cancel);
     }
 
@@ -1014,11 +1026,10 @@ private:
             if (button.style == Style::list) {
                 menu_ui::set_slot_style(target, selected);
                 mark_row(button.content, selected);
-            } else if (button.style == Style::amber || button.style == Style::danger) {
-                menu_ui::set(target, L"/Script/UMG.Widget:SetRenderOpacity", L"InOpacity",
-                             L"FloatProperty", selected ? 1.f : .78f);
             } else {
-                menu_ui::set_button_style(target, selected, false);
+                if (button.style == Style::amber || button.style == Style::danger)
+                    tint_warning(target, button.style, selected);
+                else menu_ui::set_button_style(target, selected, false);
                 menu_ui::ink(button.content, selected ? Black : Ivory);
             }
         };

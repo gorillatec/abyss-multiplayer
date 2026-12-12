@@ -274,7 +274,8 @@ class MultiplayerMenu {
         join, join_public, refresh_public, show_load, show_new, show_options, close, back,
         new_visibility, new_server, pick_server, start_server, server_options, server_visibility,
         server_pvp, duplicate_server, delete_server, invite, show_checkpoints, pick_slot, new_slot,
-        save, load, duplicate, delete_slot, pick_player, teleport, teleport_all, heal, kick, ban,
+        save, load, duplicate, delete_slot, pick_player, teleport, teleport_to_player, teleport_all,
+        heal, kick, ban, grant_admin, revoke_admin,
         leave, banned_list, unban, pvp, carry_dead, cancel, confirm
     };
     enum class Style { normal, primary, amber, danger, list };
@@ -607,6 +608,11 @@ private:
         place(page_panel_, entry_, x, y, width, 48);
     }
 
+    /// Delegates can summon and moderate ordinary guests. Only the host can manage other admins.
+    bool can_moderate(const MenuPlayer& player) const {
+        return player.manageable && !player.local && !player.host && (view_->hosting || (view_->admin && !player.admin));
+    }
+
     /// Hosts see their current party immediately. Browsing starts only outside a lobby.
     void home() {
         const auto& state = *view_;
@@ -625,6 +631,10 @@ private:
             } else {
                 place(page_panel_, label(L"Connected", 20, Accent, 1), Left, 273, 268, 42);
                 place(page_panel_, label(state.pvp_enabled ? L"PvP on" : L"PvP off", 16, Ivory, 1), Left, 319, 268, 34);
+                if (state.admin) {
+                    const bool eligible = std::ranges::any_of(state.players, [this](const auto& p) { return can_moderate(p); });
+                    rail(Control::teleport_all, L"Teleport everyone", 2, state.party_ready && eligible);
+                }
             }
             rail(Control::leave, L"Leave Lobby", 3);
             rail(Control::close, L"Exit Menu", 4);
@@ -633,9 +643,10 @@ private:
                                       17, Accent, 2), 826, 190, 143, 34);
             begin_list(417, 235, 573, state.players.size(), 5);
             for (const auto& player : state.players) {
-                const auto role = player.host ? (player.local ? L"Host · You" : L"Host") : player.local ? L"You" : L"";
-                row(Control::pick_player, player.id, player.name, role,
-                    state.host_world_ready && (player.manageable || (player.host && player.local)));
+                const auto role = player.host ? (player.local ? L"Host · You" : L"Host") :
+                                  player.admin ? (player.local ? L"Admin · You" : L"Admin") : player.local ? L"You" : L"";
+                const bool ready = state.hosting ? state.host_world_ready : state.admin && state.party_ready;
+                row(Control::pick_player, player.id, player.name, role, ready && (player.manageable || player.host || player.local));
             }
             return;
         }
@@ -810,40 +821,53 @@ private:
 
     /// Compact player and save actions share one transient card beside the selected row.
     void actions(Choice choice) {
-        const auto* player = choice.control == Control::pick_player ? member(choice.id) : nullptr;
-        const bool self = player && player->local;
-        const bool empty = choice.control == Control::pick_slot && !choice.id;
-        const float height = self || empty ? 152 : 314;
+        /// Size the popup from the visible actions so keyboard focus never lands on a blank row.
+        struct Option { Control control; const wchar_t* label; bool enabled; };
+        std::array<Option, 7> options{}; // Six player actions plus Back.
+        std::size_t count{};
+        auto option = [&](Control control, const wchar_t* label, bool enabled = true) {
+            options.at(count++) = {control, label, enabled};
+        };
+        if (choice.control == Control::pick_server) {
+            option(Control::start_server, L"Start Server", view_->can_start_server);
+            option(Control::server_options, L"Server Options");
+            option(Control::duplicate_server, L"Duplicate", !view_->busy);
+            option(Control::delete_server, L"Delete", !view_->busy && view_->active_server != choice.id);
+        } else if (choice.control == Control::pick_player) {
+            const auto* player = member(choice.id);
+            if (!player) return;
+            const bool manage = can_moderate(*player);
+            if (manage) option(Control::teleport, L"Teleport to me");
+            if (!player->local) option(Control::teleport_to_player, L"Teleport to player");
+            option(Control::heal, L"Heal");
+            if (manage) {
+                if (view_->hosting) {
+                    if (player->admin) option(Control::revoke_admin, L"Remove Admin");
+                    else option(Control::grant_admin, L"Make Admin");
+                }
+                option(Control::kick, L"Kick");
+                option(Control::ban, L"Ban");
+            }
+        } else {
+            option(Control::save, L"Save Game");
+            if (choice.id) {
+                option(Control::load, L"Load Game");
+                option(Control::duplicate, L"Duplicate");
+                option(Control::delete_slot, L"Delete");
+            }
+        }
+        option(Control::cancel, L"Back");
+        const float height = 44 + static_cast<float>(count) * RowHeight;
         const auto it = std::ranges::find(rows_, find_button(choice));
         const auto offset = static_cast<float>(it - rows_.begin()) * Pitch - menu_ui::list_scroll_offset(list_);
         const auto y = std::clamp(list_top_ + offset + 26, 48.0f, Height - height - 48);
         const auto x = list_right_ - 340;
         begin_popup(choice, x, y, 340, height);
-        auto option = [&](int index, Control op, const wchar_t* name, bool allowed = true) {
-            return action(op, name, x + 37, y + 26 + static_cast<float>(index) * 54, 266, allowed, action_style(op), choice.id);
-        };
-        if (choice.control == Control::pick_server) {
-            option(0, Control::start_server, L"Start Server", view_->can_start_server);
-            option(1, Control::server_options, L"Server Options");
-            option(2, Control::duplicate_server, L"Duplicate", !view_->busy);
-            option(3, Control::delete_server, L"Delete", !view_->busy && view_->active_server != choice.id);
-        } else if (player) {
-            if (self) option(0, Control::heal, L"Heal");
-            else {
-                option(0, Control::teleport, L"Teleport to me");
-                option(1, Control::heal, L"Heal");
-                option(2, Control::kick, L"Kick");
-                option(3, Control::ban, L"Ban");
-            }
-        } else {
-            option(0, Control::save, L"Save Game");
-            if (!empty) {
-                option(1, Control::load, L"Load Game");
-                option(2, Control::duplicate, L"Duplicate");
-                option(3, Control::delete_slot, L"Delete");
-            }
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& item = options[index];
+            action(item.control, item.label, x + 37, y + 26 + static_cast<float>(index) * RowHeight,
+                   266, item.enabled, action_style(item.control), choice.id);
         }
-        option(self || empty ? 1 : 4, Control::cancel, L"Back");
         focus(default_focus_);
     }
 
@@ -879,15 +903,24 @@ private:
     void confirm(Choice source, MenuAction operation, const wchar_t* question, const std::wstring& detail,
                  const wchar_t* verb, std::wstring name = {}) {
         const bool joining = operation == MenuAction::join_public;
+        const bool role = operation == MenuAction::grant_admin || operation == MenuAction::revoke_admin;
+        const float extra = role ? 58.0f : 0.0f; // Room for the permission summary below the player's name.
         const auto origin = popup_ ? return_to_ : source;
-        begin_popup(origin, 278, 197, 524, 266);
+        begin_popup(origin, 278, 197 - extra / 2, 524, 266 + extra);
         pending_ = MenuCommand{operation, source.id, std::move(name)};
-        place(popup_, label(question, 21, Ink, 1), 313, 242, 454, 43);
+        place(popup_, label(question, 21, Ink, 1), 313, 242 - extra / 2, 454, 43);
         auto* body = label(detail, 15, Ink, 1);
         menu_ui::set(body, L"/Script/UMG.TextBlock:SetAutoWrapText", L"InAutoTextWrap", L"BoolProperty", true);
-        place(popup_, body, 322, 292, 436, 62);
-        auto* cancel = action(Control::cancel, L"Back", 331, 370, 185, true, joining ? Style::normal : Style::primary);
-        auto* accept = action(Control::confirm, verb, 550, 370, 194, true, joining ? Style::primary : action_style(source.control));
+        place(popup_, body, 322, 292 - extra / 2, 436, 62);
+        if (role) {
+            const auto summary = operation == MenuAction::grant_admin
+                ? L"They can heal, teleport, kick and ban\nuntil they leave this server."
+                : L"They will lose access to healing,\nteleporting, kicking and banning.";
+            place(popup_, label(summary, 15, Ink, 1), 322, 327, 436, 62);
+        }
+        auto* cancel = action(Control::cancel, L"Back", 331, 370 + extra / 2, 185, true, joining ? Style::normal : Style::primary);
+        auto* accept = action(Control::confirm, verb, 550, 370 + extra / 2, 194, true,
+                              joining ? Style::primary : action_style(source.control));
         focus(joining ? accept : cancel);
     }
 
@@ -974,9 +1007,20 @@ private:
         case Control::duplicate: confirm(choice, MenuAction::duplicate_slot, L"Duplicate checkpoint?", slot_name(id), L"Duplicate"); return;
         case Control::delete_slot: confirm(choice, MenuAction::delete_slot, L"Delete checkpoint?", slot_name(id), L"Delete"); return;
         case Control::teleport:
+        case Control::teleport_to_player:
         case Control::heal:
-            send(choice.control == Control::heal ? MenuAction::heal : MenuAction::teleport, id);
+            send(choice.control == Control::heal ? MenuAction::heal :
+                 choice.control == Control::teleport ? MenuAction::teleport : MenuAction::teleport_to_player, id);
             dismiss();
+            return;
+        case Control::grant_admin:
+        case Control::revoke_admin:
+            if (const auto* person = member(id); person && view_->hosting && can_moderate(*person)) {
+                if (choice.control == Control::grant_admin && !person->admin)
+                    confirm(choice, MenuAction::grant_admin, L"Make Admin?", person->name, L"Grant");
+                if (choice.control == Control::revoke_admin && person->admin)
+                    confirm(choice, MenuAction::revoke_admin, L"Remove Admin?", person->name, L"Remove");
+            }
             return;
         case Control::kick:
         case Control::ban:
@@ -986,7 +1030,9 @@ private:
             }
             return;
         case Control::teleport_all:
-            confirm(choice, MenuAction::teleport_all, L"Teleport everyone?", L"Bring all eligible guests to you.", L"Teleport");
+            confirm(choice, MenuAction::teleport_all, L"Teleport everyone?",
+                    view_->hosting ? L"Bring all eligible guests to you." : L"Bring guests to you. The host and other admins stay where they are.",
+                    L"Teleport");
             return;
         case Control::banned_list: navigate(Page::bans, choice); return;
         case Control::unban: send(MenuAction::unban, id); return;
@@ -1168,6 +1214,7 @@ private:
         switch (page_) {
         case Page::home:
             if (v.connected) return v.players != old.players || v.can_invite != old.can_invite ||
+                v.admin != old.admin || v.party_ready != old.party_ready || v.busy != old.busy ||
                 v.server_name != old.server_name || v.host_world_ready != old.host_world_ready ||
                 (!v.hosting && v.pvp_enabled != old.pvp_enabled);
             return v.public_lobbies != old.public_lobbies || v.pending_invite != old.pending_invite ||

@@ -1041,6 +1041,162 @@ void routes_host_heals() {
     require(!host.heal_peer(A), "heal cannot target a player reported dead");
 }
 
+// The host authenticates the sender, and a new connection never inherits old privileges.
+void guards_admin_requests() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& admin = net.sessions[A];
+    auto& guest = net.sessions[B];
+    auto player = sample(First);
+    player.level = 1;
+    player.campaign = Campaign::deep;
+    for (auto& entry : net.sessions) entry.second.update(player, 0);
+    net.flush();
+    require(!guest.set_admin(B, true) && !host.set_admin(Host, true) && !host.set_admin(C, true) &&
+            !guest.request_party_action(PartyAction::ban, A), "only the host grants rights to connected guests");
+    require(host.set_admin(A, true), "host delegates party controls");
+    const auto roster = take(host);
+    require(roster.reliable, "role updates are reliable");
+    auto& recipient = net.sessions.at(roster.peer);
+    deliver(recipient, B, roster);
+    require(!recipient.is_admin(A), "only the authenticated host publishes roles");
+    auto partial = roster;
+    partial.bytes.resize(partial.bytes.size() - sizeof(PeerId) - 1);
+    deliver(recipient, Host, partial);
+    require(!recipient.is_admin(A), "losing a full member row invalidates the roster");
+    deliver(recipient, Host, roster);
+    net.flush();
+    require(admin.is_admin(A) && guest.is_admin(A) && !admin.set_admin(B, true), "admin cannot grant privileges");
+    auto& late = net.sessions[C];
+    late.reset(SessionRole::guest, C);
+    late.on_peer_joined(Host);
+    host.on_peer_joined(C);
+    late.update(player, 0);
+    net.flush();
+    require(late.is_admin(A), "a late joiner learns the existing admin roster");
+
+    std::uint64_t now = 0;
+    const auto advance = [&] { host.update(player, now += 500); };
+    advance();
+    require(admin.request_party_action(PartyAction::kick, B), "admin can request a kick");
+    const auto request = take(admin);
+    require(request.reliable && request.peer == Host && !admin.next_packet(), "one reliable action goes to the host");
+    auto protected_target = request;
+    protected_target.bytes[protected_target.bytes.size() - sizeof(PeerId)] = Host;
+    deliver(host, A, protected_target);
+    require(!host.take_moderation(), "a forged admin target cannot remove the host");
+    deliver(host, B, request);
+    auto broken = request;
+    broken.bytes.pop_back();
+    deliver(host, A, broken);
+    broken = request;
+    broken.reliable = false;
+    deliver(host, A, broken);
+    require(!host.take_moderation(), "forged, incomplete and unreliable requests are ignored");
+    advance();
+    deliver(host, A, request);
+    const auto kick = host.take_moderation();
+    require(kick && kick->action == PartyAction::kick && kick->target == B, "host approves the selected kick");
+    advance();
+    deliver(host, A, request);
+    require(!host.take_moderation(), "a replay cannot kick the target again");
+    require(admin.request_party_action(PartyAction::ban, B), "admin can request a ban");
+    const auto delayed = take(admin);
+    require(host.set_admin(A, false), "host can revoke an admin");
+    net.flush();
+    deliver(recipient, Host, roster);
+    require(!guest.is_admin(A) && !admin.is_admin(A), "the previous roster cannot restore a revoked role");
+    require(host.set_admin(A, true), "host grants a fresh admin role");
+    net.flush();
+    advance();
+    deliver(host, A, delayed);
+    require(!host.take_moderation(), "regranting the role does not revive a pre-revocation request");
+    advance();
+    require(admin.request_party_action(PartyAction::ban, B), "new grant can issue a new request");
+    net.flush();
+    const auto ban = host.take_moderation();
+    require(ban && ban->action == PartyAction::ban && ban->target == B, "host approves an ordinary guest ban");
+
+    host.on_peer_left(A);
+    admin.on_peer_left(Host);
+    net.flush();
+    require(!host.is_admin(A) && !guest.is_admin(A) && !admin.is_admin(A), "disconnect clears delegated rights");
+    admin.on_peer_joined(Host);
+    host.on_peer_joined(A);
+    net.flush();
+    require(!admin.is_admin(A) && !admin.request_party_action(PartyAction::kick, B), "rejoining requires a new grant");
+}
+
+// Party teleports borrow only a destination. The recipient keeps their own character.
+void routes_admin_actions() {
+    constexpr PeerId other_campaign = 5;
+    Network net{A, B, C, other_campaign};
+    auto& host = net.sessions[Host];
+    auto& admin = net.sessions[A];
+    auto& guest = net.sessions[B];
+    auto& second_admin = net.sessions[C];
+    auto home = sample(First, 12);
+    home.level = 1;
+    home.campaign = Campaign::deep;
+    auto away = sample(Second, 37, {150, 0, 0});
+    away.level = 11;
+    away.campaign = Campaign::deep;
+    away.vitals = PlayerVitals{120, 80, 65};
+    auto other = home;
+    other.campaign = Campaign::hello;
+    auto nearby = home;
+    nearby.pose.x = 83;
+    host.update(home, 0);
+    admin.update(away, 0);
+    guest.update(nearby, 0);
+    second_admin.update(home, 0);
+    net.sessions[other_campaign].update(other, 0);
+    net.flush();
+    require(!host.request_party_action(PartyAction::visit, other_campaign) &&
+            host.request_party_action(PartyAction::visit, A), "host can visit only compatible campaigns");
+    const auto visit = host.take_peer_restore();
+    require(visit && !visit->same_map_only && visit->checkpoint.map == Second && visit->checkpoint.level == 11 &&
+            visit->checkpoint.pose.x == 37 && visit->checkpoint.pose.velocity == Velocity{} &&
+            !visit->checkpoint.vitals && !visit->checkpoint.stock && !visit->checkpoint.live,
+            "host receives only the other player's position for cross-map travel");
+    require(host.set_admin(A, true) && host.set_admin(C, true), "multiple admins can manage the party");
+    net.flush();
+    std::uint64_t now = 0;
+    const auto send = [&](PartyAction action, PeerId target = 0) {
+        host.update(home, now += 500);
+        admin.request_party_action(action, target);
+        net.flush();
+    };
+    for (auto target : {Host, B}) {
+        send(PartyAction::visit, target);
+        const auto destination = admin.take_peer_restore();
+        require(destination && !destination->same_map_only && destination->checkpoint.map == First &&
+                destination->checkpoint.pose.x == (target == Host ? 12 : 83),
+                "admin visits the host or a different guest across maps");
+    }
+    send(PartyAction::visit, other_campaign);
+    require(!admin.take_peer_restore(), "admins cannot change campaigns by teleporting");
+    for (auto action : {PartyAction::bring, PartyAction::bring_all}) {
+        send(action, action == PartyAction::bring ? B : 0);
+        const auto moved = guest.take_peer_restore();
+        require(moved && moved->checkpoint.map == Second && moved->checkpoint.pose.x == 37 &&
+                !moved->checkpoint.vitals && !host.take_peer_restore() && !second_admin.take_peer_restore() &&
+                !admin.take_peer_restore() && !net.sessions[other_campaign].take_peer_restore(),
+                "bring uses the requesting admin's location and only moves eligible guests");
+    }
+    for (auto target : {Host, A, B, C}) {
+        send(PartyAction::heal, target);
+        require(net.sessions[target].take_heal() == (target == A ? Second : First), "admin heals the selected player");
+    }
+    for (auto target : {Host, A, C}) {
+        send(PartyAction::bring, target);
+        send(PartyAction::kick, target);
+        send(PartyAction::ban, target);
+        require(!net.sessions[target].take_peer_restore() && !host.take_moderation(),
+                "admins cannot force-move, kick or ban themselves, the host or another admin");
+    }
+}
+
 // Persists valid guest stats at low cadence and privately sends them back on rejoin.
 void restores_guest_vitals() {
     Network net{A, B};
@@ -5965,6 +6121,8 @@ int main() {
     routes_party_teleports_and_slot_restores();
     recover_interrupted_restores();
     routes_host_heals();
+    guards_admin_requests();
+    routes_admin_actions();
     restores_guest_vitals();
     persists_player_checkpoint_details();
     replicates_outfit_once();

@@ -6085,6 +6085,7 @@ struct GameBridge::Impl {
                                  local_effects(actor, now), local_health(actor, now),
                                  nullptr, sampled_vitals};
             restored.locomotion_animation = local_locomotion_animation(actor, restored.pose, now);
+            if (request->same_map_only) restored.companions = companion_capture.sample(actor, now);
             restored.stock = sampled_stock;
             restored.live = sampled_live;
             finish_restore(request->generation, std::move(restored), now, gauges_restored && stock_restored && live_restored);
@@ -8545,7 +8546,17 @@ void GameBridge::request_restore(PlayerCheckpoint checkpoint, bool same_map_only
         impl_->restore_result = false;
         return;
     }
-    impl_->local.reset();
+    // A local warp should keep this map's party, enemies and loot active while the pawn is moving.
+    if (same_map_only) {
+        if (!impl_->local || impl_->local->map != checkpoint.map || impl_->local->level != checkpoint.level ||
+            impl_->local->campaign != checkpoint.campaign) {
+            impl_->restore_result = false;
+            return;
+        }
+        settle_locomotion(*impl_->local);
+    } else {
+        impl_->local.reset();
+    }
     impl_->restore_request = Impl::RestoreRequest{checkpoint, game_time_ms() + RestoreTimeout,
                                                   ++impl_->restore_generation, false, same_map_only};
 }

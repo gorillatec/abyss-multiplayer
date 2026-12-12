@@ -13,7 +13,8 @@ namespace abyss {
 enum class MenuAction {
     invite, leave, save, load, new_server, new_public_server, browse_public, join_public, teleport, teleport_all,
     pvp, heal, kick, ban, unban, duplicate_slot, delete_slot, carry_dead,
-    accept_invite, start_server, duplicate_server, delete_server, toggle_server_pvp, toggle_server_visibility
+    accept_invite, start_server, duplicate_server, delete_server, toggle_server_pvp, toggle_server_visibility,
+    teleport_to_player, grant_admin, revoke_admin
 };
 
 /// One click, with a selected player or slot and an optional display name.
@@ -49,6 +50,7 @@ struct MenuPlayer {
     bool host{};
     bool local{};
     bool manageable{}; ///< This lobby member has an authenticated guest connection.
+    bool admin{}; ///< The host granted this guest party controls for this connection.
     bool operator==(const MenuPlayer&) const = default;
 };
 
@@ -81,7 +83,7 @@ struct MenuView {
     std::vector<MenuPublicLobby> public_lobbies;
     MenuLobbySearch public_search{};
     bool connected{};
-    bool hosting{}; ///< Only the active host can manage a party.
+    bool hosting{}; ///< Only the active host can grant roles or change server settings.
     bool public_game{}; ///< The visibility currently applied by Steam.
     bool busy{}; ///< A save, lobby transition, or restore is pending.
     std::uint64_t active_server{}; ///< The active hosted save cannot be deleted.
@@ -98,6 +100,8 @@ struct MenuView {
     PeerId pending_invite{}; ///< The specific Steam lobby shown by Join Invite, or zero for public browsing.
     bool can_start_server{};
     bool can_change_rules{}; ///< Active lobby host rights, including while in Orth.
+    bool admin{}; ///< The local guest has been granted party controls.
+    bool party_ready{}; ///< A playable local pawn is ready for player actions.
     /// An empty Steam profile has no saved records yet.
     const std::vector<MenuSlot>& slot_list() const {
         static const std::vector<MenuSlot> empty;

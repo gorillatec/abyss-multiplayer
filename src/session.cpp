@@ -24,7 +24,7 @@ enum class Kind : std::uint8_t {
     enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
-    enemy_health = 0xD2
+    enemy_health = 0xD2, party_roles, party_command
 };
 
 static_assert(static_cast<std::uint8_t>(Kind::join) == PlayerJoinOpcode &&
@@ -1141,6 +1141,8 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
         for (const auto& [subject, health] : peer_health_) {
             send_health(peer, subject, health);
         }
+        party_roles_.emplace(peer, false);
+        publish_party_roles();
     } else if (role_ == SessionRole::guest && !host_peer_) {
         host_peer_ = peer;
         local_.sequence = 0;
@@ -1177,6 +1179,12 @@ void Session::on_peer_left(PeerId peer) {
         if (found != guests_.end()) {
             const Guest departed = found->second;
             guests_.erase(found);
+            const bool was_admin = is_admin(peer);
+            party_roles_.erase(peer);
+            moderation_.erase(std::remove_if(moderation_.begin(), moderation_.end(), [peer](const Moderation& m) {
+                return m.issuer == peer || m.target == peer;
+            }), moderation_.end());
+            publish_party_roles(was_admin);
             bodies_.erase(std::remove_if(bodies_.begin(), bodies_.end(), [&](const BodyRecord& record) {
                 if (record.body.owner != peer) return false;
                 for (const auto& [viewer, guest] : guests_) {
@@ -1193,6 +1201,8 @@ void Session::on_peer_left(PeerId peer) {
             }
         }
     } else if (peer == host_peer_) {
+        party_roles_.clear();
+        party_revision_ = party_command_ = 0;
         carry_dead_ = false;
         body_rule_revision_ = 0;
         bodies_.clear();
@@ -1274,15 +1284,128 @@ bool Session::queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint
     return true;
 }
 
-std::size_t Session::teleport_to_host(std::optional<PeerId> target) {
-    if (role_ != SessionRole::host || !local_.map || !latest_local_pose_) return 0;
-    const PlayerCheckpoint destination{local_.map, local_.level, local_.campaign, *latest_local_pose_};
-    if (target) return queue_peer_restore(*target, destination, true) ? 1 : 0;
-    std::size_t sent{};
+bool Session::is_admin(PeerId peer) const {
+    const auto member = party_roles_.find(peer);
+    return member != party_roles_.end() && member->second;
+}
+
+void Session::publish_party_roles(bool changed) {
+    if (!changed && std::none_of(party_roles_.begin(), party_roles_.end(), [](const auto& row) { return row.second; }))
+        return; // No roster messages in parties that never delegate.
+    auto bytes = packet(Kind::party_roles);
+    append(bytes, advance(party_revision_));
+    append(bytes, static_cast<std::uint8_t>(party_roles_.size()));
+    for (const auto& [peer, admin] : party_roles_) {
+        append(bytes, peer);
+        append(bytes, static_cast<std::uint8_t>(admin));
+    }
+    for (const auto& member : guests_) enqueue(member.first, true, bytes);
+}
+
+bool Session::set_admin(PeerId peer, bool enabled) {
+    if (role_ != SessionRole::host || overflowed_) return false;
+    const auto member = party_roles_.find(peer);
+    if (member == party_roles_.end() || member->second == enabled) return false;
+    member->second = enabled;
+    publish_party_roles(true);
+    return true;
+}
+
+bool Session::permitted(PeerId issuer, PartyAction action, PeerId target) const {
+    const auto host = role_ == SessionRole::host ? local_id_ : host_peer_;
+    if (!host || (issuer != host && !is_admin(issuer))) return false;
+    if (action == PartyAction::bring_all) return !target;
+    if (!target || (target != host && !party_guest(target))) return false;
+    if (action == PartyAction::heal) return true;
+    if (target == issuer) return false;
+    if (action == PartyAction::visit) return true;
+    return (action == PartyAction::bring || action == PartyAction::kick || action == PartyAction::ban) &&
+           target != host && (issuer == host || !is_admin(target));
+}
+
+bool Session::request_party_action(PartyAction action, PeerId target) {
+    if (!permitted(local_id_, action, target)) return false;
+    if (role_ == SessionRole::host) return execute_party_action(local_id_, action, target);
+    if (!admitted_ || !local_.map || active_peer_restore_ || !party_revision_) return false;
+    auto bytes = packet(Kind::party_command);
+    append(bytes, local_.epoch);
+    append(bytes, party_revision_);
+    append(bytes, advance(party_command_));
+    append(bytes, static_cast<std::uint8_t>(action));
+    append(bytes, target);
+    return enqueue(host_peer_, true, std::move(bytes));
+}
+
+std::optional<PlayerCheckpoint> Session::party_destination(PeerId player) const {
+    const auto guest = guests_.find(player);
+    if (player == local_id_) {
+        if (!latest_local_pose_ || (local_health_ && local_health_->current <= 0)) return std::nullopt;
+    } else {
+        const auto health = peer_health_.find(player);
+        if (guest == guests_.end() || guest->second.pending_restore_serial ||
+            (health != peer_health_.end() && health->second.current <= 0)) return std::nullopt;
+    }
+    const auto& presence = player == local_id_ ? local_ : guest->second.presence;
+    auto pose = player == local_id_ ? *latest_local_pose_ : presence.pose;
+    pose.velocity = {};
+    pose.stride = {};
+    PlayerCheckpoint destination{presence.map, presence.level, presence.campaign, pose};
+    if (!valid_checkpoint(destination)) return std::nullopt;
+    return destination;
+}
+
+std::size_t Session::bring_guests(PeerId issuer, std::optional<PeerId> target) {
+    if (role_ != SessionRole::host) return 0;
+    const auto destination = party_destination(issuer);
+    if (!destination) return 0;
+    std::size_t sent{}; // Skip guests in other campaigns or loading a saved checkpoint.
     for (const auto& member : guests_) {
-        if (queue_peer_restore(member.first, destination, true)) ++sent;
+        const auto peer = member.first;
+        if ((!target || *target == peer) && permitted(issuer, PartyAction::bring, peer) &&
+            queue_peer_restore(peer, *destination, true)) ++sent;
     }
     return sent;
+}
+
+std::size_t Session::teleport_to_host(std::optional<PeerId> target) {
+    return bring_guests(local_id_, target);
+}
+
+bool Session::execute_party_action(PeerId issuer, PartyAction action, PeerId target) {
+    switch (action) {
+    case PartyAction::bring: return bring_guests(issuer, target) != 0;
+    case PartyAction::bring_all: return bring_guests(issuer, std::nullopt) != 0;
+    case PartyAction::visit: {
+        const auto destination = party_destination(target);
+        if (!destination) return false;
+        if (issuer != local_id_) return queue_peer_restore(issuer, *destination, true);
+        if (!local_.map || local_.campaign != destination->campaign || peer_restore_) return false;
+        const bool same_map = local_.map == destination->map && local_.level == destination->level;
+        peer_restore_ = PeerRestore{*destination, same_map};
+        return true;
+    }
+    case PartyAction::heal:
+        if (target != local_id_) return heal_peer(target);
+        if (!local_.map || (local_health_ && local_health_->current <= 0)) return false;
+        heal_map_ = local_.map;
+        return true;
+    case PartyAction::kick:
+    case PartyAction::ban:
+        if (std::any_of(moderation_.begin(), moderation_.end(), [target](const Moderation& m) { return m.target == target; }))
+            return false;
+        moderation_.push_back({action, target, issuer});
+        return true;
+    }
+    return false;
+}
+
+std::optional<Moderation> Session::take_moderation() {
+    while (!moderation_.empty()) {
+        const auto request = moderation_.front();
+        moderation_.pop_front();
+        if (permitted(request.issuer, request.action, request.target)) return request;
+    }
+    return std::nullopt;
 }
 
 bool Session::restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint) {
@@ -4638,6 +4761,24 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     auto& guest = found->second;
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
+    if (kind == Kind::party_roles) return; // Only the host can publish permissions.
+    if (kind == Kind::party_command) {
+        std::uint32_t visit{}, revision{}, serial{}; // Sender's map visit, roster and request generation.
+        std::uint8_t operation{}; // Deliberately excludes grants, server settings and save commands.
+        PeerId target{}; // The transport supplies the caller, never the packet.
+        if (!reliable || !is_admin(peer) || !guest.presence.map || guest.pending_restore_serial ||
+            !reader.read(visit) || visit != guest.presence.epoch ||
+            !reader.read(revision) || revision != party_revision_ ||
+            !reader.read(serial) || !newer_epoch(serial, guest.last_party_command) ||
+            !reader.read(operation) || !reader.read(target) || !reader.empty()) return;
+        const auto action = static_cast<PartyAction>(operation);
+        if (!permitted(peer, action, target)) return;
+        guest.last_party_command = serial;
+        if (now_ms_ < guest.next_party_command) return;
+        guest.next_party_command = now_ms_ + 200;
+        execute_party_action(peer, action, target);
+        return;
+    }
     if (kind == Kind::bird_body) {
         receive_bird_body(peer, bytes, size, reliable);
         return;
@@ -4863,6 +5004,24 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
 void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable) {
     Reader reader(bytes + 1, size - 1);
     const auto kind = static_cast<Kind>(bytes[0]);
+    if (kind == Kind::party_command) return;
+    if (kind == Kind::party_roles) {
+        std::uint32_t revision{}; // Reject stale or incomplete rosters without changing current rights.
+        std::uint8_t count{}; // Steam members other than the host.
+        if (!reliable || !received_join_ || !reader.read(revision) || !newer_epoch(revision, party_revision_) ||
+            !reader.read(count) || count > MaxGuests || reader.remaining() != count * (sizeof(PeerId) + 1)) return;
+        std::map<PeerId, bool> roster; // Commit only after every account and role is valid.
+        while (!reader.empty()) {
+            PeerId member{}; // Authenticated Steam account.
+            std::uint8_t admin{}; // A single host-assigned flag.
+            if (!reader.read(member) || !member || member == host_peer_ ||
+                !reader.read(admin) || admin > 1 || !roster.emplace(member, admin != 0).second) return;
+        }
+        if (!roster.count(local_id_)) return;
+        party_roles_ = std::move(roster);
+        party_revision_ = revision;
+        return;
+    }
     if (kind == Kind::stock_spawn_request || kind == Kind::pvp_contact || kind == Kind::peer_restore_result ||
         kind == Kind::player_details) return;
     if (kind == Kind::join && reliable && !received_join_) {

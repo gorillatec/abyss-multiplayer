@@ -310,10 +310,14 @@ class CompanionCapture {
             return;
         }
         const auto& previous = row.action_animation;
+        // Reg's stock fall montage loops its one section. A wrap is still the same carry.
+        static const FName reg_fall(L"AM_0025_Jump_Loop", FNAME_Add);
+        const bool falling = row.stock_id == 2 && current->montage->GetNamePrivate() == reg_fall;
+        const bool looping = current->looping || falling;
         const bool restarted = !previous || !slot.montage.matches(current->montage) || !slot.sequence.matches(current->sequence) ||
-            slot.action_segment != current->segment_start || slot.action_elapsed - current->segment_elapsed > 0.04f ||
+            slot.action_segment != current->segment_start || (!falling && slot.action_elapsed - current->segment_elapsed > 0.04f) ||
             previous->clip_start != current->clip_start || previous->clip_end != current->clip_end;
-        const bool changed = restarted || std::abs(previous->play_rate - current->rate) > 0.05f || previous->looping != current->looping;
+        const bool changed = restarted || std::abs(previous->play_rate - current->rate) > 0.05f || previous->looping != looping;
         slot.action_segment = current->segment_start;
         slot.action_elapsed = current->segment_elapsed;
         if (!changed) return;
@@ -333,7 +337,7 @@ class CompanionCapture {
         action->clip_start = current->clip_start;
         action->clip_end = current->clip_end;
         action->blend_out = montage_blend_out(current->montage);
-        action->looping = current->looping;
+        action->looping = looping;
         if (restarted) {
             ActionPlayback marked; // Decode the render-only notifies once, without starting their original events.
             marked.length = action_length(current->sequence).value_or(0.0f);

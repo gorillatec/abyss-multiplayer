@@ -2087,6 +2087,7 @@ struct RemoteEffectSlot {
     ULONGLONG retry_until{}; // Bounds creation attempts for an unrenderable activation.
     bool spawned{}; // Precludes respawning a one-shot burst.
     bool trail{};
+    bool timed_curse{}; ///< End both the source and its replica at the stock notify boundary.
 };
 
 /// A nearby Steam label follows the owned replica and never controls gameplay.
@@ -2398,7 +2399,10 @@ UObject* owned_effect_component(const RemoteEffectSlot& slot) {
     if (auto* component = slot.component.Get(); usable(component)) {
         return component;
     }
-    auto* parent = effect_component(slot.owner.Get(), slot.anchor);
+    auto* owner = slot.owner.Get();
+    auto* parent = effect_component(owner, slot.anchor);
+    // Live supporters attach to Character.Mesh instead of a display actor's SkeletalMeshComponent.
+    if (!parent && slot.anchor == EffectAnchor::body) parent = object_field(owner, L"Mesh");
     if (!parent || !slot.address) {
         return nullptr;
     }
@@ -2429,9 +2433,24 @@ UObject* owned_effect_component(const RemoteEffectSlot& slot) {
     return nullptr;
 }
 
-/// Stops only the owned cosmetic emitter. The engine destroys it after its particles finish.
+/// Remove just the component allocated by our visual playback, leaving the actor intact.
+bool destroy_visual_emitter(UObject* component, UObject* owner) {
+    auto* destroy = function(L"/Script/Engine.ActorComponent:K2_DestroyComponent", 1, 16);
+    auto* caller = destroy ? scalar(destroy, L"Object", L"ObjectProperty", sizeof(UObject*), destroy->GetParmsSize()) : nullptr;
+    if (!caller || !usable(owner) || !component->IsA(static_cast<UClass*>(destroy->GetOuterPrivate()))) return false;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *caller->ContainerPtrToValuePtr<UObject*>(frame.data()) = owner;
+    component->ProcessEvent(destroy, frame.data());
+    return true;
+}
+
+/// Timed curse emitters stay active during their particle tails if only deactivated.
 void stop_remote_effect(RemoteEffectSlot& slot) {
     if (auto* component = owned_effect_component(slot)) {
+        if (slot.timed_curse && destroy_visual_emitter(component, slot.owner.Get())) {
+            slot = {};
+            return;
+        }
         if (slot.trail) {
             if (auto* end = function(L"/Script/Engine.ParticleSystemComponent:EndTrails", 0, 8)) {
                 component->ProcessEvent(end, nullptr);
@@ -2554,15 +2573,10 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     slot.address = reinterpret_cast<std::uintptr_t>(component);
     slot.object_index = component->GetInternalIndex();
     slot.trail = trail;
+    slot.timed_curse = uses_stock_curse_socket(effect);
     slot.spawned = true;
     if (trail && !begin_remote_trail(component, first, second, effect)) {
-        if (auto* destroy = function(L"/Script/Engine.ActorComponent:K2_DestroyComponent", 1, 16)) {
-            if (auto* caller = scalar(destroy, L"Object", L"ObjectProperty", sizeof(UObject*), destroy->GetParmsSize())) {
-                frame = {};
-                *caller->ContainerPtrToValuePtr<UObject*>(frame.data()) = owner;
-                component->ProcessEvent(destroy, frame.data());
-            }
-        }
+        destroy_visual_emitter(component, owner);
         return false;
     }
     return true;

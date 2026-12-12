@@ -150,7 +150,8 @@ private:
     Pose pickup_pose_{}; ///< Capsule position at contact, before the stock hit reaction moves the feet.
     bool relocked_{}; ///< A stock hit reaction can restore walking once during claw closure.
     std::optional<BirdCurseLayer> curse_layer_; ///< Stock threshold for the captive's current layer.
-    bool companion_cursed_{}; ///< A companion can receive at most one reaction per carry.
+    RemoteEffectSlot companion_symptom_; ///< The one timed particle owned by this grip.
+    ULONGLONG symptom_end_{}; ///< A nonzero deadline also prevents a second reaction on the same climb.
     EffectIdentity caught_pose_; ///< The stock damage montage started by this grip.
     EffectIdentity mount_; ///< Exact carrier component. A later stock attachment belongs to the game.
     ULONGLONG pickup_at_{}, victim_end_{}; ///< Duration of the closure blend and the local release watchdog.
@@ -792,9 +793,11 @@ private:
     }
 
     /// Deep Ozen's stock caught loop, without her ability that cancels the player's Curse.
-    void start_victim_pose(AActor* victim) {
+    void start_victim_pose(AActor* victim, bool reg) {
         constexpr auto caught = "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/AM_Seeker_C_1650_Atk6_Dmg.AM_Seeker_C_1650_Atk6_Dmg";
-        auto* montage = load_typed_asset(caught, L"/Script/Engine.AnimMontage", L"AnimMontage");
+        // Reg shares the human skeleton, but his forearms need the stock 0025 retarget pose.
+        auto* montage = reg ? animation_object(victim, L"/Script/MadeInAbyss.MIAAICharacterBase:GetFallMontage") :
+                              load_typed_asset(caught, L"/Script/Engine.AnimMontage", L"AnimMontage");
         auto* mesh = object_field(object_field(victim, L"Mesh"), L"SkeletalMesh");
         auto* skeleton = object_field(mesh, L"Skeleton");
         if (skeleton && object_field(montage, L"Skeleton") == skeleton && play_montage(victim, montage))
@@ -812,9 +815,7 @@ private:
     /// Verify the inverse operation before attaching a real pawn. No existing attachment is replaced.
     bool player_mount(AActor* player, AActor* bird, bool attach) {
         auto* root = object_field(player, L"RootComponent");
-        auto* mesh = object_field(bird, L"Mesh");
-        if (!mesh) mesh = object_field(bird, L"SkeletalMeshComponent");
-        if (!root || !mesh || root != object_field(player, L"CapsuleComponent")) return false;
+        if (!root || root != object_field(player, L"CapsuleComponent")) return false;
         auto* parent = object_field(root, L"AttachParent");
         auto* detach = function(L"/Script/Engine.Actor:K2_DetachFromActor", 3, 3);
         if (!detach || !player->IsA(static_cast<UClass*>(detach->GetOuterPrivate()))) return false;
@@ -825,13 +826,19 @@ private:
             *field->ContainerPtrToValuePtr<std::uint8_t>(rules.data()) = 1;
         }
         if (attach) {
-            if (parent || !attach_part(root, mesh, {}, true)) return false;
+            auto* mesh = object_field(bird, L"Mesh");
+            if (!mesh) mesh = object_field(bird, L"SkeletalMeshComponent");
+            if (parent || !mesh || !attach_part(root, mesh, {}, true)) return false;
             mount_ = EffectIdentity(mesh);
             return true;
         }
-        if (parent != mesh || !mount_.matches(parent)) return false;
-        player->ProcessEvent(detach, rules.data());
-        return !object_field(root, L"AttachParent");
+        if (parent) {
+            if (!mount_.matches(parent)) return false;
+            player->ProcessEvent(detach, rules.data());
+            if (object_field(root, L"AttachParent")) return false;
+        }
+        // A banked carrier can be removed between ticks. Level the free capsule before falling.
+        return player->K2_SetActorRotation({0.0f, actor_pose(player).yaw, 0.0f}, false);
     }
 
     /// Stop only our own montage, even for stock assets without a weak serial.
@@ -912,7 +919,7 @@ public:
             if (owned_companion) {
                 curse_layer_ = bird_curse_layer(local_player); // Only supporters lack the native ascent gauge.
             } else if (!player_mount(victim, bird, true)) return false;
-            if (owned_companion || !cursing(victim)) start_victim_pose(victim);
+            if (owned_companion || !cursing(victim)) start_victim_pose(victim, owned_companion && carried_reg(victim));
         } else if (captive_.Get() != victim || carried_by_.Get() != bird || held_movement_.Get() != movement ||
                    now >= victim_end_) {
             return false;
@@ -928,16 +935,21 @@ public:
         grip = bird_closing_grip(pickup_pose_, grip, now - pickup_at_);
         if (!finite(grip) || loot_distance_squared(grip, prior) > 350.0f * 350.0f) return false;
         if (!owned_companion && caught_pose_.address && cursing(victim)) stop_victim_pose(victim);
-        if (loot_distance_squared(grip, prior) >= 0.25f) {
+        if (companion_symptom_.spawned && now >= symptom_end_) stop_remote_effect(companion_symptom_);
+        if (mount_.address || loot_distance_squared(grip, prior) >= 0.25f) {
             FHitResult hit{};
-            victim->K2_SetActorLocation({grip.x, grip.y, grip.z}, true, hit, false);
+            // Follow the talons and yaw without inheriting the remote bird's pitch or roll.
+            if (mount_.address)
+                victim->K2_SetActorLocationAndRotation({grip.x, grip.y, grip.z}, {0.0f, prior.yaw, 0.0f}, true, hit, false);
+            else
+                victim->K2_SetActorLocation({grip.x, grip.y, grip.z}, true, hit, false);
             const Pose actual = actor_pose(victim);
             const bool exposed = curse_layer_ && finite(actual) && bird_reaches_curse_height(
                 pickup_pose_.z, actual.z, curse_layer_->gauge_max, curse_layer_->accumulation);
-            if (owned_companion && exposed && !companion_cursed_ &&
+            if (owned_companion && exposed && !symptom_end_ &&
                 !bird_curse_flag(local_player, L"/Script/MadeInAbyss.MIAPlayerBase:IsInSafeHouse").value_or(true)) {
-                companion_cursed_ = true;
-                apply_bird_companion_curse(victim, local_player, *curse_layer_);
+                symptom_end_ = now + 500; // First timed burst in the stock airborne curse animation.
+                apply_bird_companion_curse(victim, local_player, *curse_layer_, companion_symptom_);
                 if (captive_.Get() != victim || !usable(victim)) return false;
             }
             const float gap = loot_distance_squared(actual, grip);
@@ -958,8 +970,10 @@ public:
         victim_end_ = blocked_since_ = 0;
         relocked_ = false;
         curse_layer_.reset();
-        companion_cursed_ = false;
-        if (mount_.address && usable(victim) && usable(bird)) player_mount(victim, bird, false);
+        if (companion_symptom_.spawned) stop_remote_effect(companion_symptom_);
+        symptom_end_ = 0;
+        if (mount_.address && usable(victim) && object_field(victim, L"RootComponent") == victim_capsule_.Get())
+            player_mount(victim, nullptr, false);
         mount_ = {};
         stop_victim_pose(victim);
         const bool ignored_bird = std::exchange(ignore_bird_, false);

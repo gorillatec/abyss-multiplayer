@@ -4,6 +4,52 @@
 
 namespace abyss {
 
+/// A short, rising arc for FlyMoveTo. Turn with actual altitude gain so a stalled bird never spins.
+struct BirdCarryCourse {
+    float ceiling{}, peak{}, heading{}, side{}; ///< Centimetres, degrees and preferred turn direction.
+    float last_x{}, last_y{}; ///< Previous position on the actual flight path.
+
+    /// Begin at the bird's heading and limit the total climb from the pickup point.
+    void start(const Pose& bird, bool right) {
+        ceiling = bird.z + 1600.f;
+        peak = bird.z;
+        heading = bird.yaw;
+        side = right ? 1.f : -1.f;
+        last_x = bird.x;
+        last_y = bird.y;
+    }
+
+    /// Look a metre along the actual curve. The next steering target can be behind a banking bird.
+    Pose facing_point(const Pose& at, const Pose& goal) {
+        const float dx = at.x - last_x, dy = at.y - last_y;
+        last_x = at.x;
+        last_y = at.y;
+        const float travel = std::hypot(dx, dy);
+        if (travel < .2f) return goal; // Turn toward the open lane when starting or stopped.
+        return {at.x + 100.f * dx / travel, at.y + 100.f * dy / travel, at.z};
+    }
+
+    /// Try the curve first, then steer around obstructions or climb out of a tight clearing.
+    template<class Clear>
+    std::optional<Pose> next(const Pose& at, Clear clear) {
+        constexpr float Radians = 0.01745329252f;
+        const float turn = std::clamp((at.z - peak) * .2f, 0.f, 20.f);
+        struct Leg { float offset, forward; }; // Degrees and centimetres of clear flight to request.
+        constexpr Leg legs[]{{0, 500}, {40, 500}, {-40, 500}, {80, 500}, {-80, 500}, {15, 125}};
+        for (const auto& [offset, forward] : legs) {
+            const float yaw = std::remainder(heading + side * (turn + offset), 360.f);
+            const Pose goal{at.x + forward * std::cos(yaw * Radians), at.y + forward * std::sin(yaw * Radians),
+                            std::min(ceiling, at.z + 260.f), yaw};
+            if (!clear(at, goal).value_or(false)) continue;
+            if (offset < 0) side = -side;
+            peak = std::max(peak, at.z);
+            heading = yaw;
+            return goal;
+        }
+        return std::nullopt;
+    }
+};
+
 /// Close to normal swoop height before lining up the talons, including when the target is uphill.
 inline bool bird_needs_pursuit(const Pose& bird, const Pose& target) {
     const float height = bird.z - target.z;

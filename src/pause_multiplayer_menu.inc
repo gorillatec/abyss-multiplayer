@@ -1,4 +1,4 @@
-/// Appends a real system-menu plate after Construct has collected the game's own buttons.
+/// Prepends a real system-menu plate after Construct has collected the game's own buttons.
 /// Multiplayer never enters SysMenuButtons or FuncIdxList, so it cannot dispatch a stock action.
 class PauseMultiplayerMenu {
     static constexpr auto Plate = L"/Game/MadeInAbyss/UI/HUD/WBP_SysMenuButton.WBP_SysMenuButton_C";
@@ -17,19 +17,17 @@ public:
         const auto direction = stock_menu_assignment(event, frame, true);
         if (direction == 1 || direction == 2) {
             auto* cursor = object_field(receiver, L"ListCursor");
-            const auto current = cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex");
-            const auto last = cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListSize") - 1;
+            const auto current = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex");
+            const auto last = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListSize") - 1;
             if (current < 0 || current > last) return false;
             const bool up = direction == 1;
             if (!selected_ && current != (up ? 0 : last)) return false;
-            if (selected_ && current != (up ? last : 0)) {
-                // Native PrevCsr/NextCsr wraps from the parked end to the other end.
-                select(false);
-                return false;
-            }
             if (!handle_stock_options_reply(event, frame)) return false;
-            if (!stock_menu_repeat(event, frame)) {
-                select(!selected_);
+            if (stock_menu_repeat(event, frame)) return true;
+            const int neighbor = up ? last : 0;
+            const bool parked = current == neighbor;
+            if (!selected_ || parked || menu_ui::focus_choice(cursor, receiver, neighbor)) {
+                select(!selected_, parked);
                 play_menu_sound(2);
             }
             return true;
@@ -131,14 +129,10 @@ private:
         row_ = row;
         plate_ = plate;
         button_ = button;
-        auto* added = menu_ui::add(box, row);
+        if (!menu_ui::prepend_choice(box, row, Plate, true, Gap, stock_plates_)) return false;
         auto* rename = plate->GetFunctionByNameInChain(L"ChangeButtonnText"); // Retail spelling, also updates BtnText.
-        if (!added || !usable(rename) || rename->GetNumParms() != 1 ||
+        if (!usable(rename) || rename->GetNumParms() != 1 ||
             !menu_ui::send_text(plate, rename, L"NewText", L"Multiplayer") ||
-            !menu_ui::set(added, L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
-                          L"ByteProperty", std::uint8_t{2}) ||
-            !menu_ui::set(added, L"/Script/UMG.VerticalBoxSlot:SetPadding", L"InPadding", L"StructProperty",
-                          std::array<float, 4>{0, Gap, 0, 0}) ||
             !menu_ui::set(object_field(plate, L"SysMenuBtn"), L"/Script/UMG.Widget:SetRenderOpacity",
                           L"InOpacity", L"FloatProperty", 1.f)) return false;
         slot_ = slot;
@@ -163,14 +157,6 @@ private:
                menu_ui::button_state(root(), L"/Script/MadeInAbyss.PauseUserWidget:GetWidgetPadEnabled");
     }
 
-    static int cursor_value(UObject* cursor, const wchar_t* path) {
-        auto* call = function(path, 1, sizeof(int));
-        if (!cursor || !call || !scalar(call, L"ReturnValue", L"IntProperty", sizeof(int), call->GetParmsSize())) return -1;
-        int value{};
-        cursor->ProcessEvent(call, &value);
-        return value;
-    }
-
     /// Use the same focus and unfocus animations as the other system plates.
     static void focus(UObject* plate, bool enabled) {
         auto* call = plate ? plate->GetFunctionByNameInChain(L"SetPanelFocus") : nullptr;
@@ -182,17 +168,15 @@ private:
         plate->ProcessEvent(call, &args);
     }
 
-    void select(bool selected) {
+    void select(bool selected, bool restore_stock = true) {
         if (selected_ == selected) return;
         selected_ = selected;
         auto* layout = root();
         auto* field = layout ? scalar(layout, L"OldIndex", L"IntProperty", sizeof(int),
                                      layout->GetClassPrivate()->GetPropertiesSize()) : nullptr;
         const int index = field ? *field->ContainerPtrToValuePtr<int>(layout) : -1;
-        if (index >= 0 && index < 6) {
-            auto name = std::wstring{L"WBP_SysMenuButton_00"};
-            name.back() = static_cast<wchar_t>(L'0' + index);
-            focus(object_field(layout, name.c_str()), !selected);
+        if ((selected || restore_stock) && index >= 0 && index < static_cast<int>(stock_plates_.size())) {
+            focus(stock_plates_[static_cast<std::size_t>(index)].Get(), !selected);
         }
         focus(plate_.Get(), selected);
     }
@@ -209,6 +193,7 @@ private:
     }
 
     FWeakObjectPtr layout_, owner_, box_, slot_, row_, plate_, button_; ///< Owned by the widget tree.
+    std::array<FWeakObjectPtr, 6> stock_plates_{}; ///< OldIndex uses physical plates even when actions are hidden.
     std::array<FWeakObjectPtr, 3> hit_tests_{}; ///< Containers changed to SelfHitTestInvisible.
     std::array<float, 4> offsets_{}; ///< Original system-list position and size.
     std::optional<std::uint8_t> suspended_; ///< Visibility before the server overlay opened.

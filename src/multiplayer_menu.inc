@@ -31,6 +31,81 @@ UObject* add(UObject* panel, UObject* child) {
     return usable(slot) ? slot : nullptr;
 }
 
+/// Reads the live UMG children in layout order, including spacers and collapsed rows.
+UObject* child_at(UObject* panel, int index) {
+    if (!usable(panel)) return nullptr;
+    auto* call = function(L"/Script/UMG.PanelWidget:GetChildAt", 2, 16);
+    const auto size = call ? call->GetParmsSize() : 0;
+    auto* arg = call ? scalar(call, L"Index", L"IntProperty", sizeof(int), size) : nullptr;
+    auto* result = call ? scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size) : nullptr;
+    if (!arg || !result) return nullptr;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *arg->ContainerPtrToValuePtr<int>(frame.data()) = index;
+    panel->ProcessEvent(call, frame.data());
+    return *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+}
+
+/// Keep the original plates in their native action arrays. Only their vertical box order changes.
+template<std::size_t N>
+bool prepend_choice(UObject* box, UObject* row, const wchar_t* plate_class, bool system, float gap,
+                    std::array<FWeakObjectPtr, N>& plates) {
+    const int first = system ? 1 : 0; // The pause list starts with a decorative spacer.
+    std::array<UObject*, 2 * N - 1> children{};
+    if ((system && !is_a(child_at(box, 0), L"/Script/UMG.Spacer")) ||
+        child_at(box, first + static_cast<int>(children.size()))) return false;
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        auto* child = child_at(box, first + static_cast<int>(i));
+        if (!is_a(child, i % 2 ? L"/Script/UMG.Spacer" : plate_class)) return false;
+        children[i] = child;
+        if (i % 2 == 0) plates[i / 2] = child;
+    }
+
+    // The title uses default slots. System buttons are centered on both axes.
+    const auto align = [system](UObject* slot) {
+        return slot && (!system ||
+            (set(slot, L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
+                 L"ByteProperty", std::uint8_t{2}) &&
+             set(slot, L"/Script/UMG.VerticalBoxSlot:SetVerticalAlignment", L"InVerticalAlignment",
+                 L"ByteProperty", std::uint8_t{2})));
+    };
+    auto* slot = add(box, row);
+    if (!align(slot) || !set(slot, L"/Script/UMG.VerticalBoxSlot:SetPadding", L"InPadding",
+                             L"StructProperty", std::array<float, 4>{0, 0, 0, gap})) return false;
+    // UE4.25 AddChild reparents the existing child at the end, retaining the widget and its bindings.
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        auto* moved = add(box, children[i]);
+        if (!moved || (i % 2 == 0 && !align(moved))) return false;
+    }
+    return true;
+}
+
+/// Reads the game's logical list size or index after it filters unavailable actions.
+int cursor_value(UObject* cursor, const wchar_t* path) {
+    auto* call = function(path, 1, sizeof(int));
+    if (!cursor || !call || !scalar(call, L"ReturnValue", L"IntProperty", sizeof(int), call->GetParmsSize())) return -1;
+    int value{};
+    cursor->ProcessEvent(call, &value);
+    return value;
+}
+
+/// Mouse hover can leave the native cursor anywhere. Move both it and the visible focus together.
+bool focus_choice(UObject* cursor, UObject* panel, int index) {
+    auto* move = function(L"/Script/MadeInAbyss.ListCursor:SetListIndex", 2, 8);
+    auto* focus = panel ? panel->GetFunctionByNameInChain(L"SetListFocus") : nullptr;
+    if (!cursor || !move || !usable(focus) || focus->GetNumParms() != 2 || focus->GetParmsSize() > 8) return false;
+    auto* target = scalar(move, L"Index", L"IntProperty", sizeof(int), move->GetParmsSize());
+    auto* visual = scalar(focus, L"Index", L"IntProperty", sizeof(int), focus->GetParmsSize());
+    if (!target || !visual || !scalar(focus, L"Dummy", L"BoolProperty", 1, focus->GetParmsSize())) return false;
+    alignas(8) std::array<std::byte, 8> frame{};
+    *target->ContainerPtrToValuePtr<int>(frame.data()) = index;
+    cursor->ProcessEvent(move, frame.data());
+    if (cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex") != index) return false;
+    frame.fill(std::byte{});
+    *visual->ContainerPtrToValuePtr<int>(frame.data()) = index;
+    panel->ProcessEvent(focus, frame.data());
+    return true;
+}
+
 /// A non-focusable shield catches clicks outside the controls, including the viewport margins.
 bool mount_server_screen(UObject* shell, UObject* tree, UObject* page, bool embedded) {
     if (!input_flag(shell, L"bIsFocusable", true)) return false;

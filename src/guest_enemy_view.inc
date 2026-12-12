@@ -512,13 +512,17 @@ class GuestEnemyView {
     }
 
     /// The stock controller and all suspended components must still belong to this same actor.
-    static bool still_suspended(const Api& api, const Saved& saved, AActor* actor) {
+    static bool still_suspended(const Api& api, const Saved& saved, AActor* actor, bool ozen = false) {
         auto* controller = object_field(actor, L"Controller");
-        return same_controller(saved, actor, controller) &&
-               (!saved.brain_locked || api.paused(saved.brain).value_or(false)) &&
-               components_of(actor, controller) == saved.components &&
-               ticks_stopped(api, saved, actor, static_cast<AActor*>(controller)) &&
-               enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true);
+        if (!same_controller(saved, actor, controller) || components_of(actor, controller) != saved.components ||
+            !enemy_flag(actor, L"bHidden").value_or(false) || api.collision(actor).value_or(true) ||
+            (saved.brain_locked && !api.paused(saved.brain).value_or(false))) return false;
+        // S4024 resumes character and movement ticks even on a disabled, hidden pawn.
+        // Its controller and the paused behavior tree determine whether it can fight.
+        if (ozen) return saved.brain_locked && !api.running(saved.brain).value_or(true) &&
+                         !static_cast<AActor*>(controller)->IsActorTickEnabled() &&
+                         enemy_flag(actor, L"bIsDisabled").value_or(false);
+        return ticks_stopped(api, saved, actor, static_cast<AActor*>(controller));
     }
 
     /// Restores visibility and gameplay flags before allowing the original AI to resume.
@@ -596,6 +600,7 @@ class GuestEnemyView {
         const auto running = api.running(saved.brain);
         const auto paused = api.paused(saved.brain);
         saved.brain_locked = running.value_or(false) && !paused.value_or(true);
+        if (ozen && !saved.brain_locked) return; // Never assume ownership of a scripted AI pause.
         if (saved.brain_locked) {
             if (!api.lock.ready(api.library) || !api.unlock.ready(api.library)) return;
         } else {
@@ -698,12 +703,13 @@ public:
     std::uint32_t bind_ozen(AActor* player, UWorld* world, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
         if (world_ != world) return 0; // The initial guest scan must establish this world first.
         const auto row = std::ranges::find(view.enemies, DeepOzenMesh, &EnemyVisual::mesh);
-        if (row == view.enemies.end() || (ozen_ && row->id != ozen_id_)) {
+        if (row == view.enemies.end() || row->id == finished_ozen_ ||
+            (row->health.current == 0 && row->id != ozen_id_)) {
             release_ozen();
             return 0;
         }
         const bool victory = row->health.current == 0;
-        if (ozen_ && !victory && now < ozen_check_ && ozen_->actor.Get()) return ozen_id_;
+        if (ozen_ && !victory && row->id == ozen_id_ && now < ozen_check_ && ozen_->actor.Get()) return ozen_id_;
         if (!ozen_ && (victory || now < ozen_check_)) return 0;
         ozen_check_ = now + 200;
         auto* actor = ozen_ ? static_cast<AActor*>(ozen_->actor.Get()) : ozen_resident(world);
@@ -711,20 +717,25 @@ public:
         const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
         if (!controller || !deep_ozen(actor, world) || !enemy_has_no_qte(actor) || !hp || *hp <= 0 ||
-            !maximum || *maximum != row->health.maximum || (ozen_ && !still_suspended(Api{}, *ozen_, actor)) ||
+            !maximum || *maximum != row->health.maximum || (ozen_ && !still_suspended(Api{}, *ozen_, actor, true)) ||
             enemy_flag(controller, L"bIsEventPlay").value_or(true)) {
             release_ozen();
             return 0;
         }
         if (!ozen_) {
-            // Resume the same pair after a transient loss, or start fresh only if both sides changed.
-            if ((last_ozen_.Get() == actor) != (ozen_id_ == row->id) || finished_ozen_ == row->id) return 0;
+            // A retry may replace only one side's resident. Always require the verified live S4024 pair.
+            if (enemy_flag(actor, L"bIsDisabled").value_or(true)) return 0;
             suppress(Api{}, actor, true);
             if (!ozen_) return 0;
-            ozen_id_ = row->id;
-            last_ozen_ = ozen_->actor;
+            // Use the same native disable state that stock event scripts apply to a resident boss.
+            const BoolCall disable(L"/Script/MadeInAbyss.MIACharacterBase:SetDisable", L"bDisable");
+            if (!disable(actor, true) || !still_suspended(Api{}, *ozen_, actor, true)) {
+                release_ozen();
+                return 0;
+            }
             if (log) log("Guest bound the host's Deep Ozen challenge to the local S4024 resident.");
         }
+        ozen_id_ = row->id; // A replacement live host row does not have to wake the local boss.
         if (victory) {
             auto* level = resolve_script_level(world);
             if (!level) return 0;
@@ -811,7 +822,6 @@ public:
         release_ozen();
         ozen_id_ = 0;
         finished_ozen_ = 0;
-        last_ozen_ = FWeakObjectPtr{};
         ozen_check_ = 0;
         if (!saved_.empty()) {
             const Api api; // The checked engine methods are shared across the restored actors.
@@ -839,12 +849,17 @@ private:
     }
 
     void release_ozen() {
-        if (ozen_) restore(Api{}, *ozen_);
-        ozen_.reset();
+        const auto saved = std::exchange(ozen_, std::nullopt);
+        if (!saved) return;
+        auto* actor = static_cast<AActor*>(saved->actor.Get());
+        if (usable(actor) && enemy_flag(actor, L"bIsDisabled").value_or(false)) {
+            const BoolCall disable(L"/Script/MadeInAbyss.MIACharacterBase:SetDisable", L"bDisable");
+            disable(actor, false);
+        }
+        restore(Api{}, *saved);
     }
 
     std::optional<Saved> ozen_;
-    FWeakObjectPtr last_ozen_;
     std::uint32_t ozen_id_{}, finished_ozen_{};
     ULONGLONG ozen_check_{};
     std::vector<Saved> saved_; // One restore record per admitted local enemy, independent of the wire roster.

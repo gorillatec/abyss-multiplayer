@@ -2783,6 +2783,11 @@ void deep_ozen_challenge() {
             "Ozen receives each guest's verified stock damage and can hit the corresponding proxy");
     view.enemies.resize(1);
     view.enemies.front().health.current -= hits[0].damage + hits[1].damage;
+    auto next_attack = std::make_shared<ActionAnimation>(*action);
+    next_attack->asset = "/Game/MadeInAbyss/Enemies/1650Ozen/Animations/A_1650_Attack2_Shot.A_1650_Attack2_Shot";
+    next_attack->instance = 2;
+    view.enemies.front().animation = next_attack;
+    view.enemies.front().pose.x = 174;
     host.update_enemies(view, 40);
     net.flush();
     const auto damage = first.take_enemy_damage();
@@ -2790,6 +2795,11 @@ void deep_ozen_challenge() {
             second.visible_enemies().enemies.front().health.current == 445 && damage.size() == 1 &&
             damage.front().stock_enemy_id == 1650 && second.take_enemy_damage().empty(),
             "both guests see the same health while only the struck guest receives damage");
+    for (const auto* viewer : {&first, &second}) {
+        const auto& boss = viewer->visible_enemies().enemies.front();
+        require(boss.id == 7 && boss.pose.x == 174 && boss.animation && boss.animation->instance == 2 &&
+                boss.animation->asset == next_attack->asset, "Ozen keeps her identity through a new move and attack on both guests");
+    }
     view.enemies.front().health.current = 0;
     view.enemies.front().animation.reset();
     host.update_enemies(view, 60);

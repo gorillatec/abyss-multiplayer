@@ -36,6 +36,12 @@ struct Velocity {
     bool operator==(const Velocity& other) const { return x == other.x && y == other.y && z == other.z; }
 };
 
+/// Normalized inputs of the player's active ground BlendSpace.
+struct Stride {
+    float speed{}; ///< Native Speed axis, from standing to full stride.
+    float rate{1.0f}; ///< Native AnimPlayRate multiplier.
+};
+
 /// Unreal world coordinates in centimeters, with facing in degrees.
 struct Pose {
     float x{}; ///< Position along the world X axis.
@@ -43,6 +49,8 @@ struct Pose {
     float z{}; ///< Height along the world Z axis.
     float yaw{}; ///< Heading around the world Z axis.
     Velocity velocity{}; ///< Velocity at the time of this authoritative sample.
+    Stride stride{}; ///< Presentation only, omitted from checkpoints and non-player messages.
+    /// Physical pose equality is independent of visual playback.
     bool operator==(const Pose& other) const {
         return x == other.x && y == other.y && z == other.z && yaw == other.yaw && velocity == other.velocity;
     }
@@ -82,7 +90,7 @@ struct CharacterAppearance {
 inline constexpr std::size_t MaxHeldStanceLength = 96;
 
 /// Validates the optional folder and stock Seeker locomotion asset name.
-inline bool valid_held_stance(std::string_view key) {
+inline bool valid_held_stance(std::string_view key, bool allow_dash = false) {
     if (key.empty()) {
         return true;
     }
@@ -101,7 +109,13 @@ inline bool valid_held_stance(std::string_view key) {
         return name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix;
     };
     return name.substr(0, Prefix.size()) == Prefix &&
-           (ends_with("_IdleWalk") || ends_with("_IdleWalkRun") || ends_with("_IdleWalkRun_Bkpk"));
+           (ends_with("_IdleWalk") || ends_with("_IdleWalkRun") || ends_with("_IdleWalkRun_Bkpk") ||
+            (allow_dash && ends_with("_IdleRun")));
+}
+
+/// Only stock Seeker locomotion keys can name a player BlendSpace.
+inline bool player_blend_key(std::string_view key) {
+    return !key.empty() && valid_held_stance(key, true);
 }
 
 /// A stock item mesh, hand-relative transform, and optional locomotion stance.
@@ -1127,7 +1141,7 @@ struct LocalPlayer {
     std::shared_ptr<const ActionAnimation> action_animation{}; ///< Current action, if any.
     std::shared_ptr<const CharacterEffects> effects{}; ///< Cached visual emitters.
     std::optional<PlayerHealth> health{}; ///< Unknown until the game provides a valid sample.
-    std::shared_ptr<const std::string> locomotion_animation{}; ///< Stock clip selected for the current gait.
+    std::shared_ptr<const std::string> locomotion_animation{}; ///< Stock ground BlendSpace key or directional clip.
     std::optional<PlayerVitals> vitals{}; ///< Current native stats when all three are available.
     CompanionRoster companions{}; ///< Stock supporters owned by this player's current map visit.
     std::shared_ptr<const PlayerStockCheckpoint> stock{}; ///< Latest native persistent player data.
@@ -1156,7 +1170,7 @@ struct RemotePlayer {
     std::shared_ptr<const HeldItemAppearance> held_item{};
     std::shared_ptr<const ActionAnimation> action_animation{};
     std::shared_ptr<const CharacterEffects> effects{};
-    std::shared_ptr<const std::string> locomotion_animation{}; ///< Peer-selected stock locomotion clip path.
+    std::shared_ptr<const std::string> locomotion_animation{}; ///< Peer-selected stock BlendSpace key or directional clip.
     bool combat_alive{true}; ///< Derived from authenticated health already sent for this peer.
     CompanionRoster companions{}; ///< Stock supporters from this exact authenticated appearance.
 };

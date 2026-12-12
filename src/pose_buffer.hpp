@@ -133,7 +133,8 @@ private:
         return {blend(a.x, b.x), blend(a.y, b.y), blend(a.z, b.z),
                 a.yaw + std::remainder(b.yaw - a.yaw, 360.0f) * mix,
                 {blend(a.velocity.x, b.velocity.x), blend(a.velocity.y, b.velocity.y),
-                 blend(a.velocity.z, b.velocity.z)}};
+                 blend(a.velocity.z, b.velocity.z)},
+                {blend(a.stride.speed, b.stride.speed), blend(a.stride.rate, b.stride.rate)}};
     }
 
     /// Finds the surrounding snapshots or predicts briefly past the newest one.
@@ -144,6 +145,7 @@ private:
         if (time < samples_[0].received_at) {
             auto held = samples_[0].pose;
             held.velocity = {};
+            held.stride = {};
             return held;
         }
         for (std::size_t i = 1; i < count_; ++i) {
@@ -158,6 +160,7 @@ private:
             if (time < start) {
                 auto held = previous.pose;
                 held.velocity = {};
+                held.stride = {};
                 return held;
             }
             const float mix = static_cast<float>(time - start) / static_cast<float>(duration);
@@ -173,6 +176,7 @@ private:
         pose.z += pose.velocity.z * seconds;
         if (ahead >= PredictionLimit) {
             pose.velocity = {};
+            pose.stride = {};
         }
         return pose;
     }

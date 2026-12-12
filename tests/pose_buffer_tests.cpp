@@ -39,6 +39,25 @@ void interpolates_bursts() {
     check(near(std::remainder(presented.yaw, 360.0f), 0.0f), "heading crosses zero along short arc");
 }
 
+// The stock graph can still be blending a step when opposite velocities cancel.
+void interpolates_stride_during_reversals() {
+    abyss::PoseBuffer buffer;
+    auto right = sample(1, 0.0f, 200.0f);
+    auto left = sample(2, 4.0f, -200.0f);
+    right.pose.stride = {0.5f, 1.125f};
+    left.pose.stride = {0.25f, 0.625f};
+    buffer.reset(right, 100);
+    check(near(buffer.sample(100).stride.speed, 0.0f), "the first held pose does not run in place");
+    buffer.push(left, 120);
+    const auto turn = buffer.sample(145); // Render time 110 ms, halfway through the reversal.
+    check(near(turn.x, 2.0f) && near(turn.velocity.x, 0.0f) && near(turn.z, 0.0f),
+          "the buffered turn stays level and crosses zero velocity");
+    check(near(turn.stride.speed, 0.375f) && near(turn.stride.rate, 0.875f),
+          "speed and play rate follow the same delayed timeline as position");
+    buffer.push(sample(3, 4.0f), 500);
+    check(near(buffer.sample(300).stride.speed, 0.0f), "a long gap holds the last position without a stride");
+}
+
 // The longer fallback still has a matching sample pair at 60 Hz.
 void retains_the_render_bracket_at_sixty_hz() {
     abyss::PoseBuffer buffer;
@@ -89,10 +108,15 @@ void ignores_idle_packet_gaps() {
 // Predicted motion freezes after 50 milliseconds and supplies no animation velocity.
 void bounds_prediction_and_holds_idle() {
     abyss::PoseBuffer buffer;
-    buffer.reset(sample(1, 0.0f, 1000.0f), 100);
-    check(near(buffer.sample(190).x, 25.0f), "uses velocity during a brief gap");
+    auto moving = sample(1, 0.0f, 1000.0f);
+    moving.pose.stride = {0.8f, 1.25f};
+    buffer.reset(moving, 100);
+    const auto predicted = buffer.sample(190);
+    check(near(predicted.x, 25.0f) && near(predicted.stride.speed, 0.8f) && near(predicted.stride.rate, 1.25f),
+          "brief prediction preserves the last moving stride");
     const auto stalled = buffer.sample(1000);
     check(near(stalled.x, 50.0f) && near(stalled.velocity.x, 0.0f), "caps long extrapolation");
+    check(near(stalled.stride.speed, 0.0f) && near(stalled.stride.rate, 1.0f), "expired prediction restores idle");
     buffer.reset(sample(1, 10.0f), 100);
     buffer.push(sample(2, 35.0f), 10000);
     check(near(buffer.sample(6000).x, 10.0f), "idle time is not interpolated across seconds");
@@ -162,6 +186,7 @@ void selects_wall_climb_direction() {
 // Runs isolated motion regressions without UE4SS or Steam.
 int main() {
     interpolates_bursts();
+    interpolates_stride_during_reversals();
     retains_the_render_bracket_at_sixty_hz();
     adapts_delay_without_rewinding();
     ignores_idle_packet_gaps();

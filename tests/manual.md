@@ -76,6 +76,7 @@ On Map 10, wait at least ten seconds before retrying. Let the guest stay near th
 13. Release the guest while the bird is banking. On both screens, check that the guest is upright while falling, on landing, and during their next action. Repeat with a second grab, then disconnect during the carry. The player should regain control without a tilted camera or a lingering attachment.
 13. Have a second player stand in the lane of a swoop at the selected target. The bird should pass through the bystander and still reach the selected target. Repeat near an ordinary animal. Only actual body contact should trigger the animal's stock death, and both views should see the result. Compare a near miss and an animal just behind a trunk. On the viewer, check that walking through the bird still leaves its body hittable by a shot.
 14. Stand beside a tree with another player in an open lane. Check that a failed dive gets one alternate route, then gives the exposed player a turn. Step into the clearing to make the original target eligible again. Repeat while running across the approach and check that the bird can land its strike without repeatedly overshooting.
+15. On Map 10, have the target stand still, sprint across the dive, then reverse direction on a separate pass. Swap the host and guest. Compare turns at 30 and 60 FPS. Check that the talons start swinging before passing overhead, that a successful grab visibly touches the player, and that dodging behind a solid obstacle still breaks the attack.
 
 ### Enemy ownership after death
 

@@ -90,6 +90,21 @@ inline float bird_attack_lean(float body_degrees, float applied_degrees, float d
     return applied_degrees + std::clamp(wanted - applied_degrees, -step, step);
 }
 
+/// Lead only the flight path. The actual player capsule is always used for sight and contact.
+inline Pose bird_intercept(const Pose& bird, Pose target) {
+    const auto& v = target.velocity;
+    const float speed = std::hypot(v.x, v.y);
+    if (!std::isfinite(speed) || speed < 10.0f) return target;
+    const float range = std::hypot(target.x - bird.x, target.y - bird.y);
+    const float seconds = std::min(std::clamp(range / 2400.0f, 0.025f, 0.10f), 50.0f / speed);
+    target.x += seconds * v.x;
+    target.y += seconds * v.y;
+    return target;
+}
+
+/// The strike must close inside the overlap margin of the stock 80 cm attack sphere.
+inline constexpr float BirdStrikeArrival = 10.0f;
+
 /// Animated centre and scaled radius of the stock TalonsAttackCapsule, which is spherical on this bird.
 struct BirdTalonVolume {
     Pose center{};
@@ -103,10 +118,36 @@ struct BirdTalonVolume {
                 std::max(ground_clearance, bird.z + top + radius * 0.5f - center.z)};
     }
 
+    /// Plan the route to the air above the player. Tucked feet can trail the body by
+    /// two metres, so their current offset can put a clear run-in behind a tree.
+    Pose entry_goal(const Pose& target, float root_half_height, float target_half_height) const {
+        return {target.x, target.y, target.z + root_half_height + target_half_height + radius * 0.5f};
+    }
+
     /// Face the prey on approach. Once the prey lies below the claws, preserve heading through contact.
     Pose facing_point(const Pose& bird, const Pose& target) const {
         const float claw_offset = std::hypot(center.x - bird.x, center.y - bird.y);
         return std::hypot(target.x - bird.x, target.y - bird.y) <= claw_offset + radius ? bird : target;
+    }
+
+    /// In the stock dive the feet trail the body. Start the forward swing before passing overhead.
+    bool in_dive_window(const Pose& bird, const Pose& target, float root_half_height, float target_half_height) const {
+        const float dx = target.x - bird.x, dy = target.y - bird.y;
+        const float distance = std::hypot(dx, dy);
+        const float height = bird.z - target.z;
+        if (distance > root_half_height + radius || height < 0.0f ||
+            height > root_half_height + target_half_height + 2.5f * radius) return false;
+        constexpr float Radians = 0.01745329252f;
+        return dx * std::cos(bird.yaw * Radians) + dy * std::sin(bird.yaw * Radians) >= 0.7f * distance;
+    }
+
+    /// The talons swing from behind the bird to in front. Check the next body movement
+    /// instead of sending the bird through the player to reach the pre-swing claw offset.
+    Pose closing_step(const Pose& bird, const Pose& goal) const {
+        const float range = std::sqrt(loot_distance_squared(bird, goal));
+        if (range <= 2.0f * radius) return goal;
+        const float t = 2.0f * radius / range;
+        return {bird.x + (goal.x - bird.x) * t, bird.y + (goal.y - bird.y) * t, bird.z + (goal.z - bird.z) * t};
     }
 
     /// At ground clearance, a pre-strike pose can hold the claws above a short companion until the attack plays.

@@ -5672,7 +5672,7 @@ struct GameBridge::Impl {
     /// Runs native talon contact and flight on the map owner. A grip transition forces a roster update.
     void update_owner_bird(AActor* player, UWorld* world, PeerId self, const std::vector<RemotePlayer>& peers,
                            const CompanionRoster& party, const std::vector<BirdBody>& bodies, const std::optional<BirdShot>& shot, ULONGLONG now,
-                           std::optional<EnemyView>& sample) {
+                           std::optional<EnemyView>& sample, Velocity player_velocity) {
         const auto previous = grip;
         const auto& roster = enemy_mirror.roster();
         const bool playable_map = self && roster.map == map && campaign == Campaign::deep && guest_combat_world(player, world);
@@ -5689,6 +5689,8 @@ struct GameBridge::Impl {
             return;
         }
         auto candidates = bird_targets(player, self, party, peers, bodies);
+        if (!candidates.empty() && candidates.front().actor == player)
+            candidates.front().center.velocity = player_velocity;
         std::vector<AActor*> bystanders;
         bystanders.reserve(candidates.size() * 3 + bird_wildlife_.size());
         for (const auto& candidate : candidates) {
@@ -5774,8 +5776,10 @@ struct GameBridge::Impl {
                 release_bird(playable);
             }
         }
-        if (now >= next_grab_check) {
-            next_grab_check = now + 33;
+        {
+            // Movement input is consumed every frame. Only throttle the search for a new attack.
+            const bool search = now >= next_grab_check;
+            if (search) next_grab_check = now + 33;
             auto held = grip;
             held.serial = 0;
             if (held.victim) std::erase_if(candidates, [&](const auto& c) { return c.target == held; });
@@ -5785,6 +5789,7 @@ struct GameBridge::Impl {
                 const auto existing = bird_pursuits.find(id);
                 if (existing == bird_pursuits.end()) continue;
                 auto& pursuit = existing->second;
+                if (!search && !pursuit.flight.approaching()) continue;
                 if (candidates.empty()) { pursuit.flight.cancel_approach(); continue; }
                 const auto victim = pursuit.flight.contact(bird, candidates, now, log, !carrying_bird, bystanders);
                 if (!victim) continue;
@@ -7530,7 +7535,8 @@ struct GameBridge::Impl {
             // A solo map still sends the latest census for arrivals without sampling every motion tick.
             enemies_sample = enemy_mirror.refresh(world, now);
         }
-        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, current.companions, bodies, shot, now, enemies_sample);
+        if (authority.capture) update_owner_bird(actor, world, local_peer, remotes, current.companions, bodies, shot, now,
+                                                 enemies_sample, pose.velocity);
         std::shared_ptr<const EnemyView> remote_enemies;
         std::shared_ptr<const LootView> corpse_view; // The same authoritative loot view controls retained death visuals.
         std::vector<EnemyDamage> damage_for_guest;

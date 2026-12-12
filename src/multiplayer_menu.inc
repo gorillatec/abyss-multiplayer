@@ -60,21 +60,21 @@ bool prepend_choice(UObject* box, UObject* row, const wchar_t* plate_class, bool
         if (i % 2 == 0) plates[i / 2] = child;
     }
 
-    // The title uses default slots. System buttons are centered on both axes.
-    const auto align = [system](UObject* slot) {
+    // Stock plates have separate spacers. Centering our padded pause row shifts it up by half the gap.
+    const auto align = [system](UObject* slot, std::uint8_t vertical) {
         return slot && (!system ||
             (set(slot, L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                  L"ByteProperty", std::uint8_t{2}) &&
              set(slot, L"/Script/UMG.VerticalBoxSlot:SetVerticalAlignment", L"InVerticalAlignment",
-                 L"ByteProperty", std::uint8_t{2})));
+                 L"ByteProperty", vertical)));
     };
     auto* slot = add(box, row);
-    if (!align(slot) || !set(slot, L"/Script/UMG.VerticalBoxSlot:SetPadding", L"InPadding",
+    if (!align(slot, 1) || !set(slot, L"/Script/UMG.VerticalBoxSlot:SetPadding", L"InPadding",
                              L"StructProperty", std::array<float, 4>{0, 0, 0, gap})) return false;
     // UE4.25 AddChild reparents the existing child at the end, retaining the widget and its bindings.
     for (std::size_t i = 0; i < children.size(); ++i) {
         auto* moved = add(box, children[i]);
-        if (!moved || (i % 2 == 0 && !align(moved))) return false;
+        if (!moved || (i % 2 == 0 && !align(moved, 2))) return false;
     }
     return true;
 }

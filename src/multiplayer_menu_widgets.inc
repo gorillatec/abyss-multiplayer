@@ -314,7 +314,7 @@ bool set_list_scrolling(UObject* list, bool allow) {
     };
     const auto wheel = set_enum(L"/Script/UMG.ScrollBox:SetConsumeMouseWheel", L"NewConsumeMouseWheel",
                                 allow ? 0 : 2); // WhenScrollingPossible or Never.
-    const auto bar = set_enum(L"/Script/UMG.ScrollBox:SetScrollBarVisibility", L"NewScrollBarVisibility",
+    const auto bar = set_enum(L"/Script/UMG.ScrollBox:SetScrollbarVisibility", L"NewScrollBarVisibility",
                               allow ? 0 : 1); // Visible or Collapsed.
     if (!allow) {
         if (auto* stop = function(L"/Script/UMG.ScrollBox:EndInertialScrolling", 0, 0)) {

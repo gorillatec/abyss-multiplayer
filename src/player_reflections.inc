@@ -121,7 +121,6 @@ public:
 
         if (now >= next_scan_) {
             next_scan_ = now + 2000; // Covers stream-in and late spawns without walking the world each frame.
-            auto* room_mirror = static_cast<UClass*>(find(RoomMirrorClass));
             for_each_stock_actor(player, world, CaptureClass, [&](AActor* actor) {
                 auto* component = object_field(actor, L"CaptureComponent2D");
                 if (!component) component = object_field(actor, L"CaptureComponentCube");
@@ -129,7 +128,10 @@ public:
                 if (!component || std::ranges::any_of(captures_, [&](const auto& known) {
                     return known.component.Get() == component;
                 })) return;
-                captures_.push_back({FWeakObjectPtr(component), {}, usable(room_mirror) && actor->IsA(room_mirror)});
+                // Only a newly discovered capture needs classifying. Most maps never load the room mirror.
+                auto* type = actor->GetClassPrivate();
+                while (type && type->GetPathName() != RoomMirrorClass) type = type->GetSuperClass();
+                captures_.push_back({FWeakObjectPtr(component), {}, type != nullptr});
             }, pickup_world);
         }
 

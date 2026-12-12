@@ -44,6 +44,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -2650,6 +2651,7 @@ struct EffectIdentity {
 #include "title_multiplayer_menu.inc"
 #include "pause_multiplayer_menu.inc"
 #include "settings_multiplayer_tab.inc"
+#include "character_creation.inc"
 #include "server_save_game.inc"
 #include "player_map_widgets.inc"
 #include "player_map_portraits.inc"
@@ -6786,6 +6788,11 @@ struct GameBridge::Impl {
         static const FName destruct(L"Destruct", FNAME_Add);
         const auto& name = event->GetNamePrivate();
         if ((name == construct || name == destruct) && usable(receiver)) {
+            static const FName making(L"WBP_MakingLayout_C", FNAME_Add);
+            if (receiver->GetClassPrivate()->GetNamePrivate() == making) {
+                native_server_save.character_screen(receiver, name == construct);
+                return;
+            }
             static const FName orth(L"WBP_StageSelectOrth_C", FNAME_Add);
             if (receiver->GetClassPrivate()->GetNamePrivate() == orth) {
                 if (name == construct) orth_selector = receiver;
@@ -6916,6 +6923,7 @@ struct GameBridge::Impl {
         if (!context) context = pawn_identity.Get();
         auto* world = context ? context->GetWorld() : nullptr;
         auto completed = native_server_save.update(world, log);
+        if (!multiplayer_menu.visible() && !menu_toggle_until.load()) native_server_save.finish_name_edit();
         if (exit_deadline) {
             const auto result = finish_server_exit(world);
             if (result) {
@@ -8207,6 +8215,12 @@ void GameBridge::start() {
     }
     if (UObject::ProcessEventInternal.is_ready()) {
         event_pre = Hook::RegisterProcessEventPreCallback([shared](auto& hook, UObject* receiver, UFunction* notify, void* frame) {
+            static const FName edit(L"FinishedNameEditable", FNAME_Add);
+            if (notify && notify->GetNamePrivate() == edit && shared->active.load() &&
+                native_server_save.defer_name_click(receiver, notify, frame)) {
+                hook.PreventOriginalFunctionCall();
+                return;
+            }
             try { shared->before_stock_title(receiver, notify); }
             catch (...) { shared->report("Could not restore the stock title save state."); }
             try {

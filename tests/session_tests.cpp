@@ -1085,6 +1085,39 @@ void replicates_outfit_once() {
     player.appearance_assets = invalid;
     net.sessions[A].update(player, 80);
     require(!net.sessions[A].next_packet(), "asset paths cannot traverse through the stock directory");
+
+    auto colored = std::make_shared<CharacterAppearance>(*new_pack);
+    colored->colors = SeekerColors{6, 10, 8, 2, 4};
+    player.appearance_assets = colored;
+    net.sessions[A].update(player, 90);
+    auto palette = take(net.sessions[A]);
+    require(palette.reliable && !net.sessions[A].next_packet(), "a palette change sends one reliable outfit");
+    for (int bad : {0, 7, 255}) {
+        auto malformed = palette;
+        malformed.bytes.back() = static_cast<std::uint8_t>(bad);
+        deliver(net.sessions[Host], A, malformed);
+    }
+    auto truncated = palette;
+    truncated.bytes.pop_back();
+    deliver(net.sessions[Host], A, truncated);
+    auto extra = palette;
+    extra.bytes.push_back(0);
+    deliver(net.sessions[Host], A, extra);
+    require(!net.sessions[Host].next_packet() && *visible(net.sessions[Host], A)->appearance_assets == *new_pack,
+            "bad palette ranges or incomplete colors cannot replace the last good outfit");
+    deliver(net.sessions[Host], A, palette);
+    net.flush();
+    require(*visible(net.sessions[B], A)->appearance_assets == *colored,
+            "the host forwards both eye colors, skin, hair and inner color without changing meshes");
+    player.appearance_assets = std::make_shared<CharacterAppearance>(*colored);
+    net.sessions[A].update(player, 100);
+    require(!net.sessions[A].next_packet(), "the same colors never cause repeated outfit events");
+    net.sessions[B].update(sample(Second), 110);
+    net.flush();
+    net.sessions[B].update(sample(First), 120);
+    net.flush();
+    require(*visible(net.sessions[B], A)->appearance_assets == *colored,
+            "the current color choices reach a returning viewer");
 }
 
 // Stock equipment and animation state reach late viewers without changing movement packets.

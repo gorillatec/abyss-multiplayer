@@ -19,6 +19,7 @@ class PlayerMapPortraits {
 
     /// Clothing below the head does not invalidate its portrait.
     static bool same_head(const CharacterAppearance& a, const CharacterAppearance& b) {
+        if (!(a.colors == b.colors)) return false;
         return std::ranges::all_of(HeadSlots, [&](MeshSlot slot) {
             const auto index = static_cast<std::size_t>(slot);
             return a.meshes[index] == b.meshes[index];

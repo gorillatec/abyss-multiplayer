@@ -113,6 +113,7 @@ Use separate copied Deep saves with the challenge available on both and matching
 3. Start the challenge from each game's own conversation. Let the guest reach Map 19 first, then the host. Check for one boss on each screen and one S4024 binding in the guest log. Compare several attacks and turns for 20 seconds. The guest must keep showing the host's moves without alternating with a local boss. Verify the Map 16 conversation NPC is untouched.
 4. Hit Ozen from both players. Compare health on both screens. Check which player loses health after a hit on the guest, and try a second guest when available. Fail a finishing prompt and confirm the battle continues. Finish the encounter on the host and verify a single completion on each participating screen.
 5. Repeat with the host leaving or losing. Check that no victory is granted, the local encounter resumes, and a new attempt can bind again. A guest outside the encounter, a delegated map and the separate Hello Abyss fight must stay independent.
+6. Enable **Carry fallen allies** and have both players lose. Finish the host's defeat dialogue first. While the guest is still watching Ozen, check that no duplicate body or name appears on the host. Finish the guest's dialogue and verify one guest appears at the new position. Reverse the order and repeat with the option off.
 
 # F6 multiplayer menu
 

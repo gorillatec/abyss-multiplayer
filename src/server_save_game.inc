@@ -194,7 +194,7 @@ public:
         const bool valid = save_matches(save, campaign_);
         const bool saved = valid && write_slot(save, slot_);
         game->ProcessEvent(cleanup, nullptr);
-        if (!saved && log) log(valid ? "Server save copy: the native serializer could not write the dedicated slot."
+        if (!saved && log) log(valid ? "Server save copy: invalid destination or failed native slot write."
                                     : "Server save copy: the stock snapshot was unavailable or had the wrong campaign.");
         return saved;
     }
@@ -397,6 +397,8 @@ private:
     }
 
     static bool write_slot(UObject* save, const std::wstring& slot) {
+        // A transient travel header must never replace the last loadable server save.
+        if (!save_location(save)) return false;
         alignas(16) std::array<std::byte, 32> frame{};
         auto* call = function(L"/Script/Engine.GameplayStatics:SaveGameToSlot", 4, frame.size(), true);
         auto* object = call ? scalar(call, L"SaveGameObject", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize()) : nullptr;
@@ -429,8 +431,9 @@ private:
                              header.type->GetStructureSize());
         if (!map || !event) return std::nullopt;
         const auto scenario = *event->ContainerPtrToValuePtr<std::int32_t>(header.data);
-        if (scenario < 0 || scenario > 10000000) return std::nullopt;
-        return SaveLocation{*map->ContainerPtrToValuePtr<std::uint8_t>(header.data), scenario};
+        const auto level = *map->ContainerPtrToValuePtr<std::uint8_t>(header.data);
+        if (!valid_server_save_location(level, scenario)) return std::nullopt;
+        return SaveLocation{level, scenario};
     }
 
     /// The stock LoadGame completion applies the full game-instance data and fires OnLoadCompleted.
@@ -515,7 +518,7 @@ private:
             } else {
                 auto* save = read_slot(self->slot_);
                 const auto location = save_matches(save, self->campaign_) ? save_location(save) : std::nullopt;
-                if (location && (!location->map || supported_level(location->map)) && apply_profile(receiver, save))
+                if (location && apply_profile(receiver, save))
                     return; // Already completed by the engine exactly once.
             }
             if (auto* complete_flag = game_bool(receiver, L"bSaveLoadCompleted")) {

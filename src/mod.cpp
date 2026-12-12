@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.125");
+        ModVersion = STR("0.1.126");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -262,7 +262,8 @@ public:
                 if (session_.send_loot_grant(grant) && !grant.items.empty()) write_log("Host sent shared loot to its claimant.");
             }
         };
-        if (session_.host_loot_suspended()) send_loot_grants(); // Settle prior receipts before exposing the replacement pawn.
+        // Settle native awards before a death changes the map owner or invalidates a claim.
+        if (retry.enemy_map || session_.host_loot_suspended()) send_loot_grants();
         for (const auto& body : game_.take_bird_bodies()) session_.report_bird_body(body);
         session_.update(local, now, retry.host_loot, retry.enemy_map != 0);
         if (session_.pvp_enabled()) {
@@ -343,7 +344,7 @@ public:
         const GameBridge::EnemyAuthority authority{
             local ? local->map : retry.enemy_map, session_.remote_enemy_owner(), session_.enemy_owner_generation(),
             session_.local_enemy_owner()};
-        game_.publish_enemies(role_ != SessionRole::idle, authority, session_.host_id(),
+        game_.publish_enemies(role_ != SessionRole::idle, authority, authority.generation ? authority.remote : session_.host_id(),
                               session_.enemy_authority_map(), session_.visible_enemies(), session_.enemy_restore_seed());
         game_.publish_bird_bodies(session_.carry_dead_enabled(), session_.bird_bodies());
         game_.publish_loot(session_.visible_loot());
@@ -371,6 +372,7 @@ private:
         bool invite{};
         bool create_only{}; ///< Never open an occupied slot for a newly allocated server.
         bool flushing{}; ///< Wait for the previous native world before replacing its slot.
+        bool publishing{}; ///< The native world opened, but Steam has yet to confirm its lobby.
     };
 
     /// Resolves a stored profile without altering any of the game's save files.
@@ -502,7 +504,7 @@ private:
     /// A late completion must never start or rejoin a lobby after Leave.
     void cancel_server_launch() {
         if (!pending_server_save_ || pending_server_save_->source) return;
-        game_.cancel_server_launch(pending_server_save_->request);
+        if (!pending_server_save_->publishing) game_.cancel_server_launch(pending_server_save_->request);
         pending_server_save_.reset();
     }
 
@@ -587,9 +589,15 @@ private:
                     transport_.leave();
                     sync_role();
                 }
-            } else if (!result->success || !transport_.host_or_invite(finished->invite, target.name,
-                        target.public_lobby, target.pvp, target.id, target.campaign)) {
+            } else if (!result->success) {
                 write_log("Could not start the saved multiplayer world.");
+            } else if (transport_.host_or_invite(finished->invite, target.name, target.public_lobby,
+                                                 target.pvp, target.id, target.campaign)) {
+                finished->publishing = true;
+                pending_server_save_ = std::move(finished);
+            } else {
+                write_log("Steam could not start the hosted world. Returning to title.");
+                request_title_return();
             }
         }
         launch_guest_save();
@@ -946,10 +954,24 @@ private:
     /// Starts a fresh gameplay roster when a new Steam role takes effect.
     void sync_role(bool switching_server = false) {
         const auto role = session_role(transport_.role());
+        // A failed asynchronous CreateLobby never changes the role from idle.
+        if (pending_server_save_ && pending_server_save_->publishing && !transport_.lobby_pending()) {
+            const auto& target = pending_server_save_->target;
+            if (role != SessionRole::host || transport_.lobby_server_id() != target.id ||
+                transport_.lobby_campaign() != target.campaign || !game_.server_save_active()) {
+                pending_server_save_.reset();
+                if (role != SessionRole::idle) transport_.leave();
+                write_log("Steam did not publish the loaded server. Returning to title.");
+                if (game_.server_save_active()) request_title_return();
+                return;
+            }
+        }
         if (role != role_) {
             if (role == SessionRole::idle && !switching_server && game_.server_save_active() &&
                 (role_ == SessionRole::host || guest_save_ready_ || pending_server_save_))
                 request_title_return();
+            auto published = pending_server_save_ && pending_server_save_->publishing
+                ? std::move(pending_server_save_->target) : std::optional<HostedServer>{};
             cancel_server_launch();
             /// Record the lobby role before the current map's simulation assignment is known.
             game_.set_spawn_role(role == SessionRole::host, false);
@@ -974,6 +996,8 @@ private:
             guest_save_ready_ = false;
             if (role == SessionRole::host && server_store_) {
                 hosted_ = server_store_->find(transport_.lobby_server_id());
+                // A transient catalog read failure must never open the general campaign profile.
+                if (published && (!hosted_ || hosted_->campaign != published->campaign)) hosted_ = std::move(published);
                 if (hosted_) {
                     hosted_->last_hosted = unix_seconds();
                     hosted_since_ = next_update_;
@@ -983,8 +1007,9 @@ private:
             }
             session_.reset(role_, transport_.local_id());
             if (hosted_) {
-                session_.set_pvp_enabled(hosted_->pvp);
-                session_.set_carry_dead(hosted_->carry_dead);
+                // Native travel already verified the campaign. Guests can resume while the
+                // host is still in character creation or a scripted scene without a playable pawn.
+                open_host_world(hosted_->campaign);
             }
             mod_channels.reset();
         }

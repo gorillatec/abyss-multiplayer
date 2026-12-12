@@ -373,6 +373,20 @@ int main() {
             worlds.checkpoints(copy->id).load(SecondPlayer) && worlds.find(oldest->id),
             "delete did not retire only the requested listing and leave a recoverable save");
 
+    require(!supported_level(0) && valid_server_save_location(0, 0) &&
+            valid_server_save_location(60, 100210) && valid_server_save_location(80, 200100) &&
+            valid_server_save_location(1, 200210) && valid_server_save_location(50, 10000000),
+            "stock Orth, introduction and descent save locations must reopen");
+    require(!valid_server_save_location(27, 200210) && !valid_server_save_location(36, 200210) &&
+            !valid_server_save_location(51, 200210) && !valid_server_save_location(255, 200210) &&
+            !valid_server_save_location(1, -1) && !valid_server_save_location(1, 10000001),
+            "temporary maps or invalid events cannot replace a readable server save");
+    ServerSaveCommand scheduled{ServerSaveOperation::persist};
+    require(scheduled.automatic() && !ServerSaveCommand{ServerSaveOperation::return_title}.automatic(),
+            "a scheduled native save can be skipped during death or travel, but leaving cannot");
+    scheduled.request = 1;
+    require(!scheduled.automatic(), "a server switch needs a definite flush result even during travel");
+
     const auto native = server_save_slot(FirstPlayer, SecondPlayer, oldest->id);
     require(valid_server_save_slot(native) && native != server_save_slot(SecondPlayer, SecondPlayer, oldest->id) &&
             native != server_save_slot(FirstPlayer, SecondPlayer, newest->id) &&

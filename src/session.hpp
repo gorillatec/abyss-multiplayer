@@ -509,7 +509,7 @@ private:
     /// Validates and applies a reliable loot roster or delta from the host.
     void receive_loot_roster(const std::uint8_t* bytes, std::size_t size);
     /// Validates a guest claim against the current host view and peer state.
-    void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size, bool verified_pick = false);
     void receive_mining_completion(PeerId peer, const Guest& guest, const std::uint8_t* bytes, std::size_t size);
     /// Applies a host grant or decline for a pending guest loot claim.
     void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
@@ -551,6 +551,15 @@ private:
     /// One local presence, host-side guests, and rendered remote presences on guests.
     Presence local_{};
     std::map<PeerId, Guest> guests_;
+    // Only the active delegated owner tracks per-viewer combat cooldowns and reliable loot delta bases.
+    std::map<PeerId, Guest> map_viewers_;
+    bool runs_map() const;
+    std::uint32_t map_appearance() const {
+        return role_ == SessionRole::guest ? assigned_enemy_generation_ : local_appearance_;
+    }
+    std::map<PeerId, Guest>& map_viewers();
+    bool send_map_event(PeerId peer, std::vector<std::uint8_t> bytes);
+    void receive_map_event(PeerId sender, const std::uint8_t* bytes, std::size_t size);
     std::map<PeerId, Presence> replicas_;
     std::optional<PlayerCheckpoint> local_checkpoint_{};
 

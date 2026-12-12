@@ -41,6 +41,7 @@ struct ServerSaveCommand {
     Campaign campaign{Campaign::deep}; ///< The selected lobby's stock story mode.
     bool create_only{}; ///< New Server must never open an already occupied slot.
     std::uint64_t request{}; ///< Correlates the asynchronous result.
+    std::wstring character_name{}; ///< Local suggestion for the first Deep character on this server.
 };
 
 struct ServerSaveResult {

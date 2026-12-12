@@ -155,6 +155,8 @@ public:
         frame.fill(std::byte{});
         *destination->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = target;
         intro_until_ = 0;
+        creator_ = {};
+        if (fresh && !hello) creator_.prepare(std::move(command.character_name));
         game->ProcessEvent(travel, frame.data());
         return std::nullopt;
     }
@@ -212,6 +214,27 @@ public:
         auto* save = read_slot(command.slot);
         return save_matches(save, command.campaign) && write_slot(save, command.destination);
     }
+
+    /// Scope defaults and name handling to the live campaign widget owned by this process.
+    void character_screen(UObject* widget, bool opening) {
+        if (!active() || GetCurrentThreadId() != owner_thread_) return;
+        if (!opening) {
+            creator_.close(widget);
+            return;
+        }
+        auto* game = instance();
+        if (game && game_instance(widget->GetWorld()) == game && campaign_ == Campaign::deep &&
+            menu_ui::is_a(widget, L"/Game/MadeInAbyss/UI/Making/WBP_MakingLayout.WBP_MakingLayout_C"))
+            creator_.open(widget, game);
+    }
+
+    /// Reject recursive focus changes only in the multiplayer character editor.
+    bool defer_name_click(UObject* widget, UFunction* call, void* frame) {
+        return active() && GetCurrentThreadId() == owner_thread_ && creator_.defer_click(widget, call, frame);
+    }
+
+    /// Service the edit when no multiplayer overlay owns focus.
+    void finish_name_edit() { creator_.flush_edit(); }
 
     /// Native return to title is the only point where numbered single-player saves resume.
     std::optional<ServerSaveResult> update(UWorld* world, GameBridge::Log log) {
@@ -451,6 +474,7 @@ private:
         }
         active_.store(false);
         intro_until_ = 0;
+        creator_ = {};
         completions_.clear();
         slot_.clear();
         campaign_ = Campaign::unknown;
@@ -548,6 +572,7 @@ private:
     std::wstring slot_;
     Campaign campaign_{};
     std::optional<PendingLaunch> launch_;
+    CharacterCreation creator_; ///< Only the current local character can supply editable defaults.
     ULONGLONG intro_until_{}; ///< Short wait for the stock opening movie, zero outside a fresh Deep arrival.
     std::vector<StockCompletion> completions_;
     std::int32_t old_title_index_{};

@@ -419,32 +419,39 @@ bool set_cursor_visible(UObject* controller, bool visible) {
     return true;
 }
 
-/// Passes a string to a reflected text parameter using UE4.25's FText lifetime and size.
-bool send_text(UObject* widget, UFunction* call, const wchar_t* parameter, const wchar_t* label) {
-    if (!usable(widget) || !call || call->GetParmsSize() > 32) return false;
+/// Copies an engine-owned FText into an initialized widget property or function parameter.
+bool write_text(FProperty* text, void* target, const wchar_t* label) {
     auto* convert = function(L"/Script/Engine.KismetTextLibrary:Conv_StringToText", 2, 48, true);
     auto* library = find(L"/Script/Engine.Default__KismetTextLibrary");
     auto* input = convert ? scalar(convert, L"InString", L"StrProperty", sizeof(FString), convert->GetParmsSize()) : nullptr;
     auto* output = text_parameter(convert, L"ReturnValue");
-    auto* text = text_parameter(call, parameter);
     if (!input || !output || !text || !usable(library) || library->GetClassPrivate() != convert->GetOuterPrivate()) {
         return false;
     }
     const FString source{label};
     alignas(16) std::array<std::byte, 48> conversion{};
-    alignas(16) std::array<std::byte, 32> frame{};
     input->InitializeValue_InContainer(conversion.data());
     output->InitializeValue_InContainer(conversion.data());
     input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(conversion.data()), &source);
     library->ProcessEvent(convert, conversion.data());
-    text->InitializeValue_InContainer(frame.data());
-    text->CopyCompleteValue(text->ContainerPtrToValuePtr<void>(frame.data()),
+    text->CopyCompleteValue(text->ContainerPtrToValuePtr<void>(target),
                             output->ContainerPtrToValuePtr<void>(conversion.data()));
-    widget->ProcessEvent(call, frame.data());
-    text->DestroyValue_InContainer(frame.data());
     output->DestroyValue_InContainer(conversion.data());
     input->DestroyValue_InContainer(conversion.data());
     return true;
+}
+
+/// Passes a string to a reflected text parameter using UE4.25's FText lifetime and size.
+bool send_text(UObject* widget, UFunction* call, const wchar_t* parameter, const wchar_t* label) {
+    if (!usable(widget) || !call || call->GetParmsSize() > 32) return false;
+    auto* text = text_parameter(call, parameter);
+    if (!text) return false;
+    alignas(16) std::array<std::byte, 32> frame{};
+    text->InitializeValue_InContainer(frame.data());
+    const bool ready = write_text(text, frame.data(), label);
+    if (ready) widget->ProcessEvent(call, frame.data());
+    text->DestroyValue_InContainer(frame.data());
+    return ready;
 }
 
 /// Uses the resident retail footer so the game chooses the current keyboard or pad glyphs.

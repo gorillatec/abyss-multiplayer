@@ -1078,7 +1078,7 @@ UObject* capture_wall_clip(AnimRow state, UObject* anim, UObject* skeleton) {
 }
 
 /// Chooses the stock loop from the same BlendSpace and speed input as the local Seeker graph.
-UObject* capture_locomotion_clip(AActor* player) {
+UObject* capture_locomotion_clip(AActor* player, bool stationary) {
     auto* mesh = object_field(player, L"Mesh");
     auto* anim = animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
     auto* seeker = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAnimSeekerBase"));
@@ -1104,7 +1104,8 @@ UObject* capture_locomotion_clip(AActor* player) {
     }
     const auto& poses = *samples;
     std::size_t sample = 0; // The authored neutral pose is always at zero input.
-    if (*speed > 0.025f) {
+    // A room selection can leave the animation graph's Speed on its last walking sample.
+    if (!stationary && *speed > 0.025f) {
         if (!poses[1].second) {
             return nullptr;
         }
@@ -1419,17 +1420,24 @@ void advance_gait(MontagePlayback& playback, ULONGLONG elapsed, float initial_ph
 }
 
 /// Only stock moving ground loops share a foot cycle across clip changes.
-bool grounded_step_cycle(UObject* clip) {
-    const auto name = clip->GetName();
-    if (!name.starts_with(L"A_Seeker_") || name.find(L"WallClimb") != std::wstring::npos) return false;
-    constexpr std::wstring_view steps[]{L"_Walk", L"_Jog", L"_Run", L"_Dash"};
+bool grounded_step_cycle(std::string_view path) {
+    const auto name = path.substr(path.rfind('.') + 1); // The stock object name follows its package path.
+    if (!name.starts_with("A_Seeker_") || name.find("WallClimb") != std::string_view::npos) return false;
+    constexpr std::string_view steps[]{"_Walk", "_Jog", "_Run", "_Dash"};
     for (const auto step : steps) {
         const auto start = name.find(step);
-        if (start == std::wstring::npos) continue;
+        if (start == std::string_view::npos) continue;
         const auto end = start + step.size();
-        if (end == name.size() || name[end] == L'_') return true;
+        if (end == name.size() || name[end] == '_') return true;
     }
     return false;
+}
+
+/// A held pose still carries its reliable loop. Retire footsteps so the peer can use its stock idle.
+void settle_locomotion(LocalPlayer& player) {
+    player.pose.velocity = {};
+    if (player.locomotion_animation && grounded_step_cycle(*player.locomotion_animation))
+        player.locomotion_animation.reset();
 }
 
 /// Recognizes the stock upright loops without treating climb or jump poses as grounded.
@@ -4767,6 +4775,7 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
 #include "companion_visual.inc"
 #include "player_reflections.inc"
 #include "player_checkpoint_native.inc"
+#include "player_colors.inc"
 #include "player_checkpoint_live.inc"
 #include "player_status_particles.inc"
 
@@ -4991,6 +5000,7 @@ struct GameBridge::Impl {
     FWeakObjectPtr captured_locomotion_clip; // Cached stock movement loop selected by the active graph.
     std::shared_ptr<const std::string> locomotion_animation; // Reused until the stock locomotion loop changes.
     ULONGLONG next_locomotion_sample{}; // Bounds reflected locomotion lookups.
+    ULONGLONG last_motion_at{}; ///< Preserve the current gait through brief zero-speed turns.
     std::shared_ptr<const ActionAnimation> captured_action; // Reused until an action transition.
     EffectIdentity capture_montage; // Distinguishes montages that share a stock sequence.
     EffectIdentity capture_sequence; // Keeps one action instance even when a stock asset has no weak serial.
@@ -5060,6 +5070,8 @@ struct GameBridge::Impl {
             CharacterAppearance current{};
             current.meshes[0] = mesh_path(look.asset);
             if (!current.meshes[0].empty()) {
+                if (campaign == Campaign::deep && current.meshes[0].starts_with(player_colors::SeekerMeshes))
+                    current.colors = player_colors::capture(actor);
                 for (std::size_t slot = 1; slot < look.parts.size(); ++slot) {
                     current.meshes[slot] = mesh_path(look.parts[slot].asset);
                 }
@@ -5072,10 +5084,12 @@ struct GameBridge::Impl {
     }
 
     /// Publishes a stock loop change independently of equipment and one-shot actions.
-    std::shared_ptr<const std::string> local_locomotion_animation(AActor* actor, ULONGLONG now) {
+    std::shared_ptr<const std::string> local_locomotion_animation(AActor* actor, const Velocity& velocity, ULONGLONG now) {
+        constexpr ULONGLONG SettleMs = 150; // Longer than the pose buffer's prediction and correction interval.
+        if (velocity != Velocity{}) last_motion_at = now;
         if (now >= next_locomotion_sample) {
             next_locomotion_sample = now + 32;
-            if (auto* clip = capture_locomotion_clip(actor); !clip) {
+            if (auto* clip = capture_locomotion_clip(actor, now - last_motion_at >= SettleMs); !clip) {
                 locomotion_animation.reset();
                 captured_locomotion_clip = FWeakObjectPtr{};
             } else if (captured_locomotion_clip.Get() != clip || !locomotion_animation) {
@@ -5750,6 +5764,7 @@ struct GameBridge::Impl {
         locomotion_animation.reset();
         captured_locomotion_clip = FWeakObjectPtr{};
         next_locomotion_sample = 0;
+        last_motion_at = 0;
         captured_action.reset();
         capture_montage = {};
         capture_sequence = {};
@@ -6021,7 +6036,7 @@ struct GameBridge::Impl {
             LocalPlayer restored{map, pose, level, campaign, local_appearance(actor, pose, now),
                                  local_held_item(actor, now), local_action_animation(actor, now),
                                  local_effects(actor, now), local_health(actor, now),
-                                 local_locomotion_animation(actor, now), sampled_vitals};
+                                 local_locomotion_animation(actor, pose.velocity, now), sampled_vitals};
             restored.stock = sampled_stock;
             restored.live = sampled_live;
             finish_restore(request->generation, std::move(restored), now, gauges_restored && stock_restored && live_restored);
@@ -6181,7 +6196,7 @@ struct GameBridge::Impl {
         }
         bool bound = clip && proxy.clip.Get() == clip;
         if (clip && !bound) {
-            const bool steps = length && grounded_step_cycle(clip);
+            const bool steps = length && (stock_loop ? grounded_step_cycle(stock_path) : grounded_step_cycle(action_path(clip)));
             const auto marker = steps ? right_foot_phase(clip, *length) : std::nullopt;
             float phase{}; // First ground step starts at the authored clip opening.
             if (steps && proxy.step_cycle && !proxy.montage.disabled && proxy.montage.length > 0.0f) {
@@ -6272,6 +6287,7 @@ struct GameBridge::Impl {
                 proxy.parts[index] = spawn_part(world, type, component, aligned(peer.pose, display_offset), look.parts[index]);
             }
         }
+        player_colors::apply(proxy, component);
         proxies.emplace(peer.peer, proxy);
         if (log) {
             log("Remote player body created on the current map.");
@@ -6573,7 +6589,12 @@ struct GameBridge::Impl {
                     static const FName start(L"ASSequenceStart", FNAME_Add);
                     static const FName placed(L"ASResetLocationInfo", FNAME_Add);
                     const auto& name = event->GetNamePrivate();
-                    if (name == start) hide_party_hud(true);
+                    if (name == start) {
+                        hide_party_hud(true);
+                        // SelectRoom disables input and starts this sequence before pawn ticks can stop.
+                        const std::unique_lock lock(mailbox, std::try_to_lock);
+                        if (lock && local) settle_locomotion(*local);
+                    }
                     if (name == start || name == placed) suspend_party_contact(game_time_ms());
                 }
                 return;
@@ -7146,7 +7167,9 @@ struct GameBridge::Impl {
             current.held_item = local_held_item(actor, now);
             current.action_animation = local_action_animation(actor, now);
             current.effects = local_effects(actor, now);
-            current.locomotion_animation = local_locomotion_animation(actor, now);
+            current.locomotion_animation = local_locomotion_animation(actor, pose.velocity, now);
+            // A room choice can remain open after the initial sequence stops owning the pawn.
+            if (stock_menu_flag(controller, L"bIsChgMapBusy")) settle_locomotion(current);
             current.companions = companion_capture.sample(actor, now);
         }
         const auto attack = current.action_animation ? current.action_animation->instance : 0;
@@ -7252,7 +7275,7 @@ struct GameBridge::Impl {
                 local = std::move(current);
                 local_at = now;
             } else if (local) {
-                local->pose.velocity = {};
+                settle_locomotion(*local);
             }
             if (retry_pawn || same_retry || (death && (map != death->map || campaign != death->campaign))) {
                 player_death.reset();
@@ -8405,7 +8428,7 @@ std::optional<LocalPlayer> GameBridge::local_player(RetryHold* retry) const {
     }
     auto player = impl_->local;
     if (player && game_time_ms() - impl_->local_at >= PawnTickGap) {
-        player->pose.velocity = {};
+        settle_locomotion(*player);
     }
     return player;
 }

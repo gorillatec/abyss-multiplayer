@@ -534,6 +534,10 @@ void append_assets(std::vector<std::uint8_t>& bytes, const CharacterAppearance& 
     for (const auto& path : assets.meshes) {
         append_text(bytes, path);
     }
+    if (assets.colors) {
+        const auto& c = *assets.colors;
+        bytes.insert(bytes.end(), {c.skin, c.hair, c.left_eye, c.right_eye, c.inner});
+    }
 }
 
 /// An absent item or action uses an empty payload, which reliably clears the old value.
@@ -833,6 +837,12 @@ std::shared_ptr<const CharacterAppearance> read_assets(Reader& reader) {
             return {};
         }
     }
+    // This description is the final field in the reliable outfit, companion and body messages.
+    if (!reader.empty()) {
+        auto& c = assets->colors.emplace();
+        if (!reader.read(c.skin) || !reader.read(c.hair) || !reader.read(c.left_eye) ||
+            !reader.read(c.right_eye) || !reader.read(c.inner) || !c.valid()) return {};
+    }
     return reader.empty() && !assets->meshes[0].empty() ? assets : nullptr;
 }
 
@@ -964,7 +974,7 @@ std::uint32_t advance(std::uint32_t& generation) {
 /// Supports the exact stock asset roots and requires a real character body.
 bool valid_companion_assets(const std::shared_ptr<const CharacterAppearance>& assets) {
     constexpr std::string_view Characters = "/Game/MadeInAbyss/Characters/";
-    return assets && std::string_view(assets->meshes[0]).substr(0, Characters.size()) == Characters &&
+    return assets && !assets->colors && std::string_view(assets->meshes[0]).substr(0, Characters.size()) == Characters &&
            std::all_of(assets->meshes.begin(), assets->meshes.end(), valid_asset);
 }
 
@@ -1930,6 +1940,7 @@ void Session::forward_assets(PeerId subject, const Presence& presence, std::uint
 
 void Session::publish_local_assets(const std::shared_ptr<const CharacterAppearance>& assets) {
     if (!assets || assets->meshes[0].empty() || assets == local_.appearance_assets ||
+        (assets->colors && !assets->colors->valid()) ||
         (local_.appearance_assets && *assets == *local_.appearance_assets) ||
         !std::all_of(assets->meshes.begin(), assets->meshes.end(), valid_asset)) {
         return;

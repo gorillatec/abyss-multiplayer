@@ -49,11 +49,29 @@ struct Pose {
 /// Stock mesh slots replicated only when entering view or changing equipment.
 enum class MeshSlot : std::size_t { body, face, hair, hat, tops, bottoms, gloves, boots, backpack, count };
 
+/// Stock creator palette indices. Mesh IDs already identify the face, hairstyle and outfit.
+struct SeekerColors {
+    std::uint8_t skin{}, hair{}, left_eye{}, right_eye{}, inner{};
+    bool operator==(const SeekerColors& other) const {
+        return skin == other.skin && hair == other.hair && left_eye == other.left_eye &&
+               right_eye == other.right_eye && inner == other.inner;
+    }
+
+    /// Only choices exposed by the Deep character editor are valid.
+    bool valid() const {
+        return skin >= 1 && skin <= 6 && hair >= 1 && hair <= 10 && left_eye >= 1 && left_eye <= 8 &&
+               right_eye >= 1 && right_eye <= 8 && inner >= 1 && inner <= 6;
+    }
+};
+
 /// Unreal asset paths resolved on the receiving machine.
 struct CharacterAppearance {
     std::array<std::string, static_cast<std::size_t>(MeshSlot::count)> meshes; ///< Empty entries are unused slots.
+    std::optional<SeekerColors> colors; ///< Named characters retain their authored materials.
     /// Compares outfit contents so equivalent captures do not resend.
-    bool operator==(const CharacterAppearance& other) const { return meshes == other.meshes; }
+    bool operator==(const CharacterAppearance& other) const {
+        return meshes == other.meshes && colors == other.colors;
+    }
 };
 
 /// Bounds the relative key for stock Seeker locomotion blend spaces.

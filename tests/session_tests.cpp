@@ -4918,6 +4918,49 @@ void each_guest_gets_nearby_loot() {
             "walking into a different area reconciles the guest window without a map reload");
 }
 
+/// A temporary pick must reach the host before contact even if the fruit is already back on the next tick.
+void mines_while_holding_fruit() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto player = melee_player(1, true);
+    player.action_animation.reset();
+    const auto pick = player.held_item;
+    auto fruit = std::make_shared<HeldItemAppearance>();
+    fruit->mesh = StockAppleMesh;
+    fruit->skeletal = true;
+    fruit->socket = "R_Weapon";
+    player.held_item = fruit;
+    auto bag = std::make_shared<PlayerStockCheckpoint>();
+    bag->selected_item = 3901;
+    bag->bags[0] = {{3901, 3, -1}, {4396, 1, 8}};
+    player.stock = bag;
+    for (auto peer : {Host, A, B}) net.sessions[peer].update(player, 0);
+    net.flush();
+    const LootVisual ore{91, LootKind::ore, 0, "/Game/MadeInAbyss/Maps/Gimmicks/005/S_Gm005_A.S_Gm005_A",
+                         player.pose, LootBodyTransform{{1, 12, -22}, {10, 60, 0}}, 0, TestPickupReach};
+    host.update_loot({First, {ore}});
+    net.flush();
+    require(!guest.submit_loot_claim(ore.id), "fruit alone cannot break the ore");
+    player.held_item = pick;
+    guest.update(player, 100);
+    require(guest.submit_loot_claim(ore.id) && !guest.submit_loot_claim(ore.id), "one claim at temporary pick contact");
+    player.held_item = fruit;
+    guest.update(player, 200);
+    net.flush();
+    const auto claims = host.take_loot_claims();
+    require(claims.size() == 1 && claims.front().id == ore.id && claims.front().peer == A,
+            "the host sees the temporary tool before the claim and restoration");
+    for (auto peer : {Host, B}) {
+        const auto remote = visible(net.sessions[peer], A);
+        require(remote && remote->held_item && *remote->held_item == *fruit, "viewers see the original fruit again");
+    }
+    require(host.send_loot_grant({A, First, ore.id, {{4701, 1, -1}}}), "the host commits Hard Stone");
+    net.flush();
+    require(guest.take_loot_grants().size() == 1 && guest.visible_loot().items.empty() &&
+            net.sessions[B].visible_loot().items.empty(), "one award and shared rock removal");
+}
+
 // A host wall ore uses the reliable loot roster and can pay only one equipped guest.
 void shares_host_ore() {
     Network net{A, B, C};
@@ -6544,6 +6587,7 @@ int main() {
     large_loot_window();
     each_guest_gets_nearby_loot();
     shares_host_ore();
+    mines_while_holding_fruit();
     replicates_loot_deltas();
     replicates_collected_plants();
     replicates_stock_gather_sparkles();

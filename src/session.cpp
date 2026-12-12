@@ -409,11 +409,8 @@ float stock_melee_damage(const ActionAnimation* action, const HeldItemAppearance
 /// Accepts a held stock Pickel or a selected backpack Pickel when the game hides its mesh.
 bool loot_tool_ready(LootKind kind, const HeldItemAppearance* item, const PlayerStockCheckpoint* stock) {
     if (kind != LootKind::ore) return true;
-    if (item) {
-        const auto id = stock_melee_item_id(item);
-        return id >= 4396 && id <= 4402;
-    }
-    if (!stock || stock->selected_item < 4396 || stock->selected_item > 4402) return false;
+    if (item) return mining_pick(stock_melee_item_id(item));
+    if (!stock || !mining_pick(stock->selected_item)) return false;
     const auto& backpack = stock->bags[0];
     return backpack.size() <= MaxSavedItemsPerBag && std::any_of(backpack.begin(), backpack.end(),
         [id = stock->selected_item](const PlayerSavedItem& entry) { return entry.id == id && entry.count > 0; });

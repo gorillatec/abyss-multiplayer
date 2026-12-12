@@ -46,6 +46,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -2591,9 +2592,10 @@ struct EffectIdentity {
 };
 
 #include "multiplayer_menu_widgets.inc"
-#include "multiplayer_menu.inc"
 #include "settings_tab_input.inc"
+#include "multiplayer_menu.inc"
 #include "title_multiplayer_menu.inc"
+#include "pause_multiplayer_menu.inc"
 #include "settings_multiplayer_tab.inc"
 #include "server_save_game.inc"
 #include "player_map_widgets.inc"
@@ -4901,6 +4903,8 @@ struct GameBridge::Impl {
     MultiplayerMenu multiplayer_menu; // Owns the stock-styled F6 widget tree.
     SettingsMultiplayerTab settings_tab; // Adds a page to the current live Settings layout.
     TitleMultiplayerMenu title_multiplayer; // Adds the entry to the live title menu.
+    PauseMultiplayerMenu pause_multiplayer; // Owns the extra row on the live system menu.
+    bool pause_overlay{}; // Keep the stock pause screen mounted while its server panel is open.
     std::atomic<bool> title_multiplayer_ready{false};
     FWeakObjectPtr settings_owner; // Local player controller while the Settings page is active.
     FWeakObjectPtr orth_selector; // The stock destination menu that owns keyboard focus in Orth.
@@ -5670,6 +5674,9 @@ struct GameBridge::Impl {
         next_bird_target_report_ = 0;
         next_grab_check = 0;
         multiplayer_menu.close();
+        pause_overlay = false;
+        pause_multiplayer.clear();
+        title_multiplayer.suspend_panel(false);
         settings_tab.clear();
         menu_surface.store(MenuSurface::closed);
         menu_session_running = false;
@@ -6457,6 +6464,7 @@ struct GameBridge::Impl {
 
     /// Opens or closes multiplayer inside the same Settings layout.
     bool select_settings_tab(bool selected) {
+        settings_key_index = -1;
         if (!selected) {
             multiplayer_menu.close();
             settings_tab.select(false);
@@ -6501,8 +6509,7 @@ struct GameBridge::Impl {
             return false; // Observe actual stock wrap, including each player's own key mapping.
         }
         const auto previous = stock_options_tab_direction(receiver, event, frame);
-        if (!handle_stock_options_reply(event, frame)) return false;
-        if (!previous) return true;
+        if (!previous || !handle_stock_options_reply(event, frame)) return false;
         select_settings_tab(false);
         const int target = *previous ? 3 : 0;
         for (int step = 0; step < 3 && settings_tab.current_stock_index() != target; ++step) {
@@ -6524,10 +6531,14 @@ struct GameBridge::Impl {
         static const FName construct(L"Construct", FNAME_Add);
         static const FName destruct(L"Destruct", FNAME_Add);
         static const FName key_down(L"OnKeyDown", FNAME_Add);
+        static const FName changed(L"SetOptionList", FNAME_Add);
         if (event->GetNamePrivate() == construct) {
             if (settings_tab.selected() && settings_tab.root() != receiver) select_settings_tab(false);
             auto* owner = SettingsMultiplayerTab::owning_player(receiver);
             if (settings_tab.attach(receiver, owner)) report("Multiplayer Options tab attached to stock Settings.");
+        } else if (event->GetNamePrivate() == changed && settings_tab.root() == receiver && settings_tab.selected()) {
+            // A stock tab click (including PCControls) switches lists without sending a shoulder key.
+            select_settings_tab(false);
         } else if (event->GetNamePrivate() == destruct && settings_tab.root() == receiver) {
             settings_key_index = -1;
             if (settings_tab.selected()) select_settings_tab(false);
@@ -6542,6 +6553,44 @@ struct GameBridge::Impl {
     }
 
     UObject* title_owner() const { return title_multiplayer.owner(); }
+
+    /// Use the native menu assignments before Slate treats Space as a button click.
+    bool before_menu_key(UObject* receiver, UFunction* event, void* frame) {
+        static const FName preview(L"OnPreviewKeyDown", FNAME_Add);
+        static const FName down(L"OnKeyDown", FNAME_Add);
+        if (!event || !frame || !active.load()) return false;
+        const auto name = event->GetNamePrivate();
+        if (name != preview && name != down) return false;
+        const auto thread = game_thread.load();
+        if (thread && thread != GetCurrentThreadId()) return false;
+        if (!multiplayer_menu.visible()) {
+            if (receiver != pause_multiplayer.root() || name != down) return false;
+            bool activate{};
+            const bool handled = pause_multiplayer.before_key(receiver, event, frame, activate);
+            if (activate) open_pause_multiplayer();
+            return handled;
+        }
+        const bool settings_key = settings_tab.selected() && name == down && receiver == settings_tab.root();
+        if (receiver != multiplayer_menu.shell() && !settings_key) {
+            // Do not let underlying title or pause bindings load a save or return to title.
+            return name == down && (receiver == title_multiplayer.root() || receiver == pause_multiplayer.root()) &&
+                   handle_stock_options_reply(event, frame);
+        }
+        const auto direction = stock_menu_assignment(event, frame, true);
+        const auto button = direction ? std::uint8_t{} : stock_menu_assignment(event, frame, false);
+        if ((!direction && !button) || (multiplayer_menu.editing() && button != 1)) return false;
+        if (!handle_stock_options_reply(event, frame)) return false;
+        if (direction || !stock_menu_repeat(event, frame)) multiplayer_menu.key(direction, button);
+        return true;
+    }
+
+    /// The stock system menu can pause pawn ticks. Use the engine tick until the overlay closes.
+    void open_pause_multiplayer() {
+        if (pause_overlay || multiplayer_menu.visible() || !pause_multiplayer.owner()) return;
+        pause_overlay = true;
+        menu_toggle_until.store(game_time_ms() + 1000);
+        play_menu_sound(0);
+    }
 
     /// Routes title-screen selection into the same widget used by the F6 shortcut.
     void open_title_multiplayer() {
@@ -6608,7 +6657,7 @@ struct GameBridge::Impl {
             view = menu_view;
         }
         if (!view) return;
-        multiplayer_menu.tick(controller, toggle, close, escape, view, log);
+        multiplayer_menu.tick(controller, toggle, close, escape, view, log, pause_overlay);
         auto commands = multiplayer_menu.take_commands();
         if (!multiplayer_menu.visible()) {
             if (settings_tab.selected()) select_settings_tab(false);
@@ -6627,6 +6676,19 @@ struct GameBridge::Impl {
 
     /// Pumps the title overlay without waiting for a gameplay pawn and restores stock focus on close.
     void tick_title_menu() {
+        if (pause_overlay) {
+            auto* owner = pause_multiplayer.owner();
+            if (owner && pause_multiplayer.root()) tick_multiplayer_menu(owner);
+            else {
+                multiplayer_menu.close();
+                menu_toggle_until.store(0);
+                menu_surface.store(MenuSurface::closed);
+            }
+            pause_overlay = multiplayer_menu.visible();
+            pause_multiplayer.suspend_panel(pause_overlay);
+            if (!pause_overlay && owner) pause_multiplayer.restore_focus();
+            return;
+        }
         const bool settings_visible = settings_tab.selected() ||
             menu_ui::button_state(settings_tab.root(), L"/Script/UMG.UserWidget:IsInViewport");
         if (!map && !settings_visible) {
@@ -6644,6 +6706,7 @@ struct GameBridge::Impl {
         if (!owner) return;
         const bool was_open = multiplayer_menu.visible();
         tick_multiplayer_menu(owner);
+        if (root) title_multiplayer.suspend_panel(multiplayer_menu.visible());
         if (!was_open || multiplayer_menu.visible()) return;
         if (root) {
             title_multiplayer.restore_focus();
@@ -6819,7 +6882,7 @@ struct GameBridge::Impl {
             if (!shared_menu_world) clear_local_presentation();
             sync_stock_menu_pause(actor);
         }
-        if (map && !settings_tab.selected()) tick_multiplayer_menu(controller);
+        if (map && !settings_tab.selected() && !pause_overlay) tick_multiplayer_menu(controller);
         if (!map || restore_player(actor, world, now)) {
             if (carrying_bird || !bird_pursuits.empty()) { clear_bird_pursuits(); next_enemy_capture = 0; }
             cancel_loot_action();
@@ -7916,7 +7979,7 @@ void GameBridge::start() {
             try { shared->before_stock_title(receiver, notify); }
             catch (...) { shared->report("Could not restore the stock title save state."); }
             try {
-                if (shared->before_title_key(receiver, notify, frame)) {
+                if (shared->before_menu_key(receiver, notify, frame) || shared->before_title_key(receiver, notify, frame)) {
                     hook.PreventOriginalFunctionCall();
                     return;
                 }
@@ -7951,6 +8014,12 @@ void GameBridge::start() {
                 try { shared->after_settings_event(receiver, notify); }
                 catch (...) { shared->report("Could not update the Multiplayer Options tab."); }
                 const auto thread = shared->game_thread.load();
+                if (shared->active.load() && (!thread || thread == GetCurrentThreadId())) {
+                    try {
+                        if (shared->pause_multiplayer.after_event(receiver, notify, frame, shared->log))
+                            shared->open_pause_multiplayer();
+                    } catch (...) { shared->report("Could not update the pause Multiplayer row."); }
+                }
                 if (shared->active.load() && shared->menu_surface.load() != Impl::MenuSurface::closed &&
                     (!thread || thread == GetCurrentThreadId())) {
                     try { shared->multiplayer_menu.button_event(receiver, notify); }
@@ -8005,6 +8074,7 @@ void GameBridge::stop() {
         if (tick != Hook::ERROR_ID) impl_->cleanup_tick.store(tick);
     } else if (thread) {
         impl_->multiplayer_menu.close();
+        impl_->pause_multiplayer.clear();
         impl_->title_multiplayer.clear();
         impl_->title_multiplayer_ready.store(false);
         impl_->settings_tab.clear();

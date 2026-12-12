@@ -5,6 +5,59 @@ bool stock_options_can_copy_input() {
            FProperty::VTableLayoutMap.contains(L"DestroyValueInternal");
 }
 
+/// Resolve the retail UI bindings in the player's current keyboard or gamepad layout.
+std::uint8_t stock_menu_assignment(UFunction* event, void* incoming, bool direction) {
+    if (!event || !incoming || !stock_options_can_copy_input()) return 0;
+    alignas(16) std::array<std::byte, 64> frame{};
+    auto* call = function(direction ? L"/Script/MadeInAbyss.UIUtilities:SelectDPadAssignWithMask"
+                                    : L"/Script/MadeInAbyss.UIUtilities:SelectButtonAssignWithMask",
+                          3, frame.size(), true);
+    auto* library = find(L"/Script/MadeInAbyss.Default__UIUtilities");
+    if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return 0;
+    const auto bytes = call->GetParmsSize();
+    constexpr auto key = L"/Script/SlateCore.KeyEvent";
+    const auto from = menu_ui::struct_storage(event, incoming, event->GetParmsSize(), L"InKeyEvent", key);
+    const auto to = menu_ui::struct_storage(call, frame.data(), bytes, L"KeyEvent", key);
+    auto* mask = scalar(call, L"MaskFlag", L"IntProperty", sizeof(int), bytes);
+    auto* result = scalar(call, direction ? L"DPadAssign" : L"ButtonAssign", L"EnumProperty", 1, bytes);
+    if (!from.field || !to.field || !mask || !result) return 0;
+    *mask->ContainerPtrToValuePtr<int>(frame.data()) = direction ? 15 : 3; // All directions or OK/Cancel.
+    to.field->InitializeValue(to.data);
+    to.field->CopyCompleteValue(to.data, from.data);
+    library->ProcessEvent(call, frame.data());
+    to.field->DestroyValue(to.data);
+    return *result->ContainerPtrToValuePtr<std::uint8_t>(frame.data());
+}
+
+/// Let held directions scroll, but do not let a held confirm key accept a second dialog.
+bool stock_menu_repeat(UFunction* event, void* incoming) {
+    alignas(16) std::array<std::byte, 48> frame{};
+    auto* call = function(L"/Script/Engine.KismetInputLibrary:InputEvent_IsRepeat", 2, frame.size(), true);
+    auto* library = find(L"/Script/Engine.Default__KismetInputLibrary");
+    if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return false;
+    const auto key = menu_ui::struct_storage(event, incoming, event->GetParmsSize(), L"InKeyEvent", L"/Script/SlateCore.KeyEvent");
+    const auto base = menu_ui::struct_storage(call, frame.data(), call->GetParmsSize(), L"Input", L"/Script/SlateCore.InputEvent");
+    auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
+    if (!key.field || !base.field || !result || !key.type->IsChildOf(base.type)) return false;
+    base.field->InitializeValue(base.data);
+    base.field->CopyCompleteValue(base.data, key.data);
+    library->ProcessEvent(call, frame.data());
+    base.field->DestroyValue(base.data);
+    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+}
+
+/// Play one stock ESystemSeKind cue after handling a menu action.
+void play_menu_sound(std::uint8_t sound) {
+    auto* call = function(L"/Script/MadeInAbyss.LibSound:PlaySystemSe", 2, 16, true);
+    auto* library = find(L"/Script/MadeInAbyss.Default__LibSound");
+    if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return;
+    auto* kind = scalar(call, L"Kind", L"EnumProperty", sizeof(sound), call->GetParmsSize());
+    if (!kind) return;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *kind->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = sound;
+    library->ProcessEvent(call, frame.data());
+}
+
 /// Resolves the same tab controls as the stock Settings keyboard and controller handler.
 std::optional<bool> stock_options_tab_direction(UObject* layout, UFunction* on_key_down, void* frame) {
     if (!usable(layout) || !on_key_down || !frame || !stock_options_can_copy_input() ||

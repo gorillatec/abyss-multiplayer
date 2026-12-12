@@ -167,6 +167,7 @@ public:
 
     /// Restores the native list and pointer after the title layout is removed.
     void clear() {
+        suspend_panel(false);
         select(false);
         remove(added_.Get());
         for (const auto& widget : hit_test_changed_) set_visibility(widget.Get(), 3);
@@ -184,6 +185,27 @@ public:
         return player && world && player->GetWorld() == world ? player : nullptr;
     }
     bool available() const { return interactive(); }
+
+    /// Hide only the panel polled by PCControls while the multiplayer overlay owns input.
+    void suspend_panel(bool suspend) {
+        if (suspend == panel_visibility_.has_value()) return;
+        if (!suspend) {
+            const auto previous = *panel_visibility_;
+            panel_visibility_.reset();
+            auto* panel = std::exchange(suspended_panel_, FWeakObjectPtr{}).Get();
+            if (usable(panel)) set_visibility(panel, previous);
+            return;
+        }
+        auto* panel = object_field(root(), L"WBP_TitleMenuPanel");
+        if (!usable(panel)) return;
+        auto* field = scalar(panel, L"Visibility", L"EnumProperty", 1,
+                             panel->GetClassPrivate()->GetPropertiesSize());
+        if (!field) return;
+        const auto previous = *field->ContainerPtrToValuePtr<std::uint8_t>(panel);
+        if (previous == 1 || previous == 2) return; // Already collapsed or hidden by the game.
+        suspended_panel_ = panel;
+        if (suspended_panel_.Get() == panel && set_visibility(panel, 2)) panel_visibility_ = previous;
+    }
 
     /// Routes the click from the real UMG button, including its normal Slate activation.
     bool clicked(UObject* receiver, UFunction* event) const {
@@ -237,7 +259,7 @@ public:
 
     /// Returns input to the native title layout after F6 closes.
     void restore_focus() const {
-        if (!root() || !owner() || object_field(root(), L"SubWidget")) return;
+        if (!owner() || !interactive()) return;
         menu_ui::set_input_mode(owner(), root(), true);
         menu_ui::no_args(root(), L"/Script/UMG.Widget:SetKeyboardFocus");
     }
@@ -248,14 +270,7 @@ public:
 private:
     /// Plays the game's native cue only for input handled by the injected row.
     static void play_sound(TitleSound sound) {
-        auto* call = function(L"/Script/MadeInAbyss.LibSound:PlaySystemSe", 2, 16, true);
-        auto* library = find(L"/Script/MadeInAbyss.Default__LibSound");
-        if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return;
-        auto* kind = scalar(call, L"Kind", L"EnumProperty", sizeof(std::uint8_t), call->GetParmsSize());
-        if (!kind) return;
-        alignas(16) std::array<std::byte, 16> frame{};
-        *kind->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = static_cast<std::uint8_t>(sound);
-        library->ProcessEvent(call, frame.data());
+        play_menu_sound(static_cast<std::uint8_t>(sound));
     }
 
     /// Reports an attachment failure once while that condition persists.
@@ -500,6 +515,8 @@ private:
     std::array<FWeakObjectPtr, 5> hit_test_changed_{};
     std::array<float, 2> panel_size_{}, panel_position_{}, box_size_{};
     std::optional<bool> previous_cursor_;
+    FWeakObjectPtr suspended_panel_; ///< Only restore the exact panel hidden on entry.
+    std::optional<std::uint8_t> panel_visibility_; ///< Stock ESlateVisibility before F6 opened.
     const char* last_failure_{};
     std::uint64_t next_probe_{};
     unsigned attempts_{};

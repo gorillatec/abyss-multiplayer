@@ -12,9 +12,11 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 
 ## Play
 
-1. Launch through Steam and choose **Multiplayer** on the title screen or press **F6**. The right side lists public servers. **Join** accepts a pending Steam invite when one is available. Otherwise, select a public server and confirm to join.
+1. Choose **Multiplayer** on the title screen or in the pause menu, or press **F6**. **Join Invite** accepts a pending Steam invite. Otherwise, select a public server on the right and confirm **Join**.
 2. Load the same campaign and meet on the same map. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
-3. Use **Leave** in the menu or press **F8**. If the host leaves, the session ends.
+3. Once connected, press **F6** to see the party. **Exit Menu** returns to the game. Choose **Leave Lobby** or press **F8** to disconnect. If the host leaves, the session ends.
+
+Use the mouse or the game's menu controls. The default keyboard bindings are **W A S D** to move, **Enter** to select, and **Space** or **Backspace** to go back. **Escape** dismisses the topmost dialog or page.
 
 You can see companions that other players bring to the same map. Each companion stays with the player who brought them.
 
@@ -32,11 +34,10 @@ The host saves player checkpoints by Steam account. They include location, facin
 
 - **New Server** starts a public or invite-only lobby. **Load Server** lists your previously hosted worlds by last hosted time. Select a world to start it, change its options, duplicate it, or delete it.
 - Opening a server from the title screen loads your copy of that multiplayer world's save. A new player starts from a fresh save at Orth. Multiplayer worlds appear in **Load Server** and ordinary campaign saves appear in the game's Continue menu.
-- **Multiplayer Options** contains party management, invites, PvP, and named party checkpoints. You can also open it from the game's Settings.
-
-- **New save** captures the party's checkpoints. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.
+- While hosting, open **F6** for **Invite Friends**, **Checkpoints**, and the player list. **Multiplayer Options** lets you change visibility, set PvP, or switch worlds. You can also open it from the game's Settings.
+- Under **Checkpoints**, enter an optional name and choose **New Save** to save the party. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.
 - Click a guest to open **Teleport to me**, **Heal**, **Kick**, and **Ban**. Teleporting requires a loaded character in the same campaign. Click your own player row to heal yourself. Heal refills a living character's health, stamina, and hunger and clears stock harmful conditions.
-- Use **Teleport everyone** to bring over all eligible guests. Use **Banned list** near **Leave** to review bans and unban players. Bans follow Steam accounts across the host's lobbies and game restarts.
+- Open **Multiplayer Options** to **Teleport everyone** or review the **Banned list**. Bans follow Steam accounts across the host's lobbies and game restarts.
 - **PvP** enables combat with the stock Pickel and Machete while players share the host's map. It starts off by default and the host's choice is remembered across lobbies. The same artwork fades between gray for **PvP off** and green for **PvP on**.
 - **Invite Friends** opens Steam's invite dialog. When you open it without a lobby, the mod creates an invite-only world first.
 

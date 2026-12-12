@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.93");
+        ModVersion = STR("0.1.94");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -226,7 +226,8 @@ public:
         for (const auto& command : game_.take_menu_commands()) {
             apply_menu(command, local, now);
         }
-        if (steam_ready_ && game_.public_browser_visible() && now >= next_public_search_) {
+        if (steam_ready_ && role_ == SessionRole::idle && !joining_public_ && !transport_.lobby_pending() &&
+            now >= next_public_search_ && game_.public_browser_visible()) {
             next_public_search_ = now + PublicSearchIntervalMs;
             transport_.browse_public_lobbies();
         }
@@ -377,6 +378,10 @@ private:
         MenuView view;
         const bool hosting = role_ == SessionRole::host;
         view.connected = role_ != SessionRole::idle && !joining_public_;
+        view.hosting = hosting;
+        view.public_game = hosting && transport_.is_public_lobby();
+        view.active_server = hosted_ ? hosted_->id : 0;
+        view.busy = transport_.lobby_pending() || pending_server_save_.has_value() || restoring_;
         view.host_world_ready = hosting && positions_.has_value() && local && !restoring_;
         view.can_change_rules = hosting && (hosted_.has_value() || view.host_world_ready);
         const bool playable = local && local->campaign != Campaign::unknown;
@@ -403,7 +408,7 @@ private:
         }
         view.can_invite = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
                           !transport_.lobby_full() && (hosting || view.can_create);
-        view.can_browse_public = steam_ready_;
+        view.can_browse_public = steam_ready_ && role_ == SessionRole::idle && !view.busy;
         view.pending_invite = steam_ready_ && !transport_.lobby_pending() && role_ == SessionRole::idle &&
                               transport_.has_pending_invite();
         view.joining_public = joining_public_;
@@ -624,7 +629,9 @@ private:
             return;
         }
         if (command.action == MenuAction::browse_public) {
-            if (steam_ready_ && game_.public_browser_visible()) {
+            if (steam_ready_ && role_ == SessionRole::idle && !joining_public_ && !transport_.lobby_pending() &&
+                game_.public_browser_visible()) {
+                public_join_failed_ = false;
                 next_public_search_ = now + PublicSearchIntervalMs;
                 transport_.browse_public_lobbies();
             }

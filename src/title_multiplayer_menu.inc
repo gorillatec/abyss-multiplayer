@@ -169,7 +169,8 @@ public:
         auto* world = owner_world_.Get();
         return player && world && player->GetWorld() == world ? player : nullptr;
     }
-    bool available() const { return interactive(); }
+    /// A suspended title must still pump the overlay through its last fade frame.
+    bool available() const { return suspended() || interactive(); }
     void animate() { if (added_.Get()) motion_.update(); }
     bool suspended() const { return panel_visibility_.has_value(); }
 
@@ -196,6 +197,9 @@ public:
 
     /// Routes the click and hover of the extra row without touching the stock save cursor.
     bool button_event(UObject* receiver, UFunction* event) {
+        static const FName changed(L"SetListFocus", FNAME_Add);
+        if (selected_ && event && event->GetNamePrivate() == changed &&
+            receiver == object_field(root(), L"WBP_TitleMenuPanel")) select(false, false);
         if (!receiver || receiver != button_.Get() || panel_visibility_) return false;
         if (event == menu_ui::click_method()) return interactive();
         if (event == menu_ui::highlight_method() && interactive()) {
@@ -211,6 +215,7 @@ public:
         if (!title_key(receiver, event) || !button_.Get()) return false;
         before_ = -1;
         if (!interactive()) return false;
+        if (selected_ && stock_index() != parked_index_) select(false, false);
         const auto direction = key_assignment(receiver, event, frame, true);
         if (direction == 1 || direction == 2) { // EDPadAssign::PAD_LU / PAD_LD.
             auto* cursor = object_field(receiver, L"ListCursor");
@@ -221,9 +226,10 @@ public:
             if (stock_menu_repeat(event, frame)) return true;
             const int neighbor = direction == 1 ? last : 0;
             const bool parked = current == neighbor;
-            if (!selected_ || parked ||
+            const bool entering = !selected_; // SetListFocus can synchronously clear selected_.
+            if (entering || parked ||
                 menu_ui::focus_choice(cursor, object_field(receiver, L"WBP_TitleMenuPanel"), neighbor)) {
-                select(!selected_, parked);
+                select(entering, parked);
                 play_sound(TitleSound::cursor_move);
             }
             return true;
@@ -399,7 +405,8 @@ private:
     bool interactive() const {
         auto* layout = root();
         auto* box = box_.Get();
-        if (!layout || stock_menu_flag(layout, L"bCheckSkip")) return false;
+        if (!layout || stock_menu_flag(layout, L"bCheckSkip") ||
+            !menu_ui::button_state(layout, L"/Script/MadeInAbyss.PauseUserWidget:GetWidgetPadEnabled")) return false;
         if (auto* subpage = object_field(layout, L"SubWidget"); subpage && in_viewport(subpage)) return false;
         if (!box) return true; // F6 still works when a different title layout prevents inserting the row.
         auto* opacity = scalar(box, L"RenderOpacity", L"FloatProperty", sizeof(float),
@@ -424,6 +431,7 @@ private:
         if (selected_ == selected) return;
         selected_ = selected;
         const int index = stock_index();
+        parked_index_ = selected ? index : -1;
         if ((selected || restore_stock) && index >= 0 && index < static_cast<int>(stock_plates_.size())) {
             set_focus(stock_plates_[static_cast<std::size_t>(index)].Get(), !selected);
         }
@@ -497,6 +505,7 @@ private:
     std::uint64_t next_probe_{};
     unsigned attempts_{};
     int before_{-1};
+    int parked_index_{-1}; ///< Detect a stock selection made while the added row held keyboard focus.
     bool selected_{};
     bool seen_in_viewport_{};
 };

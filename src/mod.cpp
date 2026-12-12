@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.104");
+        ModVersion = STR("0.1.105");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -403,8 +403,8 @@ private:
         view.can_invite = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
                           !transport_.lobby_full() && (hosting || view.can_create);
         view.can_browse_public = steam_ready_ && role_ == SessionRole::idle && !view.busy;
-        view.pending_invite = steam_ready_ && !view.busy && role_ == SessionRole::idle &&
-                              transport_.has_pending_invite();
+        view.pending_invite = steam_ready_ && !view.busy && role_ == SessionRole::idle
+            ? transport_.pending_invite_lobby() : 0;
         view.joining_public = joining_public_;
         view.public_join_failed = public_join_failed_;
         if (view.can_browse_public && game_.public_browser_visible()) {
@@ -652,7 +652,7 @@ private:
         if (command.action == MenuAction::join_public || command.action == MenuAction::accept_invite) {
             if (!steam_ready_ || role_ != SessionRole::idle || joining_public_ || transport_.lobby_pending()) return;
             joining_public_ = command.action == MenuAction::accept_invite
-                ? transport_.join_pending_invite() : transport_.join_public_lobby(command.selection);
+                ? transport_.join_pending_invite(command.selection) : transport_.join_public_lobby(command.selection);
             public_join_failed_ = !joining_public_;
             return;
         }

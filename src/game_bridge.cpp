@@ -6614,7 +6614,7 @@ struct GameBridge::Impl {
             } else {
                 auto* widget_type = static_cast<UClass*>(find(L"/Script/UMG.UserWidget"));
                 if (!usable(widget_type) || !receiver->IsA(widget_type) ||
-                    animation_object(receiver, L"/Script/UMG.UserWidget:GetOwningPlayer") != controller) {
+                    animation_object(receiver, L"/Script/UMG.Widget:GetOwningPlayer") != controller) {
                     return;
                 }
             }
@@ -6625,15 +6625,16 @@ struct GameBridge::Impl {
     }
 
     /// Opens or closes multiplayer inside the same Settings layout.
-    bool select_settings_tab(bool selected) {
+    bool select_settings_tab(bool selected, bool restore_focus = true) {
         settings_key_index = -1;
         if (!selected) {
             multiplayer_menu.close();
-            settings_tab.select(false);
+            settings_tab.select(false, restore_focus);
             settings_owner = FWeakObjectPtr{};
             menu_surface.store(MenuSurface::closed);
             return true;
         }
+        if (multiplayer_menu.visible() || !settings_tab.accepts_input()) return false;
         auto* controller = SettingsMultiplayerTab::owning_player(settings_tab.root());
         if (!controller || !locally_controlled(controller) || !settings_tab.page()) {
             report("Could not open Multiplayer Options without the local Settings controller.");
@@ -6644,6 +6645,7 @@ struct GameBridge::Impl {
             const std::lock_guard lock(mailbox);
             view = menu_view;
         }
+        menu_escape.store(false); // Escape on the previous stock screen belongs to that screen.
         settings_tab.select(true);
         if (!view || !multiplayer_menu.open_in_options(controller, settings_tab.page(), view)) {
             settings_tab.select(false);
@@ -6665,17 +6667,21 @@ struct GameBridge::Impl {
         if (!active.load() || (thread && thread != GetCurrentThreadId())) return false;
         if (settings_tab.root() != receiver &&
             !settings_tab.attach(receiver, SettingsMultiplayerTab::owning_player(receiver))) return false;
-        const auto index = settings_tab.current_stock_index();
+        settings_key_index = -1;
+        if (!settings_tab.accepts_input()) return false;
         if (!settings_tab.selected()) {
-            settings_key_index = index;
+            settings_key_index = settings_tab.current_stock_index();
             return false; // Observe actual stock wrap, including each player's own key mapping.
         }
-        const auto previous = stock_options_tab_direction(receiver, event, frame);
-        if (!previous || !handle_stock_options_reply(event, frame)) return false;
+        const auto action = stock_options_button(receiver, event, frame);
+        if (action == SettingsButton::reset) return handle_stock_options_reply(event, frame);
+        if (action != SettingsButton::previous && action != SettingsButton::next) return false;
+        if (!handle_stock_options_reply(event, frame)) return false;
+        const bool previous = action == SettingsButton::previous;
         select_settings_tab(false);
-        const int target = *previous ? 3 : 0;
+        const int target = previous ? 3 : 0;
         for (int step = 0; step < 3 && settings_tab.current_stock_index() != target; ++step) {
-            if (!move_stock_options_tab(receiver, *previous)) break;
+            if (!move_stock_options_tab(receiver, previous)) break;
         }
         return true;
     }
@@ -6685,7 +6691,7 @@ struct GameBridge::Impl {
         const auto thread = game_thread.load();
         if (!active.load() || !event || (thread && thread != GetCurrentThreadId())) return;
         if (settings_tab.clicked(receiver, event)) {
-            select_settings_tab(!settings_tab.selected());
+            if (!settings_tab.selected() || settings_tab.accepts_input()) select_settings_tab(!settings_tab.selected());
             return;
         }
         settings_tab.update_hover(receiver, event);
@@ -6736,6 +6742,7 @@ struct GameBridge::Impl {
         // The native parent can regain focus during a transition. Route its keys to the visible menu.
         const bool parent = name == down && (receiver == title_multiplayer.root() || receiver == pause_multiplayer.root());
         if (receiver != multiplayer_menu.shell() && !settings_key && !parent) return false;
+        if (settings_tab.selected() && !settings_tab.accepts_input()) return false;
         const auto direction = stock_menu_assignment(event, frame, true);
         const auto button = direction ? std::uint8_t{} : stock_menu_assignment(event, frame, false);
         if ((!direction && !button) || (multiplayer_menu.editing() && button != 1))
@@ -8301,11 +8308,11 @@ void GameBridge::start() {
             catch (...) { shared->report("Could not refresh the title multiplayer menu."); }
             if (!shared->settings_tab.selected()) return;
             try {
-                if (auto* owner = shared->settings_owner.Get(); shared->settings_tab.root() && owner) {
+                if (auto* owner = shared->settings_owner.Get(); owner && shared->settings_tab.accepts_input()) {
                     shared->tick_multiplayer_menu(owner);
                     shared->sync_stock_menu_pause(static_cast<AActor*>(shared->pawn_identity.Get()));
                 } else {
-                    shared->select_settings_tab(false);
+                    shared->select_settings_tab(false, false); // Keep focus on the stock dialog or key capture.
                 }
             } catch (...) { shared->report("Multiplayer Options could not refresh."); }
         }, options(L"Refresh the Settings page during stock pause"));
@@ -8425,7 +8432,7 @@ void GameBridge::request_heal(MapId map, bool self) {
 void GameBridge::request_menu(bool toggle, bool close, bool escape) {
     if (toggle) impl_->menu_toggle_until.store(game_time_ms() + PawnTickGap);
     if (close) impl_->menu_close.store(true);
-    if (escape) impl_->menu_escape.store(true);
+    if (escape && impl_->menu_surface.load() != Impl::MenuSurface::closed) impl_->menu_escape.store(true);
 }
 
 void GameBridge::publish_menu(MenuView view) {

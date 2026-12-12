@@ -64,9 +64,9 @@ public:
                         bool public_lobby = false, bool pvp = false, std::uint64_t server_id = 0,
                         Campaign campaign = Campaign::deep);
     /// Reports a recent invitation for this app. Lobby admission verifies protocol and owner.
-    bool has_pending_invite() const;
-    /// Accepts the newest pending invitation while idle.
-    bool join_pending_invite();
+    PeerId pending_invite_lobby() const;
+    /// Accepts only the invitation displayed when the player pressed Join Invite.
+    bool join_pending_invite(PeerId expected);
     /// Indicates whether Steam has published the lobby hosted by this transport.
     bool is_public_lobby() const;
     /// Changes the current lobby's discoverability and listing together.

@@ -145,6 +145,23 @@ public:
     UObject* page() const { return page_.Get(); }
     bool selected() const { return selected_; }
 
+    /// The stock layout owns input while rebinding a key or displaying a child dialog.
+    bool accepts_input() const {
+        auto* layout = root();
+        auto* panel = panel_.Get();
+        if (!layout || !panel || object_field(layout, L"WorkTabPanel") != panel ||
+            object_field(layout, L"SubWindow")) return false;
+        auto* phase = scalar(layout, L"PadPhase", L"IntProperty", sizeof(int),
+                             layout->GetClassPrivate()->GetPropertiesSize());
+        if (!phase || *phase->ContainerPtrToValuePtr<int>(layout) != 0) return false;
+        auto* body = selected_ ? page() : object_field(layout, L"WBP_OptionListPanel");
+        for (auto* widget : {layout, panel, button_.Get(), body}) {
+            const auto state = visibility_of(widget);
+            if (!state || *state == 1 || *state == 2) return false; // Collapsed or hidden.
+        }
+        return menu_ui::button_state(layout, L"/Script/MadeInAbyss.PauseUserWidget:GetWidgetPadEnabled");
+    }
+
     /// The retail engine declares the owner query on Widget, which Settings inherits.
     static UObject* owning_player(UObject* layout) {
         return animation_object(layout, L"/Script/UMG.Widget:GetOwningPlayer");

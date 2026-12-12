@@ -15,10 +15,11 @@ public:
     /// Park the native cursor on the adjoining plate until the player exits the extra row.
     bool before_key(UObject* receiver, UFunction* event, void* frame, bool& activate) {
         if (receiver != root() || !interactive()) return false;
+        auto* cursor = object_field(receiver, L"ListCursor");
+        const auto current = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex");
+        if (selected_ && current != parked_index_) select(false, false);
         const auto direction = stock_menu_assignment(event, frame, true);
         if (direction == 1 || direction == 2) {
-            auto* cursor = object_field(receiver, L"ListCursor");
-            const auto current = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex");
             const auto last = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListSize") - 1;
             if (current < 0 || current > last) return false;
             const bool up = direction == 1;
@@ -27,8 +28,9 @@ public:
             if (stock_menu_repeat(event, frame)) return true;
             const int neighbor = up ? last : 0;
             const bool parked = current == neighbor;
-            if (!selected_ || parked || menu_ui::focus_choice(cursor, receiver, neighbor)) {
-                select(!selected_, parked);
+            const bool entering = !selected_; // SetListFocus can synchronously clear selected_.
+            if (entering || parked || menu_ui::focus_choice(cursor, receiver, neighbor)) {
+                select(entering, parked);
                 play_menu_sound(2);
             }
             return true;
@@ -44,6 +46,7 @@ public:
         if (!receiver || !notify) return false;
         static const FName construct(L"Construct", FNAME_Add), destruct(L"Destruct", FNAME_Add);
         static const FName layout(L"WBP_SysMenuLayout_C", FNAME_Add);
+        static const FName changed(L"SetListFocus", FNAME_Add);
         static const FName click(L"InvalidateLayoutAndVolatility", FNAME_Add), hover(L"ResetCursor", FNAME_Add);
         const auto name = notify->GetNamePrivate();
         if (name == construct && receiver->GetClassPrivate()->GetNamePrivate() == layout && receiver != root()) {
@@ -51,6 +54,8 @@ public:
             const bool attached = attach(receiver);
             if (!attached) clear();
             if (log) log(attached ? "Multiplayer attached to the system menu." : "Could not attach the system menu row.");
+        } else if (name == changed && selected_ && receiver == root()) {
+            select(false, false);
         } else if (name == destruct && receiver == root()) {
             clear();
         } else if ((name == click || name == hover) && receiver == button_.Get() && interactive()) {
@@ -171,6 +176,8 @@ private:
         if (selected_ == selected) return;
         selected_ = selected;
         auto* layout = root();
+        parked_index_ = selected ? menu_ui::cursor_value(object_field(layout, L"ListCursor"),
+                                                        L"/Script/MadeInAbyss.ListCursor:GetListIndex") : -1;
         auto* field = layout ? scalar(layout, L"OldIndex", L"IntProperty", sizeof(int),
                                      layout->GetClassPrivate()->GetPropertiesSize()) : nullptr;
         const int index = field ? *field->ContainerPtrToValuePtr<int>(layout) : -1;
@@ -197,5 +204,6 @@ private:
     std::array<FWeakObjectPtr, 3> hit_tests_{}; ///< Containers changed to SelfHitTestInvisible.
     std::array<float, 4> offsets_{}; ///< Original system-list position and size.
     std::optional<std::uint8_t> suspended_; ///< Visibility before the server overlay opened.
+    int parked_index_{-1}; ///< An external mouse selection can move the live cursor without an unhover event.
     bool selected_{}; ///< The injected row has focus instead of the parked stock cursor.
 };

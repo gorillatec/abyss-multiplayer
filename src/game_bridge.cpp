@@ -722,8 +722,8 @@ Appearance peer_appearance(Appearance look, const CharacterAppearance& assets) {
 
 bool has_item_socket(UObject* body, FName socket);
 
-/// Attaches a cosmetic component only at the shared origin or a real stock mount.
-bool attach_part(UObject* child, UObject* body, FName socket) {
+/// Cosmetics snap to their mount. A captive keeps its world transform while the talons close.
+bool attach_part(UObject* child, UObject* body, FName socket, bool keep_world = false) {
     if (socket != FName{} && !has_item_socket(body, socket)) return false;
     auto* attach = function(L"/Script/Engine.SceneComponent:K2_AttachToComponent", 7, 32);
     if (!attach) {
@@ -743,7 +743,7 @@ bool attach_part(UObject* child, UObject* body, FName socket) {
     *parent->ContainerPtrToValuePtr<UObject*>(frame.data()) = body;
     *socket_name->ContainerPtrToValuePtr<FName>(frame.data()) = socket;
     for (auto* rule : {location, rotation, scale}) {
-        *rule->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 2; // SnapToTarget.
+        *rule->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = keep_world ? 1 : 2; // KeepWorld or SnapToTarget.
     }
     child->ProcessEvent(attach, frame.data());
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
@@ -4822,6 +4822,7 @@ FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose,
 #include "bird_animal_contact.inc"
 #include "bird_curse.inc"
 #include "bird_companion_curse.inc"
+std::optional<bool> checkpoint_player_tag(AActor* actor, const wchar_t* name);
 #include "corpse_weeper_carry.inc"
 #include "bird_ragdoll.inc"
 #include "shared_glass_rocks.inc"

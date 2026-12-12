@@ -16,6 +16,46 @@ void require(bool condition, const char* description) {
     }
 }
 
+/// Model the stock flight controller advancing toward each new clear waypoint.
+void carries_in_a_climbing_turn() {
+    const auto clear = [](const Pose&, const Pose&) { return std::optional<bool>{true}; };
+    for (bool right : {true, false}) {
+        BirdCarryCourse course;
+        Pose at{0, 0, 500, 170};
+        course.start(at, right);
+        float distance{}, rotation{};
+        for (unsigned step = 0; step < 75 && at.z < course.ceiling - 50; ++step) {
+            const auto goal = course.next(at, clear);
+            require(goal && goal->z > at.z && goal->z <= course.ceiling, "carry keeps a bounded ascent");
+            const float turn = std::remainder(goal->yaw - at.yaw, 360.f);
+            require(std::abs(turn) <= 20.01f && (right ? turn >= 0 : turn <= 0), "smooth turn across yaw wrap");
+            rotation += turn;
+            const float dx = (goal->x - at.x) * .2f, dy = (goal->y - at.y) * .2f;
+            distance += std::hypot(dx, dy);
+            at = {at.x + dx, at.y + dy, at.z + (goal->z - at.z) * .2f, goal->yaw};
+        }
+        require(distance >= 2800 && std::abs(rotation) >= 250, "the carrier flies around the clearing");
+        require(bird_reaches_curse_height(500, at.z, 12, 1), "the turn still reaches stock curse height");
+    }
+    BirdCarryCourse course;
+    const Pose at{};
+    course.start(at, true);
+    const Pose behind{-500, 0, 260};
+    require(course.facing_point(at, behind).x == behind.x, "a stationary bird can turn toward the open lane");
+    const auto look = course.facing_point({3, 4, 2}, behind);
+    require(std::abs(look.x - 63) < .01f && std::abs(look.y - 84) < .01f,
+            "face the actual flight path even when the next steering point is behind the bird");
+    const auto left = course.next(at, [](const Pose&, const Pose& to) { return std::optional<bool>{to.y < 0}; });
+    require(left && left->y < 0 && course.side < 0, "turn away when a trunk blocks the preferred side");
+    const auto tight = course.next(at, [](const Pose&, const Pose& to) {
+        return std::optional<bool>{std::hypot(to.x, to.y) < 200};
+    });
+    require(tight && std::hypot(tight->x, tight->y) > 100, "the steep escape still moves forward");
+    unsigned probes{};
+    require(!course.next(at, [&](const Pose&, const Pose&) { ++probes; return std::optional<bool>{}; }) && probes <= 6,
+            "a missing clearance check cannot move the carrier");
+}
+
 /// Fake only the native sweep result. The production path chooser decides which legs are flyable.
 void selects_clear_approach() {
     const Pose bird{0, 0, 600}, strike{800, 0, 100}, preferred{500, 0, 350};
@@ -271,6 +311,7 @@ int main() {
              tucked.can_begin_strike({closing.x, closing.y, closing.z + 9}, closing, 250 * 250),
             "standing over the correct floor-limited point can trigger the strike from a tucked pose");
     selects_clear_approach();
+    carries_in_a_climbing_turn();
     cycles_swoop_lanes();
     retries_current_targets();
     bounded_progress();

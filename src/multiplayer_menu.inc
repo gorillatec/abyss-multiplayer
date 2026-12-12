@@ -210,6 +210,49 @@ bool button_state(UObject* button, const wchar_t* path) {
     return native_bool(button, path);
 }
 
+/// Cooked InOut tracks bind named stock plates. The extra choice follows the first plate's actual
+/// animation, including reverse playback, without starting another menu or firing its delegates.
+struct PlateMotion {
+    FWeakObjectPtr source, target;
+    FProperty *opacity{}, *transform{}, *scale{}; ///< Resolved once on the native UWidget schema.
+    std::array<float, 2> last_scale{1.f, 1.f};
+    float last_opacity{1.f};
+
+    void bind(UObject* stock, UObject* added) {
+        if (!usable(stock) || !usable(added)) return;
+        const auto size = stock->GetClassPrivate()->GetPropertiesSize();
+        const auto motion = struct_storage(stock, stock, size, L"RenderTransform", L"/Script/UMG.WidgetTransform");
+        if (!motion.type) return;
+        const auto axes = struct_storage(motion.type, motion.data, motion.type->GetStructureSize(),
+                                         L"Scale", L"/Script/CoreUObject.Vector2D");
+        opacity = scalar(stock, L"RenderOpacity", L"FloatProperty", sizeof(float), size);
+        if (!opacity || !axes.type || axes.type->GetStructureSize() != sizeof(last_scale)) return;
+        transform = motion.field;
+        scale = axes.field;
+        source = stock;
+        target = added;
+        update();
+    }
+
+    /// No reflected calls on settled frames. The stock panel also supplies the parent fade.
+    void update() {
+        auto* from = source.Get();
+        auto* to = target.Get();
+        if (!from || !to) return;
+        const auto alpha = *opacity->ContainerPtrToValuePtr<float>(from);
+        auto* pose = transform->ContainerPtrToValuePtr<void>(from);
+        const auto axes = *scale->ContainerPtrToValuePtr<std::array<float, 2>>(pose);
+        if (alpha != last_opacity) {
+            last_opacity = alpha;
+            set(to, L"/Script/UMG.Widget:SetRenderOpacity", L"InOpacity", L"FloatProperty", alpha);
+        }
+        if (axes != last_scale) {
+            last_scale = axes;
+            set(to, L"/Script/UMG.Widget:SetRenderScale", L"Scale", L"StructProperty", axes);
+        }
+    }
+};
+
 } // namespace menu_ui
 
 /// Owns one visible page and, when needed, one modal in the stock widget tree.
@@ -253,6 +296,42 @@ class MultiplayerMenu {
         float x{}, y{}; ///< Center in the current panel, before scroll translation.
     };
 
+    /// Animate a mounted UMG layer on real time, even when the stock pause screen stops world ticks.
+    struct Fade {
+        ULONGLONG last{};
+        float progress{1.f}; ///< Normalized timeline position, retained when reversing an unfinished fade.
+        bool moving{}, exiting{};
+
+        static void paint(UObject* widget, float opacity) {
+            menu_ui::set(widget, L"/Script/UMG.Widget:SetRenderOpacity", L"InOpacity", L"FloatProperty", opacity);
+        }
+
+        void enter(UObject* widget) {
+            *this = {game_time_ms(), 0.f, true, false};
+            paint(widget, 0.f);
+        }
+
+        void leave() {
+            if (exiting) return;
+            last = game_time_ms();
+            moving = exiting = true;
+        }
+
+        float eased() const { return progress * progress * (3.f - 2.f * progress); }
+
+        /// InOut uses flat endpoint tangents. The stock Yes/No opacity track is linear.
+        bool advance(UObject* widget, float duration, bool linear = false) {
+            if (!moving) return false;
+            const auto now = game_time_ms();
+            const auto dt = static_cast<float>(now - last) / duration;
+            last = now;
+            progress = std::clamp(progress + (exiting ? -dt : dt), 0.f, 1.f);
+            paint(widget, linear ? progress : eased());
+            moving = exiting ? progress > 0.f : progress < 1.f;
+            return exiting && !moving;
+        }
+    };
+
 public:
     /// Releases all Slate controls together, including references to old list rows.
     void close(bool discard_commands = true) {
@@ -279,7 +358,7 @@ public:
 
     /// Consume one stock input on the next tick, outside the engine's key dispatch.
     void key(std::uint8_t direction, std::uint8_t button) {
-        if (painting_ || click_ || direction_ || back_requested_) return;
+        if (painting_ || leaving() || click_ || direction_ || back_requested_) return;
         keyboard_pointer_ = menu_ui::pointer_position(controller_.Get());
         if (direction) direction_ = direction;
         else if (button == 2) back_requested_ = true;
@@ -301,7 +380,7 @@ public:
 
     /// ProcessEvent callbacks enqueue a choice. Only the game-thread tick changes the tree.
     void button_event(UObject* object, UFunction* method) {
-        if (painting_ || !shell_.Get()) return;
+        if (painting_ || leaving() || !shell_.Get()) return;
         const auto found = buttons_.find(object);
         if (found == buttons_.end()) return;
         const auto& item = found->second;
@@ -324,7 +403,7 @@ public:
               const View& view, void (*log)(const char*), bool from_pause = false) {
         if (!view || painting_) return;
         if (shell_.Get() && controller_.Get() != controller) close();
-        if (close_requested || (toggle && visible())) {
+        if (close_requested) { // Travel and teardown must release references immediately.
             close(false);
             return;
         }
@@ -338,12 +417,14 @@ public:
             return;
         }
         try {
+            if (toggle) shell_fade_.leave();
+            if (animate()) return;
             const auto choice = std::exchange(click_, std::nullopt);
             const auto direction = std::exchange(direction_, std::uint8_t{});
             const auto cancel = std::exchange(back_requested_, false);
             if (page_ == Page::home && (direction || choice || hover_)) manual_home_focus_ = true;
             if (view_ != view) sync(view);
-            if (!visible()) return;
+            if (!visible() || leaving()) return;
             auto* hovered = std::exchange(hover_, nullptr);
             if (escape || cancel) {
                 play_menu_sound(1);
@@ -754,17 +835,22 @@ private:
 
     /// A modal disables the page underneath and holds its own focus scope.
     void begin_popup(Choice source, float x, float y, float w, float h) {
-        if (popup_) dismiss();
+        if (popup_) remove_popup();
         return_to_ = source;
         popup_ = create(L"/Script/UMG.CanvasPanel");
         menu_ui::enable(page_panel_, false);
         default_focus_ = nullptr;
         if (!place(canvas_, popup_, 0, 0, Width, Height)) throw std::runtime_error("Could not mount menu dialog.");
+        popup_fade_.enter(popup_);
         fill(popup_, 0, 0, Width, Height, {0,0,0,.42f});
         if (!parchment(popup_, x, y, w, h)) throw std::runtime_error("Could not mount menu parchment.");
     }
 
-    void dismiss() {
+    /// Keep the dialog and its input shield in place through the final frame.
+    void dismiss() { popup_fade_.leave(); }
+
+    void remove_popup() {
+        popup_fade_ = {};
         auto* layer = std::exchange(popup_, nullptr);
         pending_.reset();
         std::erase_if(buttons_, [](const auto& entry) { return entry.second.popup; });
@@ -794,7 +880,7 @@ private:
     void activate(Choice choice) {
         const auto id = choice.id;
         switch (choice.control) {
-        case Control::close: close(false); return;
+        case Control::close: shell_fade_.leave(); return;
         case Control::back:
         case Control::cancel: back(); return;
         case Control::confirm:
@@ -1006,28 +1092,53 @@ private:
     /// Save only navigation state, never a pointer to a widget from the previous screen.
     struct History {
         Page page;
-        Choice focus;
+        std::optional<Choice> focus;
         float scroll{};
     };
 
+    bool leaving() const { return shell_fade_.exiting || page_fade_.exiting || popup_fade_.exiting; }
+
+    /// Only navigation replaces a page at zero opacity. Steam refreshes keep the current timeline.
+    bool animate() {
+        if (shell_fade_.advance(shell(), embedded_ ? 300.f : 250.f)) {
+            close(false);
+            return true;
+        }
+        if (shell_fade_.exiting) return true;
+        if (page_fade_.advance(page_panel_, 125.f)) {
+            page_ = destination_.page;
+            draft_.clear();
+            rebuild();
+            page_fade_.enter(page_panel_);
+            if (destination_.focus) restore_selection(*destination_.focus, destination_.scroll);
+            else focus(page_focus_);
+            if (on_landing_page()) search();
+            return true;
+        }
+        if (popup_fade_.advance(popup_, page_fade_.exiting ? 125.f : 200.f, true)) {
+            remove_popup();
+            return true;
+        }
+        return leaving();
+    }
+
+    /// A page change also retires any open row actions.
+    void switch_page(History target) {
+        destination_ = target;
+        page_fade_.leave();
+        if (popup_) popup_fade_.leave();
+    }
+
     void navigate(Page target, Choice source) {
         history_.push_back({page_, source, menu_ui::list_scroll_offset(list_)});
-        page_ = target;
-        draft_.clear();
-        rebuild();
-        focus(page_focus_);
+        switch_page({target, std::nullopt});
     }
 
     void back() {
         if (popup_) { dismiss(); return; }
-        if (history_.empty()) { close(false); return; }
-        const auto last = history_.back();
+        if (history_.empty()) { shell_fade_.leave(); return; }
+        switch_page(history_.back());
         history_.pop_back();
-        page_ = last.page;
-        draft_.clear();
-        rebuild();
-        restore_selection(last.focus, last.scroll);
-        if (on_landing_page()) search();
     }
 
     void restore_selection(Choice choice, float offset) {
@@ -1070,7 +1181,7 @@ private:
 
     void sync(const View& snapshot) {
         const auto old = std::exchange(view_, snapshot);
-        if (joining_ && snapshot->connected) { close(false); return; }
+        if (joining_ && snapshot->connected) { shell_fade_.leave(); return; }
         if (snapshot->public_join_failed) joining_ = false;
         if (old->connected != snapshot->connected || old->hosting != snapshot->hosting) {
             page_ = embedded_ ? Page::options : Page::home;
@@ -1092,11 +1203,14 @@ private:
                 ? Choice{selected->second.control, selected->second.id} : Choice{Control::back};
             const bool was_editing = editing();
             const auto prior = pending_;
+            const auto dialog_fade = popup_fade_;
             rebuild();
-            if (page_ == Page::home && !manual_home_focus_) focus(page_focus_);
-            else if (prior && prior->action == MenuAction::join_public && can_join(*view_) && public_lobby(prior->selection)) {
+            if (prior && prior->action == MenuAction::join_public && can_join(*view_) && public_lobby(prior->selection)) {
                 activate({Control::join_public, prior->selection});
-            } else if (was_editing && entry_) focus(entry_);
+                popup_fade_ = dialog_fade;
+                Fade::paint(popup_, dialog_fade.progress);
+            } else if (page_ == Page::home && !manual_home_focus_) focus(page_focus_);
+            else if (was_editing && entry_) focus(entry_);
             else restore_selection(saved, scroll);
         } else if (page_ == Page::options && rule_button_ && view_->pvp_enabled != old->pvp_enabled) {
             update_rule(view_->pvp_enabled, true);
@@ -1109,6 +1223,7 @@ private:
         painting_ = true;
         auto* old = page_panel_;
         auto* popup = std::exchange(popup_, nullptr);
+        popup_fade_ = {};
         buttons_.clear();
         cursor_ = hover_ = flower_ = nullptr;
         rows_.clear();
@@ -1130,6 +1245,7 @@ private:
         page_focus_ = default_focus_ ? default_focus_ : back_button_;
         if (!page_focus_ || !place(canvas_, page_panel_, 0, 0, Width, Height))
             throw std::runtime_error("Missing server menu controls.");
+        if (page_fade_.moving) Fade::paint(page_panel_, page_fade_.eased());
         menu_ui::no_args(popup, L"/Script/UMG.Widget:RemoveFromParent");
         menu_ui::no_args(old, L"/Script/UMG.Widget:RemoveFromParent");
         painting_ = false;
@@ -1170,6 +1286,7 @@ private:
                 }
             }
             rebuild();
+            shell_fade_.enter(shell);
             const bool mounted = embedded_ ? menu_ui::add(panel, shell) != nullptr :
                 menu_ui::set(shell, L"/Script/UMG.UserWidget:AddToViewport", L"ZOrder", L"IntProperty", std::int32_t{75});
             if (!mounted) { close(); return false; }
@@ -1250,6 +1367,8 @@ private:
     View view_; ///< Last rendered session snapshot.
     Page page_{Page::home};
     std::vector<History> history_;
+    History destination_{}; ///< Saved focus and scroll target while the old page fades away.
+    Fade shell_fade_, page_fade_, popup_fade_; ///< Independent opacity tracks for the three visible layers.
     Choice return_to_{};
     std::optional<Choice> click_;
     std::optional<MenuCommand> pending_;

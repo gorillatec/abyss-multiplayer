@@ -97,6 +97,7 @@ public:
         owner_ = player;
         box_ = box;
         added_ = row;
+        motion_.bind(stock_plates_.front().Get(), row);
         button_ = click;
         highlight_ = highlight;
         selection_cursor_ = cursor;
@@ -169,6 +170,7 @@ public:
         return player && world && player->GetWorld() == world ? player : nullptr;
     }
     bool available() const { return interactive(); }
+    void animate() { if (added_.Get()) motion_.update(); }
     bool suspended() const { return panel_visibility_.has_value(); }
 
     /// Hide only the panel polled by PCControls while the multiplayer overlay owns input.
@@ -485,6 +487,7 @@ private:
     FWeakObjectPtr root_, owner_, owner_world_, box_, added_, button_, highlight_, selection_cursor_, label_;
     FWeakObjectPtr panel_slot_, box_slot_;
     std::array<FWeakObjectPtr, 4> stock_plates_{};
+    menu_ui::PlateMotion motion_; ///< Follow Start New Game throughout the title animation.
     std::array<FWeakObjectPtr, 5> hit_test_changed_{};
     std::array<float, 2> panel_size_{}, panel_position_{}, box_size_{};
     std::optional<bool> previous_cursor_;

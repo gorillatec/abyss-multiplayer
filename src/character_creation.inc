@@ -1,5 +1,7 @@
 /// Local defaults for one new Deep character. The stock creator owns all edits and confirmation.
 class CharacterCreation {
+    static constexpr std::size_t StockLimit = 8; ///< AdjustmentName clips the editor's text to eight UTF-16 units.
+    static constexpr std::size_t NameLimit = 32; ///< Multiplayer names retain up to 32 units, including spaces.
 public:
     /// A missing name still requests randomized defaults, keeping the localized name as fallback.
     void prepare(std::wstring name) { suggestion_ = std::move(name); }
@@ -22,12 +24,24 @@ public:
 
     /// OnUserMovedFocus normally refocuses the editor inside Slate's focus-loss callback.
     /// Hold just the text until Slate unwinds. Enter, Escape and gamepad commits stay native.
-    bool defer_click(UObject* widget, UFunction* call, void* frame) {
+    bool name_commit(UObject* widget, UFunction* call, void* frame, bool after) {
         if (!widget || !frame || widget != layout_.Get() || call->GetNumParms() != 2) return false;
         auto* reason = scalar(call, L"CommitMethod", L"ByteProperty", 1, call->GetParmsSize());
         auto* text = text_parameter(call, L"Text");
         if (!reason || !text) return false;
-        if (*reason->ContainerPtrToValuePtr<std::uint8_t>(frame) != 2) {
+        const auto method = *reason->ContainerPtrToValuePtr<std::uint8_t>(frame);
+        if (after) {
+            // Enter also handles a deferred click. Keep the Blueprint's validation and focus changes.
+            if (method == 1) {
+                auto name = text->ContainerPtrToValuePtr<FText>(frame)->ToString();
+                if (name.size() > StockLimit && suggest_name(widget, std::move(name))) {
+                    auto* update = widget->GetFunctionByNameInChain(L"UpdateName");
+                    if (usable(update) && !update->GetNumParms()) widget->ProcessEvent(update, nullptr);
+                }
+            }
+            return false;
+        }
+        if (method != 2) {
             edit_.reset();
             return false;
         }
@@ -56,20 +70,23 @@ public:
 private:
     static constexpr auto Library = L"/Script/MadeInAbyss.Default__MIAStatusFunctionLibrary";
 
-    /// Use the same name rules as FinishedNameEditable. Never cut a UTF-16 pair at the retail limit.
-    static void suggest_name(UObject* widget, std::wstring name) {
-        if (name.size() > 8) name.resize(8);
-        if (name.back() >= 0xd800 && name.back() <= 0xdbff) name.pop_back();
+    /// Preserve the game's blank-name check and keep longer text on the multiplayer widget only.
+    static bool suggest_name(UObject* widget, std::wstring name) {
+        if (name.size() > NameLimit) name.resize(NameLimit);
+        if (!name.empty() && name.back() >= 0xd800 && name.back() <= 0xdbff) name.pop_back();
+        std::replace_if(name.begin(), name.end(), [](wchar_t c) {
+            return c < L' ' || c == L'\x7f' || c == L'\u2028' || c == L'\u2029';
+        }, L' ');
         auto* lib = find(Library);
         auto* call = function(L"/Script/MadeInAbyss.MIAStatusFunctionLibrary:AdjustmentName", 3, 40, true);
-        if (name.empty() || !usable(lib) || !call || call->GetOuterPrivate() != lib->GetClassPrivate()) return;
+        if (name.empty() || !usable(lib) || !call || call->GetOuterPrivate() != lib->GetClassPrivate()) return false;
         const auto bytes = call->GetParmsSize();
         auto* input = scalar(call, L"inString", L"StrProperty", sizeof(FString), bytes);
         auto* output = scalar(call, L"OutString", L"StrProperty", sizeof(FString), bytes);
         auto* ok = static_cast<FBoolProperty*>(scalar(call, L"bCanSet", L"BoolProperty", 1, bytes));
         auto* label = scalar(widget, L"UserName", L"TextProperty", FText::StaticSize(),
                              widget->GetClassPrivate()->GetPropertiesSize());
-        if (!input || !output || !ok || !label) return;
+        if (!input || !output || !ok || !label) return false;
         alignas(16) std::array<std::byte, 40> frame{};
         const FString proposed{name.c_str()};
         input->InitializeValue_InContainer(frame.data());
@@ -77,10 +94,11 @@ private:
         input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(frame.data()), &proposed);
         lib->ProcessEvent(call, frame.data());
         const auto& value = *output->ContainerPtrToValuePtr<FString>(frame.data());
-        if (ok->GetPropertyValueInContainer(frame.data()) && value.Len() > 0)
-            menu_ui::write_text(label, widget, *value);
+        const bool applied = ok->GetPropertyValueInContainer(frame.data()) && value.Len() > 0 &&
+            menu_ui::write_text(label, widget, name.size() > StockLimit ? name.c_str() : *value);
         output->DestroyValue_InContainer(frame.data());
         input->DestroyValue_InContainer(frame.data());
+        return applied;
     }
 
     /// InitializeInfo reads this new, unsaved PlayerAttribute before drawing the preview and checkmarks.

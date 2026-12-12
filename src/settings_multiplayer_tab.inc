@@ -66,6 +66,9 @@ public:
             !menu_ui::set_text(label, L"/Script/UMG.TextBlock:SetText", L"InText", L"Multiplayer Options") ||
             !menu_ui::bind_button_signal(button, L"OnClicked", menu_ui::click_method())) return false;
         menu_ui::set_button_padding(caption, {8, 4, 8, 4});
+        // Match the centered TextBlock_Tab translation without moving the plate or its hit area.
+        menu_ui::set(label, L"/Script/UMG.Widget:SetRenderTranslation", L"Translation",
+                     L"StructProperty", std::array<float, 2>{0, 6});
         menu_ui::set(caption, L"/Script/UMG.ButtonSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                      L"ByteProperty", std::uint8_t{2});
         menu_ui::set(caption, L"/Script/UMG.ButtonSlot:SetVerticalAlignment", L"InVerticalAlignment",

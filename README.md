@@ -17,7 +17,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 1. Choose **Multiplayer** at the top of the title screen or pause menu, or press **F6**. The menu highlights **Join** when a server is available. **Join Invite** accepts a pending Steam invite. For a public server, select it on the right and confirm **Join**.
 2. Joining loads your character for that server, even if you're already playing. Save any single-player progress before switching. New Deep in Abyss characters start at Belchero Orphanage with your Steam name and a randomized appearance. You can edit the name up to 32 characters and change your appearance before confirming. Talk to Nat or Shiggy to receive **Into the Abyss** before your first descent.
 3. Meet on the same map in the same campaign. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
-4. Once connected, press **F6** to see the party. **Exit Menu** closes the menu. **Leave Lobby** or **F8** returns you to the title screen. If the host leaves, everyone returns to the title screen. During a cutscene or character creation, the last completed save is kept.
+4. Once connected, press **F6** to see the party. **Back** closes the menu. **Leave Lobby** or **F8** returns you to the title screen. If the host leaves, everyone returns to the title screen. During a cutscene or character creation, the last completed save is kept.
 
 Use the mouse or the game's menu controls. The default keyboard bindings are **W A S D** to move, **Enter** to select, and **Space** or **Backspace** to go back. **Escape** dismisses the topmost dialog or page.
 
@@ -43,12 +43,12 @@ The host saves player checkpoints by Steam account. They include location, facin
 
 - **New Server** starts fresh in a public or invite-only lobby. To copy a world, choose **Load Server**, select a world and choose **Duplicate**. The list shows your most recently hosted worlds first.
 - Use **Load Server** for hosted worlds and **Continue** for ordinary campaign saves. The party's health bars, overhead names and map icons hide during story scenes.
-- While hosting, open **F6** for **Invite Friends**, **Checkpoints**, and the player list. **Multiplayer Options** lets you change visibility, set PvP, or switch worlds. You can also open it from the game's Settings.
+- While hosting, open **F6** for **Invite Friends**, **Checkpoints**, and the player list. **Options** lets you change visibility, set PvP, or switch worlds. You can also use the **Multiplayer Options** tab in the game's Settings.
 - Under **Checkpoints**, enter an optional name and choose **New Save** to save the party. You can also click the first empty slot and choose **Save Game**. Click a filled slot for **Save Game**, **Load Game**, **Duplicate**, or **Delete**. Delete asks for confirmation and keeps a recoverable copy on disk.
 - Select a player and choose **Teleport to player** to go to them, or **Teleport to me** to bring them to you. Both characters must be in the same campaign. Each keeps their own gear and stats.
 - **Heal** refills health, stamina and hunger and clears harmful conditions on a living player. Pick your own row to heal yourself.
 - Choose **Make Admin** to give a guest party controls until they disconnect or you select **Remove Admin**. Admins can heal anyone and teleport to anyone. They can bring, kick or ban regular guests. **Teleport everyone** brings eligible guests to the admin who uses it. Only the host can grant roles, unban players, change settings or manage saves.
-- Open **Multiplayer Options** to **Teleport everyone** or review the **Banned list**. Bans follow Steam accounts across the host's lobbies and game restarts.
+- Open **Options** to **Teleport everyone** or review the **Banned list**. Bans follow Steam accounts across the host's lobbies and game restarts.
 - Set **PVP** to **Enabled** to allow combat with the stock Pickel and Machete while players share the host's map. It defaults to **Disabled**. The game remembers the host's choice across lobbies.
 - **Invite Friends** opens Steam's invite dialog. When you open it without a lobby, the mod creates an invite-only world first.
 

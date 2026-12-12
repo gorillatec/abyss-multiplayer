@@ -95,7 +95,7 @@ struct MenuView {
     bool joining_public{};
     bool public_join_failed{};
     std::shared_ptr<const std::vector<MenuServerSave>> hosted_servers; ///< Newest host session first.
-    bool pending_invite{};
+    PeerId pending_invite{}; ///< The specific Steam lobby shown by Join Invite, or zero for public browsing.
     bool can_start_server{};
     bool can_change_rules{}; ///< Active lobby host rights, including while in Orth.
     /// An empty Steam profile has no saved records yet.

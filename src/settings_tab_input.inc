@@ -58,21 +58,18 @@ void play_menu_sound(std::uint8_t sound) {
     library->ProcessEvent(call, frame.data());
 }
 
-/// Resolves the same tab controls as the stock Settings keyboard and controller handler.
-std::optional<bool> stock_options_tab_direction(UObject* layout, UFunction* on_key_down, void* frame) {
-    if (!usable(layout) || !on_key_down || !frame || !stock_options_can_copy_input() ||
-        object_field(layout, L"SubWindow")) return std::nullopt;
-    auto* phase = scalar(layout, L"PadPhase", L"IntProperty", sizeof(std::int32_t),
-                         layout->GetClassPrivate()->GetPropertiesSize());
-    if (!phase || *phase->ContainerPtrToValuePtr<std::int32_t>(layout) != 0) return std::nullopt;
+/// EButtonAssign values handled specially by WBP_OptionLayout.KeyControl.
+enum class SettingsButton : std::uint8_t { other, reset = 4, previous = 5, next = 6 };
+
+/// Resolve the player's actual Reset and tab bindings using the stock Settings mask.
+SettingsButton stock_options_button(UObject* layout, UFunction* on_key_down, void* frame) {
+    if (!usable(layout) || !on_key_down || !frame || !stock_options_can_copy_input()) return SettingsButton::other;
 
     // Use the same input resolver as the stock KeyControl Blueprint.
     constexpr std::int32_t OptionsButtonMask = 59;
-    constexpr std::uint8_t PreviousTab = 5; // EButtonAssign::PAD_L1
-    constexpr std::uint8_t NextTab = 6; // EButtonAssign::PAD_R1
     alignas(16) std::array<std::byte, 64> parameters{};
     auto* call = function(L"/Script/MadeInAbyss.PauseUserWidget:WidgetPressedButtonAssign", 4, parameters.size());
-    if (!call) return std::nullopt;
+    if (!call) return SettingsButton::other;
     const auto bytes = call->GetParmsSize();
     auto* mask = scalar(call, L"MaskFlag", L"IntProperty", sizeof(OptionsButtonMask), bytes);
     auto* forced = scalar(call, L"bForced", L"BoolProperty", 1, bytes);
@@ -81,7 +78,7 @@ std::optional<bool> stock_options_tab_direction(UObject* layout, UFunction* on_k
                                                L"InKeyEvent", L"/Script/SlateCore.KeyEvent");
     const auto key = menu_ui::struct_storage(call, parameters.data(), bytes,
                                              L"InKeyEvent", L"/Script/SlateCore.KeyEvent");
-    if (!input.field || !key.field || !mask || !forced || !assign) return std::nullopt;
+    if (!input.field || !key.field || !mask || !forced || !assign) return SettingsButton::other;
 
     key.field->InitializeValue(key.data);
     key.field->CopyCompleteValue(key.data, input.data);
@@ -90,9 +87,7 @@ std::optional<bool> stock_options_tab_direction(UObject* layout, UFunction* on_k
     layout->ProcessEvent(call, parameters.data());
     const auto button = *assign->ContainerPtrToValuePtr<std::uint8_t>(parameters.data());
     key.field->DestroyValue(key.data);
-    if (button == PreviousTab) return true;
-    if (button == NextTab) return false;
-    return std::nullopt;
+    return static_cast<SettingsButton>(button);
 }
 
 /// Lets the stock Blueprint update its cursor, list, and help when leaving the added page.

@@ -423,7 +423,7 @@ public:
             const auto direction = std::exchange(direction_, std::uint8_t{});
             const auto cancel = std::exchange(back_requested_, false);
             if (page_ == Page::home && (direction || choice || hover_)) manual_home_focus_ = true;
-            if (view_ != view) sync(view);
+            if (view_ != view && (!popup_ || deferred_ != view)) sync(view);
             if (!visible() || leaving()) return;
             auto* hovered = std::exchange(hover_, nullptr);
             if (escape || cancel) {
@@ -601,8 +601,8 @@ private:
         place(page_panel_, label(L"Multiplayer", 27), Left, 103, 355, 51);
         fill(page_panel_, Left, 163, Body, 2);
         fill(page_panel_, 386, 192, 2, 364);
-        auto rail = [&](Control control, const wchar_t* name, int index, bool allowed = true) {
-            return action(control, name, Left, 237 + 65.0f * static_cast<float>(index), 268, allowed);
+        auto rail = [&](Control control, const wchar_t* name, int index, bool allowed = true, PeerId lobby = 0) {
+            return action(control, name, Left, 237 + 65.0f * static_cast<float>(index), 268, allowed, Style::normal, lobby);
         };
         if (state.connected) {
             place(page_panel_, label(state.server_name, 16, Accent, 2), 430, 116, 560, 33);
@@ -631,7 +631,7 @@ private:
         place(page_panel_, label(L"Public Servers", 21), 417, 184, 337, 42);
         const bool invite = state.pending_invite && !state.joining_public;
         const bool joinable = can_join(state);
-        rail(Control::join, invite ? L"Join Invite" : L"Join", 0, invite || joinable);
+        rail(Control::join, invite ? L"Join Invite" : L"Join", 0, invite || joinable, invite ? state.pending_invite : 0);
         rail(Control::show_load, L"Load Server", 1);
         rail(Control::show_new, L"New Server", 2, state.can_create);
         rail(Control::show_options, L"Multiplayer Options", 3);
@@ -694,7 +694,8 @@ private:
         const auto& worlds = view_->server_list();
         if (worlds.empty()) {
             place(page_panel_, label(L"No saved servers yet", 20, Ivory, 1), Left, 269, Body, 43);
-            default_focus_ = action(Control::show_new, L"New Server", 402, 342, 276, view_->can_create);
+            auto* create = action(Control::show_new, L"New Server", 402, 342, 276, view_->can_create);
+            if (view_->can_create) default_focus_ = create;
             return;
         }
         place(page_panel_, label(L"Server", 14), 110, 182, 432, 30);
@@ -725,7 +726,8 @@ private:
         editor(L"Enter a name", 433, 212, 505);
         option_label(L"Who can join", 314);
         visibility_button_ = action(Control::new_visibility, new_public_ ? L"Public" : L"Invite-only", 660, 314, 278);
-        default_focus_ = action(Control::new_server, L"Start Server", 660, 485, 278, view_->can_create);
+        auto* start = action(Control::new_server, L"Start Server", 660, 485, 278, view_->can_create);
+        default_focus_ = view_->can_create ? start : visibility_button_;
     }
 
     /// Use the same two settings for a saved world and the running host.
@@ -888,7 +890,7 @@ private:
             dismiss();
             return;
         case Control::join:
-            if (view_->pending_invite) send(MenuAction::accept_invite);
+            if (id) send(MenuAction::accept_invite, id);
             else {
                 menu_ui::no_args(list_, L"/Script/UMG.ScrollBox:ScrollToStart");
                 focus(first_row_);
@@ -1179,7 +1181,27 @@ private:
         return false;
     }
 
+    /// Keep an open dialog and its selection intact while unrelated rows change behind it.
+    bool keep_dialog(const MenuView& next) const {
+        if (!popup_ || next.busy != view_->busy || next.connected != view_->connected ||
+            next.hosting != view_->hosting || next.active_server != view_->active_server) return false;
+        if (return_to_.control == Control::join_public) {
+            const auto* current = public_lobby(return_to_.id);
+            const auto* updated = by_id(next.public_lobbies, return_to_.id);
+            return can_join(next) && current && updated && current->name == updated->name;
+        }
+        if (return_to_.control != Control::pick_server || next.can_start_server != view_->can_start_server) return false;
+        const auto* current = server(return_to_.id);
+        const auto* updated = by_id(next.server_list(), return_to_.id);
+        return current && updated && current->name == updated->name;
+    }
+
     void sync(const View& snapshot) {
+        if (keep_dialog(*snapshot)) {
+            deferred_ = snapshot;
+            return;
+        }
+        deferred_.reset();
         const auto old = std::exchange(view_, snapshot);
         if (joining_ && snapshot->connected) { shell_fade_.leave(); return; }
         if (snapshot->public_join_failed) joining_ = false;
@@ -1202,14 +1224,8 @@ private:
             if (!popup_) saved = selected != buttons_.end()
                 ? Choice{selected->second.control, selected->second.id} : Choice{Control::back};
             const bool was_editing = editing();
-            const auto prior = pending_;
-            const auto dialog_fade = popup_fade_;
             rebuild();
-            if (prior && prior->action == MenuAction::join_public && can_join(*view_) && public_lobby(prior->selection)) {
-                activate({Control::join_public, prior->selection});
-                popup_fade_ = dialog_fade;
-                Fade::paint(popup_, dialog_fade.progress);
-            } else if (page_ == Page::home && !manual_home_focus_) focus(page_focus_);
+            if (page_ == Page::home && !manual_home_focus_) focus(page_focus_);
             else if (was_editing && entry_) focus(entry_);
             else restore_selection(saved, scroll);
         } else if (page_ == Page::options && rule_button_ && view_->pvp_enabled != old->pvp_enabled) {
@@ -1365,6 +1381,7 @@ private:
     std::unordered_map<UObject*, Button> buttons_;
     std::vector<UObject*> rows_; ///< Visual order in the current native scroll box.
     View view_; ///< Last rendered session snapshot.
+    View deferred_; ///< Refresh the list on dismissal without rebuilding an unchanged prompt every frame.
     Page page_{Page::home};
     std::vector<History> history_;
     History destination_{}; ///< Saved focus and scroll target while the old page fades away.

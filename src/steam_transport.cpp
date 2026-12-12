@@ -588,9 +588,9 @@ struct SteamTransport::Impl {
     }
 
     /// Uses the same lobby admission as an accepted Steam overlay invitation.
-    bool join_pending_invite() {
+    bool join_pending_invite(PeerId expected) {
         const auto lobby = pending_invite_lobby();
-        if (!lobby || role_ != TransportRole::idle || request_ != Request::none) return false;
+        if (!lobby || lobby != expected || role_ != TransportRole::idle || request_ != Request::none) return false;
         if (!join_lobby(lobby)) return false;
         forget_invite(lobby);
         return true;
@@ -1122,8 +1122,8 @@ bool SteamTransport::host_or_invite(bool show_invites, std::string_view name, bo
     return impl_->host_or_invite(show_invites, name, public_lobby, pvp, server_id, campaign);
 }
 
-bool SteamTransport::has_pending_invite() const { return impl_->pending_invite_lobby() != 0; }
-bool SteamTransport::join_pending_invite() { return impl_->join_pending_invite(); }
+PeerId SteamTransport::pending_invite_lobby() const { return impl_->pending_invite_lobby(); }
+bool SteamTransport::join_pending_invite(PeerId expected) { return impl_->join_pending_invite(expected); }
 bool SteamTransport::is_public_lobby() const { return impl_->public_lobby_; }
 bool SteamTransport::set_lobby_visibility(bool make_public, bool pvp) {
     return impl_->role_ == TransportRole::host && impl_->lobby_.IsValid() &&

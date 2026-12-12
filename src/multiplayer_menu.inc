@@ -531,6 +531,9 @@ private:
         else menu_ui::set_button_style(widget, warning || style == Style::primary, false);
         if (warning) tint_warning(widget, style, false);
         menu_ui::set_button_padding(slot, content ? Color{} : Color{12, 3, 12, 3});
+        // WBP_OptionTabPlate lowers the centered caption by 6 units at height 68. Our buttons are 48 high.
+        if (text) menu_ui::set(text, L"/Script/UMG.Widget:SetRenderTranslation", L"Translation",
+                               L"StructProperty", std::array<float, 2>{0, 4});
         menu_ui::set(slot, L"/Script/UMG.ButtonSlot:SetHorizontalAlignment", L"InHorizontalAlignment",
                      L"ByteProperty", std::uint8_t{0});
         menu_ui::set(slot, L"/Script/UMG.ButtonSlot:SetVerticalAlignment", L"InVerticalAlignment",
@@ -627,7 +630,7 @@ private:
             if (state.hosting) {
                 rail(Control::invite, L"Invite Friends", 0, state.can_invite);
                 rail(Control::show_checkpoints, L"Checkpoints", 1, state.host_world_ready);
-                rail(Control::show_options, L"Multiplayer Options", 2);
+                rail(Control::show_options, L"Options", 2);
             } else {
                 place(page_panel_, label(L"Connected", 20, Accent, 1), Left, 273, 268, 42);
                 place(page_panel_, label(state.pvp_enabled ? L"PvP on" : L"PvP off", 16, Ivory, 1), Left, 319, 268, 34);
@@ -637,7 +640,7 @@ private:
                 }
             }
             rail(Control::leave, L"Leave Lobby", 3);
-            rail(Control::close, L"Exit Menu", 4);
+            rail(Control::close, L"Back", 4);
             place(page_panel_, label(L"Players", 21), 417, 184, 300, 42);
             place(page_panel_, label(std::to_wstring(state.players.size()) + L" / " + std::to_wstring(MaxPlayers),
                                       17, Accent, 2), 826, 190, 143, 34);
@@ -657,8 +660,8 @@ private:
         rail(Control::join, invite ? L"Join Invite" : L"Join", 0, invite || joinable, invite ? state.pending_invite : 0);
         rail(Control::show_load, L"Load Server", 1);
         rail(Control::show_new, L"New Server", 2, state.can_create);
-        rail(Control::show_options, L"Multiplayer Options", 3);
-        rail(Control::close, L"Exit Menu", 4);
+        rail(Control::show_options, L"Options", 3);
+        rail(Control::close, L"Back", 4);
         refresh_ = action(Control::refresh_public, L"Refresh", 823, 101, 167, state.can_browse_public);
         if (invite) {
             for (std::size_t i = 0; i < stars_.size(); ++i) {
@@ -757,7 +760,7 @@ private:
     void options() {
         const bool saved_page = page_ == Page::server_options;
         const auto* saved = saved_page ? server(selected_server_) : nullptr;
-        header(saved_page ? L"Server Options" : L"Multiplayer Options");
+        header(saved_page ? L"Server Options" : L"Options");
         if (saved_page && !saved) return;
         const auto& title = saved ? saved->name : view_->server_name;
         place(page_panel_, label(title, 18, Accent, 1), Left, 181, Body, 36);

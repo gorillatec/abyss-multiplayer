@@ -15,7 +15,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 ## Play
 
 1. Choose **Multiplayer** on the title screen or in the pause menu, or press **F6**. **Join Invite** accepts a pending Steam invite. Otherwise, select a public server on the right and confirm **Join**.
-2. Joining loads your character for that server, even if you're already playing. Save any single-player progress before switching. First-time players start at Belchero Orphanage. In Deep in Abyss, complete character creation and the briefing with Nat or Shiggy to receive **Into the Abyss** before your first descent.
+2. Joining loads your character for that server, even if you're already playing. Save any single-player progress before switching. New Deep in Abyss players go straight to Character Creation at Belchero Orphanage. After setup, talk to Nat or Shiggy to receive **Into the Abyss** before your first descent.
 3. Meet on the same map in the same campaign. You can fight supported roaming enemies and share loot such as ground pickups, Broken Mail Balloons, unlit Light Balls, explorer backpacks, and carcasses. Use the game’s usual interaction prompts. Some scripted encounters still play separately.
 4. Once connected, press **F6** to see the party. **Exit Menu** closes the menu. **Leave Lobby** or **F8** returns you to the title screen. If the host leaves, everyone returns to the title screen. During a cutscene or character creation, the last completed save is kept.
 

@@ -132,13 +132,7 @@ UFunction* highlight_method() {
 
 /// Reads native hover or press state after Slate chooses the matching button brush.
 bool button_state(UObject* button, const wchar_t* path) {
-    if (!usable(button)) return false;
-    auto* call = function(path, 1, 8);
-    auto* result = call ? scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize()) : nullptr;
-    if (!result) return false;
-    alignas(8) std::array<std::byte, 8> frame{};
-    button->ProcessEvent(call, frame.data());
-    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    return native_bool(button, path);
 }
 
 } // namespace menu_ui

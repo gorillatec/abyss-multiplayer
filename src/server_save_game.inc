@@ -154,6 +154,7 @@ public:
         *map->ContainerPtrToValuePtr<std::int32_t>(game) = target;
         frame.fill(std::byte{});
         *destination->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = target;
+        intro_until_ = 0;
         game->ProcessEvent(travel, frame.data());
         return std::nullopt;
     }
@@ -239,6 +240,8 @@ public:
             const bool fresh = launch_->fresh;
             launch_.reset();
             if (arrived) {
+                // Map 80 starts its sequence after travel. Only fresh Deep profiles have a creator.
+                if (fresh && campaign_ == Campaign::deep) intro_until_ = game_time_ms() + 15000;
                 // Character creation may take as long as the player needs. Let the game save after setup.
                 if (log) log(fresh ? "Multiplayer opening loaded at Belchero." : "Multiplayer save destination reached.");
                 return ServerSaveResult{ServerSaveOperation::launch, request, true};
@@ -250,6 +253,7 @@ public:
             return ServerSaveResult{ServerSaveOperation::launch, request, false};
         }
         if (title_world) release();
+        else if (intro_until_ && live_world) skip_deep_intro(world, log);
         return std::nullopt;
     }
 
@@ -308,6 +312,32 @@ private:
         auto* call = game->GetFunctionByNameInChain(name);
         return usable(call) && !call->HasAnyFunctionFlags(FUNC_Static) &&
                call->GetNumParms() == count && call->GetParmsSize() <= size ? call : nullptr;
+    }
+
+    /// Let the game's skip track finish event 200100 and open Character Making with the tutorial intact.
+    void skip_deep_intro(UWorld* world, GameBridge::Log log) {
+        auto* game = instance();
+        auto* event = game_property(game, L"PlayEventNo", L"IntProperty", sizeof(std::int32_t));
+        if (game_time_ms() >= intro_until_ || !event || game_instance(world) != game ||
+            *event->ContainerPtrToValuePtr<std::int32_t>(game) != opening_event(Campaign::deep)) {
+            intro_until_ = 0;
+            return;
+        }
+        auto* controller = local_player_controller(world);
+        auto* player = object_field(controller, L"SequencePlayer");
+        auto* sequence = object_field(player, L"Sequence");
+        constexpr auto opening = L"/Game/MadeInAbyss/Maps/Sequence/80/Event/MIA_2_001_00/"
+                                 L"LS_MIA_2_001_00_Master.LS_MIA_2_001_00_Master";
+        if (!sequence || sequence->GetPathName() != opening ||
+            !native_bool(player, L"/Script/MovieScene.MovieSceneSequencePlayer:IsPlaying") ||
+            !stock_menu_flag(controller, L"bIsCanSkip")) return;
+
+        intro_until_ = 0; // Consume before dispatch, including when the user already initiated the skip.
+        if (stock_menu_flag(controller, L"bSequenceSkipActive") || stock_menu_flag(controller, L"bIsSkipSequence")) return;
+        if (auto* skip = instance_event(controller, L"SequenceSkipStart", 0, 0)) {
+            controller->ProcessEvent(skip, nullptr);
+            if (log) log("Skipped the Deep opening movie for a new multiplayer character.");
+        }
     }
 
     /// Binds the dedicated slot name into a fresh native invocation stack.
@@ -420,6 +450,7 @@ private:
             }
         }
         active_.store(false);
+        intro_until_ = 0;
         completions_.clear();
         slot_.clear();
         campaign_ = Campaign::unknown;
@@ -517,6 +548,7 @@ private:
     std::wstring slot_;
     Campaign campaign_{};
     std::optional<PendingLaunch> launch_;
+    ULONGLONG intro_until_{}; ///< Short wait for the stock opening movie, zero outside a fresh Deep arrival.
     std::vector<StockCompletion> completions_;
     std::int32_t old_title_index_{};
     bool old_have_save_{};

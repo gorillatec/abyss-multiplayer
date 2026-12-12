@@ -310,17 +310,7 @@ private:
         auto* direct = animation_object(layout, L"/Script/UMG.Widget:GetOwningPlayer");
         if (title_world(direct) && locally_controlled(direct)) return direct;
         if (!title_world(layout)) return nullptr;
-        auto* call = function(L"/Script/Engine.GameplayStatics:GetPlayerController", 3, 24, true);
-        auto* library = find(L"/Script/Engine.Default__GameplayStatics");
-        if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
-        const auto bytes = call->GetParmsSize();
-        auto* context = scalar(call, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), bytes);
-        auto* result = scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), bytes);
-        if (!context || !result) return nullptr;
-        alignas(16) std::array<std::byte, 24> frame{};
-        *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = layout;
-        library->ProcessEvent(call, frame.data());
-        auto* player = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+        auto* player = local_player_controller(layout);
         return title_world(player) && locally_controlled(player) ? player : nullptr;
     }
 

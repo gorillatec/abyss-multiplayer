@@ -149,19 +149,38 @@ UFunction* function(const wchar_t* path, unsigned count, std::size_t capacity, b
            result->GetNumParms() == count && result->GetParmsSize() <= capacity ? result : nullptr;
 }
 
+/// Resolves the local controller even before character setup creates a playable pawn.
+UObject* local_player_controller(UObject* context) {
+    auto* method = function(L"/Script/Engine.GameplayStatics:GetPlayerController", 3, 24, true);
+    auto* library = find(L"/Script/Engine.Default__GameplayStatics");
+    if (!usable(context) || !method || !usable(library) || method->GetOuterPrivate() != library->GetClassPrivate()) {
+        return nullptr;
+    }
+    const auto size = method->GetParmsSize();
+    auto* input = scalar(method, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
+    auto* output = scalar(method, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+    if (!input || !output) return nullptr;
+    alignas(16) std::array<std::byte, 24> frame{}; // Stock local player index defaults to zero.
+    *input->ContainerPtrToValuePtr<UObject*>(frame.data()) = context;
+    library->ProcessEvent(method, frame.data());
+    auto* owner = *output->ContainerPtrToValuePtr<UObject*>(frame.data());
+    return usable(owner) ? owner : nullptr;
+}
+
+/// Reads a parameterless native boolean query on a compatible live object.
+bool native_bool(UObject* object, const wchar_t* path) {
+    if (!usable(object)) return false;
+    auto* query = function(path, 1, 8);
+    auto* result = query ? scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize()) : nullptr;
+    if (!result || !object->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return false;
+    alignas(16) std::array<std::byte, 8> frame{};
+    object->ProcessEvent(query, frame.data());
+    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+}
+
 /// Returns whether the game owns this controller's input locally.
 bool locally_controlled(UObject* controller) {
-    auto* query = function(L"/Script/Engine.Controller:IsLocalPlayerController", 1, 8);
-    if (!query) {
-        return false;
-    }
-    auto* result = scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize());
-    if (!result) {
-        return false;
-    }
-    alignas(16) std::array<std::byte, 8> frame{};
-    controller->ProcessEvent(query, frame.data());
-    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+    return native_bool(controller, L"/Script/Engine.Controller:IsLocalPlayerController");
 }
 
 /// Reads the stock controller flags without replacing its menu or input mode.
@@ -6852,7 +6871,7 @@ struct GameBridge::Impl {
         if (root) {
             if (!owner || !title_multiplayer.available()) return;
         } else if (!map && native_server_save.active() && (menu_toggle_until.load() || multiplayer_menu.visible())) {
-            owner = orth_menu_owner();
+            owner = local_player_controller(native_server_save.instance());
         }
         if (!owner) return;
         const bool was_open = multiplayer_menu.visible() || (root && title_multiplayer.suspended());
@@ -6866,25 +6885,6 @@ struct GameBridge::Impl {
             auto* focus = orth->GetFunctionByNameInChain(L"SetSelfWidgetFocus");
             if (usable(focus) && !focus->GetNumParms()) orth->ProcessEvent(focus, nullptr);
         }
-    }
-
-    /// Orth uses a menu controller and presents no playable pawn for the normal F6 tick.
-    UObject* orth_menu_owner() const {
-        auto* context = native_server_save.instance();
-        auto* method = function(L"/Script/Engine.GameplayStatics:GetPlayerController", 3, 24, true);
-        auto* library = find(L"/Script/Engine.Default__GameplayStatics");
-        if (!usable(context) || !method || !usable(library) || method->GetOuterPrivate() != library->GetClassPrivate()) {
-            return nullptr;
-        }
-        const auto size = method->GetParmsSize();
-        auto* input = scalar(method, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
-        auto* output = scalar(method, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
-        if (!input || !output) return nullptr;
-        alignas(16) std::array<std::byte, 24> frame{}; // Stock local player index defaults to zero.
-        *input->ContainerPtrToValuePtr<UObject*>(frame.data()) = context;
-        library->ProcessEvent(method, frame.data());
-        auto* owner = *output->ContainerPtrToValuePtr<UObject*>(frame.data());
-        return usable(owner) ? owner : nullptr;
     }
 
     /// Keep the save guard active until the title has replaced the multiplayer world.

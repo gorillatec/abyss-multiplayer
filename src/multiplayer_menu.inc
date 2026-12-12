@@ -33,6 +33,7 @@ UObject* add(UObject* panel, UObject* child) {
 
 /// A non-focusable shield catches clicks outside the controls, including the viewport margins.
 bool mount_server_screen(UObject* shell, UObject* tree, UObject* page, bool embedded) {
+    if (!input_flag(shell, L"bIsFocusable", true)) return false;
     input_flag(shell, L"bCallKeyDownByInputMouseButton", false);
     if (embedded) return set_root(shell, page);
     auto* layers = make_widget(tree, L"/Script/UMG.Overlay");
@@ -177,7 +178,7 @@ class MultiplayerMenu {
         Control control{};
         std::uint64_t id{};
         bool enabled{};
-        UObject* text{};
+        UObject* content{}; ///< Text label for an action, canvas for a list row.
         Style style{};
         bool popup{};
         float x{}, y{}; ///< Center in the current panel, before scroll translation.
@@ -210,6 +211,7 @@ public:
     /// Consume one stock input on the next tick, outside the engine's key dispatch.
     void key(std::uint8_t direction, std::uint8_t button) {
         if (painting_ || click_ || direction_ || back_requested_) return;
+        keyboard_pointer_ = menu_ui::pointer_position(controller_.Get());
         if (direction) direction_ = direction;
         else if (button == 2) back_requested_ = true;
         else if (button == 1) {
@@ -236,12 +238,15 @@ public:
         const auto& item = found->second;
         if (!item.enabled || item.popup != (popup_ != nullptr)) return;
         if (method == menu_ui::click_method()) {
+            keyboard_pointer_.reset();
             if (!click_) click_ = Choice{item.control, item.id};
         } else if (method == menu_ui::highlight_method() && !editing()) {
             if (menu_ui::button_state(object, L"/Script/UMG.Widget:IsHovered")) {
-                if (object != cursor_) play_menu_sound(2);
-                focus(object);
-            } else if (item.text && cursor_ != object) menu_ui::ink(item.text, Ivory);
+                // Scrolling and page rebuilds can move a new row under a stationary pointer.
+                if (keyboard_pointer_ && keyboard_pointer_ == menu_ui::pointer_position(controller_.Get())) return;
+                keyboard_pointer_.reset();
+                hover_ = object;
+            }
         }
     }
 
@@ -269,6 +274,7 @@ public:
             const auto cancel = std::exchange(back_requested_, false);
             if (view_ != view) sync(view);
             if (!visible()) return;
+            auto* hovered = std::exchange(hover_, nullptr);
             if (escape || cancel) {
                 play_menu_sound(1);
                 back();
@@ -277,6 +283,10 @@ public:
                 play_menu_sound(op == Control::back || op == Control::cancel || op == Control::close ? 1 : 0);
                 activate(*choice);
             } else if (direction) move_cursor(direction);
+            else if (hovered && cursor_ != hovered && buttons_.contains(hovered)) {
+                focus(hovered);
+                play_menu_sound(2);
+            }
             if (!visible()) return;
             if (stars_[0]) shimmer();
             if (fade_start_) fade_rule();
@@ -344,13 +354,14 @@ private:
     UObject* button(Control control, const std::wstring& name, bool allowed = true,
                     std::uint64_t id = 0, Style style = Style::normal, UObject* content = nullptr) {
         auto* widget = create(L"/Script/UMG.Button");
+        if (!menu_ui::input_flag(widget, L"IsFocusable", false)) return nullptr;
         const bool row = style == Style::list;
         const bool warning = style == Style::danger || style == Style::amber;
         auto* text = content ? nullptr : label(name, 16, style == Style::primary ? Black : Ivory, 1);
         auto* slot = menu_ui::add(widget, content ? content : text);
         if (!slot) return nullptr;
-        if (row || warning) menu_ui::set_slot_style(widget, allowed && !warning);
-        else menu_ui::set_button_style(widget, style == Style::primary);
+        if (row || warning) menu_ui::set_slot_style(widget);
+        else menu_ui::set_button_style(widget, style == Style::primary, false);
         if (warning) {
             const Color shade = style == Style::danger ? Color{.66f,.055f,.034f,1} : Color{.94f,.34f,.07f,1};
             menu_ui::set(widget, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor", L"StructProperty", shade);
@@ -362,11 +373,8 @@ private:
                      L"ByteProperty", static_cast<std::uint8_t>(content ? 0 : 2));
         if (!allowed) menu_ui::enable(widget, false);
         if (!menu_ui::bind_button_signal(widget, L"OnClicked", menu_ui::click_method())) return nullptr;
-        if (allowed) {
-            for (auto* signal : {L"OnHovered", L"OnUnhovered"})
-                menu_ui::bind_button_signal(widget, signal, menu_ui::highlight_method());
-        }
-        buttons_.emplace(widget, Button{control, id, allowed, text, style, popup_ != nullptr});
+        if (allowed) menu_ui::bind_button_signal(widget, L"OnHovered", menu_ui::highlight_method());
+        buttons_.emplace(widget, Button{control, id, allowed, content ? content : text, style, popup_ != nullptr});
         if (allowed && !default_focus_) default_focus_ = widget;
         return widget;
     }
@@ -385,7 +393,6 @@ private:
     /// One native scroll box per visible page, with no fixed limit on the number of saves.
     void begin_list(float x, float top, float width, std::size_t rows, std::size_t visible = ListRows) {
         list_ = create(L"/Script/UMG.ScrollBox");
-        menu_ui::set_list_focus_scroll(list_);
         menu_ui::set_list_scrolling(list_, rows > visible);
         place(page_panel_, list_, x, top, width, Pitch * static_cast<float>(visible));
         list_width_ = width - 24;
@@ -553,8 +560,11 @@ private:
 
     /// The game places controls directly on the right side of each parchment strip.
     void option_label(const wchar_t* text, float y) {
-        auto* strip = create(L"/Script/UMG.Image");
-        const bool paper = menu_ui::set_option_paper(strip) && place(page_panel_, strip, Left, y - 5, Body, 58);
+        auto* left = create(L"/Script/UMG.Image");
+        auto* right = create(L"/Script/UMG.Image");
+        const bool paper = menu_ui::set_option_paper(left, false) && menu_ui::set_option_paper(right, true) &&
+            place(page_panel_, left, Left, y - 5, Body / 2, 58) &&
+            place(page_panel_, right, Left + Body / 2, y - 5, Body / 2, 58);
         place(page_panel_, label(text, 17, paper ? Ink : Ivory), 125, y + 8, 301, 36);
     }
 
@@ -731,8 +741,8 @@ private:
         case Control::refresh_public: search(); return;
         case Control::join_public:
             if (const auto* lobby = public_lobby(id)) {
-                const auto details = lobby->name + (lobby->pvp ? L"\nPvP on" : L"\nPvP off");
-                confirm(choice, MenuAction::join_public, L"Join server?", details, L"Join");
+                confirm(choice, MenuAction::join_public, L"Join server?",
+                        lobby->name.empty() ? L"Unnamed server" : lobby->name, L"Join");
             }
             return;
         case Control::show_load: navigate(Page::load, choice); return;
@@ -741,7 +751,7 @@ private:
         case Control::show_new: new_public_ = false; navigate(Page::create, choice); return;
         case Control::new_visibility:
             new_public_ = !new_public_;
-            caption(buttons_.at(visibility_button_).text, new_public_ ? L"Public" : L"Invite-only");
+            caption(buttons_.at(visibility_button_).content, new_public_ ? L"Public" : L"Invite-only");
             return;
         case Control::new_server: {
             const auto operation = new_public_ ? MenuAction::new_public_server : MenuAction::new_server;
@@ -817,20 +827,37 @@ private:
         if (view_->public_lobbies.empty()) caption(status_, L"Searching Steam…");
     }
 
-    /// Keep the game cursor, text contrast and native ScrollBox focus in sync.
+    /// A single flower moves between save, lobby or player rows. It never owns input.
+    void mark_row(UObject* content, bool selected) {
+        if (!selected) {
+            if (flower_) menu_ui::show(flower_, false);
+            return;
+        }
+        if (!flower_) {
+            auto* mark = create(L"/Script/UMG.Image");
+            if (!menu_ui::set_slot_marker(mark)) return;
+            flower_ = mark;
+        }
+        if (!place(content, flower_, list_width_ / 2 - 11, 0, 22, 22)) { flower_ = nullptr; return; }
+        menu_ui::set(flower_, L"/Script/UMG.Widget:SetVisibility", L"InVisibility", L"EnumProperty", std::uint8_t{3});
+    }
+
+    /// Keep keyboard ownership on the persistent menu even when a whole page is replaced.
     void focus(UObject* widget) {
         if (!widget) return;
         auto mark = [&](UObject* target, bool selected) {
             const auto at = buttons_.find(target);
             if (at == buttons_.end()) return;
             const auto& button = at->second;
-            if (button.style == Style::list) menu_ui::set_slot_style(target, true, selected);
-            else if (button.style == Style::amber || button.style == Style::danger) {
+            if (button.style == Style::list) {
+                menu_ui::set_slot_style(target, selected);
+                mark_row(button.content, selected);
+            } else if (button.style == Style::amber || button.style == Style::danger) {
                 menu_ui::set(target, L"/Script/UMG.Widget:SetRenderOpacity", L"InOpacity",
                              L"FloatProperty", selected ? 1.f : .78f);
             } else {
-                menu_ui::set_button_style(target, selected);
-                menu_ui::ink(button.text, selected ? Black : Ivory);
+                menu_ui::set_button_style(target, selected, false);
+                menu_ui::ink(button.content, selected ? Black : Ivory);
             }
         };
         if (widget != cursor_) {
@@ -838,7 +865,7 @@ private:
             cursor_ = widget;
             mark(widget, true);
         }
-        menu_ui::no_args(widget, L"/Script/UMG.Widget:SetKeyboardFocus");
+        menu_ui::no_args(widget == entry_ ? entry_ : shell_.Get(), L"/Script/UMG.Widget:SetFocus");
     }
 
     /// EDPadAssign uses up/down within a column and left/right between columns.
@@ -869,6 +896,7 @@ private:
         }
         if (!next) return;
         focus(next);
+        if (buttons_.at(next).style == Style::list) menu_ui::reveal_row(list_, next);
         play_menu_sound(2);
     }
 
@@ -984,15 +1012,9 @@ private:
             if (entry_) draft_ = menu_ui::name_text(entry_);
             const float scroll = menu_ui::list_scroll_offset(list_);
             Choice saved = return_to_;
-            if (!popup_) {
-                saved = {Control::back};
-                for (const auto& [widget, item] : buttons_) {
-                    if (menu_ui::button_state(widget, L"/Script/UMG.Widget:HasKeyboardFocus")) {
-                        saved = {item.control, item.id};
-                        break;
-                    }
-                }
-            }
+            const auto selected = buttons_.find(cursor_);
+            if (!popup_) saved = selected != buttons_.end()
+                ? Choice{selected->second.control, selected->second.id} : Choice{Control::back};
             const bool was_editing = editing();
             const auto prior = pending_;
             rebuild();
@@ -1012,7 +1034,7 @@ private:
         auto* old = page_panel_;
         auto* popup = std::exchange(popup_, nullptr);
         buttons_.clear();
-        cursor_ = nullptr;
+        cursor_ = hover_ = flower_ = nullptr;
         rows_.clear();
         pending_.reset();
         page_panel_ = create(L"/Script/UMG.CanvasPanel");
@@ -1078,7 +1100,7 @@ private:
             previous_cursor_ = *cursor;
             controller_ = controller;
             if (!menu_ui::set_cursor_visible(controller, true) ||
-                (!embedded_ && !menu_ui::set_input_mode(controller, page_focus_, true))) {
+                (!embedded_ && !menu_ui::set_input_mode(controller, shell, true))) {
                 close();
                 return false;
             }
@@ -1107,7 +1129,7 @@ private:
     /// The host rule keeps its stock background and fades between muted and enabled.
     void update_rule(bool enabled, bool animate) {
         if (!rule_button_) return;
-        caption(buttons_.at(rule_button_).text, enabled ? L"PvP on" : L"PvP off");
+        caption(buttons_.at(rule_button_).content, enabled ? L"PvP on" : L"PvP off");
         fade_from_ = fade_value_;
         fade_to_ = enabled ? 1.0f : 0.0f;
         fade_start_ = animate ? game_time_ms() : 0;
@@ -1139,6 +1161,9 @@ private:
     UObject* default_focus_{};
     UObject* page_focus_{};
     UObject* cursor_{}; ///< Current keyboard or pointer selection on the active page.
+    UObject* hover_{}; ///< Pending hover on this page, processed after Slate dispatch.
+    UObject* flower_{}; ///< One decorative marker owned by the visible list.
+    std::optional<std::array<float, 2>> keyboard_pointer_; ///< Ignore synthetic hover while keyboard scrolling.
     std::uint8_t direction_{}; ///< One pending native EDPadAssign.
     bool back_requested_{}; ///< PAD_CANCEL belongs to the topmost menu only.
     std::array<UObject*, 2> stars_{};

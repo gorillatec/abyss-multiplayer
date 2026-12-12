@@ -6658,14 +6658,13 @@ struct GameBridge::Impl {
             return handled;
         }
         const bool settings_key = settings_tab.selected() && name == down && receiver == settings_tab.root();
-        if (receiver != multiplayer_menu.shell() && !settings_key) {
-            // Do not let underlying title or pause bindings load a save or return to title.
-            return name == down && (receiver == title_multiplayer.root() || receiver == pause_multiplayer.root()) &&
-                   handle_stock_options_reply(event, frame);
-        }
+        // The native parent can regain focus during a transition. Route its keys to the visible menu.
+        const bool parent = name == down && (receiver == title_multiplayer.root() || receiver == pause_multiplayer.root());
+        if (receiver != multiplayer_menu.shell() && !settings_key && !parent) return false;
         const auto direction = stock_menu_assignment(event, frame, true);
         const auto button = direction ? std::uint8_t{} : stock_menu_assignment(event, frame, false);
-        if ((!direction && !button) || (multiplayer_menu.editing() && button != 1)) return false;
+        if ((!direction && !button) || (multiplayer_menu.editing() && button != 1))
+            return parent && handle_stock_options_reply(event, frame);
         if (!handle_stock_options_reply(event, frame)) return false;
         if (direction || !stock_menu_repeat(event, frame)) multiplayer_menu.key(direction, button);
         return true;

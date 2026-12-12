@@ -47,6 +47,8 @@ After the two-player test, repeat the movement, travel, and leave cases with mul
 
 ### Enemy persistence on retry
 
+On Map 10, wait at least ten seconds before retrying. Let the guest stay near the Corpse-Weeper. Check that the same bird remains through both ownership changes, does not block movement while its spawner loads and resumes combat once the native pawn returns.
+
 1. With copied Deep in Abyss saves, keep a viewer beside an ordinary encounter. Wound one animal and kill another. Record the survivor's shared ID, remaining HP, and position. Let the lobby host die and watch the survivor from the viewer's screen throughout the death sequence and loading screen.
 2. Retry into the same map. Confirm there is one copy of the wounded animal with its previous ID and HP, it resumes moving, and a subsequent hit still applies to that ID. Check for a second award or a living copy of the killed animal. If the owner died while a Corpse-Weeper held a captive, verify normal movement returns to the captive during the wait.
 3. Repeat with a guest simulating the encounter while the lobby host is elsewhere. Have another player enter during the retry and compare the survivor on both viewers. Finally, leave the map or disconnect the simulator during the death sequence. Verify a new owner can publish its own encounter and that survivors from the previous visit do not appear on an unrelated map.

@@ -2,7 +2,8 @@
     std::vector<EnemyRetryRecord> survivors_; ///< Unmatched animals, bounded by the published roster.
     bool retry_held_{}; ///< Set at owner death until a replacement pawn starts its first census.
     bool imported_retry_{}; ///< An authenticated handoff has no original native pawns on this computer.
-    ULONGLONG retry_show_until_{}, next_retry_spawn_{};
+    EnemyView pending_retry_; ///< Unbound survivors selected at the last census, ready for display between ticks.
+    ULONGLONG retry_report_at_{}, next_retry_spawn_{}; ///< The diagnostic timer never expires an animal.
     std::size_t retry_cursor_{}; ///< Rotate queued stock spawn attempts among missing residents.
 
 public:
@@ -32,13 +33,10 @@ public:
         }
     }
 
-    /// A new owner can render unmatched animals while the real stock spawner finishes loading.
+    /// Keep the same visual until the stock pawn is available, even across a second owner change.
     bool show_pending_retry(UWorld* world, MapId map, ULONGLONG now, GameBridge::Log log) {
-        if (!imported_retry_ || survivors_.empty() || now >= retry_show_until_) return false;
-        EnemyView pending{retry_map_, {}};
-        pending.enemies.reserve(survivors_.size());
-        for (const auto& row : survivors_) pending.enemies.push_back(row.enemy);
-        show(world, map, pending, nullptr, now, true, log);
+        if (pending_retry_.map != map || pending_retry_.enemies.empty()) return false;
+        show(world, map, pending_retry_, nullptr, now, true, log, 0, true);
         return true;
     }
 
@@ -89,7 +87,7 @@ private:
         }
         if (retry_held_) {
             retry_held_ = false;
-            retry_show_until_ = now + 5000; // Allow stock streaming and the native spawn queue to settle.
+            retry_report_at_ = now + 5000;
             next_retry_spawn_ = now + 1000;
         }
         for (auto it = survivors_.begin(); it != survivors_.end();) {
@@ -172,14 +170,14 @@ private:
         return true;
     }
 
-    /// Reports each unmatched stock placement once, after the renderer's bounded handoff interval.
-    void report_import_expiry(ULONGLONG now, GameBridge::Log log) {
-        if (!imported_retry_ || !retry_show_until_ || now < retry_show_until_) return;
-        retry_show_until_ = 0;
+    /// Report slow stock placements once while continuing to wait for their native actors.
+    void report_pending_retry(ULONGLONG now, GameBridge::Log log) {
+        if (!imported_retry_ || !retry_report_at_ || now < retry_report_at_) return;
+        retry_report_at_ = 0;
         if (!log) return;
         for (const auto& row : survivors_) {
             if (!row.enemy.spawn_anchor) continue;
-            log(("Map handoff could not yet restore enemy " + std::to_string(row.enemy.id) + " at " +
+            log(("Map handoff is retaining enemy " + std::to_string(row.enemy.id) + " while waiting for " +
                  row.enemy.spawn_anchor->placement + ".").c_str());
         }
     }

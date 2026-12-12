@@ -1,4 +1,5 @@
 #include "mod_channel_mailbox.hpp"
+#include "enemy_retry.hpp"
 #include "session.hpp"
 #include "pvp_threats.hpp"
 
@@ -3499,7 +3500,7 @@ void retains_enemies_during_owner_retry(PeerId owner_id) {
 }
 
 // The stock placement and current injured state survive either direction of a same-map handoff.
-void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id) {
+void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id, bool slow_reload = false) {
     constexpr MapId Forest = 10;
     Network net{A, B, C};
     auto& host = net.sessions[Host];
@@ -3569,13 +3570,43 @@ void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id) {
     require(successor.enemy_restore_seed().enemies.front().pose.x == last_authoritative_x,
             "a late movement packet from the old owner cannot change the handoff snapshot");
 
-    owner.update(here, 100);
+    if (slow_reload) {
+        // The Forest bird can still be waiting on a stock placement after the five-second warning.
+        const std::vector<EnemyRetryRecord> waiting{{saved, {}, L"Spawn_Nakikabane_B", L"BP_1100Nakikabane_C"}};
+        EnemyView pending;
+        for (auto now : {200u, 5600u, 7800u}) {
+            EnemyView census{Forest};
+            retain_pending_enemies(census, pending, waiting, 0);
+            if (now >= 5600) {
+                auto vine = std::make_shared<EnemySpawnAnchor>(EnemySpawnAnchor{
+                    "/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies.M10_Enemies:PersistentLevel.Spawn_Tsurufuri_B",
+                    "/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370HoudaiShokubutsu.BP_1370HoudaiShokubutsu_C"});
+                census.enemies.push_back({38, std::string(StockVineStopperMesh), sample(Forest, 80).pose, {70, 90}});
+                census.enemies.back().spawn_anchor = vine;
+            }
+            successor.update(here, now);
+            successor.update_enemies(census, now);
+            net.flush();
+            const auto& seen = viewer.visible_enemies().enemies;
+            require(pending.enemies.size() == 1 && seen.size() == census.enemies.size() &&
+                    seen.front().id == 37 && seen.front().health.current == 41 && seen.front().pose.x == last_authoritative_x,
+                    "a delayed native spawn survives a new roster and the five-second warning");
+        }
+    }
+    const auto respawn_at = slow_reload ? 8000u : 100u;
+    owner.update(here, respawn_at);
     net.flush();
     if (owner_id == Host) {
         require(owner.local_enemy_owner() && !successor.local_enemy_owner() &&
                 !owner.enemy_restore_seed().enemies.empty() &&
                 owner.enemy_restore_seed().enemies.front().pose.x == last_authoritative_x,
                 "the respawned lobby host reclaims its map from the guest's retained seed");
+        if (slow_reload) {
+            const auto& returned = owner.enemy_restore_seed().enemies;
+            require(returned.size() == 2 && returned.front().id == 37 && returned.front().health.current == 41 &&
+                    returned.front().spawn_anchor && *returned.front().spawn_anchor == *anchor && !returned.front().carry.victim,
+                    "host gets the original wounded bird back without replaying its grab");
+        }
     } else {
         require(!owner.local_enemy_owner() && owner.remote_enemy_owner() == successor_id && successor.local_enemy_owner(),
                 "a respawned guest joins as a viewer while the current owner is present");
@@ -3585,7 +3616,7 @@ void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id) {
     native.enemies.front().carry = {};
     native.enemies.front().pose.x = 275;
     native.enemies.front().health.current = 30;
-    (owner_id == Host ? owner : successor).update_enemies(native, 120);
+    (owner_id == Host ? owner : successor).update_enemies(native, respawn_at + 20);
     net.flush();
     const auto& resumed = (owner_id == Host ? viewer : owner).visible_enemies();
     require(resumed.enemies.size() == 1 && resumed.enemies.front().id == 37 &&
@@ -6441,6 +6472,7 @@ int main() {
     retains_enemies_during_owner_retry(Host);
     retains_enemies_during_owner_retry(A);
     migrates_enemies_on_owner_death(Host, A);
+    migrates_enemies_on_owner_death(Host, A, true);
     migrates_enemies_on_owner_death(A, B);
     migrates_enemies_on_owner_death(A, Host);
     carries_a_death_snapshot(Host, false);

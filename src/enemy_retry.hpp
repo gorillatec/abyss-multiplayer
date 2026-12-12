@@ -13,6 +13,20 @@ struct EnemyRetryRecord {
     bool original_present{}; ///< A surviving native pawn keeps its claim even while hidden.
 };
 
+/// Publish the same unmatched residents that the temporary owner draws. Only a live binding,
+/// a confirmed death or leaving the map ends the hold, regardless of how long streaming takes.
+inline void retain_pending_enemies(EnemyView& view, EnemyView& pending,
+                                   const std::vector<EnemyRetryRecord>& survivors, std::size_t reserved) {
+    pending.map = view.map;
+    pending.enemies.clear();
+    for (const auto& row : survivors) {
+        if (view.enemies.size() + reserved >= MaxSharedEnemies) break;
+        if (row.original_present || !row.enemy.id || !(row.enemy.health.current > 0)) continue;
+        view.enemies.push_back(row.enemy);
+        pending.enemies.push_back(row.enemy);
+    }
+}
+
 /// Converts the latest replicated mesh pose back to the native pawn origin using its seeded stock offset.
 inline Pose enemy_retry_origin(const Pose& anchor, const Pose& anchor_mesh, const Pose& mesh) {
     constexpr float Radians = 0.01745329251994329577f;

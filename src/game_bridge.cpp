@@ -5517,6 +5517,11 @@ struct GameBridge::Impl {
         body.pose = {position[0], position[1], position[2], rotation[1]};
         const std::lock_guard<std::mutex> lock(mailbox);
         if (!pvp_local_id || !carry_fallen_enabled || reported_bodies.size() >= MaxStockCompanions + 1) return;
+        // Spare the party an extra physics body when no living Corpse-Weeper can pick it up.
+        const auto& view = desired_enemy_authority.capture ? local_enemy_view : desired_enemies;
+        if (!view || view->map != map || std::ranges::none_of(view->enemies, [](const EnemyVisual& enemy) {
+                return enemy.mesh == StockCorpseWeeperMesh && enemy.health.current > 0;
+            })) return;
         body.owner = pvp_local_id;
         if (!body.assets && local && local->map == map) body.assets = local->appearance_assets;
         if (!body.assets) return;
@@ -6442,7 +6447,7 @@ struct GameBridge::Impl {
     void present(AActor* player, UWorld* world, Pose pose, const std::vector<RemotePlayer>& players,
                  ULONGLONG now, bool contact) {
         const auto permitted = [this](const RemotePlayer& peer) {
-            return peer.peer != 0 && peer.map == map && finite(peer.pose);
+            return peer.peer != 0 && peer.map == map && peer.combat_alive && finite(peer.pose);
         };
         for (auto it = proxies.begin(); it != proxies.end();) {
             const auto found = std::find_if(players.begin(), players.end(), [&](const auto& candidate) {
@@ -7237,6 +7242,9 @@ struct GameBridge::Impl {
             if (now >= contact_after) suspend_party_contact(now);
             contact_after = now + RestorePawnReady;
         }
+        // DeepEvent19 restores HP before the defeat movie. Wait for player control, even on the same pawn.
+        if (death && (scripted || now < contact_after || native_server_save.loading() ||
+                      stock_menu_flag(actor, L"bIsDisabled") || stock_menu_flag(controller, L"bIsChgMapBusy"))) return;
         if (!map || restore_player(actor, world, now, scripted)) {
             if (carrying_bird || !bird_pursuits.empty()) { clear_bird_pursuits(); next_enemy_capture = 0; }
             cancel_loot_action();
@@ -7258,7 +7266,7 @@ struct GameBridge::Impl {
             return;
         }
         const auto health = local_health(actor, now); // Session health changes travel reliably.
-        if (death && (retry_pawn || same_retry) && map == death->map && campaign == death->campaign && (!health || health->current <= 0.0f)) {
+        if (same_retry && (!health || health->current <= 0.0f)) {
             return; // The stock retry still owns this pawn until its living health is available.
         }
         LocalPlayer current{map, pose, level, campaign};
@@ -7376,13 +7384,13 @@ struct GameBridge::Impl {
             if (!scripted && !native_server_save.loading()) {
                 local = std::move(current);
                 local_at = now;
+                if (death) {
+                    player_death.reset(); // Publish the new pose and end the death hold together.
+                    if (log) log(same_retry && death->owner_enemies ? "Map owner respawned on the retained enemy map." :
+                                             "The gameplay pawn returned after the stock death sequence.");
+                }
             } else if (local) {
                 settle_locomotion(*local);
-            }
-            if (retry_pawn || same_retry || (death && (map != death->map || campaign != death->campaign))) {
-                player_death.reset();
-                if (log) log(same_retry && death->owner_enemies ? "Map owner respawned on the retained enemy map." :
-                                         "The gameplay pawn returned after the stock death sequence.");
             }
             if (enemies_sample && authority == desired_enemy_authority) {
                 local_enemy_view = std::make_shared<EnemyView>(std::move(*enemies_sample));
@@ -8060,6 +8068,7 @@ struct GameBridge::Impl {
                                desired_enemy_authority == applied_enemy_authority;
                 player_death = PlayerDeath{map, campaign, EffectIdentity(receiver), game_time_ms(), hold_loot,
                                            hold_enemies, applied_enemy_authority.generation};
+                local.reset(); // Never reuse the pre-death animation during a cinematic or a retry.
             }
             if (hold_enemies) {
                 enemy_mirror.hold_retry(world_hint, map);

@@ -2017,6 +2017,49 @@ void combat_presence_follows_peer_health() {
             "valid health after a respawn restores combat eligibility");
 }
 
+// The host can return to Map 19 while the guest is still in the stock defeat sequence.
+void staggered_party_respawn() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto ready = sample(First, 180);
+    ready.level = 19;
+    ready.campaign = Campaign::deep;
+    host.update(ready, 0);
+    auto fallen = ready;
+    fallen.pose.x = 25;
+    guest.update(fallen, 0);
+    net.flush();
+    auto death = std::make_shared<ActionAnimation>();
+    death->asset = "/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_C_Die_Down.A_Seeker_C_Die_Down";
+    death->instance = 1;
+    death->clip_end = 1;
+    fallen.action_animation = death;
+    guest.update(fallen, 25);
+    const auto old_action = take(guest);
+    deliver(host, A, old_action);
+    const auto prior = visible(host, A);
+    require(prior && prior->action_animation, "the original visit shows the guest's death animation");
+    host.update(std::nullopt, 50, true, true);
+    guest.update(std::nullopt, 50);
+    net.flush();
+    host.update(ready, 500);
+    guest.update(std::nullopt, 500);
+    net.flush();
+    require(host.visible_remotes().empty(), "the host respawn cannot restore a guest still in the defeat scene");
+    guest.update(ready, 2000);
+    net.flush();
+    const auto current = visible(host, A);
+    require(current && current->appearance != prior->appearance, "the guest returns under a fresh appearance");
+    guest.update(ready, 2100);
+    deliver(host, A, old_action);
+    net.flush();
+    const auto peers = host.visible_remotes();
+    require(peers.size() == 1 && peers.front().appearance == current->appearance &&
+            peers.front().pose == ready.pose && !peers.front().action_animation,
+            "repeated recovery and late death packets leave one fresh guest at the new position");
+}
+
 // Keeps the newest health and effects independently while the sender is backlogged.
 void coalesces_health_backlog() {
     Network net{A};
@@ -6144,6 +6187,7 @@ int main() {
     coalesces_cosmetic_backlog();
     replicates_session_health();
     combat_presence_follows_peer_health();
+    staggered_party_respawn();
     coalesces_health_backlog();
     reconnect_and_departure();
     invalid_inputs();

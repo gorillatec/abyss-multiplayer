@@ -31,6 +31,7 @@ class SharedLootNative {
         std::int32_t fruit_slot{-1}; // An attached apple always belongs to one native tree socket.
         EffectIdentity sparkle_component{}, sparkle_asset{}; // Keep the authored transform stable until activation changes.
         ULONGLONG next_sparkle_attempt{}; // Let a newly loaded component finish its stock initialization.
+        ULONGLONG settle_at{}; ///< Recheck a dying mesh once after the stock death animation settles.
     };
 
     /// Saved visibility and collision state for a carcass source mesh.
@@ -999,6 +1000,7 @@ public:
                 source = sources_.insert_or_assign(entry.actor, Source{identity, corpse, entry.kind,
                     entry.index, entry.item, std::move(*visual), false, std::nullopt}).first;
                 source->second.fruit_slot = entry.fruit_slot;
+                if (entry.kind == SourceKind::corpse) source->second.settle_at = now + 1000;
             }
             auto& cached = source->second;
             if (cached.consumed) continue;
@@ -1023,7 +1025,12 @@ public:
                     }
                 }
             }
-            if (moved || !valid_loot_reach(cached.visual.reach)) {
+            if (cached.settle_at && now >= cached.settle_at) {
+                cached.settle_at = 0;
+                if (const auto body = corpse_body(entry.corpse, object_field(entry.corpse, L"Mesh"))) cached.visual.body = body;
+                if (const auto reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, cached.visual.pose))
+                    cached.visual.reach = *reach;
+            } else if (moved || !valid_loot_reach(cached.visual.reach)) {
                 cached.visual.reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, cached.visual.pose).value_or(LootReach{});
             }
             view.items.push_back(cached.visual);
@@ -1066,16 +1073,13 @@ public:
         if (!usable(actor) || pickup_world(actor) != world) {
             return decline("Host declined shared loot because its native actor was unavailable.");
         }
-        const auto pose = actor_pose(actor);
-        auto* corpse = static_cast<AActor*>(source.corpse.Get());
-        const auto reach = stock_loot_reach(actor, source.kind, corpse, pose);
-        LootVisual current_volume; // The live native shape may have moved since the previous reliable snapshot.
-        current_volume.pose = pose;
-        current_volume.kind = source.visual.kind;
-        if (reach) current_volume.reach = *reach;
-        if (!reach || !close_to_loot(claim.claimant, current_volume) ||
-            (source.kind == SourceKind::corpse && !stock_corpse_reachable(player, corpse, claim.claimant))) {
-            return decline("Host declined shared loot because the native source was out of reach.");
+        if (source.kind != SourceKind::corpse) {
+            LootVisual current; // A drop may have moved since the last reliable snapshot.
+            current.pose = actor_pose(actor);
+            current.kind = source.visual.kind;
+            current.reach = stock_loot_reach(actor, source.kind, nullptr, current.pose).value_or(LootReach{});
+            if (!close_to_loot(claim.claimant, current))
+                return decline("Host declined shared loot because the native source was out of reach.");
         }
         if (source.kind == SourceKind::ore) {
             const auto node = mining_node(actor, world);
@@ -1098,6 +1102,8 @@ public:
             if (!enemy || source.corpse.Get() != enemy || !corpse_ready(actor) || !stock_idle(actor)) {
                 return decline("Host declined shared loot because the native carcass was unavailable for cutting.");
             }
+            if (!stock_corpse_reachable(enemy, carcass_contacts(player, claim.claimant)))
+                return decline("Host declined shared loot because the carcass was out of reach.");
             if (!source.rolled) source.rolled = carve_items(actor);
             if (!source.rolled) return decline("Host declined shared loot because the stock carcass items could not be read.");
             LootGrant grant{claim.peer, claim.map, claim.id, *source.rolled};

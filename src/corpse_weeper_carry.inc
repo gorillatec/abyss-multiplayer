@@ -23,8 +23,6 @@ private:
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Hover_Attack.AM_1100_Hover_Attack";
     static constexpr auto StrikeClip =
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Animations/A_1100_Attack_Talons_Attack.A_1100_Attack_Talons_Attack";
-    static constexpr auto Ascent =
-        L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_GoUp.AM_1100_Move_GoUp";
     static constexpr auto Dive =
         L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Dive_Start.AM_1100_Dive_Start";
     static constexpr auto Pullout =
@@ -123,13 +121,13 @@ private:
     bool pursuing_{}; ///< Closing the distance before the short talon run-in.
     bool lane_ready_{}, replanned_{}; ///< One alternate route is allowed within the same attempt.
     unsigned first_lane_{}; ///< Failed attempts start with a different checked entry.
-    FWeakObjectPtr bird_track_; ///< Only the approach or lift montage actually started here.
+    EffectIdentity bird_track_; ///< Only the approach or lift montage actually started here.
     Pose destination_; ///< The ordinary flight controller steers toward this world-space location.
     Pose patrol_, run_in_; ///< Pre-dive patrol point and the high end of the sloping attack path.
-    Pose course_target_, strike_aim_, target_center_; ///< Committed waypoints and the last tracked target.
-    ULONGLONG strike_aim_until_{}; ///< Holds the aim briefly while the stock talons animate.
+    Pose course_target_, target_center_; ///< Last course sample and the real target for retry decisions.
     float run_length_{}, flight_yaw_{}; ///< The movement capsule stays upright; the stock dive animation supplies the lean.
     BirdFlightProgress progress_;
+    BirdCarryCourse carry_course_; ///< Planned only on the map owner during a grip.
     BirdStrikeIgnore strike_ignore_; ///< Ignore just the struck pawn through claw closure and lift.
     FWeakObjectPtr natural_striker_; ///< Stock may start its own talon montage before the mod selects a run-in.
     ULONGLONG natural_close_until_{};
@@ -149,10 +147,13 @@ private:
     bool locked_movement_{}; ///< The mod successfully put this particular captive into MOVE_None.
     float half_height_{}; ///< Captive's scaled stock capsule half-height.
     Pose pickup_pose_{}; ///< Capsule position at contact, before the stock hit reaction moves the feet.
-    bool relocked_{}; ///< A stock hit reaction can restore walking once during claw closure.
+    unsigned relocks_{}; ///< Bounded reacquisition during stock hit recovery.
+    BirdStrikeIgnore companion_owner_ignore_; ///< Keep the supporter from snagging on its owner during the lift.
     std::optional<BirdCurseLayer> curse_layer_; ///< Stock threshold for the captive's current layer.
-    bool companion_cursed_{}; ///< A companion can receive at most one reaction per carry.
-    FWeakObjectPtr pose_graph_, pose_montage_; ///< The airborne reaction owned by this carry.
+    RemoteEffectSlot companion_symptom_; ///< The one timed particle owned by this grip.
+    ULONGLONG symptom_end_{}; ///< A nonzero deadline also prevents a second reaction on the same climb.
+    EffectIdentity caught_pose_; ///< The stock damage montage started by this grip.
+    EffectIdentity mount_; ///< Exact carrier component. A later stock attachment belongs to the game.
     ULONGLONG pickup_at_{}, victim_end_{}; ///< Duration of the closure blend and the local release watchdog.
     ULONGLONG blocked_since_{}; ///< First frame the captive's swept capsule lagged behind the moving grip.
 
@@ -243,7 +244,7 @@ private:
             replanned_ = true;
             ++first_lane_;
             lane_ready_ = lining_up_ = diving_ = false;
-            next_course_ = strike_aim_until_ = 0;
+            next_course_ = 0;
             reset_leg();
             return;
         }
@@ -320,8 +321,9 @@ private:
         const float bearing_range = std::hypot(look_x, look_y);
         const float turn = !level_out && bearing_range > 10.0f ?
             std::remainder(std::atan2(look_y, look_x) / DegreesToRadians - flight_yaw_, 360.0f) : 0.0f;
-        const bool turning = bearing_range > 150.0f && std::abs(turn) > 55.0f;
-        const float arrival = strike_until_ ? 45.0f : 40.0f;
+        const bool attacking = approach_target_.victim && (diving_ || strike_until_);
+        const bool turning = bearing_range > 150.0f && std::abs(turn) > (attacking ? 105.0f : 55.0f);
+        const float arrival = strike_until_ ? BirdStrikeArrival : 40.0f;
         const bool arrived = level_out || range <= arrival;
         if (arrived) progress_.reset();
         else if (!progress_.update(at, destination_, turning, now, arrival)) {
@@ -340,10 +342,10 @@ private:
         if (turning || arrived) {
             brake_bird(bird);
         } else {
-            constexpr float SlowRange = 160.0f;
-            const bool final_approach = approach_target_.victim && (diving_ || strike_until_);
-            const bool slowed = final_approach && range < SlowRange &&
-                slow_approach(bird, {dx / range, dy / range, dz / range}, std::max(0.25f, range / SlowRange));
+            const float strength = std::clamp(range / 200.0f, 0.25f, 1.0f);
+            const float turn_scale = bearing_range > 150.0f ? std::clamp((110.0f - std::abs(turn)) / 55.0f, 0.2f, 1.0f) : 1.0f;
+            const bool slowed = attacking && strength * turn_scale < 1.0f &&
+                slow_approach(bird, {dx / range, dy / range, dz / range}, strength * turn_scale);
             if (!slowed) {
                 std::memcpy(goal->ContainerPtrToValuePtr<void>(frame.data()), point.data(), sizeof(point));
                 *radius->ContainerPtrToValuePtr<float>(frame.data()) = arrival;
@@ -364,11 +366,10 @@ private:
                name == L"Hover_Lt.AM_1100_Hover_Lt" || name == L"Hover_Rt.AM_1100_Hover_Rt" || path == Pullout;
     }
 
-    /// Uses the normal bird montage so Unreal samples its real animation, slots and attack notifies.
-    bool bird_montage(AActor* bird, const wchar_t* path) {
-        auto* montage = find(path);
+    /// Let the character's own graph use the authored slot, loop and blend times.
+    static bool play_montage(AActor* actor, UObject* montage) {
         auto* call = function(L"/Script/Engine.Character:PlayAnimMontage", 4, 48);
-        if (!usable(montage) || !call || !bird->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+        if (!usable(montage) || !call || !actor->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
         auto* asset = scalar(call, L"AnimMontage", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
         auto* rate = scalar(call, L"InPlayRate", L"FloatProperty", sizeof(float), call->GetParmsSize());
         auto* duration = scalar(call, L"ReturnValue", L"FloatProperty", sizeof(float), call->GetParmsSize());
@@ -376,9 +377,15 @@ private:
         alignas(16) std::array<std::byte, 48> frame{};
         *asset->ContainerPtrToValuePtr<UObject*>(frame.data()) = montage;
         *rate->ContainerPtrToValuePtr<float>(frame.data()) = 1.0f;
-        bird->ProcessEvent(call, frame.data());
-        if (*duration->ContainerPtrToValuePtr<float>(frame.data()) <= 0) return false;
-        bird_track_ = montage;
+        actor->ProcessEvent(call, frame.data());
+        return *duration->ContainerPtrToValuePtr<float>(frame.data()) > 0;
+    }
+
+    /// Stock AI can spawn without its forward-flight montage resident.
+    bool bird_montage(AActor* bird, const wchar_t* path) {
+        auto* montage = load_typed_asset(item_name(path), L"/Script/Engine.AnimMontage", L"AnimMontage");
+        if (!play_montage(bird, montage)) return false;
+        bird_track_ = EffectIdentity(montage);
         return true;
     }
 
@@ -421,6 +428,7 @@ private:
 
 public:
     bool has_victim() const { return victim_end_ != 0; }
+    bool approaching() const { return approach_target_.victim || natural_close_until_; }
 
     /// A clear lift earns a fresh route history. A contact with no room to lift backs off the same target.
     void record_pickup(BirdCarry target, ULONGLONG now, bool lifted) {
@@ -462,7 +470,7 @@ public:
             if (range > 120.0f && now - progress_at_ > 2500) { end_flight(); return; }
             if (!pulling_out_ && remaining <= 350.0f * 350.0f) {
                 const auto action = capture_action(bird);
-                if (!action || action->montage == bird_track_.Get()) bird_montage(bird, Pullout);
+                if (!action || (action->montage && bird_track_.matches(action->montage))) bird_montage(bird, Pullout);
                 pulling_out_ = true;
             }
             if (remaining <= 120.0f * 120.0f) end_flight();
@@ -596,7 +604,7 @@ public:
             pursuing_ = false;
             patrol_ = at; // Recover near the strike, even after crossing the map to reach it.
             reset_leg();
-            const auto strike = strike_origin(*target);
+            const auto strike = volume->entry_goal(target->center, *root_height, target->half_height);
             const float dx = target->center.x - at.x, dy = target->center.y - at.y;
             run_length_ = std::hypot(dx, dy);
             run_in_ = at;
@@ -628,7 +636,7 @@ public:
             run_length_ = std::hypot(strike.x - run_in_.x, strike.y - run_in_.y);
             lane_ready_ = true;
             if (!approach_until_) approach_until_ = now + ApproachMs;
-            if (lining_up_ && bird_track_.Get() != find(Forward) && !bird_montage(bird, Forward)) { cancel_approach(); return {}; }
+            if (lining_up_ && montage != Forward && !bird_montage(bird, Forward)) { cancel_approach(); return {}; }
         }
         if (lining_up_) {
             destination_ = run_in_;
@@ -640,12 +648,8 @@ public:
             reset_leg();
         }
         // Lead the native controller along a descent that flattens as the real toes reach the capsule.
-        if (now >= strike_aim_until_) {
-            strike_aim_ = strike_origin(*target);
-            strike_aim_until_ = now + 125;
-        }
-        const Pose strike_goal = strike_aim_;
-        destination_ = strike_goal;
+        const auto intercept = bird_intercept(at, target->center);
+        destination_ = volume->strike_origin(at, *root_height, intercept, target->half_height);
         const auto dx = destination_.x - at.x, dy = destination_.y - at.y;
         const float horizontal = std::hypot(dx, dy);
         constexpr float Lead = 260.0f;
@@ -656,24 +660,36 @@ public:
             destination_.z += std::max(0.0f, run_in_.z - destination_.z) * remaining * remaining;
         }
         const float toe_gap = bird_talon_gap_squared(volume->center, target->center, target->radius, target->half_height);
+        const bool swinging = diving_ && volume->in_dive_window(at, target->center, *root_height, target->half_height);
         // The stock movement capsule is wider than the talons. Open the target pair before they touch.
         const float closing = 300.0f + target->radius;
-        if (toe_gap <= closing * closing && !strike_ignore_.acquire(bird, target->contact_pawn)) {
+        if ((swinging || toe_gap <= closing * closing) && !strike_ignore_.acquire(bird, target->contact_pawn)) {
             cancel_approach(); return {};
         }
-        if (!strike_until_ && volume->can_begin_strike(at, strike_origin(*target), toe_gap)) {
+        if (!strike_until_ && (swinging || volume->can_begin_strike(at, strike_origin(*target), toe_gap))) {
             if (!bird_montage(bird, Strike)) { cancel_approach(); return {}; }
             strike_until_ = now + 1300;
-            strike_aim_until_ = 0; // The stock strike changes the talon's offset for the committed pass.
             reset_leg();
         } else if (!strike_until_ && !diving_) {
             // Even a short descent uses the authored flight pose until the claws are in range.
             if (!bird_montage(bird, Dive)) { cancel_approach(); return {}; }
             diving_ = true;
         }
-        const Pose facing = volume->facing_point(at, target->center);
+        if (strike_until_) destination_ = volume->closing_step(at, destination_);
+        const Pose facing = volume->facing_point(at, intercept);
         if (!steer(bird, now, bystanders, &facing)) retry_approach(now);
         return {};
+    }
+
+    /// Reuse the flight capsule sweep for the next short leg and the steering clearance cache.
+    bool plan_carry(AActor* bird, const Pose& at, ULONGLONG now, std::span<AActor* const> bystanders) {
+        const auto goal = carry_course_.next(at, [&](const Pose& from, const Pose& to) {
+            return bird_flight_clear(bird, from, to, current_exclusions(), BirdSweep::body, bystanders);
+        });
+        if (!goal) return false;
+        destination_ = checked_goal_ = *goal;
+        next_clearance_ = now + 100;
+        return true;
     }
 
     /// Locks only the bird's running combat logic while its stock flight controller climbs.
@@ -698,23 +714,10 @@ public:
         reset_leg();
         destination_ = start; // The normal strike can finish closing its talons before ascent begins.
         if (!steer(bird, now, bystanders)) { end_flight(); return false; }
-        destination_ = {start.x + 600 * std::cos(start.yaw * DegreesToRadians),
-                        start.y + 600 * std::sin(start.yaw * DegreesToRadians), start.z + 1600};
-        if (!bird_flight_clear(bird, start, destination_, current_exclusions(), BirdSweep::body, bystanders).value_or(false)) {
-            // A branch high above the target can leave room for a shorter vertical lift.
-            destination_ = start;
-            for (const float climb : {1600.0f, 800.0f, 300.0f}) {
-                auto above = start;
-                above.z += climb;
-                if (bird_flight_clear(bird, start, above, current_exclusions(), BirdSweep::body, bystanders).value_or(false)) {
-                    destination_ = above;
-                    break;
-                }
-            }
-            if (destination_.z == start.z) {
-                note(now, "Corpse-Weeper abandoned a pickup under an obstruction.");
-                return false;
-            }
+        carry_course_.start(start, (bird->GetInternalIndex() + first_lane_) % 2 == 0);
+        if (!plan_carry(bird, start, now, bystanders)) {
+            note(now, "Corpse-Weeper abandoned a pickup under an obstruction.");
+            return false;
         }
         progress_z_ = start.z;
         close_until_ = progress_at_ = now + 300;
@@ -730,12 +733,15 @@ public:
         if (close_until_) {
             if (now < close_until_) return true;
             close_until_ = 0;
-            bird_montage(bird, Ascent);
+            bird_montage(bird, Forward);
         }
         const auto at = actor_pose(bird);
-        if (!finite(at) || at.z >= destination_.z - 50.0f) return false;
+        if (!finite(at) || at.z >= carry_course_.ceiling - 50.0f) return false;
+        if (now >= next_clearance_ && !plan_carry(bird, at, now, bystanders))
+            return break_off(bird, now, "found no clear turn");
         if (at.z > progress_z_ + 10.0f) { progress_z_ = at.z; progress_at_ = now; }
-        return now < progress_at_ + 1200 && steer(bird, now, bystanders);
+        const auto facing = carry_course_.facing_point(at, destination_);
+        return now < progress_at_ + 1200 && steer(bird, now, bystanders, &facing);
     }
 
     /// After dropping the victim, fly back into normal swoop range before resuming stock patrol.
@@ -755,7 +761,7 @@ public:
         return_range_ = std::sqrt(loot_distance_squared(actor_pose(bird), patrol_));
         progress_at_ = now;
         const auto action = capture_action(bird);
-        if (!action || (action->montage && (action->montage == bird_track_.Get() ||
+        if (!action || (action->montage && (bird_track_.matches(action->montage) ||
             flight_montage(action->montage->GetPathName())))) bird_montage(bird, Glide);
     }
 
@@ -769,60 +775,77 @@ public:
         close_until_ = pursuit_until_ = approach_until_ = strike_until_ = returning_until_ = 0;
         diving_ = lining_up_ = pulling_out_ = pursuing_ = false;
         lane_ready_ = replanned_ = false;
-        next_course_ = strike_aim_until_ = 0;
+        next_course_ = 0;
         approach_target_ = {};
         steering_at_ = 0;
         flight_speed_.release();
-        stop_montage(flight_logic_.anim.Get(), bird_track_.Get());
-        bird_track_ = FWeakObjectPtr{};
+        stop_montage(flight_logic_.anim.Get(), bird_track_);
         flight_logic_.release();
         next_grab_ = game_time_ms() + 650;
     }
 
 private:
-    /// Plays the shipped hanging-in-air loop on the captive's existing animation graph.
-    /// The stock jump montage supplies its gameplay slot. Only compatible human skeletons use this reaction.
-    void start_victim_pose(AActor* victim) {
-        constexpr std::string_view Suspended =
-            "/Game/MadeInAbyss/Characters/Seeker/Animations/RopeAccess/A_Seeker_C_RopeAccess_Air_Idle.A_Seeker_C_RopeAccess_Air_Idle";
-        constexpr std::string_view Jump =
-            "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/AM_Seeker_C_Jump_Loop.AM_Seeker_C_Jump_Loop";
-        auto* body = object_field(victim, L"Mesh");
-        auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
-        auto* graph = animation_object(body, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
-        auto* clip = load_typed_asset(Suspended, L"/Script/Engine.AnimSequence", L"AnimSequence");
-        if (!skeleton || !graph || !clip || object_field(clip, L"Skeleton") != skeleton ||
-            enemy_flag(clip, L"bEnableRootMotion").value_or(true) || !action_length(clip)) return;
-        auto* jump = load_typed_asset(Jump, L"/Script/Engine.AnimMontage", L"AnimMontage");
-        if (!jump) return;
-        const auto tracks = animation_rows({jump->GetClassPrivate(), jump}, L"SlotAnimTracks",
-                                           L"/Script/Engine.SlotAnimationTrack", 8);
-        if (!tracks.count) return;
-        const auto slot = animation_field<FName>(tracks.row(0), L"SlotName", L"NameProperty");
-        auto* call = function(L"/Script/Engine.AnimInstance:PlaySlotAnimationAsDynamicMontage", 9, 48);
-        if (!slot || !call || !graph->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
-        const auto size = call->GetParmsSize();
-        alignas(16) std::array<std::byte, 48> frame{};
-        const auto set = [&]<class T>(const wchar_t* name, const wchar_t* kind, T value) {
-            auto* field = scalar(call, name, kind, sizeof(T), size);
-            if (field) *field->ContainerPtrToValuePtr<T>(frame.data()) = value;
-            return field != nullptr;
-        };
-        auto* result = scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
-        if (!result || !set(L"Asset", L"ObjectProperty", clip) || !set(L"SlotNodeName", L"NameProperty", *slot) ||
-            !set(L"BlendInTime", L"FloatProperty", 0.2f) || !set(L"BlendOutTime", L"FloatProperty", 0.15f) ||
-            !set(L"InPlayRate", L"FloatProperty", 1.0f) || !set(L"LoopCount", L"IntProperty", std::int32_t{4}) ||
-            !set(L"BlendOutTriggerTime", L"FloatProperty", -1.0f)) return;
-        graph->ProcessEvent(call, frame.data());
-        if (auto* montage = *result->ContainerPtrToValuePtr<UObject*>(frame.data()); usable(montage)) {
-            pose_graph_ = graph;
-            pose_montage_ = montage;
-        }
+    /// The native ascent timer and the actual player ability can start on different frames.
+    static bool cursing(AActor* player) {
+        return bird_curse_flag(status_manager(player), L"/Script/MadeInAbyss.MIACharacterStatus:IsRisingLoad").value_or(false) ||
+               checkpoint_player_tag(player, L"State.AbyssCursing").value_or(false);
     }
 
-    /// Stops only the dynamic reaction belonging to this grip, leaving stock fall and curse montages available.
-    static void stop_montage(UObject* graph, UObject* montage) {
-        if (!usable(graph) || !usable(montage)) return;
+    /// Deep Ozen's stock caught loop, without her ability that cancels the player's Curse.
+    void start_victim_pose(AActor* victim, bool reg) {
+        constexpr auto caught = "/Game/MadeInAbyss/Characters/Seeker/Montages/Default/AM_Seeker_C_1650_Atk6_Dmg.AM_Seeker_C_1650_Atk6_Dmg";
+        // Reg shares the human skeleton, but his forearms need the stock 0025 retarget pose.
+        auto* montage = reg ? animation_object(victim, L"/Script/MadeInAbyss.MIAAICharacterBase:GetFallMontage") :
+                              load_typed_asset(caught, L"/Script/Engine.AnimMontage", L"AnimMontage");
+        auto* mesh = object_field(object_field(victim, L"Mesh"), L"SkeletalMesh");
+        auto* skeleton = object_field(mesh, L"Skeleton");
+        if (skeleton && object_field(montage, L"Skeleton") == skeleton && play_montage(victim, montage))
+            caught_pose_ = EffectIdentity(montage);
+    }
+
+    /// Never interrupt a stock reaction that has already replaced the grab.
+    void stop_victim_pose(AActor* victim) {
+        if (!caught_pose_.address) return;
+        auto* mesh = usable(victim) ? object_field(victim, L"Mesh") : nullptr;
+        stop_montage(animation_object(mesh, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance"), caught_pose_);
+    }
+
+    /// Match Ozen's KeepWorld attachment, using the bird mesh as the common parent of both talons.
+    /// Verify the inverse operation before attaching a real pawn. No existing attachment is replaced.
+    bool player_mount(AActor* player, AActor* bird, bool attach) {
+        auto* root = object_field(player, L"RootComponent");
+        if (!root || root != object_field(player, L"CapsuleComponent")) return false;
+        auto* parent = object_field(root, L"AttachParent");
+        auto* detach = function(L"/Script/Engine.Actor:K2_DetachFromActor", 3, 3);
+        if (!detach || !player->IsA(static_cast<UClass*>(detach->GetOuterPrivate()))) return false;
+        std::array<std::uint8_t, 3> rules{}; // EDetachmentRule::KeepWorld on all three axes.
+        for (auto* name : {L"LocationRule", L"RotationRule", L"ScaleRule"}) {
+            auto* field = scalar(detach, name, L"EnumProperty", 1, detach->GetParmsSize());
+            if (!field) return false;
+            *field->ContainerPtrToValuePtr<std::uint8_t>(rules.data()) = 1;
+        }
+        if (attach) {
+            auto* mesh = object_field(bird, L"Mesh");
+            if (!mesh) mesh = object_field(bird, L"SkeletalMeshComponent");
+            if (parent || !mesh || !attach_part(root, mesh, {}, true)) return false;
+            mount_ = EffectIdentity(mesh);
+            return true;
+        }
+        if (parent) {
+            if (!mount_.matches(parent)) return false;
+            player->ProcessEvent(detach, rules.data());
+            if (object_field(root, L"AttachParent")) return false;
+        }
+        // A banked carrier can be removed between ticks. Level the free capsule before falling.
+        return player->K2_SetActorRotation({0.0f, actor_pose(player).yaw, 0.0f}, false);
+    }
+
+    /// Stop only our own montage, even for stock assets without a weak serial.
+    static void stop_montage(UObject* graph, EffectIdentity& track) {
+        const auto owned = std::exchange(track, {});
+        if (!owned.address || !usable(graph)) return;
+        auto* montage = animation_object(graph, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+        if (!usable(montage) || !owned.matches(montage)) return;
         auto* call = function(L"/Script/Engine.AnimInstance:Montage_Stop", 2, 16);
         if (!call || !graph->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return;
         auto* asset = scalar(call, L"Montage", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
@@ -835,6 +858,14 @@ private:
     }
 
 public:
+    /// A failed first frame must not leave a half-acquired movement or AI lock behind.
+    bool try_follow(AActor* victim, AActor* bird, ULONGLONG now, AActor* local_player) {
+        const bool attached = has_victim();
+        if (follow(victim, bird, now, local_player)) return true;
+        if (!attached && has_victim()) release_victim();
+        return false;
+    }
+
     /// Sweeps the local captive capsule under the feet so the real avatar's native tick sees the climb.
     bool follow(AActor* victim, AActor* bird, ULONGLONG now, AActor* local_player) {
         if (!usable(victim) || !usable(bird) || !usable(victim->GetWorld()) || bird->GetWorld() != victim->GetWorld() ||
@@ -856,6 +887,7 @@ public:
         const bool first = !victim_end_;
         auto* capsule = object_field(victim, L"CapsuleComponent");
         if (first) {
+            if (!capsule || object_field(capsule, L"AttachParent")) return false;
             if (*mode < 1 || *mode > 3) return false; // Walking, nav-walking, or already in free fall.
             const auto height = native_float(capsule, L"/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight");
             if (!height || *height <= 0 || *height > 200) return false;
@@ -892,35 +924,44 @@ public:
             }
             locked_movement_ = movement_mode(movement, std::uint8_t{0}) == 0;
             if (!locked_movement_) return false;
-            curse_layer_ = bird_curse_layer(local_player);
-            start_victim_pose(victim);
+            // A remote bird is a moving mesh. Give the exact owned Party pawn the same
+            // KeepWorld parent as a mounted player, without replacing an existing attachment.
+            if (!player_mount(victim, bird, true)) {
+                // A failed attachment never lifted the pawn. Restore the prior movement mode.
+                if (movement_mode(movement, *mode) == *mode) locked_movement_ = false;
+                return false;
+            }
+            if (owned_companion) {
+                companion_owner_ignore_.acquire(victim, local_player);
+                curse_layer_ = bird_curse_layer(local_player); // Only supporters lack the native ascent gauge.
+            }
+            if (owned_companion || !cursing(victim)) start_victim_pose(victim, owned_companion && carried_reg(victim));
         } else if (captive_.Get() != victim || carried_by_.Get() != bird || held_movement_.Get() != movement ||
                    now >= victim_end_) {
             return false;
         } else if (*mode != 0) {
-            if (relocked_ || !locked_movement_ || *mode > 3 || now - pickup_at_ > 300 ||
+            if (!locked_movement_ || !bird_relock_movement(owned_companion, relocks_, *mode, now - pickup_at_) ||
                 movement_mode(movement, std::uint8_t{0}) != 0) return false;
-            relocked_ = true;
+            ++relocks_;
         }
+        auto* parent = object_field(capsule, L"AttachParent");
+        if (!parent || !mount_.matches(parent)) return false;
         grip = bird_closing_grip(pickup_pose_, grip, now - pickup_at_);
         if (!finite(grip) || loot_distance_squared(grip, prior) > 350.0f * 350.0f) return false;
-        if (loot_distance_squared(grip, prior) >= 0.25f) {
+        if (!owned_companion && caught_pose_.address && cursing(victim)) stop_victim_pose(victim);
+        if (companion_symptom_.spawned && now >= symptom_end_) stop_remote_effect(companion_symptom_);
+        {
             FHitResult hit{};
-            victim->K2_SetActorLocation({grip.x, grip.y, grip.z}, true, hit, false);
+            // Follow the talons and yaw without inheriting the remote bird's pitch or roll.
+            victim->K2_SetActorLocationAndRotation({grip.x, grip.y, grip.z}, {0.0f, prior.yaw, 0.0f}, true, hit, false);
             const Pose actual = actor_pose(victim);
             const bool exposed = curse_layer_ && finite(actual) && bird_reaches_curse_height(
                 pickup_pose_.z, actual.z, curse_layer_->gauge_max, curse_layer_->accumulation);
-            if (owned_companion && exposed && !companion_cursed_ &&
+            if (owned_companion && exposed && !symptom_end_ &&
                 !bird_curse_flag(local_player, L"/Script/MadeInAbyss.MIAPlayerBase:IsInSafeHouse").value_or(true)) {
-                companion_cursed_ = true;
-                apply_bird_companion_curse(victim, local_player, *curse_layer_);
+                symptom_end_ = now + 500; // First timed burst in the stock airborne curse animation.
+                apply_bird_companion_curse(victim, local_player, *curse_layer_, companion_symptom_);
                 if (captive_.Get() != victim || !usable(victim)) return false;
-            }
-            if (!owned_companion && pose_montage_.Get() &&
-                (exposed || bird_curse_flag(status_manager(victim), L"/Script/MadeInAbyss.MIACharacterStatus:IsRisingLoad").value_or(false))) {
-                // The player's native Curse reaction needs the same slot as the temporary hanging pose.
-                stop_montage(pose_graph_.Get(), pose_montage_.Get());
-                pose_graph_ = pose_montage_ = FWeakObjectPtr{};
             }
             const float gap = loot_distance_squared(actual, grip);
             if (gap > 8.0f * 8.0f) {
@@ -938,11 +979,15 @@ public:
         auto* bird = static_cast<AActor*>(carried_by_.Get());
         captive_ = carried_by_ = FWeakObjectPtr{};
         victim_end_ = blocked_since_ = 0;
-        relocked_ = false;
+        relocks_ = 0;
+        companion_owner_ignore_.clear();
         curse_layer_.reset();
-        companion_cursed_ = false;
-        stop_montage(pose_graph_.Get(), pose_montage_.Get());
-        pose_graph_ = pose_montage_ = FWeakObjectPtr{};
+        if (companion_symptom_.spawned) stop_remote_effect(companion_symptom_);
+        symptom_end_ = 0;
+        if (mount_.address && usable(victim) && object_field(victim, L"RootComponent") == victim_capsule_.Get())
+            player_mount(victim, nullptr, false);
+        mount_ = {};
+        stop_victim_pose(victim);
         const bool ignored_bird = std::exchange(ignore_bird_, false);
         const bool ignored_victim = std::exchange(ignore_victim_, false);
         if (ignored_bird && usable(bird)) EnemyGuestTargetLease::move_ignore(victim_capsule_.Get(), bird, false);

@@ -16,6 +16,46 @@ void require(bool condition, const char* description) {
     }
 }
 
+/// Model the stock flight controller advancing toward each new clear waypoint.
+void carries_in_a_climbing_turn() {
+    const auto clear = [](const Pose&, const Pose&) { return std::optional<bool>{true}; };
+    for (bool right : {true, false}) {
+        BirdCarryCourse course;
+        Pose at{0, 0, 500, 170};
+        course.start(at, right);
+        float distance{}, rotation{};
+        for (unsigned step = 0; step < 75 && at.z < course.ceiling - 50; ++step) {
+            const auto goal = course.next(at, clear);
+            require(goal && goal->z > at.z && goal->z <= course.ceiling, "carry keeps a bounded ascent");
+            const float turn = std::remainder(goal->yaw - at.yaw, 360.f);
+            require(std::abs(turn) <= 20.01f && (right ? turn >= 0 : turn <= 0), "smooth turn across yaw wrap");
+            rotation += turn;
+            const float dx = (goal->x - at.x) * .2f, dy = (goal->y - at.y) * .2f;
+            distance += std::hypot(dx, dy);
+            at = {at.x + dx, at.y + dy, at.z + (goal->z - at.z) * .2f, goal->yaw};
+        }
+        require(distance >= 2800 && std::abs(rotation) >= 250, "the carrier flies around the clearing");
+        require(bird_reaches_curse_height(500, at.z, 12, 1), "the turn still reaches stock curse height");
+    }
+    BirdCarryCourse course;
+    const Pose at{};
+    course.start(at, true);
+    const Pose behind{-500, 0, 260};
+    require(course.facing_point(at, behind).x == behind.x, "a stationary bird can turn toward the open lane");
+    const auto look = course.facing_point({3, 4, 2}, behind);
+    require(std::abs(look.x - 63) < .01f && std::abs(look.y - 84) < .01f,
+            "face the actual flight path even when the next steering point is behind the bird");
+    const auto left = course.next(at, [](const Pose&, const Pose& to) { return std::optional<bool>{to.y < 0}; });
+    require(left && left->y < 0 && course.side < 0, "turn away when a trunk blocks the preferred side");
+    const auto tight = course.next(at, [](const Pose&, const Pose& to) {
+        return std::optional<bool>{std::hypot(to.x, to.y) < 200};
+    });
+    require(tight && std::hypot(tight->x, tight->y) > 100, "the steep escape still moves forward");
+    unsigned probes{};
+    require(!course.next(at, [&](const Pose&, const Pose&) { ++probes; return std::optional<bool>{}; }) && probes <= 6,
+            "a missing clearance check cannot move the carrier");
+}
+
 /// Fake only the native sweep result. The production path chooser decides which legs are flyable.
 void selects_clear_approach() {
     const Pose bird{0, 0, 600}, strike{800, 0, 100}, preferred{500, 0, 350};
@@ -183,12 +223,63 @@ void honors_contact_tolerance() {
     BirdFlightProgress progress;
     require(progress.update(start, goal, false, 100) && progress.update(start, goal, false, 900),
             "a stock waypoint can settle inside the ordinary arrival radius");
-    require(progress.update(start, goal, false, 1000, 10) && !progress.update(start, goal, false, 1650, 10),
+    require(progress.update(start, goal, false, 1000, BirdStrikeArrival) &&
+            !progress.update(start, goal, false, 1650, BirdStrikeArrival),
             "a strike that stops outside its tighter contact radius is still stalled");
     progress.reset();
-    require(progress.update(start, goal, false, 2000, 10) && progress.update(contact, goal, false, 2700, 10) &&
-             progress.update(contact, goal, false, 3400, 10),
+    require(progress.update(start, goal, false, 2000, BirdStrikeArrival) &&
+            progress.update(contact, goal, false, 2700, BirdStrikeArrival) &&
+            progress.update(contact, goal, false, 3400, BirdStrikeArrival),
             "actual arrival at the strike radius clears the timer and can hold contact");
+
+    // The previous 45 cm stopping radius could brake while the talons still missed by 4 cm.
+    const Pose prey{0, 0, 58};
+    const BirdTalonVolume claws{{0, 0, 200}, 80};
+    const Pose high{0, 0, 300};
+    const auto reach = claws.radius + 30;
+    const auto aim = claws.strike_origin(high, 200, prey, 58);
+    require(bird_talon_gap_squared(claws.center, prey, 30, 58) > reach * reach &&
+            high.z - aim.z > BirdStrikeArrival, "keep descending until the real attack volume can reach the player");
+}
+
+void leads_only_the_flight_path() {
+    const Pose bird{0, 0, 400};
+    Pose target{600, 0, 58};
+    require(bird_intercept(bird, target) == target, "stationary players have no artificial offset");
+    target.velocity = {0, 450, 200};
+    const auto led = bird_intercept(bird, target);
+    require(led.y > 0 && led.y <= 50 && led.z == target.z && target.y == 0,
+            "lead a crossing player horizontally without moving the collision sample");
+    target.velocity.y = -450;
+    require(bird_intercept(bird, target).y == -led.y, "a reversal does not keep aiming at the old point");
+    target.velocity = {3000, 4000, 0};
+    require(loot_distance_squared(bird_intercept(bird, target), target) <= 2501,
+            "large velocities cannot pull the bird into a distant lane");
+    target.velocity.x = std::numeric_limits<float>::infinity();
+    require(bird_intercept(bird, target) == target, "discard unusable velocity samples");
+}
+
+/// Map 10, body half-height 200 cm. During the dive the attack sphere trails the root.
+void starts_before_the_talons_swing_forward() {
+    const Pose prey{};
+    const Pose inbound{258, 0, 437, 180};
+    const BirdTalonVolume tucked{{363, 0, 185}, 80};
+    const auto entry = tucked.entry_goal(prey, 200, 58);
+    require(entry.x == prey.x && entry.y == prey.y && entry.z > 200,
+            "do not reject a clear approach because a tree is beyond the target");
+    const auto gap = bird_talon_gap_squared(tucked.center, prey, 30, 58);
+    require(!tucked.can_begin_strike(inbound, tucked.strike_origin(inbound, 200, prey, 58), gap) &&
+            tucked.in_dive_window(inbound, prey, 200, 58) && gap > 110 * 110,
+            "begin the stock animation while the trailing claws are still outside contact");
+    require(!tucked.in_dive_window({258, 0, 437, 0}, prey, 200, 58) &&
+            !tucked.in_dive_window({258, 0, 650, 180}, prey, 200, 58) &&
+            !tucked.in_dive_window({550, 0, 400, 180}, prey, 200, 58),
+            "do not commit with the player behind the bird, too low or too far away");
+    const Pose near{160, 0, 395};
+    const auto through = tucked.closing_step(inbound, {-110, -160, 350});
+    require(tucked.closing_step(inbound, near) == near && through.x > prey.x &&
+            std::abs(std::sqrt(loot_distance_squared(inbound, through)) - 160.0f) < 0.01f,
+            "the strike checks a short body segment without chasing an animated foot through an obstacle");
 }
 
 /// Exercise the measured stock talon pose and the original forward-flight pose at both update rates.
@@ -271,10 +362,20 @@ int main() {
              tucked.can_begin_strike({closing.x, closing.y, closing.z + 9}, closing, 250 * 250),
             "standing over the correct floor-limited point can trigger the strike from a tucked pose");
     selects_clear_approach();
+    carries_in_a_climbing_turn();
     cycles_swoop_lanes();
     retries_current_targets();
     bounded_progress();
     honors_contact_tolerance();
+    leads_only_the_flight_path();
+    require(bird_wait_for_contact(true, false, 500) && !bird_wait_for_contact(true, false, 750) &&
+            !bird_wait_for_contact(false, false, 450) && !bird_wait_for_contact(true, true, 100),
+            "a delayed supporter can join the grip, but a broken attachment cannot restart it");
+    require(bird_relock_movement(true, 1, 1, 270) && bird_relock_movement(true, 1, 3, 490) &&
+            !bird_relock_movement(true, 2, 1, 270) && !bird_relock_movement(true, 0, 1, 501) &&
+            !bird_relock_movement(true, 0, 5, 200) && !bird_relock_movement(false, 1, 1, 270),
+            "only a companion's brief stock movement recovery can take a second movement lock");
+    starts_before_the_talons_swing_forward();
     limits_attack_lean();
     pursues_distant_targets();
     const Pose pickup{0, 100, 80}, toes{100, 300, 180};

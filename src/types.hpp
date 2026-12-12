@@ -181,14 +181,16 @@ struct CharacterEffect {
 inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; ///< Shipped item particle packages.
 inline constexpr std::string_view StockAssaultParticle =
     "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Assault_01.PS_Chr0001_Assault_01"; ///< Authored pickaxe and machete movement burst.
+inline constexpr std::string_view StockMiningDebris =
+    "/Game/MadeInAbyss/Effects/Map/Gimmick/GM_Mining/PS_Rock_Debris_01.PS_Rock_Debris_01"; ///< Seeker digging impact.
 inline constexpr std::string_view StockCurseVomit =
     "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting.PS_AbyssCurse_Vomiting";
 inline constexpr std::string_view StockCurseVomitDeep =
     "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting_Level5.PS_AbyssCurse_Vomiting_Level5";
 
-/// These stock bursts are authored by attack notifies. The action owns their playback.
+/// Swing and digging notifies own these bursts. Do not send a second emitter event.
 inline bool authored_swing_burst(std::string_view path) {
-    if (path == StockAssaultParticle) return true;
+    if (path == StockAssaultParticle || path == StockMiningDebris) return true;
     constexpr std::array<std::string_view, 11> assets{
         "Machete/PS_QTE_Slash", "Machete/PS_Slash", "Stick/PS_Pickel_Combo_Charge_05_Smoke",
         "Stick/PS_QTE_Stick_Trail", "Stick/PS_QTE_Stick_Wind_01", "Stick/PS_QTE_Stick_Wind_02",
@@ -631,6 +633,13 @@ inline constexpr std::size_t MaxHostLootSources = MaxPlayers * MaxSharedLoot; //
 inline constexpr std::size_t MaxHostLootPayload = 64 * 1024; // Only reliable host loot snapshots and deltas.
 inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display window does not enlarge claim queues.
 inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session codec and transport size check.
+inline constexpr std::uint8_t MapEventOpcode = 0xD7;
+inline constexpr std::size_t MapEventHeader = 1 + sizeof(std::uint32_t) + sizeof(PeerId);
+
+/// Only a reliable stock loot roster can exceed the small message limit on a delegated map.
+inline bool routed_loot(const std::uint8_t* data, std::size_t size) {
+    return size > MapEventHeader && data[0] == MapEventOpcode && data[MapEventHeader] == LootRosterOpcode;
+}
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
@@ -718,7 +727,7 @@ struct LootBodyTransform {
     }
 };
 
-/// Stock overlap primitive in world centimeters, independent of the rendered mesh.
+/// Stock overlap volume in world centimetres. Carcasses use an enclosing sphere before the mesh query.
 struct LootReach {
     std::array<float, 3> offset{}; ///< The collision center relative to the authoritative anchor, in world axes.
     float radius{}; ///< A zero radius marks a display-only source.
@@ -847,6 +856,9 @@ struct LootView {
 /// Mining completions retain a separate bound around the authored rock.
 inline constexpr float MiningClaimReachCm = 250.0f;
 
+/// Stock pick IDs accepted by both the guest's hand swap and the host's ore check.
+inline constexpr bool mining_pick(std::int32_t id) { return id >= 4396 && id <= 4402; }
+
 /// Measures distance from a pickup's interaction anchor.
 inline float loot_distance_squared(const Pose& player, const Pose& anchor) {
     const auto x = player.x - anchor.x, y = player.y - anchor.y, z = player.z - anchor.z;
@@ -897,8 +909,9 @@ inline bool close_to_loot(const Pose& player, const LootVisual& item) {
     return overlaps_loot(player, loot_forward(player), item);
 }
 
-/// Selects the nearest anchor among overlapping claimable host sources.
-inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player) {
+/// Only nearby carcasses need an exact physics query. A missed body cannot mask another pickup.
+template<class TouchesCarcass>
+inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player, TouchesCarcass touches) {
     if (view.map != map) return 0;
     const auto forward = loot_forward(player);
     float closest{};
@@ -906,10 +919,10 @@ inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& p
     for (const auto& item : view.items) {
         if (!overlaps_loot(player, forward, item)) continue;
         const auto distance = loot_distance_squared(player, item.pose);
-        if (!id || distance <= closest) {
-            closest = distance;
-            id = item.id;
-        }
+        if (id && distance > closest) continue;
+        if (item.kind == LootKind::corpse && !touches(item)) continue;
+        closest = distance;
+        id = item.id;
     }
     return id;
 }

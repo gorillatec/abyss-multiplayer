@@ -52,6 +52,49 @@ private:
     FWeakObjectPtr controller_; // Unreal stacks SetIgnoreMoveInput; release exactly the entry we added.
 };
 
+/// Borrow a real backpack pick for one dig. The original ring slot remains selected.
+class MiningHand {
+    FWeakObjectPtr pawn_; ///< Only the pawn that started the excavation may restore its hand.
+    std::int32_t previous_{}, pick_{}; ///< Zero represents empty hands.
+
+public:
+    /// An active swap must never become the saved equipment selection.
+    bool active() const { return pick_ != 0; }
+
+    /// Resolve the stock inventory kind before starting the contact animation.
+    bool equip(AActor* player) {
+        const auto held = checkpoint_native::held_item_id(player);
+        if (!held || active()) return false;
+        if (mining_pick(*held)) return true;
+        auto* status = status_manager(player);
+        auto* query = function(L"/Script/MadeInAbyss.MIACharacterStatus:GetItemIdByKind", 2, 8);
+        if (!status || !query || !status->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return false;
+        auto* kind = scalar(query, L"InKind", L"EnumProperty", 1, query->GetParmsSize());
+        auto* result = scalar(query, L"ReturnValue", L"IntProperty", 4, query->GetParmsSize());
+        if (!kind || !result) return false;
+        alignas(8) std::array<std::byte, 8> frame{};
+        *kind->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 13; // EItemKind::IK_Pickel.
+        status->ProcessEvent(query, frame.data());
+        const auto id = *result->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+        if (!mining_pick(id) || stock_item_quantity(player, id, false).value_or(0) <= 0) return false;
+        const auto pawn = enemy_identity(player);
+        if (pawn.Get() != player || !checkpoint_native::change_hand(player, id)) return false;
+        pawn_ = pawn;
+        previous_ = *held;
+        pick_ = id;
+        return true;
+    }
+
+    /// Do not overwrite a newer hand selection made by a player or a scripted action.
+    void restore() {
+        auto* player = static_cast<AActor*>(pawn_.Get());
+        const auto pick = std::exchange(pick_, 0);
+        pawn_ = FWeakObjectPtr{};
+        if (usable(player) && checkpoint_native::held_item_id(player) == pick)
+            checkpoint_native::change_hand(player, previous_);
+    }
+};
+
 /// Tracks one visual-only dynamic montage on the current stock player AnimInstance.
 struct StockLootAnimation {
     EffectIdentity anim; // Exact possessed player's graph when the animation began.

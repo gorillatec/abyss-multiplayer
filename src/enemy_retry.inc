@@ -2,7 +2,8 @@
     std::vector<EnemyRetryRecord> survivors_; ///< Unmatched animals, bounded by the published roster.
     bool retry_held_{}; ///< Set at owner death until a replacement pawn starts its first census.
     bool imported_retry_{}; ///< An authenticated handoff has no original native pawns on this computer.
-    ULONGLONG retry_show_until_{}, next_retry_spawn_{};
+    EnemyView pending_retry_; ///< Unbound survivors selected at the last census, ready for display between ticks.
+    ULONGLONG retry_report_at_{}, next_retry_spawn_{}; ///< The diagnostic timer never expires an animal.
     std::size_t retry_cursor_{}; ///< Rotate queued stock spawn attempts among missing residents.
 
 public:
@@ -32,13 +33,10 @@ public:
         }
     }
 
-    /// A new owner can render unmatched animals while the real stock spawner finishes loading.
+    /// Keep the same visual until the stock pawn is available, even across a second owner change.
     bool show_pending_retry(UWorld* world, MapId map, ULONGLONG now, GameBridge::Log log) {
-        if (!imported_retry_ || survivors_.empty() || now >= retry_show_until_) return false;
-        EnemyView pending{retry_map_, {}};
-        pending.enemies.reserve(survivors_.size());
-        for (const auto& row : survivors_) pending.enemies.push_back(row.enemy);
-        show(world, map, pending, nullptr, now, true, log);
+        if (pending_retry_.map != map || pending_retry_.enemies.empty()) return false;
+        show(world, map, pending_retry_, nullptr, now, true, log, 0, true);
         return true;
     }
 
@@ -89,8 +87,8 @@ private:
         }
         if (retry_held_) {
             retry_held_ = false;
-            retry_show_until_ = now + 5000; // Allow stock streaming and the native spawn queue to settle.
-            next_retry_spawn_ = now + 1000;
+            retry_report_at_ = now + 5000;
+            next_retry_spawn_ = imported_retry_ ? now : now + 1000;
         }
         for (auto it = survivors_.begin(); it != survivors_.end();) {
             auto& saved = *it;
@@ -136,9 +134,10 @@ private:
         if (std::ranges::none_of(survivors_, [&](const auto& row) { return !row.original_present && row.enemy_class == type; })) return true;
         if (!spawner) return true;
         const auto placement = spawner->GetPathName();
-        auto index = nearest_retry_enemy(survivors_, placement, type, position);
+        auto index = nearest_retry_enemy(survivors_, placement, type, position,
+            imported_retry_ ? mesh : std::string_view{}, imported_retry_ ? capture_moth_variant(actor, mesh) : MothVariant{});
         bool move = true;
-        if (!index && forest_corpse_weeper_spawner(spawner, world) &&
+        if (!index && mesh == StockCorpseWeeperMesh && forest_corpse_weeper_spawner(spawner, world) &&
             forest_lottery_retry(survivors_, placement, type, 1)) {
             std::size_t living{}; // An eligible original at either source always takes priority over a reroll.
             const bool enumerated = for_each_enemy(player, world, [&](AActor* other) {
@@ -161,8 +160,6 @@ private:
         }
         if (!index) return true;
         const auto& saved = survivors_[*index];
-        // The mate must exist in this live stock spawner's registry and expose the same exact mesh and variant.
-        if (imported_retry_ && (saved.enemy.mesh != mesh || saved.enemy.moth_variant != capture_moth_variant(actor, mesh))) return true;
         const auto weak = enemy_identity(actor);
         if (weak.Get() != actor || !restore_retry_actor(actor, saved, health.current, health.maximum, move)) return false;
         sources_.push_back({EffectIdentity(actor), weak, saved.enemy.id, {}});
@@ -172,19 +169,35 @@ private:
         return true;
     }
 
-    /// Reports each unmatched stock placement once, after the renderer's bounded handoff interval.
-    void report_import_expiry(ULONGLONG now, GameBridge::Log log) {
-        if (!imported_retry_ || !retry_show_until_ || now < retry_show_until_) return;
-        retry_show_until_ = 0;
+    /// Report slow stock placements once while continuing to wait for their native actors.
+    void report_pending_retry(ULONGLONG now, GameBridge::Log log) {
+        if (!imported_retry_ || !retry_report_at_ || now < retry_report_at_) return;
+        retry_report_at_ = 0;
         if (!log) return;
         for (const auto& row : survivors_) {
             if (!row.enemy.spawn_anchor) continue;
-            log(("Map handoff could not yet restore enemy " + std::to_string(row.enemy.id) + " at " +
+            log(("Map handoff is retaining enemy " + std::to_string(row.enemy.id) + " while waiting for " +
                  row.enemy.spawn_anchor->placement + ".").c_str());
         }
     }
 
-    /// Consume only an existing single-species ordinary stock queue when its source has no unclaimed residents.
+    /// Both Forest placements belong to one lottery. Follow the local roll only when both are vacant.
+    AActor* queued_forest_retry(UWorld* world, AActor* source, const EnemyRetryRecord& saved) const {
+        const auto* other = forest_lottery_peer(saved.placement, saved.enemy_class);
+        if (!other || !forest_lottery_retry(survivors_, other, saved.enemy_class, 1)) return nullptr;
+        auto* peer = find(other);
+        if (!forest_corpse_weeper_spawner(peer, world)) return nullptr;
+        for (auto* placement : {static_cast<UObject*>(source), peer}) {
+            const auto* residents = stock_spawned_enemies(placement);
+            if (!residents || residents->Num()) return nullptr;
+        }
+        for (auto* placement : {source, static_cast<AActor*>(peer)}) {
+            if (requested_guest_spawn_status(placement, true) == RequestedSpawnStatus::queued) return placement;
+        }
+        return nullptr;
+    }
+
+    /// Consume at most one stock queue per census. Back off when no placement can supply a resident.
     void retry_stock_spawn(UWorld* world, ULONGLONG now) {
         if (survivors_.empty() || now < next_retry_spawn_) return;
         next_retry_spawn_ = now + 1000;
@@ -192,12 +205,18 @@ private:
             const auto& saved = survivors_[retry_cursor_++ % survivors_.size()];
             if (saved.original_present) continue;
             auto* source = find(saved.placement.c_str());
-            if (!usable(source) ||
-                (!ordinary_spawner(source, world) && !(imported_retry_ && forest_corpse_weeper_spawner(source, world))) ||
-                !spawns_only(source, saved.enemy_class)) continue;
+            if (!usable(source) || source->GetPathName() != saved.placement) continue;
+            if (imported_retry_ && forest_corpse_weeper_spawner(source, world)) {
+                auto* ready = queued_forest_retry(world, static_cast<AActor*>(source), saved);
+                if (!ready) continue;
+                if (activate_guest_spawn(ready, false, saved.enemy_class)) next_retry_spawn_ = now;
+                break;
+            }
+            if (!ordinary_spawner(source, world) || !spawns_only(source, saved.enemy_class)) continue;
             auto* spawner = static_cast<AActor*>(source);
             const auto* residents = stock_spawned_enemies(source);
             if (!residents || !has_queued_guest_spawn(spawner)) continue;
+            if (imported_retry_ && !guest_spawn_native::natural_spawn_ready(spawner)) continue;
             const auto* actors = static_cast<AActor* const*>(residents->GetData());
             bool unclaimed{};
             for (int i = 0; i < residents->Num(); ++i) {
@@ -205,7 +224,8 @@ private:
             }
             if (unclaimed) continue;
             // The native queue retains its exact configured class and, for handoffs, its own readiness.
-            activate_guest_spawn(spawner, false, imported_retry_ ? std::wstring_view(saved.enemy_class) : std::wstring_view{});
+            if (activate_guest_spawn(spawner, false, imported_retry_ ? std::wstring_view(saved.enemy_class) : std::wstring_view{}) &&
+                imported_retry_) next_retry_spawn_ = now;
             break;
         }
     }

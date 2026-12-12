@@ -48,6 +48,12 @@ int main() {
     require(match(60) == std::size_t{4}, "a surviving native actor keeps its original ID even while hidden");
     remaining[3].original_present = false;
     require(match(59) == std::size_t{3}, "the nearest surviving animal wins among matching placements and classes");
+    remaining[3].enemy.mesh = remaining[4].enemy.mesh = StockMothMesh;
+    remaining[3].enemy.moth_variant = MothVariant::strength_sucker;
+    require(nearest_retry_enemy(remaining, placement, species, {60, 0, 0}, StockMothMesh, MothVariant::stock_1200) == 4,
+            "a nearer incompatible variant cannot mask a matching survivor");
+    require(!nearest_retry_enemy(remaining, placement, species, {}, StockCorpseWeeperMesh),
+            "an incompatible handoff mesh cannot claim a native actor");
     const auto first = match(50);
     require(first == std::size_t{4}, "equal distances choose the lower persistent ID independently of insertion order");
     remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(*first));
@@ -62,6 +68,9 @@ int main() {
     auto saved = survivor(50, 100, 25, a, bird);
     saved.enemy.mesh = StockCorpseWeeperMesh;
     std::vector<EnemyRetryRecord> forest{saved};
+    require(std::wstring_view(forest_lottery_peer(a, bird)) == b && std::wstring_view(forest_lottery_peer(b, bird)) == a &&
+            !forest_lottery_peer(placement, bird) && !forest_lottery_peer(b, species),
+            "the stock lottery can only use its authored mate and species");
     require(nearest_retry_enemy(forest, a, bird, {}) == 0 && !forest_lottery_retry(forest, a, bird, 1),
             "the exact Forest source always uses normal reconciliation");
     require(forest_lottery_retry(forest, b, bird, 1) == 0, "one living Forest bird can retain its ID across the A/B lottery");
@@ -70,6 +79,25 @@ int main() {
     forest.front().original_present = true;
     require(!forest_lottery_retry(forest, b, bird, 1), "a surviving original cannot be replaced by a reroll");
     forest.front().original_present = false;
+    forest.front().enemy.mesh = StockMothMesh;
+    require(!forest_lottery_retry(forest, b, bird, 1), "a wrong mesh cannot claim a lottery queue");
+    forest.front().enemy.mesh = StockCorpseWeeperMesh;
     forest.push_back(saved);
     require(!forest_lottery_retry(forest, b, bird, 1), "two saved Forest birds cannot claim one new resident");
+
+    EnemyView roster{10}, pending;
+    forest[1].enemy.id = 51;
+    forest.push_back(survivor(52, 0, 0, a, bird));
+    forest[0].original_present = true;
+    retain_pending_enemies(roster, pending, forest, 0);
+    require(pending.map == 10 && pending.enemies.size() == 1 && pending.enemies.front().id == 51 &&
+            roster.enemies.size() == 1 && roster.enemies.front().id == 51,
+            "no visual duplicate of a surviving pawn and no resurrection of a dead one");
+    roster.enemies.resize(MaxSharedEnemies - 1);
+    retain_pending_enemies(roster, pending, forest, 1);
+    require(pending.enemies.empty() && roster.enemies.size() == MaxSharedEnemies - 1,
+            "a pending visual cannot displace a restored actor from a full roster");
+    roster = EnemyView{11};
+    retain_pending_enemies(roster, pending, {}, 0);
+    require(pending.map == 11 && pending.enemies.empty(), "travel clears the previous map's pending display");
 }

@@ -11,6 +11,7 @@ constexpr std::array PlayerMapStampSize{52.0f, 48.0f};
 /// Owns one inert icon in an existing map canvas without modifying the game's saved stamps.
 class PlayerMapMarker {
     FWeakObjectPtr canvas_, image_, slot_, texture_;
+    bool fallback_{}; ///< Reuse the stock arrow while a portrait is being prepared.
     std::array<float, 2> center_{};
     std::array<float, 2> size_{};
 
@@ -48,17 +49,20 @@ public:
 
     /// Place a centered icon in the supplied stock canvas coordinates.
     bool place(UObject* canvas, UObject* tree, std::array<float, 2> center, std::array<float, 2> size, UObject* texture) {
-        if (!menu_ui::is_a(canvas, L"/Script/UMG.CanvasPanel") || !usable(tree) ||
+        if (!usable(canvas) || !usable(tree) ||
             !std::isfinite(center[0]) || !std::isfinite(center[1]) ||
             !(size[0] > 0.0f && size[1] > 0.0f) || !std::isfinite(size[0]) || !std::isfinite(size[1])) return false;
         const std::string_view fallback =
             "/Game/MadeInAbyss/UI/Menu/Map/Textures/SPR_MapDetailPlayer.SPR_MapDetailPlayer";
+        const bool use_fallback = !usable(texture);
+        if (use_fallback && fallback_) texture = texture_.Get();
         if (!usable(texture)) texture = load_typed_asset(fallback, L"/Script/Paper2D.PaperSprite", L"PaperSprite");
         if (!usable(texture)) return false;
         auto* image = image_.Get();
         auto* slot = slot_.Get();
         if (canvas_.Get() != canvas || !usable(image) || !usable(slot)) {
             clear();
+            if (!menu_ui::is_a(canvas, L"/Script/UMG.CanvasPanel")) return false;
             image = menu_ui::make_widget(tree, L"/Script/UMG.Image");
             if (!image || !menu_ui::stock_brush(menu_ui::image_brush(image), fallback, {}, false) || !style(image, texture) ||
                 !menu_ui::set(image, L"/Script/UMG.Widget:SetVisibility", L"InVisibility", L"EnumProperty",
@@ -75,9 +79,13 @@ public:
             canvas_ = canvas;
             slot_ = slot;
             texture_ = texture;
+            fallback_ = use_fallback;
         }
-        if (texture_.Get() != texture && style(image, texture)) texture_ = texture;
-        if (!size_[0] || std::abs(center_[0] - center[0]) >= 0.25f || std::abs(center_[1] - center[1]) >= 0.25f) {
+        if (texture_.Get() != texture && style(image, texture)) {
+            texture_ = texture;
+            fallback_ = use_fallback;
+        }
+        if (!size_[0] || center_ != center) {
             if (!menu_ui::set(slot, L"/Script/UMG.CanvasPanelSlot:SetPosition", L"InPosition", L"StructProperty", center))
                 return false;
             center_ = center;

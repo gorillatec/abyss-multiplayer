@@ -171,6 +171,29 @@ void presents_only_authored_action_range() {
     check(near(abyss::action_pose_time(action, 1.5f, 250), 0.35f), "a trimmed loop wraps within its authored range");
 }
 
+// AM_1100_Move_Fwd plays a one-second segment once per self-linked Default section.
+void keeps_enemy_section_loops_running() {
+    constexpr std::string_view section = "Default";
+    abyss::ActionAnimation action;
+    action.position = 0.97f;
+    action.clip_end = 1.0f;
+    action.looping = abyss::enemy_section_loops(section, section, 0.0f);
+    check(action.looping && near(abyss::action_pose_time(action, 1.0f, 2100), 0.07f),
+          "a guest keeps playing the stock flight loop between transitions");
+    check(!abyss::enemy_segment_restarted(0.97f, 0.02f, 1.0f, action.looping),
+          "wrapping a self-linked section keeps the same enemy action instance");
+    check(abyss::enemy_segment_restarted(0.35f, 0.0f, 1.0f, action.looping),
+          "an early restart within a loop still publishes a new instance");
+    check(!abyss::enemy_section_loops(section, std::string_view{}, 0.0f) &&
+          !abyss::enemy_section_loops(section, std::string_view{"End"}, 0.0f) &&
+          !abyss::enemy_section_loops(std::string_view{}, std::string_view{}, 0.0f) &&
+          !abyss::enemy_section_loops(section, section, 0.2f),
+          "missing names, exits and partial section links keep their authored transitions");
+    check(abyss::enemy_segment_restarted(0.55f, 0.02f, 0.567f, false) &&
+          !abyss::enemy_segment_restarted(0.55f, 0.52f, 0.567f, false),
+          "a repeated talon strike restarts while ordinary sample jitter is ignored");
+}
+
 // Uses the same axis directions as the stock wall-climbing BlendSpace.
 void selects_wall_climb_direction() {
     check(abyss::wall_climb_direction(0.02f, -0.03f) == std::array{0.0f, 0.0f}, "small input keeps the hanging idle");
@@ -195,5 +218,6 @@ int main() {
     rejects_old_samples_and_resets_teleports();
     bounds_stock_action_fades();
     presents_only_authored_action_range();
+    keeps_enemy_section_loops_running();
     selects_wall_climb_direction();
 }

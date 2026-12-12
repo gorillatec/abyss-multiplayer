@@ -3,7 +3,6 @@ class TitleMultiplayerMenu {
     using Log = void (*)(const char*);
     static constexpr auto TitleLayoutClass = L"/Game/MadeInAbyss/Maps/Title/WBP_TitleLayout.WBP_TitleLayout_C";
     static constexpr auto TitlePlateClass = L"/Game/MadeInAbyss/Maps/Title/WBP_ChoicePlateTitle.WBP_ChoicePlateTitle_C";
-    static constexpr int Continue = 1, Options = 2; ///< Retail ListCursor indices.
     static constexpr std::array<float, 2> PlateSize{420.0f, 70.0f}; ///< Stock title row dimensions.
     static constexpr float RowGap = -14.0f; ///< Stock spacers overlap the plates' transparent edges.
     enum class TitleSound : std::uint8_t { ok = 0, cursor_move = 2 }; ///< Stock ESystemSeKind values.
@@ -35,14 +34,6 @@ public:
         auto* tree = object_field(layout, L"WidgetTree");
         if (!menu_ui::is_a(box, L"/Script/UMG.VerticalBox") || !tree) {
             return failed(log, "Title Multiplayer is waiting for the stock title menu panel and widget tree.");
-        }
-        const std::array stock_plates{child_at(box, 0), child_at(box, 2), child_at(box, 4), child_at(box, 6)};
-        auto* options = stock_plates[2];
-        auto* quit = stock_plates[3];
-        auto* between = child_at(box, 5);
-        if (!std::ranges::all_of(stock_plates, [](auto* plate) { return menu_ui::is_a(plate, TitlePlateClass); }) ||
-            !menu_ui::is_a(between, L"/Script/UMG.Spacer") || child_at(box, 7)) {
-            return failed(log, "Title Multiplayer could not identify the stock title rows.");
         }
         box_ = box;
 
@@ -98,14 +89,7 @@ public:
             return failed(log, "Title Multiplayer could not bind input to the new title choice.");
         }
 
-        // Retail trailing VerticalBox slots have default padding, alignment, and Auto sizing.
-        const std::array tail{options, between, quit};
-        for (auto* stock : tail) remove(stock);
-        auto* slot = menu_ui::add(box, row);
-        bool fitted = slot && menu_ui::set(slot, L"/Script/UMG.VerticalBoxSlot:SetPadding",
-                                            L"InPadding", L"StructProperty", std::array<float, 4>{0, 0, 0, RowGap});
-        for (auto* stock : tail) fitted = (menu_ui::add(box, stock) != nullptr) && fitted;
-        if (!fitted) {
+        if (!menu_ui::prepend_choice(box, row, TitlePlateClass, false, RowGap, stock_plates_)) {
             remove(row);
             return failed(log, "Title Multiplayer could not slot the new choice into the stock title menu.");
         }
@@ -117,9 +101,6 @@ public:
         highlight_ = highlight;
         selection_cursor_ = cursor;
         label_ = text;
-        for (std::size_t index = 0; index < stock_plates.size(); ++index) {
-            stock_plates_[index] = stock_plates[index];
-        }
         allow_child_clicks({box, animation_object(box, L"/Script/UMG.Widget:GetParent"), panel,
                             animation_object(panel, L"/Script/UMG.Widget:GetParent"), layout});
         panel_slot_ = panel_slot;
@@ -228,33 +209,30 @@ public:
         if (!title_key(receiver, event) || !button_.Get()) return false;
         before_ = -1;
         if (!interactive()) return false;
-        if (!selected_) {
-            before_ = stock_index();
-            if (before_ == Continue || before_ == Options) {
-                const auto direction = key_assignment(receiver, event, frame, true);
-                const bool entering = (before_ == Continue && direction == 2) ||
-                                      (before_ == Options && direction == 1);
-                if (entering && handle_stock_options_reply(event, frame)) {
-                    before_ = -1;
-                    select(true);
-                    play_sound(TitleSound::cursor_move);
-                    return true;
-                }
-            }
-            return false;
-        }
         const auto direction = key_assignment(receiver, event, frame, true);
         if (direction == 1 || direction == 2) { // EDPadAssign::PAD_LU / PAD_LD.
-            const bool already_at_neighbor = stock_index() == (direction == 1 ? Continue : Options);
-            // Restore the parked neighbor only when the native cursor will stay on it.
-            select(false, already_at_neighbor);
-            const bool handled = already_at_neighbor && handle_stock_options_reply(event, frame);
-            if (handled) play_sound(TitleSound::cursor_move);
-            return handled;
+            auto* cursor = object_field(receiver, L"ListCursor");
+            const int last = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListSize") - 1;
+            const int current = stock_index();
+            if (current < 0 || current > last || (!selected_ && current != (direction == 1 ? 0 : last))) return false;
+            if (!handle_stock_options_reply(event, frame)) return false;
+            if (stock_menu_repeat(event, frame)) return true;
+            const int neighbor = direction == 1 ? last : 0;
+            const bool parked = current == neighbor;
+            if (!selected_ || parked ||
+                menu_ui::focus_choice(cursor, object_field(receiver, L"WBP_TitleMenuPanel"), neighbor)) {
+                select(!selected_, parked);
+                play_sound(TitleSound::cursor_move);
+            }
+            return true;
+        }
+        if (!selected_) {
+            if (!direction) before_ = stock_index(); // Only unrecognized bindings need the post-key fallback.
+            return false;
         }
         const auto button = key_assignment(receiver, event, frame, false);
         if ((button == 1 || button == 12) && handle_stock_options_reply(event, frame)) { // PAD_OK / PAD_START.
-            activate = true;
+            activate = !stock_menu_repeat(event, frame);
             return true;
         }
         return false;
@@ -264,8 +242,12 @@ public:
     void after_key(UObject* receiver, UFunction* event, void*) {
         if (!title_key(receiver, event) || !button_.Get() || !interactive()) return;
         const int before = std::exchange(before_, -1);
+        if (selected_ || before < 0) return;
         const int after = stock_index();
-        if (!selected_ && ((before == Continue && after == Options) || (before == Options && after == Continue))) {
+        if (before == after || (before != 0 && after != 0)) return;
+        const int last = menu_ui::cursor_value(object_field(receiver, L"ListCursor"),
+                                               L"/Script/MadeInAbyss.ListCursor:GetListSize") - 1;
+        if (last > 0 && (before == last || after == last)) {
             select(true);
             play_sound(TitleSound::cursor_move);
         }
@@ -392,19 +374,6 @@ private:
 
     static void remove(UObject* widget) {
         menu_ui::no_args(widget, L"/Script/UMG.Widget:RemoveFromParent");
-    }
-
-    static UObject* child_at(UObject* panel, int index) {
-        if (!usable(panel)) return nullptr;
-        auto* call = function(L"/Script/UMG.PanelWidget:GetChildAt", 2, 16);
-        const auto size = call ? call->GetParmsSize() : 0;
-        auto* arg = call ? scalar(call, L"Index", L"IntProperty", sizeof(int), size) : nullptr;
-        auto* result = call ? scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size) : nullptr;
-        if (!arg || !result) return nullptr;
-        alignas(16) std::array<std::byte, 16> frame{};
-        *arg->ContainerPtrToValuePtr<int>(frame.data()) = index;
-        panel->ProcessEvent(call, frame.data());
-        return *result->ContainerPtrToValuePtr<UObject*>(frame.data());
     }
 
     static void set_size(UObject* slot, const std::array<float, 2>& value) {

@@ -6616,7 +6616,7 @@ struct GameBridge::Impl {
     void after_title_event(UObject* receiver, UFunction* event, void* frame) {
         const auto thread = game_thread.load();
         if (!active.load() || !event || (thread && thread != GetCurrentThreadId())) return;
-        if (title_multiplayer.clicked(receiver, event)) {
+        if (title_multiplayer.button_event(receiver, event)) {
             open_title_multiplayer();
             return;
         }

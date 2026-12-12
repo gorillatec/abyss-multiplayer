@@ -238,8 +238,10 @@ public:
         if (method == menu_ui::click_method()) {
             if (!click_) click_ = Choice{item.control, item.id};
         } else if (method == menu_ui::highlight_method() && !editing()) {
-            if (menu_ui::button_state(object, L"/Script/UMG.Widget:IsHovered")) focus(object);
-            else if (item.text && cursor_ != object) menu_ui::ink(item.text, Ivory);
+            if (menu_ui::button_state(object, L"/Script/UMG.Widget:IsHovered")) {
+                if (object != cursor_) play_menu_sound(2);
+                focus(object);
+            } else if (item.text && cursor_ != object) menu_ui::ink(item.text, Ivory);
         }
     }
 

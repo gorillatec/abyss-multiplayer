@@ -88,9 +88,12 @@ public:
             cursor = nullptr;
         }
         if (!cursor && log) log("Title Multiplayer could not draw the stock title cursor border.");
-        if (!fill_overlay(menu_ui::add(layers, click)) ||
+        if (!menu_ui::input_flag(click, L"IsFocusable", false) ||
+            !fill_overlay(menu_ui::add(layers, click)) ||
             !menu_ui::set(click, L"/Script/UMG.Button:SetBackgroundColor", L"InBackgroundColor",
                           L"StructProperty", std::array<float, 4>{}) ||
+            !menu_ui::bind_button_signal(click, L"OnHovered", menu_ui::highlight_method()) ||
+            !menu_ui::bind_button_signal(click, L"OnUnhovered", menu_ui::highlight_method()) ||
             !menu_ui::bind_button_signal(click, L"OnClicked", menu_ui::click_method())) {
             return failed(log, "Title Multiplayer could not bind input to the new title choice.");
         }
@@ -207,9 +210,16 @@ public:
         if (suspended_panel_.Get() == panel && set_visibility(panel, 2)) panel_visibility_ = previous;
     }
 
-    /// Routes the click from the real UMG button, including its normal Slate activation.
-    bool clicked(UObject* receiver, UFunction* event) const {
-        return receiver && receiver == button_.Get() && event == menu_ui::click_method() && interactive();
+    /// Routes the click and hover of the extra row without touching the stock save cursor.
+    bool button_event(UObject* receiver, UFunction* event) {
+        if (!receiver || receiver != button_.Get() || panel_visibility_) return false;
+        if (event == menu_ui::click_method()) return interactive();
+        if (event == menu_ui::highlight_method() && interactive()) {
+            const bool hovered = menu_ui::button_state(receiver, L"/Script/UMG.Widget:IsHovered");
+            if (hovered && !selected_) play_sound(TitleSound::cursor_move);
+            select(hovered);
+        }
+        return false;
     }
 
     /// Handles keys while the injected choice has focus and lets native navigation handle other keys.
@@ -254,7 +264,10 @@ public:
         if (!title_key(receiver, event) || !button_.Get() || !interactive()) return;
         const int before = std::exchange(before_, -1);
         const int after = stock_index();
-        if ((before == Continue && after == Options) || (before == Options && after == Continue)) select(true);
+        if (!selected_ && ((before == Continue && after == Options) || (before == Options && after == Continue))) {
+            select(true);
+            play_sound(TitleSound::cursor_move);
+        }
     }
 
     /// Returns input to the native title layout after F6 closes.

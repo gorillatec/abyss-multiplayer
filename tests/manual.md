@@ -101,6 +101,16 @@ Load a playable map on each client. This helper applies a 60 FPS cap through the
 - In Corpse-Weeper Den, approach a Chou placement as a guest. Check that the host creates the stock group and every same-map guest sees it. Stream the sublevel out and back and repeat. In Deep in Abyss, check the Oryx and Tsurufuri in the stock Deep supplement. During the Map 11 scripted explorer encounter, confirm the game still handles the sequence locally.
 - On fresh sources, collect Ouba Leaf, pick up inactive Light Balls 3001 and 3009, and gather the Map 11 explorer backpack. Have two guests contest the same pickup, then stream out and rejoin. Check for one award, consistent removal, and consistent placed state. Active Light Balls, luminous bullet 3105, and the scripted Map 26 glass barrier at index 91 should follow their existing stock paths.
 - Watch both players' stock companions move, attack, and take hits. Verify enemy hit cues and blood, and the stock Hammerbeak landing and corpse pose. Repeat the **Shift** and **A**/**D** sprint comparison. Record which client saw each action and any remaining visual mismatch.
+# Ozen's room and Deep in Abyss challenge
+
+Use separate copied Deep saves with the challenge available on both. Keep PCControls enabled and use matching mod builds.
+
+1. Enter Ozen's room on Map 16 together, then stagger entry so the first player stands on the arrival point. Repeat with a companion. Both players should stay on the floor. Step apart, then walk toward each other and check that normal movement collision returns.
+2. Return through the room selector and repeat after **Teleport to me**. A checkpoint during the transition should keep the previous playable position. Check that rejoining lands on a playable floor.
+3. Start the challenge from each game's own conversation. Let the guest reach Map 19 first, then the host. Check for one boss on each screen and the guest's log confirming the S4024 binding. Verify the Map 16 conversation NPC is untouched.
+4. Hit Ozen from both players. Compare health on both screens. Check which player loses health after a hit on the guest, and try a second guest when available. Fail a finishing prompt and confirm the battle continues. Finish the encounter on the host and verify a single completion on each participating screen.
+5. Repeat with the host leaving or losing. Check that no victory is granted, the local encounter resumes, and a new attempt can bind again. A guest outside the encounter, a delegated map and the separate Hello Abyss fight must stay independent.
+
 # F6 multiplayer menu
 
 Use copied saves with PCControls enabled. Open F6 and check the stock parchment, font, and buttons. Before joining, verify the five actions on the left and the public server browser on the right. Once connected, check that the roster replaces the browser. Only the host should have invites, checkpoints and player actions. Close the menu with Escape and confirm movement and the pointer return to their prior state.

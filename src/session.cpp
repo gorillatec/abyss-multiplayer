@@ -2135,9 +2135,11 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
         for (std::size_t index = 0; index < count; ++index) {
             const auto& enemy = view.enemies[index];
             const auto pose = valid_sample(enemy.pose);
+            const bool ozen = enemy.mesh == DeepOzenMesh && role_ == SessionRole::host &&
+                              local_.campaign == Campaign::deep && local_.level == 19;
             if (!enemy.id || !pose || !valid_health(enemy.health) || enemy.mesh.size() > MaxAssetPath ||
-                !stock_enemy_mesh(enemy.mesh) || std::any_of(checked.enemies.begin(), checked.enemies.end(),
-                    [&](const EnemyVisual& added) { return added.id == enemy.id; })) continue;
+                (!ozen && !stock_enemy_mesh(enemy.mesh)) || std::any_of(checked.enemies.begin(), checked.enemies.end(),
+                    [&](const EnemyVisual& added) { return added.id == enemy.id || (ozen && added.mesh == DeepOzenMesh); })) continue;
             const auto& animation = enemy.animation;
             const auto aim = stock_vine_stopper_mesh(enemy.mesh) && valid_vine_aim(enemy.vine_aim) ?
                 enemy.vine_aim : std::array<std::int8_t, 2>{};
@@ -2148,7 +2150,7 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                 aim, variant, enemy.presentation && valid_enemy_presentation(*enemy.presentation, enemy.mesh) ?
                     enemy.presentation : nullptr});
             if (enemy.mesh == StockCorpseWeeperMesh) checked.enemies.back().flight_angles = enemy.flight_angles;
-            if (enemy.spawn_anchor && valid_enemy_anchor(*enemy.spawn_anchor))
+            if (!ozen && enemy.spawn_anchor && valid_enemy_anchor(*enemy.spawn_anchor))
                 checked.enemies.back().spawn_anchor = enemy.spawn_anchor;
             if (!carrying && enemy.mesh == StockCorpseWeeperMesh && enemy.health.current > 0 &&
                 enemy.carry.victim && enemy.carry.serial) {
@@ -2561,12 +2563,17 @@ std::optional<std::uint32_t> Session::receive_enemies(EnemyFeed& feed, MapId exp
         next.enemies.reserve(count);
         std::uint32_t previous_id{}; // Strictly increasing IDs reject duplicate rows.
         bool carrying = false;
+        // Only direct lobby-host rosters can finish the Deep challenge. Never accept a delegated seed.
+        bool allow_ozen = role_ == SessionRole::guest && !assigned_enemy_generation_ &&
+                          local_.campaign == Campaign::deep && local_.level == 19;
         for (std::uint8_t index = 0; index < count; ++index) {
             EnemyVisual enemy{};
             if (!reader.read(enemy.id) || enemy.id <= previous_id || !reader.text(enemy.mesh, MaxEnemyMeshPath) ||
-                !stock_enemy_mesh(enemy.mesh) || !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health)) {
+                (!stock_enemy_mesh(enemy.mesh) && !(allow_ozen && enemy.mesh == DeepOzenMesh)) ||
+                !reader.pose(enemy.pose) || !read_health_values(reader, enemy.health)) {
                 return std::nullopt;
             }
+            if (enemy.mesh == DeepOzenMesh) allow_ozen = false;
             if (enemy.mesh == StockMothMesh) {
                 std::uint8_t variant{};
                 if (!reader.read(variant) || variant > static_cast<std::uint8_t>(MothVariant::strength_sucker)) return std::nullopt;
@@ -3077,7 +3084,7 @@ void Session::freeze_survivors(EnemyFeed& feed, MapId map) {
     feed.view.map = map;
     auto& rows = feed.view.enemies;
     rows.erase(std::remove_if(rows.begin(), rows.end(), [](const EnemyVisual& enemy) {
-        return enemy.health.current <= 0;
+        return enemy.health.current <= 0 || enemy.mesh == DeepOzenMesh;
     }), rows.end());
     for (auto& row : rows) {
         row.pose.velocity = {};

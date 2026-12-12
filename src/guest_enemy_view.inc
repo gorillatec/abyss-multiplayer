@@ -235,7 +235,7 @@ bool shared_silkfang(AActor* actor, UWorld* world) {
 }
 
 /// The stock sequence lifecycle clears this field when the current QTE finishes.
-bool silkfang_has_no_qte(AActor* actor) {
+bool enemy_has_no_qte(AActor* actor) {
     auto* sequence = scalar(actor, L"QteSequencePlayer", L"ObjectProperty", sizeof(UObject*),
                             actor->GetClassPrivate()->GetPropertiesSize());
     return sequence && !*sequence->ContainerPtrToValuePtr<UObject*>(actor);
@@ -243,7 +243,48 @@ bool silkfang_has_no_qte(AActor* actor) {
 
 /// Allows a local Silkfang to be suspended only outside its live stock QTE.
 bool view_only_silkfang(AActor* actor, UWorld* world) {
-    return shared_silkfang(actor, world) && silkfang_has_no_qte(actor);
+    return shared_silkfang(actor, world) && enemy_has_no_qte(actor);
+}
+
+constexpr auto DeepOzenClass = L"/Game/MadeInAbyss/Enemies/1650Ozen/AI/BP_1650Ozen.BP_1650Ozen_C";
+constexpr auto DeepOzenPlacement =
+    L"/Game/MadeInAbyss/Maps/19/Enemies/M19_Enemies_S4024.M19_Enemies_S4024:PersistentLevel.BP_Spawn_Ozen";
+
+/// Require the actual S4024 resident. Talk actors, Hello, QTE doubles and arbitrary 1650 spawns never qualify.
+bool deep_ozen(AActor* actor, UWorld* world) {
+    static const FName ozen(L"BP_1650Ozen_C", FNAME_Add);
+    if (!usable(actor) || actor->GetClassPrivate()->GetNamePrivate() != ozen ||
+        actor->GetClassPrivate()->GetPathName() != DeepOzenClass ||
+        !usable(world) || actor->GetWorld() != world || world->GetPathName() != L"/Game/MadeInAbyss/Maps/19/Map19.Map19" ||
+        player_campaign(world) != Campaign::deep || enemy_flag(actor, L"bSpawnSequence").value_or(true)) return false;
+    auto* spawner = object_field(actor, L"OwnerSpawner");
+    return spawner && spawner->GetWorld() == world && spawner->HasAnyFlags(RF_WasLoaded) &&
+           spawner->GetPathName() == DeepOzenPlacement && spawns_only(spawner, DeepOzenClass) &&
+           enemy_flag(spawner, L"bEventBattle").value_or(false) && enemy_flag(spawner, L"bInvokeEvent").value_or(false) &&
+           spawner_tracks_enemy(spawner, actor);
+}
+
+bool combat_ozen(AActor* actor, UWorld* world) {
+    return deep_ozen(actor, world) && enemy_has_no_qte(actor) && !enemy_flag(actor, L"bHidden").value_or(true);
+}
+
+/// DeepEvent19 routes this tagged event to the stock victory sequence only while Chr4024 is active.
+bool ozen_victory(AActor* level, UFunction* event, void* observed) {
+    if (!usable(level) || !usable(event) || event->GetNumParms() != 2 || event->GetParmsSize() > 32 ||
+        !event->HasAnyFunctionFlags(FUNC_BlueprintEvent) || level->GetFunctionByNameInChain(L"EnemyDeathEvent") != event)
+        return false;
+    auto* tag = scalar(event, L"Tag", L"NameProperty", sizeof(FName), event->GetParmsSize());
+    auto* enemy = scalar(event, L"EnemyId", L"IntProperty", sizeof(std::int32_t), event->GetParmsSize());
+    if (!tag || !enemy) return false;
+    const FName challenge(L"Chr402410", FNAME_Find);
+    if (!challenge.GetComparisonIndex()) return false;
+    if (observed) return *tag->ContainerPtrToValuePtr<FName>(observed) == challenge &&
+                         *enemy->ContainerPtrToValuePtr<std::int32_t>(observed) == 1650;
+    alignas(16) std::array<std::byte, 32> frame{};
+    *tag->ContainerPtrToValuePtr<FName>(frame.data()) = challenge;
+    *enemy->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = 1650;
+    level->ProcessEvent(event, frame.data());
+    return true;
 }
 
 /// A retained stock Silkfang can still own a QTE that must finish under the native game.
@@ -339,7 +380,7 @@ bool ordinary_enemy(AActor* candidate, UWorld* world) {
 AActor* authoritative_spawn_source(AActor* enemy, UWorld* world) {
     if (auto* ordinary = ordinary_enemy_spawner(enemy, world)) return ordinary;
     auto* silkfang = silkfang_enemy_spawner(enemy, world);
-    return silkfang && silkfang_has_no_qte(enemy) ? silkfang : nullptr;
+    return silkfang && enemy_has_no_qte(enemy) ? silkfang : nullptr;
 }
 
 /// Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
@@ -470,6 +511,16 @@ class GuestEnemyView {
             });
     }
 
+    /// The stock controller and all suspended components must still belong to this same actor.
+    static bool still_suspended(const Api& api, const Saved& saved, AActor* actor) {
+        auto* controller = object_field(actor, L"Controller");
+        return same_controller(saved, actor, controller) &&
+               (!saved.brain_locked || api.paused(saved.brain).value_or(false)) &&
+               components_of(actor, controller) == saved.components &&
+               ticks_stopped(api, saved, actor, static_cast<AActor*>(controller)) &&
+               enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true);
+    }
+
     /// Restores visibility and gameplay flags before allowing the original AI to resume.
     static void restore(const Api& api, const Saved& saved) {
         auto* actor = static_cast<AActor*>(saved.actor.Get());
@@ -511,7 +562,7 @@ class GuestEnemyView {
     }
 
     /// Waits for an idle or passive stock sleep pose and verifies that native AI paused.
-    void suppress(const Api& api, AActor* actor) {
+    void suppress(const Api& api, AActor* actor, bool ozen = false) {
         auto* controller = object_field(actor, L"Controller");
         auto* controller_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyAIController"));
         const auto* sleep = stock_vine_sleep(actor);
@@ -530,6 +581,15 @@ class GuestEnemyView {
         // A hovering Corpse-Weeper can remain in its idle montage between attacks.
         const auto* passive = actor->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass ?
             L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_Idle.AM_1100_Move_Idle" : sleep;
+        if (ozen) {
+            // Wait out an attack, grab or other active montage before transferring presentation.
+            auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+            constexpr const wchar_t* idle[] = {
+                L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle1.AM_1650_Idle1",
+                L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle2.AM_1650_Idle2",
+                L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle3.AM_1650_Idle3"};
+            if (active) for (const auto* path : idle) if (active->GetPathName() == path) passive = path;
+        }
         if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, passive, anim) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
@@ -593,7 +653,10 @@ class GuestEnemyView {
             saved_.pop_back();
             return;
         }
-        notice_existing_guest_spawn(actor);
+        if (ozen) {
+            ozen_ = saved_.back();
+            saved_.pop_back(); // This event spawner must never send a normal spawn request.
+        } else notice_existing_guest_spawn(actor);
     }
 
     /// Releases the tick lease for a live spawner without changing its spawn stack or timers.
@@ -631,6 +694,63 @@ class GuestEnemyView {
     }
 
 public:
+    /// A display mesh can exist only while this visit's own stock boss is safely suspended.
+    std::uint32_t bind_ozen(AActor* player, UWorld* world, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
+        if (world_ != world) return 0; // The initial guest scan must establish this world first.
+        const auto row = std::ranges::find(view.enemies, DeepOzenMesh, &EnemyVisual::mesh);
+        if (row == view.enemies.end() || (ozen_ && row->id != ozen_id_)) {
+            release_ozen();
+            return 0;
+        }
+        const bool victory = row->health.current == 0;
+        if (ozen_ && !victory && now < ozen_check_ && ozen_->actor.Get()) return ozen_id_;
+        if (!ozen_ && (victory || now < ozen_check_)) return 0;
+        ozen_check_ = now + 200;
+        auto* actor = ozen_ ? static_cast<AActor*>(ozen_->actor.Get()) : ozen_resident(world);
+        auto* controller = object_field(player, L"Controller");
+        const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+        if (!controller || !deep_ozen(actor, world) || !enemy_has_no_qte(actor) || !hp || *hp <= 0 ||
+            !maximum || *maximum != row->health.maximum || (ozen_ && !still_suspended(Api{}, *ozen_, actor)) ||
+            enemy_flag(controller, L"bIsEventPlay").value_or(true)) {
+            release_ozen();
+            return 0;
+        }
+        if (!ozen_) {
+            // Resume the same pair after a transient loss, or start fresh only if both sides changed.
+            if ((last_ozen_.Get() == actor) != (ozen_id_ == row->id) || finished_ozen_ == row->id) return 0;
+            suppress(Api{}, actor, true);
+            if (!ozen_) return 0;
+            ozen_id_ = row->id;
+            last_ozen_ = ozen_->actor;
+            if (log) log("Guest bound the host's Deep Ozen challenge to the local S4024 resident.");
+        }
+        if (victory) {
+            auto* level = resolve_script_level(world);
+            if (!level) return 0;
+            finished_ozen_ = ozen_id_;
+            release_ozen(); // Consume the binding before dispatch, including reentrant events and repeated rosters.
+            if (ozen_victory(level, level->GetFunctionByNameInChain(L"EnemyDeathEvent"), nullptr) && log)
+                log("Guest dispatched the confirmed Deep Ozen victory to the stock event level.");
+            return 0;
+        }
+        if (std::abs(*hp - row->health.current) > 0.01f) {
+            auto* call = function(L"/Script/MadeInAbyss.MIACharacterBase:SetHealth", 1, sizeof(float));
+            auto* value = call ? scalar(call, L"NewHealth", L"FloatProperty", sizeof(float), call->GetParmsSize()) : nullptr;
+            if (value && actor->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) {
+                float frame{};
+                *value->ContainerPtrToValuePtr<float>(&frame) = row->health.current;
+                actor->ProcessEvent(call, &frame); // Keep the native gauge current. Zero is never written.
+            }
+        }
+        return ozen_id_;
+    }
+
+    void ozen_display_unavailable(ULONGLONG now) {
+        release_ozen();
+        ozen_check_ = now + 500;
+    }
+
     /// A native BeginPlay can come from a queued spawn timer even with the spawner's tick held.
     void actor_started(AActor* actor) {
         if (!world_ || !usable(actor) || actor->GetWorld() != world_) {
@@ -669,13 +789,8 @@ public:
         retained.reserve(saved_.size());
         std::erase_if(saved_, [&](const Saved& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
-            auto* controller = object_field(actor, L"Controller");
             if (usable(actor) && actor->GetWorld() == world &&
-                (ordinary_enemy(actor, world) || view_only_silkfang(actor, world)) && same_controller(saved, actor, controller) &&
-                (!saved.brain_locked || api.paused(saved.brain).value_or(false)) &&
-                components_of(actor, controller) == saved.components &&
-                ticks_stopped(api, saved, actor, static_cast<AActor*>(controller)) &&
-                enemy_flag(actor, L"bHidden").value_or(false) && !api.collision(actor).value_or(true)) {
+                (ordinary_enemy(actor, world) || view_only_silkfang(actor, world)) && still_suspended(api, saved, actor)) {
                 retained.insert(actor);
                 return false;
             }
@@ -693,6 +808,11 @@ public:
 
     /// Releases every suspension immediately on lease loss, map travel or leaving multiplayer.
     void clear() {
+        release_ozen();
+        ozen_id_ = 0;
+        finished_ozen_ = 0;
+        last_ozen_ = FWeakObjectPtr{};
+        ozen_check_ = 0;
         if (!saved_.empty()) {
             const Api api; // The checked engine methods are shared across the restored actors.
             for (const auto& saved : saved_) restore(api, saved);
@@ -711,6 +831,22 @@ public:
     std::size_t spawner_count() const { return spawners_.size(); }
 
 private:
+    static AActor* ozen_resident(UWorld* world) {
+        auto* spawner = find(DeepOzenPlacement);
+        if (!usable(spawner) || spawner->GetWorld() != world || !spawns_only(spawner, DeepOzenClass)) return nullptr;
+        const auto* residents = stock_spawned_enemies(spawner);
+        return residents && residents->Num() == 1 ? static_cast<AActor*>(*static_cast<UObject* const*>(residents->GetData())) : nullptr;
+    }
+
+    void release_ozen() {
+        if (ozen_) restore(Api{}, *ozen_);
+        ozen_.reset();
+    }
+
+    std::optional<Saved> ozen_;
+    FWeakObjectPtr last_ozen_;
+    std::uint32_t ozen_id_{}, finished_ozen_{};
+    ULONGLONG ozen_check_{};
     std::vector<Saved> saved_; // One restore record per admitted local enemy, independent of the wire roster.
     std::vector<SavedSpawner> spawners_; // One restore record per supported loaded spawner.
     UWorld* world_{}; // Compared by address only when the caller supplies the current world.

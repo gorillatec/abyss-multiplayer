@@ -2388,6 +2388,93 @@ void routes_stock_pvp() {
             "enabling PvP again keeps old approvals invalid");
 }
 
+void deep_ozen_challenge() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& first = net.sessions[A];
+    auto& second = net.sessions[B];
+    auto& elsewhere = net.sessions[C];
+    const auto participant = [](bool pickax) {
+        auto player = melee_player(1, pickax);
+        player.campaign = Campaign::deep;
+        player.level = 19;
+        return player;
+    };
+    auto owner = participant(false);
+    host.update(owner, 0);
+    first.update(participant(false), 0);
+    second.update(participant(true), 0);
+    auto outside = owner;
+    outside.map = Second;
+    elsewhere.update(outside, 0);
+    net.flush();
+
+    auto action = std::make_shared<ActionAnimation>();
+    action->instance = 1;
+    action->clip_end = 1;
+    action->asset = "/Game/MadeInAbyss/Enemies/1650Ozen/Animations/A_1650_Attack1_Start.A_1650_Attack1_Start";
+    EnemyView view{First, {{7, std::string(DeepOzenMesh), sample(First, 100).pose, {500, 500}, action}}};
+    auto extra = view.enemies.front();
+    extra.id = 8;
+    view.enemies.push_back(extra);
+    extra.id = 9;
+    extra.mesh = "/Game/MadeInAbyss/Characters/0040Ozen/Meshes/SK_0040_Body.SK_0040_Body";
+    view.enemies.push_back(extra);
+    host.update_enemies(view, 20);
+    net.flush();
+    const auto& rows = first.visible_enemies().enemies;
+    require(rows.size() == 1 && rows.front().mesh == DeepOzenMesh && rows.front().animation &&
+            rows.front().animation->asset == action->asset && second.visible_enemies().enemies.size() == 1 &&
+            elsewhere.visible_enemies().enemies.empty() && !stock_enemy_mesh(DeepOzenMesh) &&
+            !stock_enemy_animation(DeepOzenMesh, "/Game/MadeInAbyss/Characters/0041Ozen/Animations/Fake.Fake"),
+            "the Deep challenge has one host-owned actor and only accepts its own combat animation family");
+    require(first.submit_enemy_hit({7, 1}) && second.submit_enemy_hit({7, 1}) && !elsewhere.submit_enemy_hit({7, 1}),
+            "two nearby guests independently contact the same Deep Ozen");
+    net.flush();
+    const auto hits = host.take_enemy_hits();
+    require(hits.size() == 2 && hits[0].peer == A && hits[1].peer == B && hits[0].damage == 25 && hits[1].damage == 30 &&
+            host.send_enemy_damage({A, First, 7, 42, hits[0].appearance, 1650}),
+            "Ozen receives each guest's verified stock damage and can hit the corresponding proxy");
+    view.enemies.resize(1);
+    view.enemies.front().health.current -= hits[0].damage + hits[1].damage;
+    host.update_enemies(view, 40);
+    net.flush();
+    const auto damage = first.take_enemy_damage();
+    require(first.visible_enemies().enemies.front().health.current == 445 &&
+            second.visible_enemies().enemies.front().health.current == 445 && damage.size() == 1 &&
+            damage.front().stock_enemy_id == 1650 && second.take_enemy_damage().empty(),
+            "both guests see the same health while only the struck guest receives damage");
+    view.enemies.front().health.current = 0;
+    view.enemies.front().animation.reset();
+    host.update_enemies(view, 60);
+    net.flush();
+    require(first.visible_enemies().enemies.front().health.current == 0 &&
+            second.visible_enemies().enemies.front().health.current == 0, "confirmed victory reaches both participants");
+    second.update(outside, 70);
+    net.flush();
+    view.map = Second;
+    view.enemies.push_back({10, "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body",
+                            sample(Second, 100).pose, {70, 100}});
+    elsewhere.update_enemies(view, 80);
+    net.flush();
+    require(elsewhere.local_enemy_owner() && second.remote_enemy_owner() == C &&
+            second.visible_enemies().enemies.size() == 1 && second.visible_enemies().enemies.front().id == 10,
+            "a delegated simulator can send ordinary wildlife but cannot originate an Ozen victory");
+    view.enemies.resize(1);
+    for (auto test : {Campaign::hello, Campaign::deep}) {
+        const auto tick = test == Campaign::hello ? 100u : 150u;
+        owner.campaign = test;
+        owner.level = test == Campaign::hello ? 19 : 16;
+        host.update(owner, tick);
+        first.update(owner, tick);
+        net.flush();
+        view.map = First;
+        host.update_enemies(view, tick + 20);
+        net.flush();
+        require(first.visible_enemies().enemies.empty(), "Hello and the room cannot publish the Deep boss");
+    }
+}
+
 // Damage admission uses the host's roster and the guest's authenticated action and pose.
 void validates_enemy_hit_intents() {
     Network net{A};
@@ -5725,6 +5812,7 @@ int main() {
     shares_companion_carry(Host);
     shares_companion_carry(A);
     validates_enemy_hit_intents();
+    deep_ozen_challenge();
     routes_stock_pvp();
     replicates_enemy_actions();
     replicates_audited_enemy_assets();

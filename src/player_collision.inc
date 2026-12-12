@@ -113,15 +113,12 @@ private:
             set_enum(component, L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled", L"NewType", QueryOnly);
     }
 
-    /// Tests overlap between the two upright capsule shapes with a small initial clearance.
-    bool separated(Pose local) const {
-        constexpr float Clearance = 4.0f;
-        const auto dx = pose_.x - local.x;
-        const auto dy = pose_.y - local.y;
-        const auto segments = (size_.half_height - size_.radius) + (local_size_.half_height - local_size_.radius);
-        const auto dz = std::max(0.0f, std::abs(pose_.z - local.z) - segments);
-        const auto radii = size_.radius + local_size_.radius + Clearance;
-        return dx * dx + dy * dy + dz * dz > radii * radii;
+    /// A shared warp can stack feet above another pawn. Only horizontal separation clears that stack.
+    bool separated(Pose remote, Pose local) const {
+        const float dx = remote.x - local.x, dy = remote.y - local.y;
+        // Keep normal tangent contact solid. After overlap require 4 cm of clearance before rearming.
+        const float distance = size_.radius + local_size_.radius + (armed_ ? -0.5f : 4.f);
+        return dx * dx + dy * dy >= distance * distance;
     }
 
 public:
@@ -174,24 +171,23 @@ public:
     /// Checks whether the exact owned blocker is still alive.
     bool ready() const { return usable(actor_.Get()); }
 
-    /// Follows the buffered pose unswept and never repositions the authoritative local pawn.
-    void update(Pose remote, Pose local, bool alive) {
+    /// Drop only the remote movement blocker. Unreal retains ownership of the real player.
+    void suspend() {
+        if (!armed_) return;
+        if (auto* blocker = actor(); usable(blocker)) blocker->SetActorEnableCollision(false);
+        armed_ = false;
+    }
+
+    /// Check the destination before moving even an already solid capsule into a newly warped player.
+    void update(Pose remote, Pose local, bool allowed) {
         auto* blocker = static_cast<AActor*>(actor_.Get());
         if (!usable(blocker)) return;
-        if (!alive && armed_) {
-            blocker->SetActorEnableCollision(false);
-            armed_ = false;
-        }
-        if (!finite(remote) || !finite(local)) return;
+        if (!allowed || !finite(remote) || !finite(local) || !separated(remote, local)) return suspend();
         if (remote.x != pose_.x || remote.y != pose_.y || remote.z != pose_.z) {
-            if (!set_pose(blocker, remote)) {
-                blocker->SetActorEnableCollision(false);
-                armed_ = false;
-                return;
-            }
+            if (!set_pose(blocker, remote)) return suspend();
             pose_ = remote;
         }
-        if (!alive || armed_ || !separated(local)) return;
+        if (armed_) return;
         auto* shape = capsule(blocker, L"CollisionComponent");
         if (!shape) return;
         blocker->SetActorEnableCollision(true);

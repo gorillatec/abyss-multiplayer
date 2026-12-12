@@ -274,7 +274,7 @@ class CompanionDisplay {
 
     /// Updates owned stock blend input only when the buffered motion changes.
     static void update(AActor* local, UWorld* world, Pose local_pose, Replica& replica,
-                       const CompanionSample& sample, ULONGLONG now) {
+                       const CompanionSample& sample, ULONGLONG now, bool contact) {
         auto* actor = static_cast<AActor*>(replica.actor.Get());
         if (!usable(actor) || actor->GetWorld() != world) return;
         if (now >= replica.renew_at) {
@@ -305,7 +305,7 @@ class CompanionDisplay {
                 replica.next_collision_attempt = now + 1000;
                 replica.collision.start(world, local, center, &shape);
             }
-            replica.collision.update(center, local_pose, true);
+            replica.collision.update(center, local_pose, contact);
         }
         sync_held_visual(replica, world, actor, replica.pose, sample.held_item, now);
         const bool playing_action = show_action(replica, actor, sample.action_animation, now);
@@ -350,6 +350,11 @@ public:
     /// Tests whether there are any current same-map companion owners.
     bool empty() const { return owners_.empty(); }
 
+    /// Let the stock game place the party without touching a replica's movement capsule.
+    void suspend_contact() {
+        for (auto& [peer, owner] : owners_) for (auto& replica : owner.slots) replica.collision.suspend();
+    }
+
     /// Removes replicas on disconnect, travel, and UE4SS teardown.
     void clear() {
         for (auto& [peer, owner] : owners_) for (auto& replica : owner.slots) retire(replica);
@@ -360,7 +365,7 @@ public:
 
     /// Presents same-map stock companions independently of their player owner's render actor.
     void show(AActor* local, UWorld* world, MapId map, Pose local_pose, const std::vector<RemotePlayer>& players,
-              ULONGLONG now, GameBridge::Log log) {
+              ULONGLONG now, GameBridge::Log log, bool contact) {
         if (map_ != map || !map || !usable(world)) clear();
         if (!map || !usable(world)) return;
         map_ = map;
@@ -391,7 +396,7 @@ public:
                     replica.assets = row.assets;
                 }
                 if (!row.stock_id || !row.instance || !row.assets || !finite(row.pose)) continue;
-                if (usable(replica.actor.Get())) update(local, world, local_pose, replica, row, now);
+                if (usable(replica.actor.Get())) update(local, world, local_pose, replica, row, now, contact);
                 else if (now >= next_spawn_ && now >= replica.retry_at) {
                     next_spawn_ = now + 150;
                     replica.retry_at = now + 1500;

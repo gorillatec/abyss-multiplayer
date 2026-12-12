@@ -51,12 +51,12 @@ struct EnemyGuestTargetList {
 
 constexpr float GuestThreatRadius = 2000.0f; // Admission prefilter only. The stock tree controls the attack range.
 
-/// Accepts damage attribution only from a stock enemy with ordinary placement provenance.
+/// Accepts ordinary stock threats and the exact active Deep challenge outside its QTE.
 bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
     auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
     return usable(enemy) && usable(base) && enemy->IsA(base) &&
            enemy->GetClassPrivate()->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/") &&
-           ordinary_enemy(enemy, world);
+           (ordinary_enemy(enemy, world) || combat_ozen(enemy, world));
 }
 
 /// Finds the stock target key selected by a Party-aware native service.
@@ -139,6 +139,7 @@ bool stock_party_target(UObject* enemy) {
 float guest_target_range(UObject* enemy, bool preparing = false) {
     if (!usable(enemy)) return 0.0f;
     const auto type = enemy->GetClassPrivate()->GetPathName(); // Compare the live class, including its cooked package.
+    if (type == DeepOzenClass) return 1200.0f; // S4024's authored territory radius.
     if (stock_man_toyer(enemy)) {
         return preparing ? 1000.0f : 650.0f; // Prepare ahead of the stock 500 cm acquisition radius.
     }
@@ -599,7 +600,7 @@ class EnemyGuestTargetLease {
             auto* controller = object_field(enemy, L"Controller");
             if (referenced || !controller) return;
             if (!controller->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) {
-                referenced = ordinary_enemy(enemy, world);
+                referenced = ordinary_enemy(enemy, world) || deep_ozen(enemy, world);
                 return;
             }
             const auto references = [&](FName actor_key) {

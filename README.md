@@ -5,7 +5,7 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 
 ## Install
 
-1. Download the mod ZIP and `MemberVariableLayout.ini` from the release assets. Use the same mod version on every PC. Version 0.1.93 uses a new network format, so everyone in the party needs to update together. [Releases](https://github.com/gorillatec/abyss-multiplayer/releases)
+1. Download the mod ZIP and `MemberVariableLayout.ini` from the release assets. Use the same mod version on every PC. The v0.1.95 build requires everyone in the lobby to update together. [Releases](https://github.com/gorillatec/abyss-multiplayer/releases)
 2. Install UE4SS 4.0.0. If you’re using an older mod release, check its notes for the loader version. [UE4SS 4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)
 3. In Steam, open **Manage → Browse local files** and go to `MadeInAbyss-BSFD\Binaries\Win64`. Use the folder that contains `UE4SS.dll`. With UE4SS 4.0.0, it can be directly in `Win64` or in its `ue4ss` subfolder.
 4. Extract the mod ZIP into the folder with `UE4SS.dll`. Copy `MemberVariableLayout.ini` there too. If you already have that file, merge the three `[UClass]` entries. If `UE4SS.log` lists a custom working directory, put the INI there. [Layout file](extras/MemberVariableLayout.ini)
@@ -19,6 +19,12 @@ Play *Made in Abyss: Binary Star Falling into Darkness* through Steam. Host an i
 Use the mouse or the game's menu controls. The default keyboard bindings are **W A S D** to move, **Enter** to select, and **Space** or **Backspace** to go back. **Escape** dismisses the topmost dialog or page.
 
 You can see companions that other players bring to the same map. Each companion stays with the player who brought them.
+
+### Ozen's challenge
+
+In **Deep in Abyss**, each player needs the challenge available on their own save. Meet in Ozen's room at the Seeker Camp and talk to her on each game. Let both games finish the move to the arena. The host runs the fight and handles the finishing prompt. Guests can join in with melee attacks and share the boss's health bar.
+
+This is the first supported boss encounter. Some attacks still target the host. The separate Hello Abyss fight with Reg stays local. Teleporting to the arena alone doesn't start the quest.
 
 In Deep in Abyss, a Corpse-Weeper can swoop down, catch a player or their companion in its talons, and climb. Shoot the carrying bird to free the captive. They fall from their current height.
 

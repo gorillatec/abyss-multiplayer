@@ -1173,6 +1173,7 @@ struct ActionSample {
     float clip_start{}; // Authored start in the referenced sequence.
     float clip_end{}; // Authored end in the referenced sequence.
     bool looping{}; // The segment has another iteration after this one.
+    bool sole_segment{}; // A single pass covering the only track, eligible for enemy section looping.
 };
 
 /// Extracts the stock sequence evaluated at a montage phase.
@@ -1232,7 +1233,8 @@ std::optional<ActionSample> sample_montage(UObject* montage, float phase, float 
             }
             const bool repeats = segment_time < range * static_cast<float>(*loops - 1);
             return ActionSample{montage, *clip, *start, segment_time, *begin + std::fmod(segment_time, range),
-                                playback, *begin, *end, repeats};
+                                playback, *begin, *end, repeats,
+                                tracks.count == 1 && segments.count == 1 && *start == 0.0f && *loops == 1};
         }
     }
     return std::nullopt;
@@ -3700,6 +3702,8 @@ class EnemyMirror {
         PlayerHealth health{}; // Last applied authoritative health change.
         MothVariant moth_variant{}; // Material bound to this replica's stock mesh.
         std::shared_ptr<const ActionAnimation> animation{}; // The authoritative descriptor currently presented.
+        std::shared_ptr<const ActionAnimation> idle{}; // A local loop for gaps between owner clips.
+        bool idle_checked{};
         MontagePlayback montage{}; // Paused native slot for visual crossfades.
         ActionPlayback playback{}; // Local phase clock and notify-free sequence fallback.
         VineAimDisplay vine_aim; // Authored plant aim layer on the inert mesh only.
@@ -4204,7 +4208,13 @@ public:
                     continue;
                 }
             }
-            present_animation(actor, replica, enemy.animation, now, log);
+            if (!enemy.animation && enemy.health.current > 0 && !replica.idle_checked) {
+                replica.idle_checked = true;
+                auto* body = object_field(actor, L"SkeletalMeshComponent");
+                replica.idle = idle_loop(object_field(body, L"SkeletalMesh"), enemy.mesh);
+            }
+            present_animation(actor, replica, enemy.animation || enemy.health.current <= 0 ? enemy.animation : replica.idle,
+                              now, log);
             const auto& current = replica.pose;
             const auto& target = replica.target;
             const auto yaw = std::remainder(target.yaw - current.yaw, 360.0f);
@@ -4530,6 +4540,18 @@ private:
         return selected;
     }
 
+    /// Check the stock section link once per enemy montage. Complex section graphs stay host-driven.
+    static bool self_linked_section(UObject* montage) {
+        const auto sections = animation_rows({montage->GetClassPrivate(), montage}, L"CompositeSections",
+                                             L"/Script/Engine.CompositeSection", 1);
+        if (sections.count != 1) return false;
+        const auto row = sections.row(0);
+        const auto name = animation_field<FName>(row, L"SectionName", L"NameProperty");
+        const auto next = animation_field<FName>(row, L"NextSectionName", L"NameProperty");
+        const auto link = animation_field<float>(row, L"LinkValue", L"FloatProperty");
+        return name && next && link && enemy_section_loops(*name, *next, *link);
+    }
+
     /// Observes hostile actor poses on the host. The receiver will never run these stock animation events.
     void sample_animation(AActor* actor, UObject* asset, std::string_view mesh, AnimationSource& source, ULONGLONG now) {
         auto* skeleton = object_field(asset, L"Skeleton");
@@ -4550,8 +4572,12 @@ private:
             return;
         }
         const bool same_montage = sample->montage ? source.montage.matches(sample->montage) : !source.montage.address;
+        const bool section_loop = sample->sole_segment && sample->montage &&
+            (same_montage && source.descriptor ? source.descriptor->looping : self_linked_section(sample->montage));
+        sample->looping |= section_loop;
         const bool started = !source.descriptor || !same_montage || !source.clip.matches(sample->sequence) ||
-            source.segment != sample->segment_start || source.elapsed - sample->segment_elapsed > 0.04f ||
+            source.segment != sample->segment_start ||
+            enemy_segment_restarted(source.elapsed, sample->segment_elapsed, sample->clip_end - sample->clip_start, section_loop) ||
             source.descriptor->clip_start != sample->clip_start || source.descriptor->clip_end != sample->clip_end;
         source.segment = sample->segment_start;
         source.elapsed = sample->segment_elapsed;
@@ -4611,7 +4637,7 @@ private:
                         replica.playback = prepare_action(body, clip, *length, now);
                     }
                     replica.playback.start_position = phase;
-                    if (replica.playback.length > 0.0f) {
+                    if (replica.playback.length > 0.0f && incoming != replica.idle) {
                         read_enemy_sounds(replica, clip, *incoming);
                         if (incoming->asset == "/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Shot.A_1070_Shot") {
                             read_action_particles(replica.playback, clip, *incoming, true);
@@ -4635,7 +4661,7 @@ private:
                 }
             }
         }
-        if (displayed && log) {
+        if (displayed && log && replica.animation != replica.idle) {
             if (!reported_animation_) {
                 reported_animation_ = true;
                 log(("Host enemy stock animation presented: " + replica.animation->asset).c_str());
@@ -4647,21 +4673,20 @@ private:
         }
     }
 
-    /// Seeds the model with a compatible stock idle pose when that family ships one.
-    static void bind_idle(UObject* body, UObject* mesh, std::string_view path) {
+    /// A cleared montage must not leave a living replica paused at the end of an attack.
+    static std::shared_ptr<const ActionAnimation> idle_loop(UObject* mesh, std::string_view path) {
         constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
         const auto family = stock_enemy_animation_family(path);
-        if (family.size() < Root.size() + 4) {
-            return;
-        }
-        const auto object = "A_" + std::string(family.substr(Root.size(), 4)) + (path == DeepOzenMesh ? "_Idle1" : "_Idle");
+        if (!mesh || family.size() < Root.size() + 4) return {};
+        const auto suffix = path == DeepOzenMesh ? "_Idle1" : path == StockCorpseWeeperMesh ? "_Idle_Neck" : "_Idle";
+        const auto object = "A_" + std::string(family.substr(Root.size(), 4)) + suffix;
         const auto clip_path = std::string(family) + "/Animations/" + object + "." + object;
+        if (!stock_enemy_animation(path, clip_path)) return {};
         auto* clip = load_typed_asset(clip_path, L"/Script/Engine.AnimSequence", L"AnimSequence");
         const auto length = action_length(clip);
-        if (length && object_field(clip, L"Skeleton") == object_field(mesh, L"Skeleton")) {
-            auto pose = prepare_action(body, clip, *length, 0);
-            seek_sequence(pose, 0.0f);
-        }
+        if (!length || !object_field(mesh, L"Skeleton") || object_field(clip, L"Skeleton") != object_field(mesh, L"Skeleton"))
+            return {};
+        return std::make_shared<ActionAnimation>(ActionAnimation{clip_path, 0, 0, 1, 0, *length, 0, true});
     }
 
 public:
@@ -4784,8 +4809,8 @@ private:
                 if (replica.presentation && replica.presentation->max_draw_distance > 0.0f) {
                     set_draw_distance(body, replica.presentation->max_draw_distance);
                 }
-                const bool plant = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
-                if (!plant && !enemy.animation) bind_idle(body, mesh, enemy.mesh);
+                // The stock plant graph supplies its own idle and aim.
+                replica.idle_checked = stock_vine_stopper_mesh(enemy.mesh) && replica.vine_aim.bind(body, mesh, enemy.vine_aim);
                 if (enemy.health.current > 0.0f && enemy.mesh != DeepOzenMesh) {
                     const auto mode = enemy.mesh == StockCorpseWeeperMesh ? Collision::bird : Collision::pawn;
                     const bool collision = bind_enemy_collision(actor, body, mesh, mode);
@@ -5765,7 +5790,7 @@ struct GameBridge::Impl {
             else if (bullet_hit_carrier || (shot && shot->attack && shot->enemy == carrying_bird && shot->carry == grip)) release = "shot";
             else if (shot && shot->enemy == carrying_bird && shot->carry == grip) release = "guest could not follow";
             else if (!carrier->second.flight.flight_active(now, bystanders)) release = "ascent ended";
-            else if (captive && !captive_movement.follow(captive, bird, now, player)) release = "captive could not follow";
+            else if (captive && !captive_movement.try_follow(captive, bird, now, player)) release = "captive could not follow";
             if (release) {
                 if (log && bird) {
                     char line[160];
@@ -5773,7 +5798,11 @@ struct GameBridge::Impl {
                                   grip.serial, (now - grip_started_) / 1000.0, actor_pose(bird).z - bird_pickup_z_, release);
                     log(line);
                 }
-                release_bird(playable);
+                // A rejected pickup should release the AI immediately and let another target take a turn.
+                const bool rejected = (shot && !shot->attack && shot->enemy == carrying_bird && shot->carry == grip) ||
+                                      !captive_present;
+                if (rejected && bird) carrier->second.flight.record_pickup(grip, now, false);
+                release_bird(playable && !rejected);
             }
         }
         {
@@ -5799,7 +5828,7 @@ struct GameBridge::Impl {
                     pursuit.flight.end_flight();
                     continue;
                 }
-                if (!victim->death_serial && victim->victim == self && !captive_movement.follow(local_captive(player, *victim), bird, now, player)) {
+                if (!victim->death_serial && victim->victim == self && !captive_movement.try_follow(local_captive(player, *victim), bird, now, player)) {
                     pursuit.flight.record_pickup(*victim, now, false);
                     if (log && victim->companion_slot) log("Corpse-Weeper contacted a local companion whose stock movement could not enter a carry.");
                     captive_movement.release_victim();
@@ -5861,11 +5890,13 @@ struct GameBridge::Impl {
         if (captive && guest_combat_world(player, world) && now - grip_started_ < 10000 &&
             native_float(captive, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0) {
             const bool attached = captive_movement.has_victim();
-            if (bird && captive_movement.follow(captive, bird, now, player)) {
+            if (bird && captive_movement.try_follow(captive, bird, now, player)) {
                 if (log && !attached) log("Local captive attached to the Corpse-Weeper's talons.");
                 return;
             }
-            if (!attached && !captive_movement.has_victim() && now - grip_started_ < 450) return;
+            if (bird_wait_for_contact(grip.companion_slot != 0, attached, now - grip_started_)) return;
+            if (log) log(attached ? "Guest released a captive that could no longer follow the moving talons." :
+                                    "Guest could not establish contact with the moving talons.");
         }
         captive_movement.release_victim();
         abandoned_grip = grip;

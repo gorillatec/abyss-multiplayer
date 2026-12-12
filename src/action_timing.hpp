@@ -42,6 +42,18 @@ inline float action_pose_time(const ActionAnimation& action, float length, std::
         std::clamp(seconds, start, end);
 }
 
+/// A single enemy section can repeat the entire montage even with a segment LoopingCount of one.
+template <class Name>
+bool enemy_section_loops(Name section, Name next, float link_value) {
+    return section != Name{} && section == next && link_value == 0.0f;
+}
+
+/// On a verified loop a large backwards jump is the short forward step across the seam.
+inline bool enemy_segment_restarted(float previous, float current, float range, bool section_loop) {
+    const float rewind = previous - current;
+    return rewind > 0.04f && (!section_loop || rewind <= range * 0.5f);
+}
+
 /// Converts the stock fade duration to the same clock used to guard overlapping blends.
 inline std::uint64_t action_blend_ms(float seconds) {
     constexpr float MaxBlendSeconds = 0.5f; // Bounds the time spent releasing a remote pose.

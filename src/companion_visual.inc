@@ -6,16 +6,23 @@ class CompanionDisplay {
         std::string_view motion;
     };
     static constexpr Profile Profiles[] = {
-        {1, "Seeker_F"}, {3, "0140Jiruo"}, {5, "0160Nat"}, {6, "0180Marulk"},
+        {1, "Seeker_F"}, {3, "0140Jiruo"}, {5, "Seeker_M"}, {6, "0180Marulk"},
         {7, "0190Simred"}, {8, "0210Yelme"}, {9, "0380Tiare"}, {10, "0390Dorothea"}, {11, "0400Raoul"},
-        {150, "0150Shiggy"}, {490, "Seeker_M"}, {530, "0210Yelme"},
+        {150, "Seeker_M"}, {490, "Seeker_M"}, {530, "0210Yelme"},
     };
     static constexpr std::string_view CharacterRoot = "/Game/MadeInAbyss/Characters/";
-    static constexpr std::string_view RegHelmet = "/Game/MadeInAbyss/Characters/0020Reg/Meshes/SK_0020_Helmet.SK_0020_Helmet";
     static constexpr std::wstring_view RegBody = L"/Game/MadeInAbyss/Characters/0025Reg/Meshes/SK_0025_Body.SK_0025_Body";
+
+    /// Secondary cosmetic follows the held actor and is retired with it.
+    struct Attachment {
+        FWeakObjectPtr held_actor{};
+        std::shared_ptr<const HeldItemAppearance> held_item;
+        ULONGLONG next_held_attempt{};
+    };
 
     /// A slot owns only transient render actors and an interpolator for this one instance.
     struct Replica {
+        Attachment attachment;
         FWeakObjectPtr actor;
         FWeakObjectPtr held_actor{}; // Owned inert mesh attached to the companion's stock tool socket.
         std::shared_ptr<const HeldItemAppearance> held_item{}; // Current native tool and its grip.
@@ -33,6 +40,8 @@ class CompanionDisplay {
         std::uint32_t instance{};
         std::uint16_t stock_id{};
         std::uint8_t blend_percent{}; // Last native speed input. Idle companions incur no animation calls per frame.
+        std::shared_ptr<const std::string> locomotion; ///< Owner's last accepted AI stance.
+        FWeakObjectPtr blend_asset; ///< Reuse the checked BlendSpace after each one-shot action.
         bool moving_blend{}; // Some stock models only author a neutral sample.
         bool restore_blend{}; // A one-shot action temporarily owns the single-node component.
         ULONGLONG renew_at{};
@@ -66,6 +75,7 @@ class CompanionDisplay {
     static void retire(Replica& replica) {
         for (auto& effect : replica.effects) if (effect.instance) stop_remote_effect(effect);
         replica.collision.clear();
+        retire_held_visual(replica.attachment);
         retire_held_visual(replica);
         for (auto& part : replica.parts) destroy(part);
         destroy(replica.actor);
@@ -103,8 +113,8 @@ class CompanionDisplay {
         bool moving{};
     };
 
-    /// Loads the same local stock locomotion selected by the database's authored character row.
-    static std::optional<StockBlend> stock_blend(std::uint16_t stock_id, UObject* mesh) {
+    /// Prefer the owner's active AI graph over a database preview that can be just one portrait pose.
+    static std::optional<StockBlend> stock_blend(const CompanionSample& sample, UObject* mesh) {
         auto* skeleton = object_field(mesh, L"Skeleton");
         if (!usable(skeleton)) return std::nullopt;
         const auto compatible = [skeleton](UObject* blend) -> std::optional<StockBlend> {
@@ -115,19 +125,31 @@ class CompanionDisplay {
         const auto load_blend = [&](std::string_view path) {
             return path.empty() ? std::nullopt : compatible(load_typed_asset(path, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D"));
         };
-        if (stock_id == 2 && mesh->GetPathName() == RegBody) {
+        const bool reg = sample.stock_id == 2 && mesh->GetPathName() == RegBody;
+        if (sample.locomotion && valid_companion_locomotion(*sample.locomotion)) {
+            const std::string_view key = *sample.locomotion;
+            if (!reg || key.starts_with("0025Reg/")) {
+                std::string path{CharacterRoot};
+                path.append(key).append(".").append(key.substr(key.rfind('/') + 1));
+                if (auto blend = load_blend(path); blend && blend->moving) return blend;
+            }
+        }
+        if (reg) {
             // Reg's companion body uses the AI's 0025 bare-hands set. The 0020 blend can extend its arm bones.
             auto* set = load_typed_asset("/Game/MadeInAbyss/Characters/Supporter/Database/RegBareHands.RegBareHands",
                 L"/Script/MadeInAbyss.MIAAIHumanBareHandsSet", L"MIAAIHumanBareHandsSet");
             if (auto blend = compatible(object_field(set, L"IdleWalkRun"))) return blend;
             return load_blend("/Game/MadeInAbyss/Characters/0025Reg/BlendSpaces/BS_0025_IdleWalkRun.BS_0025_IdleWalkRun");
         }
-        const auto character = CompanionCapture::character_for_display(stock_id);
-        if (character > 0) {
-            if (auto blend = load_blend(database_companion_blend(character))) return blend;
+        const auto character = CompanionCapture::character_for_display(sample.stock_id);
+        const auto authored = character > 0 ? load_blend(database_companion_blend(character)) : std::nullopt;
+        if (authored && authored->moving) return authored;
+        // Nat and Shiggy's portrait blends contain no steps. Their stock MaleBareHands set uses Seeker_M.
+        const auto profile = std::ranges::find(Profiles, sample.stock_id, &Profile::id);
+        if (profile != std::end(Profiles)) {
+            if (auto fallback = load_blend(blend_path(profile->motion))) return fallback;
         }
-        const auto profile = std::ranges::find(Profiles, stock_id, &Profile::id);
-        return profile == std::end(Profiles) ? std::nullopt : load_blend(blend_path(profile->motion));
+        return authored;
     }
 
     /// Uses the buffered movement speed for the companion's native idle/walk/run blend.
@@ -219,11 +241,26 @@ class CompanionDisplay {
         return true;
     }
 
+    /// A tool and its transient visual child are supplied together in one reliable update.
+    static void sync_tool(Replica& replica, UWorld* world, AActor* actor, const CompanionSample& sample, ULONGLONG now) {
+        auto* previous = replica.held_actor.Get();
+        sync_held_visual(replica, world, actor, replica.pose, sample.held_item, now);
+        auto* tool = static_cast<AActor*>(replica.held_actor.Get());
+        if (previous != tool) {
+            retire_held_visual(replica.attachment);
+            replica.attachment = {};
+        }
+        if (tool && (sample.attachment || replica.attachment.held_item))
+            sync_held_visual(replica.attachment, world, tool, replica.pose, sample.attachment, now);
+    }
+
     /// Joins the received stock body to its exact stock identity's compatible locomotion blend.
     static bool spawn(UWorld* world, Replica& replica, const CompanionSample& sample, ULONGLONG now) {
         for (auto& effect : replica.effects) if (effect.instance) stop_remote_effect(effect);
         replica.collision.clear();
         replica.next_collision_attempt = 0;
+        retire_held_visual(replica.attachment);
+        replica.attachment = {};
         retire_held_visual(replica);
         replica.next_held_attempt = 0;
         for (auto& part : replica.parts) destroy(std::exchange(part, FWeakObjectPtr{}));
@@ -232,7 +269,7 @@ class CompanionDisplay {
         replica.restore_blend = false;
         auto look = peer_appearance({}, *sample.assets);
         if (!usable(look.asset) || mesh_slot(look.asset) != MeshSlot::body) return false;
-        const auto blend = stock_blend(sample.stock_id, look.asset);
+        const auto blend = stock_blend(sample, look.asset);
         if (!blend) return false;
         auto* type = static_cast<UClass*>(find(MeshActorClass));
         auto* actor = usable(type) ? mesh_actor(world, type, sample.pose, look.asset) : nullptr;
@@ -243,13 +280,6 @@ class CompanionDisplay {
             actor->K2_DestroyActor();
             replica.actor = FWeakObjectPtr{};
             return false;
-        }
-        constexpr auto hat_slot = static_cast<std::size_t>(MeshSlot::hat);
-        if (sample.stock_id == 2 && sample.assets->meshes[hat_slot] == RegHelmet) {
-            const FName socket(L"base-Head", FNAME_Find); // Stock named part HatDatas[20] mount.
-            if (auto* helmet = load_stock_mesh(RegHelmet); helmet && has_item_socket(body, socket)) {
-                look.parts[hat_slot] = {helmet, socket, false}; // The helmet has its own skeleton.
-            }
         }
         for (std::size_t index = 1; index < look.parts.size(); ++index) {
             const auto& part = look.parts[index];
@@ -267,8 +297,10 @@ class CompanionDisplay {
         replica.renew_at = now + 3000;
         replica.retry_at = 0;
         replica.blend_percent = 0;
+        replica.locomotion = sample.locomotion;
+        replica.blend_asset = blend->asset;
         replica.moving_blend = blend->moving;
-        sync_held_visual(replica, world, actor, replica.pose, sample.held_item, now);
+        sync_tool(replica, world, actor, sample, now);
         return true;
     }
 
@@ -283,6 +315,7 @@ class CompanionDisplay {
                 if (auto* part = static_cast<AActor*>(identity.Get()); usable(part)) renew(part);
             }
             if (auto* tool = static_cast<AActor*>(replica.held_actor.Get()); usable(tool)) renew(tool);
+            if (auto* child = static_cast<AActor*>(replica.attachment.held_actor.Get()); usable(child)) renew(child);
             replica.collision.refresh();
             replica.renew_at = now + 3000;
         }
@@ -307,19 +340,33 @@ class CompanionDisplay {
             }
             replica.collision.update(center, local_pose, contact);
         }
-        sync_held_visual(replica, world, actor, replica.pose, sample.held_item, now);
+        sync_tool(replica, world, actor, sample, now);
         const bool playing_action = show_action(replica, actor, sample.action_animation, now);
         sync_remote_effects(replica, sample.effects, now, true);
         if (playing_action || now < replica.retry_at) return;
-        const auto percent = movement_percent(replica, pose);
-        if (!replica.restore_blend && percent == replica.blend_percent) return;
+        const bool changed = replica.locomotion != sample.locomotion;
+        if (!changed && !replica.restore_blend && movement_percent(replica, pose) == replica.blend_percent) return;
         auto* mesh = object_field(actor, L"SkeletalMeshComponent");
-        const auto blend = replica.restore_blend ? stock_blend(replica.stock_id, object_field(mesh, L"SkeletalMesh")) : std::nullopt;
-        if (mesh && (!replica.restore_blend || (blend && play(mesh, blend->asset))) && set_blend_input(mesh, percent)) {
-            if (blend) replica.moving_blend = blend->moving;
+        if (changed || replica.restore_blend) {
+            auto* asset = changed ? nullptr : replica.blend_asset.Get();
+            if (!usable(asset)) {
+                const auto blend = stock_blend(sample, object_field(mesh, L"SkeletalMesh"));
+                if (!blend) { replica.retry_at = now + 1000; return; }
+                asset = blend->asset;
+                replica.moving_blend = blend->moving;
+            }
+            if (!mesh || !play(mesh, asset)) { replica.retry_at = now + 1000; return; }
+            replica.blend_asset = asset;
+            replica.locomotion = sample.locomotion;
+        }
+        const auto percent = movement_percent(replica, pose);
+        if (mesh && set_blend_input(mesh, percent)) {
             replica.restore_blend = false;
             replica.blend_percent = percent;
-        } else replica.retry_at = now + 1000;
+        } else {
+            replica.restore_blend = true;
+            replica.retry_at = now + 1000;
+        }
     }
 
 public:
@@ -342,6 +389,7 @@ public:
                 for (const auto& part : replica.parts) visit(part, L"SkeletalMeshComponent");
                 if (replica.held_item) {
                     visit(replica.held_actor, replica.held_item->skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
+                    if (replica.attachment.held_item) visit(replica.attachment.held_actor, L"StaticMeshComponent");
                 }
             }
         }

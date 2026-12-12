@@ -458,6 +458,7 @@ struct CosmeticPart {
 /// Holds locally loaded meshes and their alignment relative to the player's input pose.
 struct Appearance {
     UObject* asset{};
+    UObject* source{}; ///< Live mesh used to locate this outfit, borrowed only during capture.
     Pose offset{};
     std::array<CosmeticPart, static_cast<std::size_t>(MeshSlot::count)> parts{};
 };
@@ -535,6 +536,9 @@ MeshSlot mesh_slot(UObject* mesh) {
         L"/Meshes/Tops/", L"/Meshes/Bottoms/", L"/Meshes/Glove/", L"/Meshes/Boot/", L"/Meshes/Backpack/"
     };
     const auto path = mesh->GetPathName();
+    // The lamp lives under the Hat folder but is a separate, independently visible mesh.
+    if (path.find(L"Headlamp_") != std::wstring::npos) return MeshSlot::headlamp;
+    if (path.find(L"/Meshes/Whistle/") != std::wstring::npos) return MeshSlot::whistle;
     for (std::size_t slot = 0; slot < std::size(folders); ++slot) {
         if (path.find(folders[slot]) != std::wstring::npos) {
             return static_cast<MeshSlot>(slot);
@@ -543,13 +547,43 @@ MeshSlot mesh_slot(UObject* mesh) {
     const auto name = mesh->GetName();
     if (name.starts_with(L"SK_Body") || name.ends_with(L"_Body")) { return MeshSlot::body; }
     if (name.starts_with(L"SK_Face") || name.ends_with(L"_Face")) { return MeshSlot::face; }
-    if (name.starts_with(L"SK_Hair") || name.ends_with(L"_Hair")) { return MeshSlot::hair; }
-    if (name.starts_with(L"SK_Hat") || name.ends_with(L"_Hat")) { return MeshSlot::hat; }
+    if (name.starts_with(L"SK_Hair") || name.ends_with(L"_Hair") || name.ends_with(L"_HairBkpk")) return MeshSlot::hair;
+    if (name.starts_with(L"SK_Hat") || name.ends_with(L"_Hat") || name.ends_with(L"_Helmet")) return MeshSlot::hat;
+    if (name.ends_with(L"_Glasses")) return MeshSlot::glasses;
     if (name.find(L"BackPack_") != std::wstring::npos) { return MeshSlot::backpack; }
     return MeshSlot::count;
 }
 
-/// Captures visible stock parts from the locally possessed player.
+/// Both stock modular mesh tables mount independently rigged headwear on the human head.
+const wchar_t* part_socket(MeshSlot slot) {
+    if (slot == MeshSlot::hat || slot == MeshSlot::glasses || slot == MeshSlot::headlamp) return L"base-Head";
+    if (slot == MeshSlot::whistle) return L"WhistleSocket";
+    return nullptr;
+}
+
+/// The holding manager keeps lamps and whistles on separate actors with invisible arrow roots.
+/// Only the visible child mesh is cosmetic. Never clone the actor, its lights or its gameplay logic.
+void capture_worn_item(Appearance& look, UObject* manager, const wchar_t* field, MeshSlot kind) {
+    auto& part = look.parts[static_cast<std::size_t>(kind)];
+    auto* item = object_field(manager, field);
+    if (part.asset || !item || stock_menu_flag(item, L"bHidden")) return;
+    auto* root = object_field(item, L"RootComponent");
+    if (!root || object_field(root, L"AttachParent") != look.source) return;
+    auto* socket = scalar(root, L"AttachSocketName", L"NameProperty", sizeof(FName),
+                          root->GetClassPrivate()->GetPropertiesSize());
+    const FName expected(part_socket(kind), FNAME_Find);
+    if (!socket || expected == FName{} || *socket->ContainerPtrToValuePtr<FName>(root) != expected) return;
+    for (const auto* key : {L"SkeletalMeshComponent", L"Mesh_LightOff"}) {
+        auto* component = object_field(item, key);
+        auto* asset = object_field(component, L"SkeletalMesh");
+        if (asset && component->GetOuterPrivate() == item && mesh_slot(asset) == kind && visible_part(component)) {
+            part = {asset, expected, false};
+            return;
+        }
+    }
+}
+
+/// Captures the owner's visible stock parts without assuming a specific character identity.
 Appearance appearance(AActor* player, Pose pose) {
     auto* component = object_field(player, L"Mesh");
     auto* mesh = object_field(component, L"SkeletalMesh");
@@ -585,7 +619,7 @@ Appearance appearance(AActor* player, Pose pose) {
                 /// Clothing and worn Seeker backpacks share the same human skeleton.
                 if (object_field(candidate, L"Skeleton") == body_skeleton) {
                     look.parts[slot] = {candidate, {}, true};
-                } else if (kind == MeshSlot::hat || kind == MeshSlot::backpack) {
+                } else if (part_socket(kind) || kind == MeshSlot::backpack) {
                     auto* source_parent = object_field(part, L"AttachParent");
                     auto* socket = scalar(part, L"AttachSocketName", L"NameProperty", sizeof(FName),
                                           part->GetClassPrivate()->GetPropertiesSize());
@@ -617,7 +651,12 @@ Appearance appearance(AActor* player, Pose pose) {
         offset.yaw = std::remainder(rotation[1] - pose.yaw, 360.0f);
     }
     look.asset = mesh;
+    look.source = component;
     look.offset = offset;
+    if (auto* manager = object_field(player, L"HoldingItemManagerComponent"); manager && manager->GetOuterPrivate() == player) {
+        capture_worn_item(look, manager, L"CurrentWhistleItem", MeshSlot::whistle);
+        capture_worn_item(look, manager, L"CurrentHeadLightItem", MeshSlot::headlamp);
+    }
     return look;
 }
 
@@ -667,6 +706,10 @@ Appearance peer_appearance(Appearance look, const CharacterAppearance& assets) {
         auto* mesh = load_stock_mesh(path);
         if (auto* mesh_skeleton = object_field(mesh, L"Skeleton"); mesh_skeleton && mesh_skeleton == skeleton) {
             part = {mesh, {}, true};
+        } else if (const auto* socket = part_socket(static_cast<MeshSlot>(slot));
+                   mesh_skeleton && skeleton && socket && static_cast<std::size_t>(mesh_slot(mesh)) == slot) {
+            part = {mesh, FName(socket, FNAME_Find), false};
+            if (part.socket == FName{}) part = {};
         } else if (mesh && !part.follow_pose && part.socket != FName{} && skeleton == previous_skeleton) {
             part.asset = mesh;
         } else if (skeleton != previous_skeleton) {
@@ -676,8 +719,11 @@ Appearance peer_appearance(Appearance look, const CharacterAppearance& assets) {
     return look;
 }
 
-/// Attaches a cosmetic component to the replica body at the shared origin or hat socket.
+bool has_item_socket(UObject* body, FName socket);
+
+/// Attaches a cosmetic component only at the shared origin or a real stock mount.
 bool attach_part(UObject* child, UObject* body, FName socket) {
+    if (socket != FName{} && !has_item_socket(body, socket)) return false;
     auto* attach = function(L"/Script/Engine.SceneComponent:K2_AttachToComponent", 7, 32);
     if (!attach) {
         return false;
@@ -1832,8 +1878,6 @@ bool component_offset(UObject* component, UObject* parent, FName socket, Visual&
     std::memcpy(held.scale.data(), scale->ContainerPtrToValuePtr<void>(split_frame.data()), sizeof(held.scale));
     return true;
 }
-
-bool has_item_socket(UObject* body, FName socket);
 
 /// Captures the stock visible hand attachment and optionally verifies a companion's exact rendered body.
 std::optional<HeldItemAppearance> capture_held_item(AActor* player, UObject** captured_mesh = nullptr,

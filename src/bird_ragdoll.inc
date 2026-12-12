@@ -54,12 +54,6 @@ class BirdRagdoll {
             !bind_mesh(mesh, look.asset) || !renew(model)) return false;
         mesh_ = mesh;
         if (mesh_.Get() != mesh) return false;
-        constexpr std::string_view RegHelmet = "/Game/MadeInAbyss/Characters/0020Reg/Meshes/SK_0020_Helmet.SK_0020_Helmet";
-        const auto hat = static_cast<std::size_t>(MeshSlot::hat);
-        if (record.assets->meshes[hat] == RegHelmet) {
-            const FName head(L"base-Head", FNAME_Find);
-            if (auto* helmet = load_stock_mesh(RegHelmet); helmet && has_item_socket(mesh, head)) look.parts[hat] = {helmet, head, false};
-        }
         for (std::size_t slot = 1; slot < parts_.size(); ++slot) {
             if (look.parts[slot].asset) parts_[slot] = spawn_part(world, type, mesh, start, look.parts[slot]);
         }

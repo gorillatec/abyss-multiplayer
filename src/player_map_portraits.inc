@@ -5,7 +5,8 @@ class PlayerMapPortraits {
     static constexpr auto CaptureComponent = L"/Script/Engine.SceneCaptureComponent2D";
     static constexpr auto RenderTarget = L"/Script/Engine.TextureRenderTarget2D";
     static constexpr auto DynamicMaterial = L"/Script/Engine.MaterialInstanceDynamic";
-    static constexpr std::array HeadSlots{MeshSlot::body, MeshSlot::face, MeshSlot::hair, MeshSlot::hat};
+    static constexpr std::array HeadSlots{MeshSlot::body, MeshSlot::face, MeshSlot::hair, MeshSlot::hat,
+                                          MeshSlot::glasses, MeshSlot::headlamp};
 
     struct Portrait {
         std::shared_ptr<const CharacterAppearance> appearance;

@@ -36,7 +36,7 @@ struct PeerRestoreResult {
 };
 
 /// Independent reliable visual state for an authenticated native Party slot.
-enum class CompanionDetail : std::size_t { action, effects, held_item, count };
+enum class CompanionDetail : std::size_t { action, effects, held_item, locomotion, count };
 using CompanionDetailRevisions = std::array<std::array<std::uint32_t, static_cast<std::size_t>(CompanionDetail::count)>, MaxStockCompanions>;
 
 /// Routes presence and movement through the host. All methods run on the session pump.

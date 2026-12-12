@@ -1,5 +1,7 @@
 #pragma once
 
+#include "companion_locomotion.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -47,7 +49,9 @@ struct Pose {
 };
 
 /// Stock mesh slots replicated only when entering view or changing equipment.
-enum class MeshSlot : std::size_t { body, face, hair, hat, tops, bottoms, gloves, boots, backpack, count };
+enum class MeshSlot : std::size_t {
+    body, face, hair, hat, tops, bottoms, gloves, boots, backpack, glasses, whistle, headlamp, count
+};
 
 /// Stock creator palette indices. Mesh IDs already identify the face, hairstyle and outfit.
 struct SeekerColors {
@@ -1053,6 +1057,8 @@ struct CompanionSample {
     std::shared_ptr<const CharacterEffects> effects{}; ///< Active stock cosmetic components.
     std::shared_ptr<const HeldItemAppearance> held_item{}; ///< Stock held tool, changed independently of the pose.
     std::optional<CompanionCapsule> capsule{}; ///< Stable stock collision dimensions, when witnessed by the owner.
+    std::shared_ptr<const std::string> locomotion{}; ///< Current stock idle/walk blend, separate from movement.
+    std::shared_ptr<const HeldItemAppearance> attachment{}; ///< Visible secondary mesh on the equipped item.
 };
 
 /// Index zero corresponds to native Party slot one.

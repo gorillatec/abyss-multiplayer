@@ -5442,7 +5442,8 @@ void pickup_reach_matches_host() {
     net.flush();
     require(guest.visible_loot().items.size() == 2 && guest.visible_loot().items[0].reach == reaches &&
             !guest.submit_loot_claim(17), "the reliable row preserves stock reach and rejects malformed or absent claim geometry");
-    const auto selected = nearest_loot(guest.visible_loot(), First, standing.pose);
+    const auto no_body = [](const LootVisual&) { return false; };
+    const auto selected = nearest_loot(guest.visible_loot(), First, standing.pose, no_body);
     require(selected == 16 && guest.submit_loot_claim(selected),
             "the guest can select and claim a touching stock volume");
     net.flush();
@@ -5454,9 +5455,9 @@ void pickup_reach_matches_host() {
     turned.yaw = 180.0f;
     const Pose high{anchor.x + 5.0f, anchor.y - 10.0f, anchor.z + 190.0f};
     const Pose too_high{high.x, high.y, high.z + 1.0f};
-    require(!nearest_loot(view, First, separated) && !nearest_loot(view, First, turned) &&
-            nearest_loot(view, First, high) == 16 && !nearest_loot(view, First, too_high) &&
-            !nearest_loot(view, Second, standing.pose), "stock pickup honors forward offset, height and map boundaries");
+    require(!nearest_loot(view, First, separated, no_body) && !nearest_loot(view, First, turned, no_body) &&
+            nearest_loot(view, First, high, no_body) == 16 && !nearest_loot(view, First, too_high, no_body) &&
+            !nearest_loot(view, Second, standing.pose, no_body), "stock pickup honors forward offset, height and map boundaries");
 
     const LootVisual body{1, LootKind::corpse, 9, {}, {0.0f, 115.0f, -35.0f}, {}, 0, {{}, 25.0f, 25.0f}};
     require(close_to_loot({0.0f, 0.0f, 0.0f, 90.0f}, body) && !close_to_loot({}, body),
@@ -5469,7 +5470,7 @@ void pickup_reach_matches_host() {
     host.update_loot(view);
     net.flush();
     require(guest.visible_loot().items[0].reach == view.items[0].reach &&
-            !nearest_loot(guest.visible_loot(), First, standing.pose), "a reach-only delta changes the guest preview");
+            !nearest_loot(guest.visible_loot(), First, standing.pose, no_body), "a reach-only delta changes the guest preview");
     require(host.take_loot_claims().empty(), "the host declines a claim outside its newer stock shape");
     host.update_loot(view);
     require(!host.next_packet(), "static reach metadata is only sent when changed");
@@ -5594,6 +5595,42 @@ void shares_explorer_backpack_rewards() {
     require(won.size() == 1 && won.front().items.size() == 2 && second.take_loot_grants().empty() &&
             first.visible_loot().items == std::vector<LootVisual>{light} && second.visible_loot().items == first.visible_loot().items,
             "the host sends every reward stack to the winner and removes only the claimed source");
+}
+
+/// Model a long body crossing the box and a closer mesh that misses it.
+void dismantles_at_the_visible_body() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto player = sample(First);
+    player.pose = {};
+    host.update(player, 0);
+    guest.update(player, 0);
+    net.flush();
+    const std::string mesh = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
+    LootVisual tail{2, LootKind::corpse, 9, mesh, {-5, 80, -70}, {}, 0, {{65, 0, 0}, 95, 95}};
+    auto narrow = tail;
+    narrow.reach.radius = narrow.reach.half_height = 12;
+    require(!close_to_loot(player.pose, narrow), "an inscribed sphere misses the end of a flat body");
+    LootVisual other{1, LootKind::corpse, 8, mesh, {0, 15, -70}, {}, 0, {{}, 95, 95}};
+    LootView view{First, {other, tail}};
+    host.update_loot(view);
+    net.flush();
+    unsigned checks{};
+    const auto touches = [&](const LootVisual& row) { ++checks; return row.enemy == 9; };
+    const auto id = nearest_loot(guest.visible_loot(), First, player.pose, touches);
+    require(checks == 2 && id == 2 && guest.submit_loot_claim(id), "only the overlapping body offers Dismantle");
+    net.flush();
+    const auto claims = host.take_loot_claims();
+    require(claims.size() == 1 && claims.front().id == 2 && claims.front().claimant.yaw == player.pose.yaw,
+            "the host receives the selected body and the original heading for the native overlap check");
+    host.update_loot(view);
+    require(!host.next_packet(), "stationary carcasses need no additional roster traffic");
+    view.items[0].fade_ms = 600;
+    view.items[1].pose.x += 500;
+    checks = 0;
+    require(!nearest_loot(view, First, player.pose, touches) && !checks,
+            "fading and distant bodies never enter the native query");
 }
 
 // A native corpse remains visible during its one-shot host fade but cannot be claimed.
@@ -6410,6 +6447,7 @@ int main() {
     shares_stock_pickup_assets();
     shares_explorer_backpack_rewards();
     pickup_reach_matches_host();
+    dismantles_at_the_visible_body();
     replicates_corpse_fade();
     reports_stock_excavation();
     retains_shared_loot_during_host_death();

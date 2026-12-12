@@ -1,6 +1,7 @@
-    /// Reads the registered carcass collision mesh, excluding the enemy's movement capsule.
+    /// The stock enemy and the display-only skeletal actor expose their mesh under different names.
     static UObject* stock_carcass_collision(AActor* enemy) {
         auto* body = object_field(enemy, L"Mesh");
+        if (!body) body = object_field(enemy, L"SkeletalMeshComponent");
         auto* type = static_cast<UClass*>(find(L"/Script/Engine.SkeletalMeshComponent"));
         return usable(type) && body && body->IsA(type) && body->GetOuterPrivate() == enemy ? body : nullptr;
     }
@@ -30,7 +31,7 @@
                loot_collision_enum(body, L"/Script/Engine.PrimitiveComponent:GetCollisionObjectType") == 0;
     }
 
-    /// Uses a contained capsule preview; native skeletal collision is checked separately at claim time.
+    /// The enclosing sphere only skips distant bodies. Both peers test the actual skeletal collision.
     static std::optional<LootReach> carcass_preview(UObject* body, const Pose& anchor) {
         auto* query = function(L"/Script/Engine.KismetSystemLibrary:GetComponentBounds", 4, 48, true);
         auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
@@ -39,15 +40,15 @@
         using Vector = std::array<float, 3>; // UE4.25 reflects a 12-byte world vector.
         auto* component = scalar(query, L"Component", L"ObjectProperty", sizeof(UObject*), size);
         auto* center = scalar(query, L"Origin", L"StructProperty", sizeof(Vector), size);
-        auto* extent = scalar(query, L"BoxExtent", L"StructProperty", sizeof(Vector), size);
-        if (!component || !center || !extent) return std::nullopt;
+        auto* radius = scalar(query, L"SphereRadius", L"FloatProperty", sizeof(float), size);
+        if (!component || !center || !radius) return std::nullopt;
         alignas(16) std::array<std::byte, 48> frame{};
         *component->ContainerPtrToValuePtr<UObject*>(frame.data()) = body;
         library->ProcessEvent(query, frame.data());
         const auto bounds_center = *center->ContainerPtrToValuePtr<Vector>(frame.data());
-        const auto bounds_extent = *extent->ContainerPtrToValuePtr<Vector>(frame.data());
+        const float size_cm = *radius->ContainerPtrToValuePtr<float>(frame.data());
         const LootReach reach{{bounds_center[0] - anchor.x, bounds_center[1] - anchor.y, bounds_center[2] - anchor.z},
-                              *std::min_element(bounds_extent.begin(), bounds_extent.end()), bounds_extent[2]};
+                              size_cm, size_cm};
         return valid_loot_reach(reach) ? std::optional(reach) : std::nullopt;
     }
 
@@ -78,27 +79,33 @@
                static_cast<std::size_t>(inner->GetElementSize()) == width ? field : nullptr;
     }
 
-    /// Uses the possessed stock demolition box as a read-only shape at the authenticated guest transform.
-    static bool stock_corpse_reachable(AActor* host, AActor* corpse_enemy, Pose authenticated_guest) {
+public:
+    /// Match the exact mesh. An unrelated skeletal actor in the same box does not qualify.
+    static bool stock_corpse_reachable(AActor* corpse, std::span<UObject* const> contacts) {
+        if (contacts.empty() || !usable(corpse)) return false;
+        auto* body = stock_carcass_collision(corpse);
+        return body && std::ranges::find(contacts, body) != contacts.end() && stock_carcass_query_enabled(body);
+    }
+
+    /// One read-only query covers all bodies in the player's stock demolition box.
+    static std::vector<UObject*> carcass_contacts(AActor* player, const Pose& pose) {
         auto* player_type = static_cast<UClass*>(find(
             L"/Game/MadeInAbyss/Core/Characters/Player/BP_PlayerCoreLogic.BP_PlayerCoreLogic_C"));
-        if (!usable(host) || !usable(corpse_enemy) || !usable(player_type) || !host->IsA(player_type) ||
-            !finite(authenticated_guest) || !host->GetWorld() || pickup_world(corpse_enemy) != host->GetWorld()) return false;
-        auto* body = stock_carcass_collision(corpse_enemy);
-        auto* box = object_field(host, L"DemolitionCollision");
+        if (!usable(player) || !usable(player_type) || !player->IsA(player_type) ||
+            !finite(pose) || !player->GetWorld()) return {};
+        auto* box = object_field(player, L"DemolitionCollision");
         auto* box_type = static_cast<UClass*>(find(L"/Script/Engine.BoxComponent"));
-        if (!body || !box || !usable(box_type) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != host ||
-            !stock_carcass_query_enabled(body)) return false;
+        if (!box || !usable(box_type) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != player) return {};
         std::array<float, 3> extents{};
         if (!components(box, L"/Script/Engine.BoxComponent:GetScaledBoxExtent", extents) ||
-            extents != std::array{30.0f, 40.0f, 50.0f}) return false;
+            extents != std::array{30.0f, 40.0f, 50.0f}) return {};
 
         auto* query = function(L"/Script/Engine.KismetSystemLibrary:ComponentOverlapComponents", 7, 128, true);
         auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
         auto* transform_type = find(L"/Script/CoreUObject.Transform");
         auto* skeletal_type = static_cast<UClass*>(find(L"/Script/Engine.SkeletalMeshComponent"));
         if (!query || !usable(library) || query->GetOuterPrivate() != library->GetClassPrivate() ||
-            !usable(transform_type) || !usable(skeletal_type)) return false;
+            !usable(transform_type) || !usable(skeletal_type)) return {};
         const auto size = query->GetParmsSize();
         auto* component = scalar(query, L"Component", L"ObjectProperty", sizeof(UObject*), size);
         auto* transform = scalar(query, L"ComponentTransform", L"StructProperty", sizeof(ItemTransform), size);
@@ -110,9 +117,9 @@
         if (!component || !transform || static_cast<FStructProperty*>(transform)->GetStruct().Get() != transform_type ||
             !types || !filter || !ignored || !out || !result ||
             !GMalloc || !*GMalloc || !UnrealInitializer::StaticStorage::bVersionedContainerIsInitialized ||
-            !FMalloc::VTableLayoutMap.contains(L"Realloc") || !FMalloc::VTableLayoutMap.contains(L"QuantizeSize")) return false;
+            !FMalloc::VTableLayoutMap.contains(L"Realloc") || !FMalloc::VTableLayoutMap.contains(L"QuantizeSize")) return {};
 
-        const auto center = aligned(authenticated_guest, {60.0f, 0.0f, -35.0f, 0.0f});
+        const auto center = aligned(pose, {60.0f, 0.0f, -35.0f, 0.0f});
         const auto half_yaw = std::remainder(center.yaw, 360.0f) * DegreesToRadians * 0.5f;
         const ItemTransform placement{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
                                       {center.x, center.y, center.z}, {1, 1, 1}};
@@ -127,8 +134,10 @@
         auto* overlaps = out->ContainerPtrToValuePtr<FScriptArray>(frame.data());
         const auto* entries = static_cast<UObject* const*>(overlaps->GetData());
         const auto count = overlaps->Num();
-        const bool touching = entries && count > 0 && count <= 256 && overlaps->Max() >= count &&
-                              std::find(entries, entries + count, body) != entries + count;
+        std::vector<UObject*> contacts;
+        if (entries && count > 0 && count <= 256 && overlaps->Max() >= count)
+            contacts.assign(entries, entries + count);
         overlaps->Empty(0, sizeof(UObject*), alignof(UObject*));
-        return touching;
+        return contacts;
     }
+private:

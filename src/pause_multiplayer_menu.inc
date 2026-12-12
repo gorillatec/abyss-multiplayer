@@ -6,6 +6,7 @@ class PauseMultiplayerMenu {
 
 public:
     UObject* root() const { return layout_.Get(); }
+    void animate() { if (row_.Get()) motion_.update(); }
     UObject* owner() const {
         auto* player = owner_.Get();
         return player && root() && player->GetWorld() == root()->GetWorld() ? player : nullptr;
@@ -39,10 +40,10 @@ public:
     }
 
     /// Filter globally observed events by name before doing any widget lookups.
-    bool after_event(UObject* receiver, UFunction* notify, void* frame, void (*log)(const char*)) {
+    bool after_event(UObject* receiver, UFunction* notify, void*, void (*log)(const char*)) {
         if (!receiver || !notify) return false;
         static const FName construct(L"Construct", FNAME_Add), destruct(L"Destruct", FNAME_Add);
-        static const FName layout(L"WBP_SysMenuLayout_C", FNAME_Add), animate(L"AnimBtnAll", FNAME_Add);
+        static const FName layout(L"WBP_SysMenuLayout_C", FNAME_Add);
         static const FName click(L"InvalidateLayoutAndVolatility", FNAME_Add), hover(L"ResetCursor", FNAME_Add);
         const auto name = notify->GetNamePrivate();
         if (name == construct && receiver->GetClassPrivate()->GetNamePrivate() == layout && receiver != root()) {
@@ -52,9 +53,6 @@ public:
             if (log) log(attached ? "Multiplayer attached to the system menu." : "Could not attach the system menu row.");
         } else if (name == destruct && receiver == root()) {
             clear();
-        } else if (name == animate && receiver == root() && frame) {
-            auto* flag = scalar(notify, L"IsIn", L"BoolProperty", 1, notify->GetParmsSize());
-            if (flag) menu_ui::show(row_.Get(), static_cast<FBoolProperty*>(flag)->GetPropertyValueInContainer(frame));
         } else if ((name == click || name == hover) && receiver == button_.Get() && interactive()) {
             if (notify == menu_ui::click_method()) return true;
             if (notify == menu_ui::highlight_method()) {
@@ -135,6 +133,7 @@ private:
             !menu_ui::send_text(plate, rename, L"NewText", L"Multiplayer") ||
             !menu_ui::set(object_field(plate, L"SysMenuBtn"), L"/Script/UMG.Widget:SetRenderOpacity",
                           L"InOpacity", L"FloatProperty", 1.f)) return false;
+        motion_.bind(object_field(stock_plates_.front().Get(), L"SysMenuBtn"), row);
         slot_ = slot;
         if (!fit(slot, RowHeight + Gap)) return false;
         std::size_t index{};
@@ -153,7 +152,7 @@ private:
     }
 
     bool interactive() const {
-        return !suspended_ && owner() && button_.Get() && !object_field(root(), L"SubWindow") &&
+        return !suspended_ && motion_.last_opacity > .1f && owner() && button_.Get() && !object_field(root(), L"SubWindow") &&
                menu_ui::button_state(root(), L"/Script/MadeInAbyss.PauseUserWidget:GetWidgetPadEnabled");
     }
 
@@ -194,6 +193,7 @@ private:
 
     FWeakObjectPtr layout_, owner_, box_, slot_, row_, plate_, button_; ///< Owned by the widget tree.
     std::array<FWeakObjectPtr, 6> stock_plates_{}; ///< OldIndex uses physical plates even when actions are hidden.
+    menu_ui::PlateMotion motion_; ///< Follow Options even when the native submenu animates locally.
     std::array<FWeakObjectPtr, 3> hit_tests_{}; ///< Containers changed to SelfHitTestInvisible.
     std::array<float, 4> offsets_{}; ///< Original system-list position and size.
     std::optional<std::uint8_t> suspended_; ///< Visibility before the server overlay opened.

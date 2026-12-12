@@ -228,9 +228,9 @@ public:
             creator_.open(widget, game);
     }
 
-    /// Reject recursive focus changes only in the multiplayer character editor.
-    bool defer_name_click(UObject* widget, UFunction* call, void* frame) {
-        return active() && GetCurrentThreadId() == owner_thread_ && creator_.defer_click(widget, call, frame);
+    /// Keep the editor's custom length and click handling local to the multiplayer world.
+    bool name_commit(UObject* widget, UFunction* call, void* frame, bool after) {
+        return active() && GetCurrentThreadId() == owner_thread_ && creator_.name_commit(widget, call, frame, after);
     }
 
     /// Service the edit when no multiplayer overlay owns focus.

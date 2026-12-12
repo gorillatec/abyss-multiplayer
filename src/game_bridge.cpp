@@ -6786,7 +6786,12 @@ struct GameBridge::Impl {
         }
         static const FName construct(L"Construct", FNAME_Add);
         static const FName destruct(L"Destruct", FNAME_Add);
+        static const FName edit(L"FinishedNameEditable", FNAME_Add);
         const auto& name = event->GetNamePrivate();
+        if (name == edit) {
+            native_server_save.name_commit(receiver, event, frame, true);
+            return;
+        }
         if ((name == construct || name == destruct) && usable(receiver)) {
             static const FName making(L"WBP_MakingLayout_C", FNAME_Add);
             if (receiver->GetClassPrivate()->GetNamePrivate() == making) {
@@ -6845,6 +6850,8 @@ struct GameBridge::Impl {
 
     /// Pumps the title overlay without waiting for a gameplay pawn and restores stock focus on close.
     void tick_title_menu() {
+        title_multiplayer.animate();
+        pause_multiplayer.animate();
         if (pause_overlay) {
             auto* owner = pause_multiplayer.owner();
             if (owner && pause_multiplayer.root()) tick_multiplayer_menu(owner);
@@ -8217,7 +8224,7 @@ void GameBridge::start() {
         event_pre = Hook::RegisterProcessEventPreCallback([shared](auto& hook, UObject* receiver, UFunction* notify, void* frame) {
             static const FName edit(L"FinishedNameEditable", FNAME_Add);
             if (notify && notify->GetNamePrivate() == edit && shared->active.load() &&
-                native_server_save.defer_name_click(receiver, notify, frame)) {
+                native_server_save.name_commit(receiver, notify, frame, false)) {
                 hook.PreventOriginalFunctionCall();
                 return;
             }

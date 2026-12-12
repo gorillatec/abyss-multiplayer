@@ -73,6 +73,16 @@ inline Pose bird_closing_grip(const Pose& pickup, Pose grip, std::uint64_t elaps
     return grip;
 }
 
+/// A guest can receive the grip before the stock hit reaction, bird and supporter are ready together.
+inline bool bird_wait_for_contact(bool companion, bool was_attached, std::uint64_t elapsed_ms) {
+    return !was_attached && elapsed_ms < (companion ? 750u : 450u);
+}
+
+/// A supporter may resume walking when a hit montage ends. Never override a scripted movement mode.
+inline bool bird_relock_movement(bool companion, unsigned retries, std::uint8_t mode, std::uint64_t elapsed_ms) {
+    return mode >= 1 && mode <= 3 && retries < (companion ? 2u : 1u) && elapsed_ms <= (companion ? 500u : 300u);
+}
+
 /// A carry uses verified net ascent from its actual pickup height, independent of packet jitter.
 inline bool bird_reaches_curse_height(float pickup_z, float current_z, float gauge_max, float accumulation) {
     const float gain = current_z - pickup_z;

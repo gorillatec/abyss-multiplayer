@@ -3893,6 +3893,50 @@ void shares_corpse_weeper_carry(PeerId owner_id) {
 }
 
 // Exercises the same carrier against a remote party slot on host- and guest-simulated maps.
+void keeps_reg_flight_moving(PeerId owner_id) {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[owner_id];
+    auto& guest = net.sessions[B];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    host.update(owner_id == Host ? here : sample(Second), 0);
+    net.sessions[A].update(here, 0);
+    here.companions[0] = companion(2, 17, 80);
+    guest.update(here, 0);
+    net.flush();
+    const BirdCarry grip{B, 4, 1, 17};
+    const std::string path = "/Game/MadeInAbyss/Enemies/1100Nakikabane/Animations/A_1100_Move_Fwd_Neck.A_1100_Move_Fwd_Neck";
+    EnemyView flight{First, {{13, std::string(StockCorpseWeeperMesh), here.pose, {3800, 3800}}}};
+    auto& bird = flight.enemies.front();
+    bird.carry = grip;
+    bird.animation = std::make_shared<ActionAnimation>(ActionAnimation{path, 1, 0, 1, 0, 1, 0.1f, true});
+    owner.update_enemies(flight, 20);
+    net.flush();
+    const auto& rows = guest.visible_enemies().enemies;
+    require(rows.size() == 1 && rows.front().animation && rows.front().animation->looping,
+            "the viewer receives a repeating Corpse-Weeper flight clip");
+    const auto initial = rows.front().animation;
+    for (unsigned step = 1; step <= 180; ++step) {
+        bird.pose.z += 8;
+        owner.update_enemies(flight, 20 + step * 20);
+        while (const auto* next = owner.next_packet()) {
+            require(!next->reliable, "flapping through a loop should not restart the animation over the network");
+            const auto packet = take(owner);
+            if (step % 11 != 0) deliver(net.sessions[packet.peer], owner_id, packet);
+        }
+        net.flush();
+        require(rows.size() == 1 && rows.front().carry == grip && rows.front().animation == initial &&
+                (step % 11 == 0 || rows.front().pose.z == bird.pose.z),
+                "Reg stays on the same bird through movement loss and repeated animation loops");
+    }
+    bird.carry = {};
+    owner.update_enemies(flight, 3700);
+    net.flush();
+    require(rows.size() == 1 && !rows.front().carry.victim && rows.front().animation == initial,
+            "a reliable release preserves the still-running flight clip");
+}
+
 void shares_companion_carry(PeerId owner_id) {
     Network net{A, B, C};
     auto& host = net.sessions[Host];
@@ -6734,6 +6778,8 @@ int main() {
     checks_corpse_weeper_talon_contact();
     shares_corpse_weeper_carry(Host);
     shares_corpse_weeper_carry(A);
+    keeps_reg_flight_moving(Host);
+    keeps_reg_flight_moving(A);
     shares_companion_carry(Host);
     shares_companion_carry(A);
     validates_enemy_hit_intents();

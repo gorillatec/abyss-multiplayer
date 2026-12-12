@@ -368,6 +368,13 @@ int main() {
     bounded_progress();
     honors_contact_tolerance();
     leads_only_the_flight_path();
+    require(bird_wait_for_contact(true, false, 500) && !bird_wait_for_contact(true, false, 750) &&
+            !bird_wait_for_contact(false, false, 450) && !bird_wait_for_contact(true, true, 100),
+            "a delayed supporter can join the grip, but a broken attachment cannot restart it");
+    require(bird_relock_movement(true, 1, 1, 270) && bird_relock_movement(true, 1, 3, 490) &&
+            !bird_relock_movement(true, 2, 1, 270) && !bird_relock_movement(true, 0, 1, 501) &&
+            !bird_relock_movement(true, 0, 5, 200) && !bird_relock_movement(false, 1, 1, 270),
+            "only a companion's brief stock movement recovery can take a second movement lock");
     starts_before_the_talons_swing_forward();
     limits_attack_lean();
     pursues_distant_targets();

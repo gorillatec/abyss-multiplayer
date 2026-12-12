@@ -147,7 +147,8 @@ private:
     bool locked_movement_{}; ///< The mod successfully put this particular captive into MOVE_None.
     float half_height_{}; ///< Captive's scaled stock capsule half-height.
     Pose pickup_pose_{}; ///< Capsule position at contact, before the stock hit reaction moves the feet.
-    bool relocked_{}; ///< A stock hit reaction can restore walking once during claw closure.
+    unsigned relocks_{}; ///< Bounded reacquisition during stock hit recovery.
+    BirdStrikeIgnore companion_owner_ignore_; ///< Keep the supporter from snagging on its owner during the lift.
     std::optional<BirdCurseLayer> curse_layer_; ///< Stock threshold for the captive's current layer.
     RemoteEffectSlot companion_symptom_; ///< The one timed particle owned by this grip.
     ULONGLONG symptom_end_{}; ///< A nonzero deadline also prevents a second reaction on the same climb.
@@ -857,6 +858,14 @@ private:
     }
 
 public:
+    /// A failed first frame must not leave a half-acquired movement or AI lock behind.
+    bool try_follow(AActor* victim, AActor* bird, ULONGLONG now, AActor* local_player) {
+        const bool attached = has_victim();
+        if (follow(victim, bird, now, local_player)) return true;
+        if (!attached && has_victim()) release_victim();
+        return false;
+    }
+
     /// Sweeps the local captive capsule under the feet so the real avatar's native tick sees the climb.
     bool follow(AActor* victim, AActor* bird, ULONGLONG now, AActor* local_player) {
         if (!usable(victim) || !usable(bird) || !usable(victim->GetWorld()) || bird->GetWorld() != victim->GetWorld() ||
@@ -878,6 +887,7 @@ public:
         const bool first = !victim_end_;
         auto* capsule = object_field(victim, L"CapsuleComponent");
         if (first) {
+            if (!capsule || object_field(capsule, L"AttachParent")) return false;
             if (*mode < 1 || *mode > 3) return false; // Walking, nav-walking, or already in free fall.
             const auto height = native_float(capsule, L"/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight");
             if (!height || *height <= 0 || *height > 200) return false;
@@ -914,33 +924,36 @@ public:
             }
             locked_movement_ = movement_mode(movement, std::uint8_t{0}) == 0;
             if (!locked_movement_) return false;
+            // A remote bird is a moving mesh. Give the exact owned Party pawn the same
+            // KeepWorld parent as a mounted player, without replacing an existing attachment.
+            if (!player_mount(victim, bird, true)) {
+                // A failed attachment never lifted the pawn. Restore the prior movement mode.
+                if (movement_mode(movement, *mode) == *mode) locked_movement_ = false;
+                return false;
+            }
             if (owned_companion) {
+                companion_owner_ignore_.acquire(victim, local_player);
                 curse_layer_ = bird_curse_layer(local_player); // Only supporters lack the native ascent gauge.
-            } else if (!player_mount(victim, bird, true)) return false;
+            }
             if (owned_companion || !cursing(victim)) start_victim_pose(victim, owned_companion && carried_reg(victim));
         } else if (captive_.Get() != victim || carried_by_.Get() != bird || held_movement_.Get() != movement ||
                    now >= victim_end_) {
             return false;
         } else if (*mode != 0) {
-            if (relocked_ || !locked_movement_ || *mode > 3 || now - pickup_at_ > 300 ||
+            if (!locked_movement_ || !bird_relock_movement(owned_companion, relocks_, *mode, now - pickup_at_) ||
                 movement_mode(movement, std::uint8_t{0}) != 0) return false;
-            relocked_ = true;
+            ++relocks_;
         }
-        if (mount_.address) {
-            auto* parent = object_field(capsule, L"AttachParent");
-            if (!parent || !mount_.matches(parent)) return false;
-        }
+        auto* parent = object_field(capsule, L"AttachParent");
+        if (!parent || !mount_.matches(parent)) return false;
         grip = bird_closing_grip(pickup_pose_, grip, now - pickup_at_);
         if (!finite(grip) || loot_distance_squared(grip, prior) > 350.0f * 350.0f) return false;
         if (!owned_companion && caught_pose_.address && cursing(victim)) stop_victim_pose(victim);
         if (companion_symptom_.spawned && now >= symptom_end_) stop_remote_effect(companion_symptom_);
-        if (mount_.address || loot_distance_squared(grip, prior) >= 0.25f) {
+        {
             FHitResult hit{};
             // Follow the talons and yaw without inheriting the remote bird's pitch or roll.
-            if (mount_.address)
-                victim->K2_SetActorLocationAndRotation({grip.x, grip.y, grip.z}, {0.0f, prior.yaw, 0.0f}, true, hit, false);
-            else
-                victim->K2_SetActorLocation({grip.x, grip.y, grip.z}, true, hit, false);
+            victim->K2_SetActorLocationAndRotation({grip.x, grip.y, grip.z}, {0.0f, prior.yaw, 0.0f}, true, hit, false);
             const Pose actual = actor_pose(victim);
             const bool exposed = curse_layer_ && finite(actual) && bird_reaches_curse_height(
                 pickup_pose_.z, actual.z, curse_layer_->gauge_max, curse_layer_->accumulation);
@@ -966,7 +979,8 @@ public:
         auto* bird = static_cast<AActor*>(carried_by_.Get());
         captive_ = carried_by_ = FWeakObjectPtr{};
         victim_end_ = blocked_since_ = 0;
-        relocked_ = false;
+        relocks_ = 0;
+        companion_owner_ignore_.clear();
         curse_layer_.reset();
         if (companion_symptom_.spawned) stop_remote_effect(companion_symptom_);
         symptom_end_ = 0;

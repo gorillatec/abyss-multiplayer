@@ -6,6 +6,16 @@ public:
     /// Only the game thread uses this to keep Continue out of an active server load.
     bool leaving_title() const { return launch_ && launch_->from_title; }
 
+    /// A host checkpoint must not skip character creation or the first quest briefing.
+    bool in_opening() const {
+        auto* game = instance();
+        auto* field = game_property(game, L"PlayEventNo", L"IntProperty", sizeof(std::int32_t));
+        if (!field) return false;
+        const auto event = *field->ContainerPtrToValuePtr<std::int32_t>(game);
+        const int first_descent = campaign_ == Campaign::hello ? 100210 : 200210;
+        return event >= opening_event(campaign_) && event < first_descent;
+    }
+
     /// Captures the current world or loads the server's own native snapshot.
     std::optional<bool> launch(UWorld* world, ServerSaveCommand command, bool playable, GameBridge::Log log) {
         const auto fail = [log](const char* reason) {
@@ -59,15 +69,16 @@ public:
             return fail("Server save launch: another native save is still in progress.");
         auto* previous = fresh ? game_property(game, L"PrevMapNo", L"IntProperty", sizeof(int)) : nullptr;
         auto* point = fresh ? game_property(game, L"PrevMapPoint", L"IntProperty", sizeof(int)) : nullptr;
+        auto* story = fresh ? game_property(game, L"PlayEventNo", L"IntProperty", sizeof(std::int32_t)) : nullptr;
         auto* initialize = fresh ? instance_event(game, L"InitializeNewGame", 2, 8) : nullptr;
         auto* keep = initialize ? scalar(initialize, L"bKeepPlayTime", L"BoolProperty", 1,
                                          initialize->GetParmsSize()) : nullptr;
         auto* success = initialize ? scalar(initialize, L"ReturnValue", L"BoolProperty", 1,
                                             initialize->GetParmsSize()) : nullptr;
-        if (fresh && (!keep || !success || !previous || !point))
+        if (fresh && (!keep || !success || !previous || !point || !story))
             return fail("Server save launch: stock InitializeNewGame was unavailable or had unexpected parameters.");
-        // GoToOrth updates expedition state. ChangeLevel actually opens the map, including Orth (60).
-        const std::int32_t target = header && header->map ? header->map : 60;
+        // The retail title starts both campaigns at Belchero. Orth is only a saved destination.
+        const std::int32_t target = fresh ? 80 : (header && header->map ? header->map : 60);
         if (!copy_current && !supported_level(target)) return fail("Server save launch: unsupported destination.");
         auto* travel = !copy_current ? instance_event(game, L"ChangeLevel", 1, 8) : nullptr;
         auto* destination = travel ? scalar(travel, L"MapNo", L"IntProperty", sizeof(std::int32_t),
@@ -135,7 +146,8 @@ public:
             }
             *previous->ContainerPtrToValuePtr<int>(game) = 0;
             *point->ContainerPtrToValuePtr<int>(game) = 0;
-            if (log) log("Creating a new multiplayer character and opening Orth.");
+            *story->ContainerPtrToValuePtr<std::int32_t>(game) = opening_event(command.campaign);
+            if (log) log("Starting the stock campaign opening at Belchero for a new multiplayer character.");
         } else {
             // Restore the game instance before travel. The level script restores the pawn afterwards.
             if (!apply_profile(game, loaded) || game_instance(world) != game ||
@@ -209,7 +221,7 @@ public:
     }
 
     /// Native return to title is the only point where numbered single-player saves resume.
-    std::optional<ServerSaveResult> update(UWorld* world, GameBridge::Log log, UObject* orth_panel = nullptr) {
+    std::optional<ServerSaveResult> update(UWorld* world, GameBridge::Log log) {
         if (!active()) return std::nullopt;
         const bool live_world = usable(world);
         const bool title_world = title(world);
@@ -229,21 +241,17 @@ public:
             const bool matched = destination_world && package.starts_with(MapDirectory) &&
                 travel_level(package) == launch_->target && player_campaign(world) == campaign_;
             // ApplyLoadData clears CurrentSaveGame after the pawn and world have consumed it.
-            const bool arrived = matched && (launch_->fresh
-                ? usable(orth_panel) && orth_panel->GetWorld() == world
-                : !object_field(instance_.Get(), L"CurrentSaveGame"));
+            const bool arrived = matched && !object_field(instance_.Get(), L"CurrentSaveGame");
             if (!arrived && !elapsed) return std::nullopt;
             const auto request = launch_->request;
             const bool fresh = launch_->fresh;
             launch_.reset();
             if (arrived) {
-                // Orth skips the stock autosave on a first visit from the title.
-                const bool saved = !fresh || persist(world, log);
-                if (saved && log) log(fresh ? "New multiplayer save created in Orth." : "Multiplayer save destination reached.");
-                return ServerSaveResult{ServerSaveOperation::launch, request, saved};
+                // Character creation may take as long as the player needs. Let the game save after setup.
+                if (log) log(fresh ? "Multiplayer opening loaded at Belchero." : "Multiplayer save destination reached.");
+                return ServerSaveResult{ServerSaveOperation::launch, request, true};
             }
-            if (log) log(matched && fresh ? "Server save launch timed out waiting for the Orth menu." :
-                         matched ? "Server save launch timed out waiting for the saved player to finish loading." :
+            if (log) log(matched ? "Server save launch timed out waiting for the saved player to finish loading." :
                          destination_world ? "Server save launch timed out: the destination map or campaign did not match."
                                            : "Server save launch timed out: the native game did not reach the destination.");
             if (title_world) release();
@@ -260,12 +268,17 @@ public:
     }
 
 private:
+    /// Title.umap passes this ID to BPFL_Event.SetPlayEventNo before opening Map80.
+    static constexpr std::int32_t opening_event(Campaign mode) {
+        return mode == Campaign::hello ? 100100 : 200100;
+    }
+
     struct PendingLaunch {
         std::uint64_t request{};
         FWeakObjectPtr source;
         ULONGLONG deadline{};
         std::uint32_t target{}; ///< Exact map expected from the dedicated profile or the Orth default.
-        bool fresh{}; ///< Wait for the town panel before serializing a new character.
+        bool fresh{}; ///< The stock introduction initializes this character.
         bool from_title{}; ///< The stock title menu must not start another save in parallel.
     };
 

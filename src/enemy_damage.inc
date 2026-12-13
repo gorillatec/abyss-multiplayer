@@ -25,8 +25,8 @@ bool ordinary_enemy_damage_target(AActor* enemy) {
                 return false;
             }
             auto* spawner = object_field(enemy, L"OwnerSpawner");
-            return !spawner || (!enemy_flag(spawner, L"bInvokeEvent").value_or(true) &&
-                                !enemy_flag(spawner, L"bEventBattle").value_or(true));
+            return !spawner || (enemy_flag(spawner, L"bEventBattle") == false &&
+                (enemy_flag(spawner, L"bInvokeEvent") == false || verified_event_resident(enemy, spawner)));
         }
         type = static_cast<UClass*>(type->GetSuperStruct());
     }
@@ -67,6 +67,7 @@ FWeakObjectPtr enemy_identity(AActor* actor) {
 /// The world-space point and surface direction used in a confirmed stock hit.
 struct StockHitPoint {
     std::array<float, 3> point{}, normal{};
+    FName bone{}; // Set only by the owner's local physics query.
 };
 
 /// Applies an admitted normal hit through the game's stock point-damage path.
@@ -111,7 +112,12 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
 
     /// Build the native hit direction from the source and the real target capsule.
     std::array<float, 3> point{};
-    if (!components(collider, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point)) {
+    const bool skeletal_hit = contact && contact->bone != FName{};
+    if (skeletal_hit) {
+        collider = object_field(victim, L"Mesh");
+        if (!collider || collider->GetOuterPrivate() != victim) return false;
+        point = contact->point;
+    } else if (!components(collider, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point)) {
         return false;
     }
     const std::array<float, 3> origin{source.x, source.y, source.z};
@@ -138,7 +144,8 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
         return put(make, make_frame.data(), name, kind, value);
     };
     auto* blocking = scalar(make, L"bBlockingHit", L"BoolProperty", 1, make->GetParmsSize());
-    if (!blocking || !make_value(L"HitActor", L"ObjectProperty", victim) ||
+    if (!blocking || (skeletal_hit && !make_value(L"HitBoneName", L"NameProperty", contact->bone)) ||
+        !make_value(L"HitActor", L"ObjectProperty", victim) ||
         !make_value(L"HitComponent", L"ObjectProperty", collider) ||
         !make_value(L"Time", L"FloatProperty", 1.0f) || !make_value(L"Distance", L"FloatProperty", distance) ||
         !make_value(L"Location", L"StructProperty", point) || !make_value(L"ImpactPoint", L"StructProperty", point) ||

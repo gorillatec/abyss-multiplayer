@@ -324,6 +324,7 @@ bool cooked_spawn_placement(AActor* spawner) {
 std::uint32_t cooked_spawn_level(std::wstring_view path) {
     if (!path.starts_with(MapDirectory)) return 0;
     const auto relative = path.substr(MapDirectory.size());
+    if (relative == Map13Hummingbird) return 13;
     if (relative.size() < 3 || !relative.substr(2).starts_with(L"/Enemies/") ||
         relative.find(L":PersistentLevel.") == std::wstring_view::npos ||
         relative[0] < L'0' || relative[0] > L'9' || relative[1] < L'0' || relative[1] > L'9') return 0;

@@ -56,7 +56,7 @@ bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
     auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
     return usable(enemy) && usable(base) && enemy->IsA(base) &&
            enemy->GetClassPrivate()->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/") &&
-           (ordinary_enemy(enemy, world) || combat_ozen(enemy, world));
+           (authoritative_spawn_source(enemy, world) || combat_ozen(enemy, world));
 }
 
 /// Finds the stock target key selected by a Party-aware native service.
@@ -602,7 +602,7 @@ class EnemyGuestTargetLease {
             auto* controller = object_field(enemy, L"Controller");
             if (referenced || !controller) return;
             if (!controller->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) {
-                referenced = ordinary_enemy(enemy, world) || deep_ozen(enemy, world);
+                referenced = authoritative_spawn_source(enemy, world) || deep_ozen(enemy, world);
                 return;
             }
             const auto references = [&](FName actor_key) {
@@ -612,8 +612,8 @@ class EnemyGuestTargetLease {
                 return *out->ContainerPtrToValuePtr<UObject*>(frame.data()) == target;
             };
             referenced = references(name);
-            if (!referenced && stock_strength_sucker_target_candidate(enemy)) {
-                // The stock Strength-sucker approaches PlayerActor separately from its combat target.
+            if (!referenced && (stock_strength_sucker_target_candidate(enemy) || stock_splitjaw_target_candidate(enemy))) {
+                // Both pursuit trees can retain PlayerActor until their independent lease is released.
                 const FName player(L"PlayerActor", FNAME_Find);
                 referenced = !player.GetComparisonIndex() || references(player);
             }

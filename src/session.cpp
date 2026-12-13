@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "enemy_materials.hpp"
 #include "player_checkpoint_codec.hpp"
 
 #include <algorithm>
@@ -294,7 +295,9 @@ bool valid_enemy_presentation(const EnemyPresentation& presentation, std::string
     const auto audio = [](const std::string& path) {
         return path.empty() || stock_enemy_cosmetic_path(path, EnemySoundRoot);
     };
-    return (!presentation.poison || valid_enemy_poison_effect(*presentation.poison)) &&
+    return valid_enemy_material(mesh, presentation.material_id) &&
+        presentation.scale_percent >= 10 && presentation.scale_percent <= 250 &&
+        (!presentation.poison || valid_enemy_poison_effect(*presentation.poison)) &&
         presentation.max_draw_distance >= 0.0f && valid_scalar(presentation.max_draw_distance, MaxEnemyDrawDistance) &&
         audio(presentation.sound_bank) && std::all_of(presentation.impacts.begin(), presentation.impacts.end(), audio) &&
         (presentation.blood.empty() || stock_enemy_cosmetic_path(presentation.blood, EnemyParticleRoot)) &&
@@ -897,7 +900,7 @@ bool read_vine_aim(Reader& reader, std::string_view mesh, std::array<std::int8_t
 
 /// Only the Corpse-Weeper has two extra orientation bytes in its roster and movement rows.
 bool read_flight_angles(Reader& reader, std::string_view mesh, std::array<std::uint8_t, 2>& angles) {
-    return mesh != StockCorpseWeeperMesh || (reader.read(angles[0]) && reader.read(angles[1]));
+    return !stock_pitch_and_roll(mesh) || (reader.read(angles[0]) && reader.read(angles[1]));
 }
 
 /// Verifies the two health values within a packet or one roster row.
@@ -2444,7 +2447,7 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                 animation && valid_action(*animation, enemy.mesh) ? animation : nullptr,
                 aim, variant, enemy.presentation && valid_enemy_presentation(*enemy.presentation, enemy.mesh) ?
                     enemy.presentation : nullptr});
-            if (enemy.mesh == StockCorpseWeeperMesh) checked.enemies.back().flight_angles = enemy.flight_angles;
+            if (stock_pitch_and_roll(enemy.mesh)) checked.enemies.back().flight_angles = enemy.flight_angles;
             if (!ozen && enemy.spawn_anchor && valid_enemy_anchor(*enemy.spawn_anchor))
                 checked.enemies.back().spawn_anchor = enemy.spawn_anchor;
             if (!carrying && enemy.mesh == StockCorpseWeeperMesh && enemy.health.current > 0 &&
@@ -2517,7 +2520,7 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
             if (std::abs(pose.x - prior.x) >= PositionEpsilon || std::abs(pose.y - prior.y) >= PositionEpsilon ||
                 std::abs(pose.z - prior.z) >= PositionEpsilon ||
                 std::abs(std::remainder(pose.yaw - prior.yaw, 360.0f)) >= HeadingEpsilon || aim != enemy.vine_aim ||
-                (enemy.mesh == StockCorpseWeeperMesh && enemy.flight_angles != next.enemies[index].flight_angles)) {
+                (stock_pitch_and_roll(enemy.mesh) && enemy.flight_angles != next.enemies[index].flight_angles)) {
                 enemy.pose = pose;
                 enemy.vine_aim = aim;
                 enemy.flight_angles = next.enemies[index].flight_angles;
@@ -2666,7 +2669,7 @@ void Session::send_enemies(const EnemyFeed& feed, PeerId viewer, std::uint32_t v
         if (stock_vine_stopper_mesh(enemy.mesh)) {
             for (const auto angle : enemy.vine_aim) append(bytes, static_cast<std::uint8_t>(angle));
         }
-        if (enemy.mesh == StockCorpseWeeperMesh) {
+        if (stock_pitch_and_roll(enemy.mesh)) {
             for (const auto angle : enemy.flight_angles) append(bytes, angle);
         }
     }
@@ -2712,7 +2715,7 @@ void Session::send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint3
 void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
                                       const EnemyVisual& enemy, std::uint32_t generation) {
     static_assert(EnemyOwnerHeader + 25 + sizeof(float) + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) +
-                  2 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
+                  6 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
     auto bytes = packet(Kind::enemy_presentation, generation);
     append(bytes, viewer_epoch);
     append(bytes, feed.revision);
@@ -2725,6 +2728,11 @@ void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std:
         append_text(bytes, assets->death);
         append_scalar(bytes, assets->death_position);
         append_scalar(bytes, assets->max_draw_distance);
+        if (assets->scale_percent != 100 || assets->material_id) {
+            append(bytes, std::uint8_t{0}); // Reserved value before the optional poison colors 1 and 2.
+            append(bytes, assets->scale_percent);
+            append(bytes, assets->material_id);
+        }
         if (const auto& poison = assets->poison) {
             append(bytes, static_cast<std::uint8_t>(poison->color));
             append_text(bytes, poison->socket);
@@ -3024,6 +3032,11 @@ const EnemyVisual* Session::receive_enemy_detail(EnemyFeed& feed, MapId expected
         for (auto& cue : assets.impacts) if (!reader.text(cue)) return nullptr;
         if (!reader.text(assets.blood) || !reader.text(assets.death) || !reader.scalar(assets.death_position, 600.0f) ||
             !reader.scalar(assets.max_draw_distance, MaxEnemyDrawDistance)) return nullptr;
+        if (!reader.empty() && *reader.current() == 0) {
+            std::uint8_t marker{};
+            if (!reader.read(marker) || !reader.read(assets.scale_percent) || !reader.read(assets.material_id) ||
+                (assets.scale_percent == 100 && !assets.material_id)) return nullptr;
+        }
         if (!reader.empty()) {
             EnemyPoisonEffect poison{};
             std::uint8_t color{};
@@ -4088,10 +4101,11 @@ void Session::receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* b
     const auto damage = stock_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get());
     const auto enemy = std::find_if(enemy_feed_.view.enemies.begin(), enemy_feed_.view.enemies.end(),
                                     [&](const EnemyVisual& candidate) { return candidate.id == hit.enemy; });
-    if (!damage || enemy == enemy_feed_.view.enemies.end() || enemy->health.current <= 0.0f ||
-        !in_melee_reach(guest.presence.pose, enemy->pose, 375.0f)) {
-        return;
-    }
+    if (!damage || enemy == enemy_feed_.view.enemies.end() || enemy->health.current <= 0.0f) return;
+    if (enemy->mesh == StockSplitjawMesh) {
+        // The player can face a jaw or tail while facing away from the pivot.
+        if (loot_distance_squared(guest.presence.pose, enemy->pose) > SplitjawBroadPhaseCm * SplitjawBroadPhaseCm) return;
+    } else if (!in_melee_reach(guest.presence.pose, enemy->pose, 375.0f)) return;
     const bool machete = guest.presence.action_animation->asset.find("/Machete/") != std::string::npos;
     enemy_hits_.push_back({peer, local_.map, hit, guest.presence.pose, damage, guest.appearance, machete});
     guest.last_enemy_attack = hit.attack;

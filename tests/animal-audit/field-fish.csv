@@ -1,0 +1,18 @@
+stock_id,name,class_path,authored_placements,runtime_configurations,resident_placements,live_levels
+2010,Gankimasu,/Game/MadeInAbyss/Fishes/AI/BP_2010Gankimasu.BP_2010Gankimasu_C,2,2,0,
+2020,Gankimasu,/Game/MadeInAbyss/Fishes/AI/BP_2020Gankimasu.BP_2020Gankimasu_C,11,11,1,29
+2030,Gankimasu,/Game/MadeInAbyss/Fishes/AI/BP_2030Gankimasu.BP_2030Gankimasu_C,9,9,1,23
+2040,Ikenosuke,/Game/MadeInAbyss/Fishes/AI/BP_2040Iwana.BP_2040Iwana_C,6,5,1,29
+2050,Ikenosuke,/Game/MadeInAbyss/Fishes/AI/BP_2050Iwana.BP_2050Iwana_C,6,5,1,23
+2060,Ikenosuke,/Game/MadeInAbyss/Fishes/AI/BP_2060Iwana.BP_2060Iwana_C,6,6,1,23
+2070,Tenkoume,/Game/MadeInAbyss/Fishes/AI/BP_2070Ankou.BP_2070Ankou_C,7,7,0,
+2080,Tenkoume,/Game/MadeInAbyss/Fishes/AI/BP_2080Ankou.BP_2080Ankou_C,6,5,1,29
+2090,Tenkoume,/Game/MadeInAbyss/Fishes/AI/BP_2090Ankou.BP_2090Ankou_C,12,12,1,29
+2100,Hamashirama,/Game/MadeInAbyss/Fishes/AI/BP_2100Hamashirama.BP_2100Hamashirama_C,35,35,3,48
+2110,Hagamizukin,/Game/MadeInAbyss/Fishes/AI/BP_2110Piranha.BP_2110Piranha_C,9,9,0,
+2120,Tachikanata (Young),/Game/MadeInAbyss/Fishes/AI/BP_2120Zarigani.BP_2120Zarigani_C,4,4,0,
+2130,Tachikanata (Young),/Game/MadeInAbyss/Fishes/AI/BP_2130Zarigani.BP_2130Zarigani_C,4,4,0,
+2140,Footing-slicer (Young),/Game/MadeInAbyss/Fishes/AI/BP_2140Takaashigani.BP_2140Takaashigani_C,4,4,0,
+2150,Ink Flower (Young),/Game/MadeInAbyss/Fishes/AI/BP_2150Ryugunotsukai.BP_2150Ryugunotsukai_C,5,5,0,
+2160,Ink Flower (Young),/Game/MadeInAbyss/Fishes/AI/BP_2160Ryugunotsukai.BP_2160Ryugunotsukai_C,2,2,0,
+2170,Ink Flower (Young),/Game/MadeInAbyss/Fishes/AI/BP_2170Ryugunotsukai.BP_2170Ryugunotsukai_C,2,2,0,

@@ -1,0 +1,70 @@
+map_id,sub_id,map,root,scope,placed,ordinary,residents,encounters,local,fish,explorer
+0,0,???,/Game/MadeInAbyss/Maps/Title/Title,no placed spawners,0,0,0,0,0,0,0
+1,0,Netherworld Gate,/Game/MadeInAbyss/Maps/01/Map01,root and sublevels,12,11,0,0,1,0,0
+2,0,Tree/Fossil Abode,/Game/MadeInAbyss/Maps/02/Map02,root and sublevels,13,11,0,0,2,0,0
+3,0,Grand Bridge Way,/Game/MadeInAbyss/Maps/03/Map03,root and sublevels,22,18,0,2,2,0,0
+4,0,Waterfall Gondola,/Game/MadeInAbyss/Maps/04/Map04,root and sublevels,16,15,0,1,0,0,0
+5,0,Twin Falls,/Game/MadeInAbyss/Maps/05/Map05,root and sublevels,26,21,0,0,0,5,0
+6,0,Wind-Riding Windmill,/Game/MadeInAbyss/Maps/06/Map06,root and sublevels,13,11,1,0,1,0,0
+7,0,Stone Ark,/Game/MadeInAbyss/Maps/07/Map07,root and sublevels,17,15,1,1,0,0,0
+8,0,Jumping Rock,/Game/MadeInAbyss/Maps/08/Map08,root and sublevels,29,20,6,0,0,3,0
+9,0,Multilayer Hill,/Game/MadeInAbyss/Maps/09/Map09,root and sublevels,15,10,3,0,2,0,0
+10,0,Forest of Temptation,/Game/MadeInAbyss/Maps/10/Map10,root and sublevels,20,18,2,0,0,0,0
+11,0,Corpse-Weeper Den,/Game/MadeInAbyss/Maps/11/Map11,root and sublevels,29,21,5,0,2,1,0
+12,0,Inverted Forest,/Game/MadeInAbyss/Maps/12/Map12,root and sublevels,27,26,1,0,0,0,0
+13,0,Hell's Crossing,/Game/MadeInAbyss/Maps/13/Map13,root and sublevels,54,44,10,0,0,0,0
+14,0,Inverted Arbor,/Game/MadeInAbyss/Maps/14/Map14,root and sublevels,31,28,1,0,2,0,0
+15,0,Seeker Camp,/Game/MadeInAbyss/Maps/15/Map15,root and sublevels,17,9,3,0,5,0,0
+16,0,Seeker Camp Inter.,/Game/MadeInAbyss/Maps/16/Map16,root and sublevels,1,0,0,0,1,0,0
+16,1,Guest Room,/Game/MadeInAbyss/Maps/16/Map16,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+16,2,Storage,/Game/MadeInAbyss/Maps/16/Map16,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+16,3,Ozen's Room,/Game/MadeInAbyss/Maps/16/Map16,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+16,4,Giant Telescope,/Game/MadeInAbyss/Maps/16/Map16,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+17,0,Terminal Pond,/Game/MadeInAbyss/Maps/17/Map17,root and sublevels,21,14,6,0,0,1,0
+18,0,Edge of the Abyss,/Game/MadeInAbyss/Maps/18/Map18,root and sublevels,23,17,0,0,5,1,0
+19,0,Heaven's Waterfall,/Game/MadeInAbyss/Maps/19/Map19,root and sublevels,30,8,3,1,13,0,5
+20,0,Updraft Wasteland,/Game/MadeInAbyss/Maps/20/Map20,root and sublevels,16,13,3,0,0,0,0
+21,0,The Great Fault,/Game/MadeInAbyss/Maps/21/Map21,root and sublevels,20,9,11,0,0,0,0
+22,0,Trapped Pirate Ship,/Game/MadeInAbyss/Maps/22/Map22,root and sublevels,24,13,10,0,0,1,0
+23,0,Hexagon Pillars,/Game/MadeInAbyss/Maps/23/Map23,root and sublevels,29,27,1,0,0,1,0
+24,0,Cold Heat Layer,/Game/MadeInAbyss/Maps/24/Map24,root and sublevels,16,15,0,0,1,0,0
+25,0,Quadruple Pit,/Game/MadeInAbyss/Maps/25/Map25,root and sublevels,17,11,6,0,0,0,0
+26,0,Glass Layer,/Game/MadeInAbyss/Maps/26/Map26,root and sublevels,18,11,6,0,1,0,0
+27,0,Spiral Hole (Upper),,no assigned world,0,0,0,0,0,0,0
+28,0,Rock Slide Hall,/Game/MadeInAbyss/Maps/28/Map28,root and sublevels,18,10,8,0,0,0,0
+29,0,Freezing Hot Mines,/Game/MadeInAbyss/Maps/29/Map29,root and sublevels,28,8,11,0,6,3,0
+30,0,Goblets of Giants,/Game/MadeInAbyss/Maps/30/Map30,root and sublevels,38,26,2,0,9,1,0
+31,0,Nanachi's Hideout,/Game/MadeInAbyss/Maps/31/Map31,root and sublevels,7,3,0,0,0,4,0
+31,3,Back Garden,/Game/MadeInAbyss/Maps/31/Map31,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+32,0,Hidden Hot Spring,/Game/MadeInAbyss/Maps/32/Map32,root and sublevels,7,6,0,0,1,0,0
+33,0,Giant Vine Bridge,/Game/MadeInAbyss/Maps/33/Map33,root and sublevels,26,18,2,0,4,2,0
+34,0,Floating Rocks,/Game/MadeInAbyss/Maps/34/Map34,root and sublevels,9,8,1,0,0,0,0
+35,0,Crystal Valley,/Game/MadeInAbyss/Maps/35/Map35,root and sublevels,12,11,1,0,0,0,0
+36,0,Spiral Hole (Lower),,no assigned world,0,0,0,0,0,0,0
+37,0,Eternal Fortunes,/Game/MadeInAbyss/Maps/37/Map37,root and sublevels,15,10,1,0,4,0,0
+38,0,Deep Tree Remains,/Game/MadeInAbyss/Maps/38/Map38,root and sublevels,30,27,1,0,2,0,0
+39,0,Sea of Corpses 1,/Game/MadeInAbyss/Maps/39/Map39,root and sublevels,22,13,8,0,1,0,0
+40,0,Sea of Corpses 2,/Game/MadeInAbyss/Maps/40/Map40,root and sublevels,53,17,10,0,5,19,2
+41,0,Hail Jail,/Game/MadeInAbyss/Maps/41/Map41,root and sublevels,27,16,8,0,1,1,1
+42,0,Water Crystals 1,/Game/MadeInAbyss/Maps/42/Map42,root and sublevels,34,32,2,0,0,0,0
+43,0,Water Crystals 2,/Game/MadeInAbyss/Maps/43/Map43,root and sublevels,39,37,2,0,0,0,0
+44,0,Eternal Garden,/Game/MadeInAbyss/Maps/44/Map44,root and sublevels,17,10,7,0,0,0,0
+45,0,Ido Front Area,/Game/MadeInAbyss/Maps/45/Map45,root and sublevels,13,11,2,0,0,0,0
+46,0,Sandy Ice Area 1,/Game/MadeInAbyss/Maps/46/Map46,root and sublevels,23,14,7,0,2,0,0
+47,0,Sandy Ice Area 2,/Game/MadeInAbyss/Maps/47/Map47,root and sublevels,22,14,8,0,0,0,0
+48,0,Ido Front,/Game/MadeInAbyss/Maps/48/Map48,root and sublevels,64,9,1,0,6,46,2
+49,0,Ido Front Internal,/Game/MadeInAbyss/Maps/49/Map49,root and sublevels,1,0,0,0,1,0,0
+49,1,Entrance,/Game/MadeInAbyss/Maps/49/Map49,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+49,2,Abyss,/Game/MadeInAbyss/Maps/49/Map49,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+49,3,Corridor,/Game/MadeInAbyss/Maps/49/Map49,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+49,4,Prushka's Room,/Game/MadeInAbyss/Maps/49/Map49,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+50,0,The Altar,/Game/MadeInAbyss/Maps/50/Map50,root and sublevels,1,0,0,0,1,0,0
+60,0,Orth,/Game/MadeInAbyss/Maps/Orth/Orth,no placed spawners,0,0,0,0,0,0,0
+80,0,Belchero Orphanage,/Game/MadeInAbyss/Maps/80/Map80,no placed spawners,0,0,0,0,0,0,0
+80,1,Classroom,/Game/MadeInAbyss/Maps/80/Map80,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+80,2,Riko's Room,/Game/MadeInAbyss/Maps/80/Map80,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+80,3,My Room,/Game/MadeInAbyss/Maps/80/Map80,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+80,4,Director's Office,/Game/MadeInAbyss/Maps/80/Map80,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+80,5,Shiggy's Room,/Game/MadeInAbyss/Maps/80/Map80,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+80,6,Dorothea's Room,/Game/MadeInAbyss/Maps/80/Map80,shares parent world; see sub_id 0,0,0,0,0,0,0,0
+80,7,Go Outside,/Game/MadeInAbyss/Maps/80/Map80,shares parent world; see sub_id 0,0,0,0,0,0,0,0

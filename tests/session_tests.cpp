@@ -2421,6 +2421,25 @@ void large_enemy_roster() {
     deliver(guest, Host, roster);
     require(guest.visible_enemies().enemies.size() == MaxSharedEnemies &&
             guest.visible_enemies().enemies.back().mesh == vine_binder, "the guest receives the full mixed enemy roster");
+    auto detail = std::make_shared<EnemyPresentation>();
+    detail->scale_percent = 60;
+    view.enemies.back().presentation = detail;
+    view.enemies.back().pose.x = 844;
+    view.enemies.back().health.current = 31;
+    host.update_enemies(view, 20);
+    net.flush();
+    const auto& last = guest.visible_enemies().enemies.back();
+    require(last.pose.x == 844 && last.health.current == 31 && last.presentation &&
+            last.presentation->scale_percent == 60, "the last roster bit carries motion, HP and a scaled body");
+    host.update_enemies(view, 40);
+    while (const auto* pending = host.next_packet()) {
+        require(!pending->reliable, "an unchanged scale must not resend a reliable appearance");
+        host.finish_packet();
+    }
+    view.enemies.back().presentation = std::make_shared<EnemyPresentation>();
+    host.update_enemies(view, 60);
+    net.flush();
+    require(last.presentation && last.presentation->scale_percent == 100, "the guest restores unit size");
 }
 
 /// Living health updates stay sparse and independent of motion, including through a delegated map.
@@ -2461,7 +2480,7 @@ void sparse_enemy_health(bool delegated) {
     const auto older = next_for_viewer();
     const std::size_t envelope = delegated ? 5 : 0;
     require(older.bytes.size() == envelope + 30 && !host.next_packet() && !owner.next_packet(),
-            "one living HP change among 24 enemies carries only its scope, ID, version and HP");
+            "one living HP change in a full roster carries only its scope, ID, version and HP");
     auto invalid = older;
     invalid.reliable = false;
     deliver(viewer, Host, invalid);
@@ -3108,6 +3127,45 @@ void deep_ozen_challenge() {
 }
 
 // Damage admission uses the host's roster and the guest's authenticated action and pose.
+// A long body can be in front of the attacker while its origin is well behind them.
+void routes_large_body_contacts() {
+    {
+        Network net{A};
+        auto& host = net.sessions[Host];
+        auto& viewer = net.sessions[A];
+        host.update(sample(First), 0);
+        viewer.update(sample(First), 0);
+        net.flush();
+        EnemyView view{First, {{7, std::string(StockSplitjawMesh), sample(First).pose, {80, 100}}}};
+        view.enemies[0].flight_angles = {254, 252};
+        host.update_enemies(view, 0);
+        net.flush();
+        require(viewer.visible_enemies().enemies.at(0).flight_angles == view.enemies[0].flight_angles,
+                "the Splitjaw keeps its original slope on arrival");
+        view.enemies[0].flight_angles = {4, 5};
+        host.update_enemies(view, 30);
+        net.flush();
+        require(viewer.visible_enemies().enemies.at(0).flight_angles == view.enemies[0].flight_angles,
+                "an orientation-only update reaches the guest");
+    }
+    const auto relayed = [](std::string mesh, float distance) {
+        Network net{A};
+        auto& host = net.sessions[Host];
+        auto& guest = net.sessions[A];
+        host.update(sample(First), 0);
+        guest.update(melee_player(1), 0);
+        net.flush();
+        host.update_enemies({First, {{7, std::move(mesh), sample(First, distance).pose, {80, 100}}}}, 0);
+        net.flush();
+        require(guest.submit_enemy_hit({7, 1}), "guest submits one contact intent");
+        net.flush();
+        return !host.take_enemy_hits().empty();
+    };
+    require(relayed(std::string(StockSplitjawMesh), -1040), "Splitjaw tail can reach the native physics check");
+    require(!relayed(std::string(StockSplitjawMesh), 1600), "reject impossible Splitjaw reach before physics");
+    require(!relayed(std::string(StockCorpseWeeperMesh), 1040), "ordinary enemies retain the original limit");
+}
+
 void validates_enemy_hit_intents() {
     Network net{A};
     auto& host = net.sessions[Host];
@@ -4169,6 +4227,8 @@ void replicates_enemy_poison(PeerId owner) {
     effect.clouds[1] = {{15.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 20.0f}, 25.0f};
     effect.ring_size = {30.0f, 31.0f, 0.0f};
     blue->poison = effect;
+    blue->scale_percent = 80;
+    blue->material_id = 1041;
     view.enemies.front().presentation = blue;
     source.update_enemies(view, 20);
     const auto packet = take(source);
@@ -4188,7 +4248,9 @@ void replicates_enemy_poison(PeerId owner) {
     }
     deliver(net.sessions[packet.peer], owner, packet);
     net.flush();
-    require(received() && received()->poison && *received()->poison == effect, "blue poison retains all observed native inputs");
+    require(received() && received()->poison && *received()->poison == effect &&
+            received()->material_id == 1041 && received()->scale_percent == 80,
+            "the owner and relay keep variant, scale and poison together");
 
     auto red = std::make_shared<EnemyPresentation>(*blue);
     red->poison->color = EnemyPoisonColor::red;
@@ -6783,6 +6845,7 @@ int main() {
     shares_companion_carry(Host);
     shares_companion_carry(A);
     validates_enemy_hit_intents();
+    routes_large_body_contacts();
     deep_ozen_challenge();
     routes_stock_pvp();
     times_party_threats();

@@ -1,4 +1,5 @@
 #include "game_bridge.hpp"
+#include "enemy_materials.hpp"
 #include "enemy_retry.hpp"
 #include "bird_animal_contact.hpp"
 #include "bird_flight_progress.hpp"
@@ -281,7 +282,8 @@ Campaign player_campaign(UWorld* world) {
 }
 
 /// Includes the checked SDK map number and canonical map package in the session key.
-MapId map_identity(UWorld* world, AActor* player, std::uint32_t& level, GameBridge::Log log) {
+MapId map_identity(UWorld* world, AActor* player, std::uint32_t& level, std::int32_t& sdk_map, GameBridge::Log log) {
+    sdk_map = -1;
     level = 0;
     auto package = world->GetPathName();
     if (auto dot = package.find(L'.'); dot != std::wstring::npos) {
@@ -322,6 +324,7 @@ MapId map_identity(UWorld* world, AActor* player, std::uint32_t& level, GameBrid
     }
     hash = (hash ^ static_cast<std::uint32_t>(number)) * 1099511628211ull;
     level = travel_level(package);
+    sdk_map = number;
     if (log) {
         char text[100]{};
         std::snprintf(text, sizeof(text), "Gameplay map ready: SDK id=%d, key=%016llx", number,
@@ -396,6 +399,18 @@ bool set_pose(AActor* proxy, Pose pose, float pitch = 0, float roll = 0) {
     FHitResult hit{};
     return proxy->K2_SetActorLocationAndRotation(
         {pose.x, pose.y, pose.z}, {pitch, pose.yaw, roll}, false, hit, true);
+}
+
+/// Apply the stock size to an owned visual, including its query shapes.
+bool set_visual_scale(UObject* component, float scale) {
+    const std::array<float, 3> value{scale, scale, scale};
+    auto* call = function(L"/Script/Engine.SceneComponent:SetWorldScale3D", 1, 16);
+    auto* field = call ? scalar(call, L"NewScale", L"StructProperty", sizeof(value), call->GetParmsSize()) : nullptr;
+    if (!usable(component) || !field || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+    alignas(16) std::array<std::byte, 16> frame{};
+    std::memcpy(field->ContainerPtrToValuePtr<void>(frame.data()), value.data(), sizeof(value));
+    component->ProcessEvent(call, frame.data());
+    return true;
 }
 
 /// Controls the bounded lifespan of an owned visual actor through the engine timer.
@@ -1077,20 +1092,25 @@ std::optional<float> action_length(UObject* clip) {
 /// Identifies which stock locomotion branch is active.
 enum class SeekerMotion { ground, dash, wall };
 
-/// Reads the same gameplay flags that drive the stock animation transitions.
-SeekerMotion seeker_motion(AnimRow state) {
+/// Resolve the stock tag container on an animation instance or notify.
+AnimRows animation_tags(AnimRow state) {
     auto* field = state.type->GetPropertyByNameInChain(L"GameplayTags");
     if (!field || field->GetClass().GetFName().ToString() != L"StructProperty") {
-        return SeekerMotion::ground;
+        return {};
     }
     auto* type = static_cast<FStructProperty*>(field)->GetStruct().Get();
     if (!usable(type) || type->GetPathName() != L"/Script/GameplayTags.GameplayTagContainer" ||
         type->GetStructureSize() <= 0 || !scalar(state.type, L"GameplayTags", L"StructProperty",
                                                 type->GetStructureSize(), state.type->GetStructureSize())) {
-        return SeekerMotion::ground;
+        return {};
     }
     const AnimRow container{type, field->ContainerPtrToValuePtr<void>(state.data)};
-    const auto tags = animation_rows(container, L"GameplayTags", L"/Script/GameplayTags.GameplayTag", 128);
+    return animation_rows(container, L"GameplayTags", L"/Script/GameplayTags.GameplayTag", 128);
+}
+
+/// Reads the same gameplay flags that drive the stock animation transitions.
+SeekerMotion seeker_motion(AnimRow state) {
+    const auto tags = animation_tags(state);
     static const FName dash(std::wstring(L"Flag.Player.Dashing"), FNAME_Add);
     static const FName climb(std::wstring(L"Flag.Player.Climbing"), FNAME_Add);
     auto motion = SeekerMotion::ground;
@@ -2346,7 +2366,7 @@ bool stock_silkfang_burst(std::string_view path) {
 }
 
 /// Rejects paths and parameters outside the stock particle visual contract.
-bool valid_remote_effect(const CharacterEffect& effect) {
+bool valid_remote_effect(const CharacterEffect& effect, bool local_enemy_notify = false) {
     constexpr auto valid_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.";
     const auto slash = effect.asset.rfind('/');
     const auto dot = effect.asset.find('.');
@@ -2374,6 +2394,7 @@ bool valid_remote_effect(const CharacterEffect& effect) {
                 (effect.socket == "base-R-Forearm" && reg_asset == "PS_Reg_Atk5_01.PS_Reg_Atk5_01");
         }();
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
+        if (local_enemy_notify && name == &effect.socket && stock_enemy_notify_socket(*name)) continue;
         if (name == &effect.socket && (notify_root || reg_socket || uses_stock_root_socket(effect) ||
                                        uses_stock_curse_socket(effect) || uses_stock_poison_socket(effect))) {
             continue;
@@ -2581,13 +2602,36 @@ bool spawn_remote_effect(RemoteEffectSlot& slot, UObject* owner, const Character
     return true;
 }
 
+/// Respect the stock notify's excluded SDK map IDs.
+bool enemy_notify_visible(AnimRow row, std::int32_t map) {
+    auto* field = scalar(row.type, L"HideByMaps", L"ArrayProperty", sizeof(FScriptArray), row.type->GetStructureSize());
+    auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+    if (!inner || inner->GetClass().GetFName().ToString() != L"IntProperty" || inner->GetElementSize() != 4) return false;
+    const auto* list = field->ContainerPtrToValuePtr<FScriptArray>(row.data);
+    if (!list->Num()) return true;
+    const auto* ids = static_cast<const std::int32_t*>(list->GetData());
+    return ids && map >= 0 && list->Num() > 0 && list->Num() <= 128 && list->Num() <= list->Max() &&
+           std::find(ids, ids + list->Num(), map) == ids + list->Num();
+}
+
+/// These two stock families also reference bursts outside the enemy particle directory.
+bool enemy_clip_burst(std::string_view clip, std::string_view path) {
+    return stock_enemy_cosmetic_path(path, "/Game/MadeInAbyss/Effects/Enemy/") ||
+        (clip.starts_with("/Game/MadeInAbyss/Enemies/1160Onituchibashi/Animations/") &&
+         path == "/Game/MadeInAbyss/Effects/Character/Reg/PS_Reg_Atk4_02.PS_Reg_Atk4_02") ||
+        (clip.starts_with("/Game/MadeInAbyss/Enemies/1680Tiare/Animations/") &&
+         path == "/Game/MadeInAbyss/Effects/Common/Blood/PS_Blood_S.PS_Blood_S");
+}
+
 /// Copies approved stock bursts directly from the local animation.
 void read_action_particles(ActionPlayback& playback, UObject* clip, const ActionAnimation& action,
-                           bool silkfang_shot = false, bool (*extra_stock)(std::string_view) = nullptr) {
+                           bool silkfang_shot = false, bool (*extra_stock)(std::string_view) = nullptr,
+                           std::vector<ActionParticle>* enemy = nullptr, std::int32_t map = -1) {
     const auto end = action_clip_end(action, playback.length);
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
     std::size_t count{};
-    for (std::int32_t index = 0; index < rows.count && count < playback.particles.size(); ++index) {
+    const auto limit = enemy ? MaxEnemyClipCues : playback.particles.size();
+    for (std::int32_t index = 0; index < rows.count && count < limit; ++index) {
         const auto event = rows.row(index);
         auto* notify = animation_field<UObject*>(event, L"Notify", L"ObjectProperty").value_or(nullptr);
         auto* particle = object_field(notify, L"PSTemplate");
@@ -2603,10 +2647,11 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
         }
         CharacterEffect effect{};
         effect.asset = item_name(particle->GetPathName());
+        if (enemy && type == L"/Script/MadeInAbyss.MIAAN_PlayParticleEffect" && !enemy_notify_visible(data, map)) continue;
         const bool allowed = silkfang_shot ? stock_silkfang_burst(effect.asset) :
             std::string_view(effect.asset).starts_with(StockItemEffects) || effect.asset == StockAssaultParticle ||
             (effect.asset == StockMiningDebris && mining_action(action.asset)) ||
-            (extra_stock && extra_stock(effect.asset));
+            (enemy && enemy_clip_burst(action.asset, effect.asset)) || (extra_stock && extra_stock(effect.asset));
         if (!allowed) {
             continue;
         }
@@ -2616,7 +2661,7 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
         effect.location = animation_field<decltype(effect.location)>(data, L"LocationOffset", L"StructProperty").value_or(effect.location);
         effect.rotation = animation_field<decltype(effect.rotation)>(data, L"RotationOffset", L"StructProperty").value_or(effect.rotation);
         effect.scale = animation_field<decltype(effect.scale)>(data, L"Scale", L"StructProperty").value_or(effect.scale);
-        if (valid_remote_effect(effect)) {
+        if (valid_remote_effect(effect, enemy != nullptr)) {
             const auto extent = data.type->GetStructureSize();
             auto* attached = scalar(data.type, L"Attached", L"BoolProperty", 1, extent);
             if (!attached) {
@@ -2624,7 +2669,10 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
             }
             const bool detached = attached && !static_cast<FBoolProperty*>(attached)->GetPropertyValueInContainer(notify);
             const float when = effect.asset == StockMiningDebris ? mining_impact_time(*at) : *at;
-            playback.particles[count++] = ActionParticle{std::move(effect), when, detached};
+            ActionParticle cue{std::move(effect), when, detached};
+            if (enemy) enemy->push_back(std::move(cue));
+            else playback.particles[count] = std::move(cue);
+            ++count;
         }
     }
 }
@@ -3457,6 +3505,7 @@ bool for_each_enemy(AActor* player, UWorld* world, Visit visit) {
 }
 
 bool combat_ozen(AActor* actor, UWorld* world);
+bool verified_event_resident(AActor* enemy, UObject* spawner);
 #include "enemy_damage.inc"
 #include "shared_hit_feedback.inc"
 
@@ -3545,12 +3594,45 @@ bool stock_visibility(AActor* observer, const std::array<float, 3>& origin, cons
     return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-/// Check melee reach before tracing from the authenticated attacker to the nearest height on the enemy.
-bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker) {
+/// Query the local animated physics bodies. No remote bone, position or distance is trusted.
+std::optional<StockHitPoint> nearest_stock_body(UObject* mesh, const std::array<float, 3>& point, float reach) {
+    auto* query = function(L"/Script/Engine.SkeletalMeshComponent:K2_GetClosestPointOnPhysicsAsset", 6, 64);
+    if (!usable(mesh) || !query || !mesh->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return {};
+    const auto size = query->GetParmsSize();
+    auto* origin = scalar(query, L"WorldPosition", L"StructProperty", sizeof(point), size);
+    auto* position = scalar(query, L"ClosestWorldPosition", L"StructProperty", sizeof(point), size);
+    auto* bone = scalar(query, L"BoneName", L"NameProperty", sizeof(FName), size);
+    auto* ok = scalar(query, L"ReturnValue", L"BoolProperty", 1, size);
+    if (!origin || !position || !bone || !ok) return {};
+    alignas(16) std::array<std::byte, 64> frame{};
+    std::memcpy(origin->ContainerPtrToValuePtr<void>(frame.data()), point.data(), sizeof(point));
+    mesh->ProcessEvent(query, frame.data());
+    if (!static_cast<FBoolProperty*>(ok)->GetPropertyValueInContainer(frame.data())) return {};
+    StockHitPoint hit;
+    hit.bone = *bone->ContainerPtrToValuePtr<FName>(frame.data());
+    hit.point = *position->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data());
+    if (hit.bone == FName{}) return {};
+    for (std::size_t axis = 0; axis < 3; ++axis) hit.normal[axis] = point[axis] - hit.point[axis];
+    const auto distance = std::hypot(hit.normal[0], hit.normal[1], hit.normal[2]);
+    if (!std::isfinite(distance) || distance > reach) return {};
+    return hit;
+}
+
+/// Check melee reach before tracing from the authenticated attacker to the enemy.
+bool reachable_enemy(AActor* host, AActor* proxy, AActor* enemy, Pose attacker, StockHitPoint& contact) {
     constexpr float Reach = 275.0f;
     const std::array<float, 3> origin{attacker.x, attacker.y, attacker.z};
     const auto box = actor_box(enemy);
     if (!box || box_distance_squared(*box, origin) > Reach * Reach) return false;
+    if (enemy->GetClassPrivate()->GetPathName() == SplitjawClass) {
+        const auto hit = nearest_stock_body(object_field(enemy, L"Mesh"), origin, Reach);
+        if (!hit) return false;
+        const float x = hit->point[0] - origin[0], y = hit->point[1] - origin[1];
+        const float distance = std::hypot(x, y), yaw = attacker.yaw * DegreesToRadians;
+        if (distance >= 20.0f && x * std::cos(yaw) + y * std::sin(yaw) < -0.5f * distance) return false;
+        contact = *hit;
+        return stock_visibility(host, origin, contact.point, std::array{host, enemy, proxy});
+    }
     auto end = box->center;
     end[2] = std::clamp(origin[2], end[2] - box->extent[2], end[2] + box->extent[2]);
     return stock_visibility(host, origin, end, std::array{host, enemy, proxy});
@@ -3560,12 +3642,8 @@ constexpr std::string_view HammerbeakAnimationFamily = "/Game/MadeInAbyss/Enemie
 
 /// Selects the compatible terminal pose for both single-clip and multi-part stock deaths.
 UObject* stock_corpse_sequence(UObject* mesh, std::string_view path) {
-    constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
-    const auto family = stock_enemy_animation_family(path);
-    if (family.size() < Root.size() + 4) return nullptr;
-    const bool has_landing_clip = family == HammerbeakAnimationFamily || family == "/Game/MadeInAbyss/Enemies/1210Hachidori";
-    const auto name = "A_" + std::string(family.substr(Root.size(), 4)) + (has_landing_clip ? "_Die_End" : "_Die");
-    const auto asset = std::string(family) + "/Animations/" + name + "." + name;
+    const auto asset = stock_corpse_animation(path);
+    if (asset.empty()) return nullptr;
     auto* clip = load_typed_asset(asset, L"/Script/Engine.AnimSequence", L"AnimSequence");
     auto* skeleton = object_field(mesh, L"Skeleton");
     return skeleton && object_field(clip, L"Skeleton") == skeleton ? clip : nullptr;
@@ -3591,6 +3669,7 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
     if (!log) return;
     const char* species = moth == MothVariant::strength_sucker ? "Strength-sucker" : stock_silkfang_mesh(mesh) ? "Silkfang" :
         mesh == DeepOzenMesh ? "Deep Ozen" : mesh == StockCorpseWeeperMesh ? "Corpse-Weeper" :
+        mesh == StockSplitjawMesh ? "Crimson Splitjaw" :
         mesh.starts_with("/Game/MadeInAbyss/Enemies/1180Fuchiitachi/") ? "Man-toyer" :
         mesh.starts_with("/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/") ? "Vine-stopper" : nullptr;
     if (!species) return;
@@ -3599,6 +3678,7 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
     log(line);
 }
 
+#include "enemy_materials.inc"
 #include "enemy_vine_aim.inc"
 #include "enemy_death_material.inc"
 
@@ -3635,6 +3715,7 @@ public:
 
 #include "bird_attack_pose.inc"
 #include "enemy_poison.inc"
+#include "enemy_timed_effects.inc"
 
 FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose, const CosmeticPart& part);
 
@@ -3643,7 +3724,7 @@ class EnemyMirror {
     /// The display mesh is either a live blocker, a projectile target, or a nonblocking pickup.
     enum class Collision { pawn, bird, carcass };
     BirdAttackPoses bird_poses_; ///< Mesh lean is sampled by the existing bird movement stream.
-    /// Preserve Unreal's world-space pitch and roll on the stock bird mesh.
+    /// Preserve Unreal's world-space pitch and roll on non-upright creatures.
     static std::array<std::uint8_t, 2> flight_angles(const std::array<float, 3>& rotation) {
         const auto byte = [](float degrees) {
             return static_cast<std::uint8_t>(std::lround(std::remainder(degrees, 360.0f) * (256.0f / 360.0f)));
@@ -3709,7 +3790,10 @@ class EnemyMirror {
         VineAimDisplay vine_aim; // Authored plant aim layer on the inert mesh only.
         std::shared_ptr<const EnemyPresentation> presentation; // Received once per native asset change.
         EnemyPoisonDisplay poison; // Authored Blue/Red particles on this replica only.
-        std::array<SoundMark, 12> sound_marks{}; // The current sequence's authored one-shots.
+        std::array<SoundMark, MaxEnemyClipCues> sound_marks{};
+        std::vector<ActionParticle> bursts; // Only allocate storage for effects found on this clip.
+        EnemyTimedEffects timed;
+        float burst_phase{-1.0f};
         std::size_t sound_count{};
         float sound_phase{-1.0f}; // Last phase considered for audio.
         std::shared_ptr<const ActionAnimation> corpse_animation; // Terminal pose if the death used multiple clips.
@@ -3735,6 +3819,7 @@ public:
         return true;
     }
 
+    std::int32_t sdk_map{-1}; // The map ID used by stock particle notifies.
     void update_bird_poses(UWorld* world, ULONGLONG now) { bird_poses_.tick(world, now); }
 
     /// Prioritizes loaded stock enemies by distance to the party. Unreal handles their render cutoff.
@@ -3839,7 +3924,7 @@ public:
             }
             const auto position = std::lower_bound(nearest.begin(), nearest.end(), distance,
                 [](const Candidate& prior, float value) { return prior.distance < value; });
-            const auto angles = mesh == StockCorpseWeeperMesh ? flight_angles(rotation) : std::array<std::uint8_t, 2>{};
+            const auto angles = stock_pitch_and_roll(mesh) ? flight_angles(rotation) : std::array<std::uint8_t, 2>{};
             nearest.insert(position, {actor, distance, asset, std::move(mesh),
                                       {point[0], point[1], point[2], rotation[1]}, observed, angles,
                                       retry_spawner, rebound ? actor_pose(actor) : pose});
@@ -3968,7 +4053,7 @@ public:
                 }
             }
             if (sample_action && !falling) {
-                if (enemy.mesh == StockCorpseWeeperMesh && body) {
+                if (stock_pitch_and_roll(enemy.mesh) && body) {
                     std::array<float, 3> rotation{};
                     if (components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) {
                         const auto angles = flight_angles(rotation);
@@ -4001,7 +4086,7 @@ public:
             return nullptr;
         }
         auto* target = static_cast<AActor*>(found->live.Get()); // Weak handle rejects reused actor slots.
-        return (ordinary_enemy(target, world) || combat_ozen(target, world)) && found->actor.matches(target) ? target : nullptr;
+        return (authoritative_spawn_source(target, world) || combat_ozen(target, world)) && found->actor.matches(target) ? target : nullptr;
     }
 
     /// Borrows the bounded roster without running a second native world census.
@@ -4052,8 +4137,8 @@ public:
         GuestMeleeContact contact{};
         std::array<float, 3> normal{}; // Outward direction from the body toward the weapon sample.
         for (const auto& [id, replica] : replicas_) {
-            /// The stock Silkfang QTE belongs to the host; its world creature is shown to guests.
-            if (replica.health.current <= 0.0f || stock_silkfang_mesh(replica.mesh)) continue;
+            // The owner rechecks the active encounter and rejects contacts during a QTE.
+            if (replica.health.current <= 0.0f || replica.suspended_collision) continue;
             auto* body = static_cast<AActor*>(replica.actor.Get());
             if (!usable(body)) {
                 continue;
@@ -4063,6 +4148,20 @@ public:
                 const auto direct = box_distance_squared(*box, center);
                 const auto swept = box_distance_squared(*box, midpoint);
                 const auto distance = std::min(direct, swept);
+                if (distance > nearest) continue;
+                if (replica.mesh == StockSplitjawMesh) {
+                    auto* mesh = object_field(body, L"SkeletalMeshComponent");
+                    for (const auto& sample : {center, midpoint}) {
+                        const auto point = nearest_stock_body(mesh, sample, std::sqrt(nearest));
+                        if (!point) continue;
+                        normal = point->normal;
+                        nearest = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+                        contact.hit = {id, attack};
+                        contact.point = point->point;
+                        break;
+                    }
+                    continue;
+                }
                 if (distance < nearest || (distance == nearest && id < contact.hit.enemy)) {
                     nearest = distance;
                     contact.hit = {id, attack};
@@ -4103,7 +4202,9 @@ public:
             const auto found = std::find_if(desired.begin(), desired.end(),
                 [&](const auto& enemy) {
                     return enemy.id == it->first && enemy.mesh == replica.mesh &&
-                           enemy.moth_variant == replica.moth_variant && visible(enemy);
+                           enemy.moth_variant == replica.moth_variant && visible(enemy) &&
+                           (!replica.presentation || !replica.presentation->material_id ||
+                            (enemy.presentation && enemy.presentation->material_id == replica.presentation->material_id));
                 });
             const LootVisual* corpse{}; // Only the host's matching corpse can keep a dead replica alive.
             if (loot && map && loot->map == map &&
@@ -4125,6 +4226,7 @@ public:
             } else {
                 if (corpse) {
                     replica.poison.clear();
+                    replica.timed.clear();
                     if (replica.health.current > 0.0f) {
                         replica.health.current = 0.0f;
                         actor->SetActorEnableCollision(false);
@@ -4147,7 +4249,7 @@ public:
             if (found == replicas_.end()) {
                 const auto retry = spawn_retries_.find(enemy.id);
                 if (now >= next_spawn_ && (retry == spawn_retries_.end() || now >= retry->second)) {
-                    next_spawn_ = now + 150; // Spread cold asset loads across frames.
+                    next_spawn_ = now + 75; // Stagger cold loads without taking five seconds to fill a busy map.
                     if (spawn(world, enemy, log)) {
                         if (pending) set_pending_collision(replicas_.at(enemy.id), true);
                         spawn_retries_.erase(enemy.id);
@@ -4169,6 +4271,14 @@ public:
             if (enemy.presentation != replica.presentation) {
                 const float prior_distance = replica.presentation ? replica.presentation->max_draw_distance : 0.0f;
                 const float next_distance = enemy.presentation ? enemy.presentation->max_draw_distance : 0.0f;
+                const auto prior_scale = replica.presentation ? replica.presentation->scale_percent : 100;
+                const auto next_scale = enemy.presentation ? enemy.presentation->scale_percent : 100;
+                if (prior_scale != next_scale) set_visual_scale(object_field(replica.actor.Get(), L"SkeletalMeshComponent"), next_scale * 0.01f);
+                if (enemy.presentation && enemy.presentation->material_id &&
+                    (!replica.presentation || !replica.presentation->material_id)) {
+                    apply_enemy_materials(object_field(replica.actor.Get(), L"SkeletalMeshComponent"), enemy.mesh,
+                                          enemy.presentation->material_id);
+                }
                 replica.presentation = enemy.presentation;
                 if (next_distance != prior_distance) {
                     set_draw_distance(object_field(replica.actor.Get(), L"SkeletalMeshComponent"), next_distance);
@@ -4183,6 +4293,7 @@ public:
             const auto* poison = enemy.health.current > 0.0f && !replica.death_appearance.fade_started() &&
                 enemy.presentation && enemy.presentation->poison ? &*enemy.presentation->poison : nullptr;
             replica.poison.update(actor, poison, now);
+            if (pending || enemy.health.current <= 0.0f || replica.death_appearance.fade_started()) replica.timed.clear();
             if (replica.death_appearance.fade_started()) continue;
             const bool defeated = enemy.health.current <= 0.0f && replica.health.current > 0.0f;
             if (!(replica.health == enemy.health)) {
@@ -4214,7 +4325,7 @@ public:
                 replica.idle = idle_loop(object_field(body, L"SkeletalMesh"), enemy.mesh);
             }
             present_animation(actor, replica, enemy.animation || enemy.health.current <= 0 ? enemy.animation : replica.idle,
-                              now, log);
+                              now, log, pending);
             const auto& current = replica.pose;
             const auto& target = replica.target;
             const auto yaw = std::remainder(target.yaw - current.yaw, 360.0f);
@@ -4259,7 +4370,10 @@ public:
             for (auto& [id, replica] : replicas_) retire(replica);
             replicas_.clear();
         } else {
-            for (auto& [id, replica] : replicas_) replica.poison.clear();
+            for (auto& [id, replica] : replicas_) {
+                replica.poison.clear();
+                replica.timed.clear();
+            }
         }
         spawn_retries_.clear();
         if (keep_retry && retry_map_) {
@@ -4299,10 +4413,16 @@ private:
                                     const std::optional<EnemyPoisonEffect>& poison, Source& source) {
         EnemyPresentation assets;
         assets.poison = poison;
+        assets.material_id = stock_material_id(actor, mesh_path);
         if (auto* body = object_field(actor, L"Mesh")) {
             const auto distance = animation_field<float>({body->GetClassPrivate(), body},
                 L"CachedMaxDrawDistance", L"FloatProperty"); // Includes any stock cull-volume override.
             if (distance && *distance >= 0.0f && *distance <= MaxEnemyDrawDistance) assets.max_draw_distance = *distance;
+            std::array<float, 3> scale{};
+            if (components(body, L"/Script/Engine.SceneComponent:K2_GetComponentScale", scale) &&
+                scale[0] >= 0.10f && scale[0] <= 2.50f &&
+                std::abs(scale[0] - scale[1]) < 0.001f && std::abs(scale[0] - scale[2]) < 0.001f)
+                assets.scale_percent = static_cast<std::uint8_t>(std::lround(100.0f * scale[0]));
         }
         assets.sound_bank = enemy_cosmetic_asset(actor, L"EnemySoundAsset", L"/Script/Engine.SoundCue", EnemySoundRoot);
         for (std::uint8_t cue = 1; cue <= EnemyImpactFields.size(); ++cue) assets.impacts[cue - 1] = stock_contact_asset(actor, cue);
@@ -4602,11 +4722,15 @@ private:
 
     /// Advances host-selected sequences on the inert mesh using the existing paused visual samplers.
     void present_animation(AActor* actor, Replica& replica, const std::shared_ptr<const ActionAnimation>& incoming,
-                           ULONGLONG now, GameBridge::Log log) {
+                           ULONGLONG now, GameBridge::Log log, bool pending = false) {
         const auto phase_at = [&] {
             return action_pose_time(presentation_timing(replica.playback, *replica.animation), replica.playback.length,
                                     now - replica.playback.started_at);
         };
+        if (incoming != replica.animation && (!incoming || !replica.animation ||
+            incoming->instance != replica.animation->instance || incoming->asset != replica.animation->asset)) {
+            replica.timed.clear(); // A blend can delay the next clip. Stop the outgoing emitter immediately.
+        }
         if (incoming != replica.animation && (replica.montage.disabled || now >= replica.montage.blend_until)) {
             const auto prior = replica.animation;
             const bool retime = incoming && prior && incoming->instance == prior->instance && incoming->asset == prior->asset &&
@@ -4620,6 +4744,8 @@ private:
                 replica.playback = {};
                 replica.sound_count = 0;
                 replica.sound_phase = -1.0f;
+                replica.bursts.clear();
+                replica.burst_phase = -1.0f;
                 auto* body = object_field(actor, L"SkeletalMeshComponent");
                 auto* skeleton = object_field(object_field(body, L"SkeletalMesh"), L"Skeleton");
                 auto* clip = incoming && stock_enemy_animation(replica.mesh, incoming->asset) ?
@@ -4639,13 +4765,10 @@ private:
                     replica.playback.start_position = phase;
                     if (replica.playback.length > 0.0f && incoming != replica.idle) {
                         read_enemy_sounds(replica, clip, *incoming);
-                        if (incoming->asset == "/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Shot.A_1070_Shot") {
-                            read_action_particles(replica.playback, clip, *incoming, true);
-                        } else {
-                            read_action_particles(replica.playback, clip, *incoming, false, [](std::string_view path) {
-                                return stock_enemy_cosmetic_path(path, "/Game/MadeInAbyss/Effects/Enemy/");
-                            });
-                        }
+                        const bool web = incoming->asset == "/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Shot.A_1070_Shot";
+                        read_action_particles(replica.playback, clip, *incoming, web, nullptr, &replica.bursts, sdk_map);
+                        if (!pending && replica.health.current > 0.0f)
+                            replica.timed.read(clip, *incoming, *length, sdk_map);
                     }
                 }
             }
@@ -4653,13 +4776,16 @@ private:
         if (!replica.animation || replica.playback.length <= 0.0f) return;
         const float phase = phase_at();
         const bool displayed = replica.montage.disabled ? seek_sequence(replica.playback, phase) : seek_montage(replica.montage, phase);
+        if (!displayed) replica.timed.clear();
         if (displayed) {
             present_enemy_sounds(actor, replica, phase, log);
-            if (!replica.playback.particles.front().effect.asset.empty()) {
-                for (auto& cue : replica.playback.particles) {
-                    play_action_particle(cue, actor, phase, replica.animation->play_rate);
-                }
+            const bool wrapped = replica.animation->looping && phase + 0.01f < replica.burst_phase;
+            replica.timed.show(actor, phase, wrapped);
+            if (wrapped) {
+                for (auto& cue : replica.bursts) cue.played = false;
             }
+            replica.burst_phase = phase;
+            for (auto& cue : replica.bursts) play_action_particle(cue, actor, phase, replica.animation->play_rate);
         }
         if (displayed && log && replica.animation != replica.idle) {
             if (!reported_animation_) {
@@ -4796,6 +4922,10 @@ private:
             Replica replica{enemy.mesh, {}, enemy.pose, enemy.pose, enemy.health, enemy.moth_variant};
             replica.actor = actor;
             replica.presentation = enemy.presentation;
+            if (replica.presentation && replica.presentation->material_id)
+                apply_enemy_materials(body, enemy.mesh, replica.presentation->material_id);
+            if (replica.presentation && replica.presentation->scale_percent != 100)
+                set_visual_scale(body, replica.presentation->scale_percent * 0.01f);
             if (replica.actor.Get() == actor) {
                 if (enemy.mesh == DeepOzenMesh) {
                     auto* face = load_typed_asset("/Game/MadeInAbyss/Characters/0041Ozen/Meshes/SK_0041_Face.SK_0041_Face",
@@ -4835,6 +4965,7 @@ private:
     /// Never touches actors belonging to the local game or the host's AI.
     static void retire(Replica& replica) {
         replica.poison.clear();
+        replica.timed.clear();
         if (auto* face = static_cast<AActor*>(replica.ozen_face.Get()); usable(face)) face->K2_DestroyActor();
         if (auto* actor = static_cast<AActor*>(replica.actor.Get()); usable(actor)) {
             actor->SetActorEnableCollision(false);
@@ -7401,7 +7532,7 @@ struct GameBridge::Impl {
             pawn_hint = actor;
             pawn_identity = actor;
             world_hint = world;
-            map = map_identity(world, actor, level, log);
+            map = map_identity(world, actor, level, enemy_mirror.sdk_map, log);
             campaign = map ? player_campaign(world) : Campaign::unknown;
             possessed_at = now;
             contact_after = now + RestorePawnReady;
@@ -8007,8 +8138,9 @@ struct GameBridge::Impl {
             if (!companion && (!fallback_allowed || !stock_man_toyer(enemy))) return false;
             const auto& origin = hit.attacker; // The authenticated pose at receipt omits later render and proxy drift.
             const auto causer = companion ? actor_pose(companion) : origin;
+            StockHitPoint contact;
             if (!enemy || !finite(causer) || std::hypot(causer.x - origin.x, causer.y - origin.y, causer.z - origin.z) > 220.0f ||
-                !reachable_enemy(host, companion, enemy, origin)) {
+                !reachable_enemy(host, companion, enemy, origin, contact)) {
                 if (log) log("Host guest strike did not pass live reach and visibility.");
             } else {
                 const auto cue = static_cast<std::uint8_t>(hit.machete ? 2 : 1);
@@ -8016,7 +8148,6 @@ struct GameBridge::Impl {
                 const auto blood_asset = stock_enemy_blood_asset(enemy); // Read before a lethal hit can retire the actor.
                 const auto blood = static_cast<std::uint8_t>(!blood_asset.empty());
                 const auto confirmed_cue = cue_asset.empty() ? std::uint8_t{} : cue;
-                StockHitPoint contact;
                 if (apply_enemy_hit(enemy, companion, hit, contact)) {
                     next_enemy_capture = 0;
                     const SharedHitEffect effect{map, hit.hit.enemy, contact.point, stock_blood_rotation(contact.normal), confirmed_cue, blood, 1};

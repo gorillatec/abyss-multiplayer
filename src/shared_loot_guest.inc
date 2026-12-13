@@ -515,18 +515,6 @@ private:
         return true;
     }
 
-    /// Restores the cooked half-scale used by both legacy mining mesh components.
-    static bool apply_ore_scale(UObject* component) {
-        constexpr std::array<float, 3> stock_scale{.5f, .5f, .5f};
-        auto* call = function(L"/Script/Engine.SceneComponent:SetWorldScale3D", 1, 16);
-        auto* value = call ? scalar(call, L"NewScale", L"StructProperty", sizeof(stock_scale), call->GetParmsSize()) : nullptr;
-        if (!value || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
-        alignas(16) std::array<std::byte, 16> frame{};
-        std::memcpy(value->ContainerPtrToValuePtr<void>(frame.data()), stock_scale.data(), sizeof(stock_scale));
-        component->ProcessEvent(call, frame.data());
-        return true;
-    }
-
     /// Uses a stock mesh or a stock collection marker on an inert actor.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
         const bool marker = item.kind == LootKind::gather_marker;
@@ -557,7 +545,7 @@ private:
             ready = corpse_pose(component, mesh, item.mesh);
             if (ready) EnemyMirror::bind_carcass(actor, component, mesh);
         } else if (ready && item.kind == LootKind::ore) {
-            ready = apply_ore_scale(component);
+            ready = set_visual_scale(component, 0.5f);
         }
         if (ready && renew(actor)) return actor;
         actor->K2_DestroyActor();

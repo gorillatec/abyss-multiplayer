@@ -3558,7 +3558,7 @@ std::optional<StockMeleeSphere> stock_melee_sphere(AActor* player) {
 
 /// Tests the retail Visibility channel between two world positions, ignoring only the named participants.
 bool stock_visibility(AActor* observer, const std::array<float, 3>& origin, const std::array<float, 3>& contact,
-                      std::span<AActor* const> exclusions, std::span<AActor* const> bystanders = {}) {
+                      std::span<AActor* const> exclusions, std::span<AActor* const> bystanders = {}, bool camera = false) {
     auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
     auto* query = function(L"/Script/Engine.KismetSystemLibrary:LineTraceSingle", 13, 512, true);
     if (!query || !usable(library) || query->GetOuterPrivate() != library->GetClassPrivate()) return false;
@@ -3579,8 +3579,8 @@ bool stock_visibility(AActor* observer, const std::array<float, 3>& origin, cons
     *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = observer;
     *start->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = origin;
     *end->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = contact;
-    *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 0; // Stock TraceTypeQuery1 is Visibility.
-    static_cast<FBoolProperty*>(complex)->SetPropertyValueInContainer(frame.data(), true);
+    *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = camera ? 1 : 0; // Camera or Visibility.
+    static_cast<FBoolProperty*>(complex)->SetPropertyValueInContainer(frame.data(), !camera);
     const auto destroy = [](FScriptArray* value) { std::destroy_at(value); };
     const std::unique_ptr<FScriptArray, decltype(destroy)> list{
         ::new (ignored->ContainerPtrToValuePtr<void*>(frame.data())) FScriptArray{}, destroy};
@@ -3679,6 +3679,7 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
     log(line);
 }
 
+#include "enemy_labels.inc"
 #include "enemy_materials.inc"
 #include "enemy_vine_aim.inc"
 #include "enemy_death_material.inc"
@@ -3796,6 +3797,7 @@ class EnemyMirror {
         VineAimDisplay vine_aim; // Authored plant aim layer on the inert mesh only.
         std::shared_ptr<const EnemyPresentation> presentation; // Received once per native asset change.
         EnemyPoisonDisplay poison; // Authored Blue/Red particles on this replica only.
+        enemy_labels::Plate label;
         std::array<SoundMark, MaxEnemyClipCues> sound_marks{};
         std::vector<ActionParticle> bursts; // Only allocate storage for effects found on this clip.
         EnemyTimedEffects timed;
@@ -3997,12 +3999,17 @@ public:
                 source->spawn_anchor.reset();
             }
             const auto poison = enemy_poison::capture(candidate.actor);
+            const auto gauge = enemy_labels::capture(candidate.actor, candidate.pose);
             if (now >= source->next_presentation) {
                 source->next_presentation = now + 1000;
-                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, poison, *source);
-            } else if ((source->presentation ? source->presentation->poison : std::nullopt) != poison) {
+                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, poison, gauge, *source);
+            } else if ((source->presentation ? source->presentation->poison : std::nullopt) != poison ||
+                       (source->presentation ? source->presentation->gauge_id != gauge.id ||
+                                               source->presentation->gauge_z != gauge.z : gauge.id != 0)) {
                 auto next = source->presentation ? *source->presentation : EnemyPresentation{};
                 next.poison = poison;
+                next.gauge_id = gauge.id;
+                next.gauge_z = gauge.z;
                 save_presentation(*source, std::move(next));
             }
             sample_animation(candidate.actor, candidate.mesh_asset, candidate.mesh, source->animation, now);
@@ -4373,6 +4380,24 @@ public:
         replica.suspended_collision = pending;
     }
 
+    /// The local camera and stock HUD determine which advertised nameplates can be seen.
+    void update_labels(UObject* controller, ULONGLONG now) {
+        for (auto& [id, replica] : replicas_) {
+            replica.label.update(controller, static_cast<AActor*>(replica.actor.Get()),
+                                 replica.presentation.get(), replica.health, now);
+        }
+    }
+
+    /// Preserve the last visible stock bodies while the returning host supplies their replicas.
+    void transfer_meshes(GuestEnemyView& viewer, UWorld* world, MapId map, ULONGLONG now) const {
+        if (captured_.map != map) return;
+        for (const auto& row : captured_.enemies) {
+            if (row.health.current <= 0 || row.mesh == DeepOzenMesh || !row.spawn_anchor) continue;
+            const auto source = std::ranges::find(sources_, row.id, &Source::id);
+            if (source != sources_.end() && source->live.Get()) viewer.retain_mesh(world, source->live, row.id, now);
+        }
+    }
+
     /// A verified retry retains weak source identities. Ordinary travel and session teardown discard them.
     void clear(bool keep_retry = false, bool keep_replicas = false) {
         bird_poses_.tick(nullptr, game_time_ms());
@@ -4420,9 +4445,11 @@ private:
 
     /// Reads render distance, cues, and terminal pose from the live actor's stock components.
     static void sample_presentation(AActor* actor, UObject* mesh, std::string_view mesh_path,
-                                    const std::optional<EnemyPoisonEffect>& poison, Source& source) {
+                                    const std::optional<EnemyPoisonEffect>& poison, enemy_labels::Gauge gauge, Source& source) {
         EnemyPresentation assets;
         assets.poison = poison;
+        assets.gauge_id = gauge.id;
+        assets.gauge_z = gauge.z;
         assets.material_id = stock_material_id(actor, mesh_path);
         if (auto* body = object_field(actor, L"Mesh")) {
             const auto distance = animation_field<float>({body->GetClassPrivate(), body},
@@ -4978,6 +5005,7 @@ private:
 
     /// Never touches actors belonging to the local game or the host's AI.
     static void retire(Replica& replica) {
+        replica.label.clear();
         replica.poison.clear();
         replica.timed.clear();
         if (auto* face = static_cast<AActor*>(replica.ozen_face.Get()); usable(face)) face->K2_DestroyActor();
@@ -5197,7 +5225,14 @@ struct GameBridge::Impl {
         std::uint32_t enemy{};
         float before{};
         bool silkfang{}; // A QTE taking over the stock attack cancels this normal damage receipt.
+        float landing{}; // Audited stock JumpPress damage before the proxy's own hit recovery.
     };
+    struct LandingContact {
+        PeerId peer;
+        std::uint32_t appearance, enemy;
+        ULONGLONG until;
+    };
+    std::vector<LandingContact> landings;
     std::vector<NativeEnemyReceipt> native_enemy_receipts; // At most one open receipt per proxy.
     std::vector<FWeakObjectPtr> refill_guest_targets; // Refill only proxies that took a stock hit.
     explicit Impl(Log logger) : log(logger) {}
@@ -5239,6 +5274,7 @@ struct GameBridge::Impl {
         bool host_loot{};
         bool owner_enemies{};
         std::uint32_t generation{}; // Distinguishes successive guest owners on the same map.
+        bool health_restored{}; // Never heal subsequent hits while waiting to publish a replacement.
     };
     std::optional<PlayerDeath> player_death; // Guarded by the network mailbox.
     std::optional<RestoreRequest> restore_request; // Pending local game-thread work.
@@ -6115,6 +6151,7 @@ struct GameBridge::Impl {
         reported_loot_ = false;
         stock_loot_request = 0;
         native_enemy_receipts.clear();
+        landings.clear();
         refill_guest_targets.clear();
         const bool retain_enemies = retry && retry->owner_enemies;
         enemy_mirror.clear(retain_enemies);
@@ -6657,6 +6694,7 @@ struct GameBridge::Impl {
         party_hud_hidden = hidden;
         next_health_hud = next_player_map_ = 0;
         if (!hidden) return;
+        enemy_mirror.update_labels(nullptr, 0);
         health_hud.clear();
         name_roster.clear();
         player_minimap_.clear();
@@ -7597,6 +7635,10 @@ struct GameBridge::Impl {
             guest_enemy_view.clear();
             return;
         }
+        if (retry_pawn && !death->health_restored && death->campaign == campaign &&
+            shared_menu_world && PeerHealthHud::living(actor)) {
+            restore_respawn_health(actor, *death);
+        }
         const auto health = local_health(actor, now); // Session health changes travel reliably.
         // Some scripted deaths skip the player's Blueprint notifications. Require both
         // native signals before yielding a live map, never just a missing health sample.
@@ -7664,11 +7706,14 @@ struct GameBridge::Impl {
         const bool delegated = authority.generation != 0;
         if (authority != applied_enemy_authority) {
             clear_bird_pursuits();
-            enemy_mirror.clear(false, applied_enemy_authority.map == map && (authority.remote || restore_seed.has_value()));
             // Changing from one remote owner to another must not wake local duplicate spawners.
             if (!authority.remote || !applied_enemy_authority.remote || applied_enemy_authority.map != map)
                 guest_enemy_view.clear();
+            if (applied_enemy_authority.capture && applied_enemy_authority.map == map && authority.remote)
+                enemy_mirror.transfer_meshes(guest_enemy_view, world, map, now);
+            enemy_mirror.clear(false, applied_enemy_authority.map == map && (authority.remote || restore_seed.has_value()));
             native_enemy_receipts.clear();
+            landings.clear();
             refill_guest_targets.clear();
             last_contact_attack = 0;
             melee_contacts = {};
@@ -7781,6 +7826,10 @@ struct GameBridge::Impl {
                 bound_ozen = 0;
             }
         }
+        guest_enemy_view.finish_transfers(enemies, now, [&](std::uint32_t id) {
+            return enemy_mirror.visual_enemy(id, world) != nullptr;
+        });
+        if (!party_hud_hidden) enemy_mirror.update_labels(controller, now);
         if (authority.remote) update_viewer_bird(actor, world, local_peer, enemies, now);
         if (!bodies.empty() || !fallen_allies.empty()) sync_fallen_bodies(world, bodies);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
@@ -8207,15 +8256,24 @@ struct GameBridge::Impl {
         }
     }
 
-    /// Sends only a real stock HP loss, attributed to an authoritative host enemy.
+    /// Relay the native result. The guest's own damage handler judges invulnerability on jump contact.
     void report_guest_proxy_loss(const EnemyGuestTarget& target, UObject* causer,
-                                 std::uint32_t enemy, float before, float after) {
-        const float amount = before - after;
+                                 std::uint32_t enemy, float before, float after, float landing = 0) {
+        const float amount = before == after ? landing : before - after;
         if (!usable(target.pawn) || after < 0.0f || !std::isfinite(amount) || amount <= 0.0f || amount > 1000.0f) return;
-        if (refill_guest_targets.size() < MaxGuests &&
+        if (before > after && refill_guest_targets.size() < MaxGuests &&
             std::none_of(refill_guest_targets.begin(), refill_guest_targets.end(),
                 [&](const auto& identity) { return identity.Get() == target.pawn; })) {
             refill_guest_targets.push_back(enemy_identity(target.pawn));
+        }
+        if (landing > 0) {
+            // The 392 ms stock contact window can notify twice, including after a proxy refill.
+            const auto now = game_time_ms();
+            std::erase_if(landings, [now](const auto& row) { return row.until <= now; });
+            if (landings.size() >= MaxSharedEnemies * MaxGuests || std::ranges::any_of(landings, [&](const auto& row) {
+                return row.peer == target.peer && row.appearance == target.appearance && row.enemy == enemy;
+            })) return;
+            landings.push_back({target.peer, target.appearance, enemy, now + 500});
         }
         const auto species = usable(causer) ? animation_field<std::int32_t>(
             {causer->GetClassPrivate(), causer}, L"EnemyId", L"IntProperty").value_or(0) : 0;
@@ -8330,7 +8388,7 @@ struct GameBridge::Impl {
             if (!after) return;
             guest_targets.replace_target_health(pawn, *after);
             if (receipt.silkfang && !view_only_silkfang(static_cast<AActor*>(receiver), pawn->GetWorld())) return;
-            report_guest_proxy_loss(*target, receiver, receipt.enemy, receipt.before, *after);
+            report_guest_proxy_loss(*target, receiver, receipt.enemy, receipt.before, *after, receipt.landing);
             return;
         }
         if (native_enemy_receipts.size() >= MaxGuests || event->GetNumParms() != 5) return;
@@ -8347,7 +8405,8 @@ struct GameBridge::Impl {
         const auto before = native_float(target->pawn, health);
         if (id && before && *before > 0.0f) {
             native_enemy_receipts.push_back({frame, enemy_identity(target->pawn), target->peer, target->map,
-                target->appearance, id, *before, enemy->GetClassPrivate()->GetPathName() == SilkfangClass});
+                target->appearance, id, *before, enemy->GetClassPrivate()->GetPathName() == SilkfangClass,
+                croaker_landing_damage(enemy, event, frame)});
         }
     }
 
@@ -8370,6 +8429,27 @@ struct GameBridge::Impl {
             next_enemy_capture = 0;
             if (log) log("Keeping the shared animals through the map owner's death.");
         }
+    }
+
+    /// Restore only the new pawn's life after the stock retry has finished loading its save.
+    void restore_respawn_health(AActor* player, const PlayerDeath& death) {
+        const auto current = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        const auto maximum = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+        auto* status = status_manager(player);
+        if (!status || !current || !maximum || !std::isfinite(*current) || !std::isfinite(*maximum) ||
+            *current < 0 || *maximum <= 0) return;
+        {
+            const std::lock_guard lock(mailbox);
+            if (!player_death || player_death->observed_at != death.observed_at ||
+                player_death->health_restored || restore_request || spawn_role == SpawnRole::idle) return;
+            player_death->health_restored = true;
+        }
+        if (*current < *maximum) recover_life(status, *maximum - *current);
+        next_health_sample = next_live_sample = 0;
+        const auto applied = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        if (applied) refresh_player_health_gauge(player, *applied);
+        if (log) log(applied && std::abs(*applied - *maximum) < 0.05f ?
+                     "Verified full HP on the respawned player." : "Could not verify HP after respawn.");
     }
 
     /// Clears the local rows at death and cancels the same event on the owned combat proxy.

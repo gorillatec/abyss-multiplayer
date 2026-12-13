@@ -362,10 +362,13 @@ struct EnemyPresentation {
     std::optional<EnemyPoisonEffect> poison; ///< Observed native particle active on the live actor.
     std::uint8_t scale_percent{100}; ///< Uniform world-space mesh scale, sent only on appearance changes.
     std::uint16_t material_id{}; ///< Local stock material lookup when two species share a body.
+    std::uint16_t gauge_id{}; ///< Native EnemyId while the stock nameplate is shown. Zero hides it.
+    std::int16_t gauge_z{}; ///< Height in centimeters above the replicated mesh origin.
     bool operator==(const EnemyPresentation& other) const {
         return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
             death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance &&
-            poison == other.poison && scale_percent == other.scale_percent && material_id == other.material_id;
+            poison == other.poison && scale_percent == other.scale_percent && material_id == other.material_id &&
+            gauge_id == other.gauge_id && gauge_z == other.gauge_z;
     }
 };
 
@@ -457,6 +460,21 @@ inline constexpr std::wstring_view CroakerExit =
     L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Exit.AM_1190_Exit";
 inline constexpr std::wstring_view CroakerEnter =
     L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Enter.AM_1190_Enter";
+
+/// These locomotion and attack clips can be paused on a suspended, non-scripted Croaker.
+inline bool pausable_croaker_action(std::wstring_view path) {
+    constexpr std::wstring_view prefix = L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/";
+    if (path.substr(0, prefix.size()) != prefix) return false;
+    path.remove_prefix(prefix.size());
+    const auto dot = path.find(L'.');
+    if (dot == path.npos || path.substr(0, dot) != path.substr(dot + 1)) return false;
+    const auto name = path.substr(0, dot);
+    return name == L"AM_1190_Move_Fwd" || name == L"AM_1190_Move_Bwd" ||
+           name == L"AM_1190_Move_Lt" || name == L"AM_1190_Move_Rt" ||
+           name == L"AM_1190_Shot" || name == L"AM_1190_Shot_Up" ||
+           name == L"AM_1190_A_1190_BiteAttack" || name == L"AM_1190_A_1190_RocketJump" ||
+           name == L"AM_1190_JumpPress";
+}
 
 /// Stock noncombat poses, including the entry and retreat of a roaming Croaker.
 inline bool passive_enemy_montage(std::wstring_view path) {

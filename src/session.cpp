@@ -290,12 +290,16 @@ bool valid_action(const ActionAnimation& action, std::string_view enemy_mesh = {
            action.play_rate >= 0 && action.play_rate <= 16 && action.blend_out >= 0 && action.blend_out <= 0.5f;
 }
 
+constexpr std::uint8_t EnemyGaugeMarker = 3; // After scale (0), distinct from poison colors (1, 2).
+
 /// Checks every asset role before accepting the host's optional presentation record.
 bool valid_enemy_presentation(const EnemyPresentation& presentation, std::string_view mesh) {
     const auto audio = [](const std::string& path) {
         return path.empty() || stock_enemy_cosmetic_path(path, EnemySoundRoot);
     };
     return valid_enemy_material(mesh, presentation.material_id) &&
+        (presentation.gauge_id ? valid_damage_enemy_id(presentation.gauge_id) &&
+            std::abs(presentation.gauge_z) <= 4096 : presentation.gauge_z == 0) &&
         presentation.scale_percent >= 10 && presentation.scale_percent <= 250 &&
         (!presentation.poison || valid_enemy_poison_effect(*presentation.poison)) &&
         presentation.max_draw_distance >= 0.0f && valid_scalar(presentation.max_draw_distance, MaxEnemyDrawDistance) &&
@@ -2715,7 +2719,7 @@ void Session::send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint3
 void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
                                       const EnemyVisual& enemy, std::uint32_t generation) {
     static_assert(EnemyOwnerHeader + 25 + sizeof(float) + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) +
-                  6 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
+                  6 + 5 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
     auto bytes = packet(Kind::enemy_presentation, generation);
     append(bytes, viewer_epoch);
     append(bytes, feed.revision);
@@ -2732,6 +2736,11 @@ void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std:
             append(bytes, std::uint8_t{0}); // Reserved value before the optional poison colors 1 and 2.
             append(bytes, assets->scale_percent);
             append(bytes, assets->material_id);
+        }
+        if (assets->gauge_id) {
+            append(bytes, EnemyGaugeMarker);
+            append(bytes, assets->gauge_id);
+            append(bytes, assets->gauge_z);
         }
         if (const auto& poison = assets->poison) {
             append(bytes, static_cast<std::uint8_t>(poison->color));
@@ -3036,6 +3045,11 @@ const EnemyVisual* Session::receive_enemy_detail(EnemyFeed& feed, MapId expected
             std::uint8_t marker{};
             if (!reader.read(marker) || !reader.read(assets.scale_percent) || !reader.read(assets.material_id) ||
                 (assets.scale_percent == 100 && !assets.material_id)) return nullptr;
+        }
+        if (!reader.empty() && *reader.current() == EnemyGaugeMarker) {
+            std::uint8_t marker{};
+            if (!reader.read(marker) || !reader.read(assets.gauge_id) || !assets.gauge_id ||
+                !reader.read(assets.gauge_z)) return nullptr;
         }
         if (!reader.empty()) {
             EnemyPoisonEffect poison{};
@@ -3470,7 +3484,9 @@ void Session::begin_enemy_handoff(const EnemyMapKey& key, EnemyMap& map, const E
     }
     EnemyFeed seed = source;
     freeze_survivors(seed, key.second);
-    seed.revision = 1;
+    // Delegated packets have a fresh generation. Direct host packets rely on the roster
+    // revision alone to reject old motion still in flight to guests who stayed on the map.
+    seed.revision = successor == local_id_ ? advance(enemy_feed_.revision) : 1;
     const auto retry_origin = map.retry_origin;
     map = EnemyMap{successor, successor_epoch, advance(enemy_owner_counter_), std::move(seed), 0};
     map.handoff = true;

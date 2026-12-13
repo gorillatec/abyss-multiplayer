@@ -204,6 +204,29 @@ bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit,
            apply_stock_point_damage(enemy, companion, nullptr, actor_pose(companion), hit.damage, &contact);
 }
 
+/// Read damage only from the stock JumpPress contact, never from proximity to a moving replica.
+float croaker_landing_damage(AActor* enemy, UFunction* event, void* frame) {
+    const AnimRow row{enemy->GetClassPrivate(), enemy};
+    const auto species = animation_field<std::int32_t>(row, L"EnemyId", L"IntProperty").value_or(0);
+    if (species < 1190 || species > 1192 ||
+        animation_field<std::int32_t>(row, L"AttackID", L"IntProperty") != 6) return 0;
+    auto* anim = animation_object(object_field(enemy, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+    auto* clip = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+    if (!clip || clip->GetPathName() !=
+        L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_JumpPress.AM_1190_JumpPress") return 0;
+    const auto size = event->GetParmsSize();
+    auto* damage = scalar(event, L"BaseDamage", L"FloatProperty", sizeof(float), size);
+    auto* kind = scalar(event, L"DamageTypeClass", L"ClassProperty", sizeof(UClass*), size);
+    auto* direction = scalar(event, L"HitFromDirection", L"StructProperty", sizeof(float) * 3, size);
+    if (!damage || !kind || !direction) return 0;
+    auto* normal_type = find(L"/Script/MadeInAbyss.MIADamageType_Normal");
+    const auto* vector = direction->ContainerPtrToValuePtr<float>(frame);
+    if (!normal_type || *kind->ContainerPtrToValuePtr<UClass*>(frame) != normal_type ||
+        !(std::abs(vector[0]) < 0.01f && std::abs(vector[1]) < 0.01f && std::abs(vector[2] + 1.f) < 0.01f)) return 0;
+    const float value = *damage->ContainerPtrToValuePtr<float>(frame);
+    return value > 0 && value <= 1000.f ? value : 0;
+}
+
 /// The stock generic damage path handles a valid hit even if its visual source retired before arrival.
 bool apply_shared_enemy_damage(AActor* player, AActor* mirror, float amount) {
     auto* controller = object_field(player, L"Controller");

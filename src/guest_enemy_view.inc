@@ -522,7 +522,16 @@ class GuestEnemyView {
         bool hidden{}; // A dormant stock plant can already be hidden before the lease.
         bool brain_locked{}; // Only the engine lock this view acquired may be released.
         bool disabled_here{}; // Restore only a native disable flag acquired for this resident.
+        bool stand_in{}; // Its frozen mesh covers a same-map authority change until the replica is ready.
+        FWeakObjectPtr paused_anim, paused_clip; // Only the exact montage paused by this lease can resume.
     };
+
+    struct Transfer {
+        FWeakObjectPtr actor;
+        std::uint32_t id;
+    };
+    std::vector<Transfer> transfers_;
+    ULONGLONG transfer_until_{};
 
     /// Retains the exact native spawner and its pre-session ticking state.
     struct SavedSpawner {
@@ -575,7 +584,7 @@ class GuestEnemyView {
     static bool still_suspended(const Api& api, const Saved& saved, AActor* actor, bool ozen = false) {
         auto* controller = object_field(actor, L"Controller");
         if (!same_controller(saved, actor, controller) || components_of(actor, controller) != saved.components ||
-            !enemy_flag(actor, L"bHidden").value_or(false) || api.collision(actor).value_or(true) ||
+            enemy_flag(actor, L"bHidden") != !saved.stand_in || api.collision(actor).value_or(true) ||
             (saved.brain_locked && !api.paused(saved.brain).value_or(false))) return false;
         // S4024 resumes character and movement ticks even on a disabled, hidden pawn.
         // Its controller and the paused behavior tree determine whether it can fight.
@@ -594,6 +603,29 @@ class GuestEnemyView {
         return ticks_stopped(api, saved, actor, static_cast<AActor*>(controller));
     }
 
+    /// Never pause every montage or restart an attack that was already stopped by the game.
+    static bool set_croaker_pause(UObject* anim, UObject* clip, bool pause) {
+        if (!usable(anim) || !usable(clip) ||
+            animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage") != clip) return false;
+        auto* query = function(L"/Script/Engine.AnimInstance:Montage_IsPlaying", 2, 16);
+        auto* stop = function(L"/Script/Engine.AnimInstance:Montage_Pause", 1, 8);
+        auto* resume = function(L"/Script/Engine.AnimInstance:Montage_Resume", 1, 8);
+        if (!query || !stop || !resume || !scalar(stop, L"Montage", L"ObjectProperty", sizeof(clip), 8) ||
+            !scalar(resume, L"Montage", L"ObjectProperty", sizeof(clip), 8)) return false;
+        auto* input = scalar(query, L"Montage", L"ObjectProperty", sizeof(clip), query->GetParmsSize());
+        auto* result = scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize());
+        if (!input || !result) return false;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *input->ContainerPtrToValuePtr<UObject*>(frame.data()) = clip;
+        const auto playing = [&] {
+            anim->ProcessEvent(query, frame.data());
+            return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+        };
+        if (playing() != pause) return false;
+        anim->ProcessEvent(pause ? stop : resume, &clip);
+        return playing() != pause;
+    }
+
     /// Restores visibility and gameplay flags before allowing the original AI to resume.
     static void restore(const Api& api, const Saved& saved) {
         auto* actor = static_cast<AActor*>(saved.actor.Get());
@@ -606,6 +638,10 @@ class GuestEnemyView {
         auto* controller = object_field(actor, L"Controller");
         const bool same = same_controller(saved, actor, controller);
         const auto current = components_of(actor, same ? controller : nullptr);
+        if (same && saved.paused_clip.Get() && current[0] == saved.components[0]) {
+            auto* anim = animation_object(current[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+            if (anim == saved.paused_anim.Get()) set_croaker_pause(anim, saved.paused_clip.Get(), false);
+        }
         for (std::size_t index = 0; index < current.size(); ++index) {
             if (current[index] && current[index] == saved.components[index] && saved.ticks[index]) {
                 api.set_tick(current[index], true);
@@ -710,13 +746,15 @@ class GuestEnemyView {
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle3.AM_1650_Idle3"};
             for (const auto* path : idle) if (patrol == path) passive = path;
         }
-        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, passive, anim, active, croaker) ||
+        const bool park = croaker && pausable_croaker_action(patrol);
+        if (!health || *health <= 0.0f || !collision || !api.set_tick.field ||
+            (!park && !safe_pose(api, passive, anim, active, croaker)) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         const auto running = api.running(saved.brain);
         const auto paused = api.paused(saved.brain);
         saved.brain_locked = running.value_or(false) && !paused.value_or(true);
-        if (ozen && !saved.brain_locked) return; // Never assume ownership of a scripted AI pause.
+        if ((ozen || park) && !saved.brain_locked) return; // Never assume ownership of a scripted AI pause.
         if (saved.brain_locked) {
             if (!api.lock.ready(api.library) || !api.unlock.ready(api.library)) return;
         } else {
@@ -741,6 +779,8 @@ class GuestEnemyView {
             saved.ticks[index] = *enabled;
         }
 
+        saved.stand_in = !saved.hidden && !ozen && std::ranges::any_of(transfers_,
+            [actor](const Transfer& row) { return row.actor.Get() == actor; });
         saved_.push_back(saved); // Keep a restore record before changing any native state.
         if (saved.brain_locked) {
             api.lock(api.library, anim);
@@ -749,6 +789,17 @@ class GuestEnemyView {
                 saved_.pop_back();
                 return;
             }
+        }
+        if (park) {
+            saved.paused_anim = anim;
+            saved.paused_clip = active;
+            if (saved.paused_anim.Get() != anim || saved.paused_clip.Get() != active ||
+                !set_croaker_pause(anim, active, true)) {
+                api.unlock(api.library, anim);
+                saved_.pop_back();
+                return;
+            }
+            saved_.back() = saved;
         }
         // Use the stock disable state on Splitjaw, whose distance manager wakes it even when hidden.
         if (saved.brain_locked && actor->GetClassPrivate()->GetPathName() == SplitjawClass &&
@@ -785,8 +836,8 @@ class GuestEnemyView {
             saved_.pop_back();
             return;
         }
-        actor->SetActorHiddenInGame(true);
-        if (!enemy_flag(actor, L"bHidden").value_or(false)) {
+        actor->SetActorHiddenInGame(!saved.stand_in);
+        if (enemy_flag(actor, L"bHidden") != !saved.stand_in) {
             restore(api, saved);
             saved_.pop_back();
             return;
@@ -832,6 +883,33 @@ class GuestEnemyView {
     }
 
 public:
+    /// Only a former owner may associate its native pawn with this exact network ID.
+    void retain_mesh(UWorld* world, FWeakObjectPtr actor, std::uint32_t id, ULONGLONG now) {
+        world_ = world;
+        transfers_.push_back({actor, id});
+        transfer_until_ = now + 1000;
+    }
+
+    /// Retire the old visual in the same frame that its replacement appears.
+    template<class Ready>
+    void finish_transfers(const EnemyView& view, ULONGLONG now, Ready ready) {
+        if (transfers_.empty()) return;
+        std::erase_if(transfers_, [&](const Transfer& row) {
+            auto* actor = static_cast<AActor*>(row.actor.Get());
+            if (!usable(actor) || actor->GetWorld() != world_) return true;
+            const auto found = std::ranges::find(view.enemies, row.id, &EnemyVisual::id);
+            if (now < transfer_until_ && !ready(row.id) &&
+                (!view.map || (found != view.enemies.end() && found->health.current > 0))) return false;
+            for (auto& saved : saved_) {
+                if (!saved.stand_in || saved.actor.Get() != actor) continue;
+                saved.stand_in = false;
+                actor->SetActorHiddenInGame(true);
+                break;
+            }
+            return true;
+        });
+    }
+
     /// A display mesh can exist only while this visit's own stock boss is safely suspended.
     std::uint32_t bind_ozen(AActor* player, UWorld* world, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
         if (world_ != world) return 0; // The initial guest scan must establish this world first.
@@ -952,6 +1030,7 @@ public:
 
     /// Releases every suspension immediately on lease loss, map travel or leaving multiplayer.
     void clear() {
+        transfers_.clear();
         release_ozen();
         ozen_id_ = 0;
         finished_ozen_ = 0;

@@ -3747,6 +3747,81 @@ void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id, bool 
             "the restored owner resumes movement and damage on the same enemy");
 }
 
+// A guest can remain on the same map through several deaths of the lobby host.
+void keeps_enemy_identity_on_reclaim(bool prior_census) {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& heir = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto here = sample(20);
+    here.level = 20;
+    here.campaign = Campaign::deep;
+    for (auto& peer : net.sessions) peer.second.update(here, 0);
+    net.flush();
+
+    const auto pose = sample(20, 125).pose;
+    EnemyView view{20, {{4, "/Game/MadeInAbyss/Enemies/1190Frog/Meshes/SK_1190_Body.SK_1190_Body", pose, {1550, 1700}}}};
+    auto& frog = view.enemies.front();
+    auto green = std::make_shared<EnemyPresentation>();
+    green->material_id = 1191;
+    green->gauge_id = 1191;
+    green->gauge_z = 170;
+    frog.presentation = green;
+    frog.spawn_anchor = std::make_shared<EnemySpawnAnchor>(EnemySpawnAnchor{
+        "/Game/MadeInAbyss/Maps/20/Enemies/M20_Enemies.M20_Enemies:PersistentLevel.Spawn_Frog_D",
+        "/Game/MadeInAbyss/Enemies/1190Frog/AI/BP_1191GreenFrog.BP_1191GreenFrog_C", pose, pose});
+    if (prior_census) host.update_enemies(EnemyView{20}, 20);
+    host.update_enemies(view, 40);
+    net.flush();
+    const auto matching = [&](const EnemyView& rows) {
+        if (rows.map != here.map || rows.enemies.size() != 1) return false;
+        const auto& row = rows.enemies.front();
+        return row.id == frog.id && row.mesh == frog.mesh && row.health == frog.health &&
+               row.presentation && *row.presentation == *green;
+    };
+    std::vector<SessionPacket> delayed;
+    for (auto now : {100u, 300u}) {
+        frog.pose.x += 10;
+        host.update_enemies(view, now);
+        const auto before = delayed.size();
+        while (host.next_packet()) {
+            auto packet = take(host);
+            require(!packet.reliable, "only host motion is withheld");
+            delayed.push_back(std::move(packet));
+        }
+        require(delayed.size() == before + 2, "both staying guests have delayed motion");
+        host.update(std::nullopt, now + 20, true, true);
+        while (host.next_packet()) {
+            const auto packet = take(host);
+            deliver(net.sessions[packet.peer], Host, packet);
+            require(matching(viewer.visible_enemies()), "the observer never loses the body between reliable packets");
+            require(matching(heir.local_enemy_owner() ? heir.enemy_restore_seed() : heir.visible_enemies()),
+                    "the next owner keeps the visual until the full native seed is ready");
+        }
+        require(heir.local_enemy_owner() && heir.enemy_restore_seed().enemies.front().spawn_anchor,
+                "the temporary owner has the original placement");
+        frog.pose.x += 50;
+        heir.update_enemies(view, now + 40);
+        net.flush();
+        host.update(here, now + 60);
+        net.flush();
+        require(host.local_enemy_owner() && matching(host.enemy_restore_seed()), "host reclaims the living Croaker");
+        for (bool resumed : {false, true}) {
+            if (resumed) {
+                host.update_enemies(view, now + 80);
+                net.flush();
+            }
+            for (const auto& packet : delayed) {
+                auto& receiver = net.sessions[packet.peer];
+                deliver(receiver, Host, packet);
+                const auto& seen = receiver.visible_enemies();
+                require(matching(seen) && seen.enemies.front().pose.x == frog.pose.x,
+                        "pre-death motion cannot rewind the seed or the restored roster");
+            }
+        }
+    }
+}
+
 // A death snapshot stays on its own map and the bird never confuses it with the replacement pawn or supporter.
 void carries_a_death_snapshot(PeerId owner_id, bool supporter) {
     Network net{A, B, C};
@@ -4203,6 +4278,59 @@ void replicates_enemy_presentation() {
     require(!presentation(), "host filters invalid draw distance before sending presentation");
 }
 
+// A visible stock nameplate changes only the reliable detail, including on a delegated map.
+void replicates_enemy_gauge(PeerId owner) {
+    Network net{A, B};
+    auto& source = net.sessions[owner];
+    auto& viewer = net.sessions[B];
+    if (owner != Host) net.sessions[Host].update(sample(Second), 0);
+    source.update(sample(First), 0);
+    viewer.update(sample(First), 0);
+    net.flush();
+    EnemyView view{First, {{7, "/Game/MadeInAbyss/Enemies/1190Frog/Meshes/SK_1190_Body.SK_1190_Body",
+                             sample(First).pose, {600, 1700}}}};
+    auto skin = std::make_shared<EnemyPresentation>();
+    skin->material_id = 1191;
+    view.enemies.front().presentation = skin;
+    source.update_enemies(view, 0);
+    net.flush();
+    const auto received = [&]() { return viewer.visible_enemies().enemies.front().presentation; };
+    require(received() && !received()->gauge_id, "a hidden plate does not need a marker");
+    auto shown = std::make_shared<EnemyPresentation>(*skin);
+    shown->gauge_id = 1191;
+    shown->gauge_z = 218;
+    view.enemies.front().presentation = shown;
+    source.update_enemies(view, 20);
+    const auto packet = take(source);
+    require(packet.reliable && !source.next_packet(), "showing a gauge sends a single reliable presentation");
+    if (owner == Host) {
+        auto bad = packet;
+        bad.bytes.back() = 127;
+        deliver(viewer, Host, bad);
+        bad = packet;
+        bad.bytes[bad.bytes.size() - 3] = 255;
+        deliver(viewer, Host, bad);
+        bad = packet;
+        bad.bytes.pop_back();
+        deliver(viewer, Host, bad);
+        require(received() && *received() == *skin, "invalid ID, height and truncation leave the gauge hidden");
+    }
+    deliver(net.sessions[packet.peer], owner, packet);
+    net.flush();
+    require(received() && *received() == *shown, "stock name ID and height follow the exact Croaker variant");
+    view.enemies.front().presentation = std::make_shared<EnemyPresentation>(*shown);
+    source.update_enemies(view, 40);
+    require(!source.next_packet(), "unchanged gauge details do not stream");
+    view.enemies.front().presentation = skin;
+    source.update_enemies(view, 60);
+    const auto hidden = take(source);
+    require(hidden.reliable && hidden.bytes.size() + 5 == packet.bytes.size() && !source.next_packet(),
+            "a visible gauge costs five bytes without changing the roster");
+    deliver(net.sessions[hidden.peer], owner, hidden);
+    net.flush();
+    require(received() && *received() == *skin, "hiding the gauge keeps the same body and material");
+}
+
 // Checks both stock colors, exact shader parameters, relay, and the reliable clear.
 void replicates_enemy_poison(PeerId owner) {
     Network net{A, B};
@@ -4229,6 +4357,8 @@ void replicates_enemy_poison(PeerId owner) {
     blue->poison = effect;
     blue->scale_percent = 80;
     blue->material_id = 1041;
+    blue->gauge_id = 1041;
+    blue->gauge_z = 165;
     view.enemies.front().presentation = blue;
     source.update_enemies(view, 20);
     const auto packet = take(source);
@@ -4249,7 +4379,8 @@ void replicates_enemy_poison(PeerId owner) {
     deliver(net.sessions[packet.peer], owner, packet);
     net.flush();
     require(received() && received()->poison && *received()->poison == effect &&
-            received()->material_id == 1041 && received()->scale_percent == 80,
+            received()->material_id == 1041 && received()->scale_percent == 80 &&
+            received()->gauge_id == 1041 && received()->gauge_z == 165,
             "the owner and relay keep variant, scale and poison together");
 
     auto red = std::make_shared<EnemyPresentation>(*blue);
@@ -6835,6 +6966,8 @@ int main() {
     migrates_enemies_on_owner_death(Host, A, true);
     migrates_enemies_on_owner_death(A, B);
     migrates_enemies_on_owner_death(A, Host);
+    keeps_enemy_identity_on_reclaim(false);
+    keeps_enemy_identity_on_reclaim(true);
     carries_a_death_snapshot(Host, false);
     carries_a_death_snapshot(A, true);
     checks_corpse_weeper_talon_contact();
@@ -6855,6 +6988,8 @@ int main() {
     replicates_enemy_actions();
     replicates_audited_enemy_assets();
     replicates_enemy_presentation();
+    replicates_enemy_gauge(Host);
+    replicates_enemy_gauge(A);
     replicates_enemy_poison(Host);
     replicates_enemy_poison(A);
     replicates_enemy_death();

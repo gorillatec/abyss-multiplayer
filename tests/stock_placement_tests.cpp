@@ -42,6 +42,13 @@ int main() {
     }
     using abyss::stock_spawner_event_flags;
     using abyss::passive_enemy_montage;
+    using abyss::pausable_croaker_action;
+    if (!pausable_croaker_action(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Shot.AM_1190_Shot") ||
+        !pausable_croaker_action(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Move_Fwd.AM_1190_Move_Fwd") ||
+        !pausable_croaker_action(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_JumpPress.AM_1190_JumpPress") ||
+        pausable_croaker_action(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Die.AM_1190_Die") ||
+        pausable_croaker_action(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Shot.AM_1190_Die") ||
+        pausable_croaker_action(L"/Game/MadeInAbyss/Enemies/1190Other/Montages/AM_1190_Shot.AM_1190_Shot")) return 1;
     if (!passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1090Ottobus/Montages/AM_1090_Idle2.AM_1090_Idle2") ||
         !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1140Tamaugachi/Montages/AM_1140_Idle_Turn_Lt.AM_1140_Idle_Turn_Lt") ||
         !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1260Morokutokage/Montages/AM_1260_Idle2_Start.AM_1260_Idle2_Start") ||

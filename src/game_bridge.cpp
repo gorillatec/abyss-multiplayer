@@ -3680,6 +3680,7 @@ void report_encounter(GameBridge::Log log, const char* action, std::string_view 
 }
 
 #include "enemy_labels.inc"
+#include "splitjaw_music.inc"
 #include "enemy_materials.inc"
 #include "enemy_vine_aim.inc"
 #include "enemy_death_material.inc"
@@ -3717,6 +3718,7 @@ public:
 
 #include "bird_attack_pose.inc"
 #include "enemy_poison.inc"
+#include "enemy_shake.inc"
 #include "enemy_timed_effects.inc"
 
 FWeakObjectPtr spawn_part(UWorld* world, UClass* type, UObject* body, Pose pose, const CosmeticPart& part);
@@ -3771,6 +3773,8 @@ class EnemyMirror {
         ULONGLONG last_living_at{};
         std::shared_ptr<const EnemySpawnAnchor> spawn_anchor; // Native origin and mesh basis sent once per stock placement.
         bool native_finisher{}; // Stock patrols with a local QTE sequence.
+        float previous_hp{}; // A hit can land just outside the stock territory.
+        ULONGLONG battle_until{};
 
         bool in_finisher(AActor* actor) const {
             return native_finisher && (!enemy_has_no_qte(actor) || enemy_flag(actor, L"bSpawnSequence").value_or(true));
@@ -3801,6 +3805,7 @@ class EnemyMirror {
         std::array<SoundMark, MaxEnemyClipCues> sound_marks{};
         std::vector<ActionParticle> bursts; // Only allocate storage for effects found on this clip.
         EnemyTimedEffects timed;
+        SplitjawShake shake;
         float burst_phase{-1.0f};
         std::size_t sound_count{};
         float sound_phase{-1.0f}; // Last phase considered for audio.
@@ -4000,16 +4005,26 @@ public:
             }
             const auto poison = enemy_poison::capture(candidate.actor);
             const auto gauge = enemy_labels::capture(candidate.actor, candidate.pose);
+            bool battle = false;
+            if (candidate.mesh == StockSplitjawMesh && candidate.retry_spawner &&
+                candidate.actor->GetClassPrivate()->GetPathName() == SplitjawClass) {
+                if (candidate.health.current < source->previous_hp) source->battle_until = now + 2000;
+                source->previous_hp = candidate.health.current;
+                battle = now < source->battle_until ||
+                         splitjaw_encounter(candidate.retry_spawner, origin, map, observers);
+            }
             if (now >= source->next_presentation) {
                 source->next_presentation = now + 1000;
-                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, poison, gauge, *source);
+                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, poison, gauge, battle, *source);
             } else if ((source->presentation ? source->presentation->poison : std::nullopt) != poison ||
+                       (source->presentation && source->presentation->splitjaw_battle) != battle ||
                        (source->presentation ? source->presentation->gauge_id != gauge.id ||
                                                source->presentation->gauge_z != gauge.z : gauge.id != 0)) {
                 auto next = source->presentation ? *source->presentation : EnemyPresentation{};
                 next.poison = poison;
                 next.gauge_id = gauge.id;
                 next.gauge_z = gauge.z;
+                next.splitjaw_battle = battle;
                 save_presentation(*source, std::move(next));
             }
             sample_animation(candidate.actor, candidate.mesh_asset, candidate.mesh, source->animation, now);
@@ -4445,11 +4460,13 @@ private:
 
     /// Reads render distance, cues, and terminal pose from the live actor's stock components.
     static void sample_presentation(AActor* actor, UObject* mesh, std::string_view mesh_path,
-                                    const std::optional<EnemyPoisonEffect>& poison, enemy_labels::Gauge gauge, Source& source) {
+                                    const std::optional<EnemyPoisonEffect>& poison, enemy_labels::Gauge gauge,
+                                    bool battle, Source& source) {
         EnemyPresentation assets;
         assets.poison = poison;
         assets.gauge_id = gauge.id;
         assets.gauge_z = gauge.z;
+        assets.splitjaw_battle = battle;
         assets.material_id = stock_material_id(actor, mesh_path);
         if (auto* body = object_field(actor, L"Mesh")) {
             const auto distance = animation_field<float>({body->GetClassPrivate(), body},
@@ -4771,6 +4788,7 @@ private:
         if (incoming != replica.animation && (!incoming || !replica.animation ||
             incoming->instance != replica.animation->instance || incoming->asset != replica.animation->asset)) {
             replica.timed.clear(); // A blend can delay the next clip. Stop the outgoing emitter immediately.
+            replica.shake.clear();
         }
         if (incoming != replica.animation && (replica.montage.disabled || now >= replica.montage.blend_until)) {
             const auto prior = replica.animation;
@@ -4808,8 +4826,10 @@ private:
                         read_enemy_sounds(replica, clip, *incoming);
                         const bool web = incoming->asset == "/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Shot.A_1070_Shot";
                         read_action_particles(replica.playback, clip, *incoming, web, nullptr, &replica.bursts, sdk_map);
-                        if (!pending && replica.health.current > 0.0f)
+                        if (!pending && replica.health.current > 0.0f) {
                             replica.timed.read(clip, *incoming, *length, sdk_map);
+                            if (replica.mesh == StockSplitjawMesh) replica.shake.read(clip, *incoming, *length);
+                        }
                     }
                 }
             }
@@ -4822,6 +4842,7 @@ private:
             present_enemy_sounds(actor, replica, phase, log);
             const bool wrapped = replica.animation->looping && phase + 0.01f < replica.burst_phase;
             replica.timed.show(actor, phase, wrapped);
+            if (!pending && replica.health.current > 0) replica.shake.show(actor, phase);
             if (wrapped) {
                 for (auto& cue : replica.bursts) cue.played = false;
             }
@@ -4845,7 +4866,8 @@ private:
         constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
         const auto family = stock_enemy_animation_family(path);
         if (!mesh || family.size() < Root.size() + 4) return {};
-        const auto suffix = path == DeepOzenMesh ? "_Idle1" : path == StockCorpseWeeperMesh ? "_Idle_Neck" : "_Idle";
+        const auto suffix = path == DeepOzenMesh ? "_Idle1" : path == StockCorpseWeeperMesh ? "_Idle_Neck" :
+                            path == StockSplitjawMesh ? "_Wait" : "_Idle";
         const auto object = "A_" + std::string(family.substr(Root.size(), 4)) + suffix;
         const auto clip_path = std::string(family) + "/Animations/" + object + "." + object;
         if (!stock_enemy_animation(path, clip_path)) return {};
@@ -5186,6 +5208,7 @@ struct GameBridge::Impl {
     MapId incoming_hit_confirmation_map{};
     MapId incoming_damage_map{}; // Each batch belongs to the world observed by the session.
     EnemyMirror enemy_mirror; // Owns the sampled and visual enemy identities on the game thread.
+    SplitjawMusic splitjaw_music;
     SharedLootNative loot_native; // Real host stocks and reversible local pickup suppression.
     SharedLootDisplay loot_display; // Guest mirrors do not run stock native pickup code.
     SharedLootPrompt loot_prompt; // Existing stock interaction UI on the guest pawn.
@@ -6117,6 +6140,7 @@ struct GameBridge::Impl {
 
     /// Clears the previous map even if a network frame is still in flight.
     void clear_world(std::optional<PlayerDeath> retry = {}) {
+        splitjaw_music.reset();
         pvp_supporters.clear();
         previous_pvp_sphere = {};
         clear_bird_pursuits();
@@ -7805,6 +7829,11 @@ struct GameBridge::Impl {
         }
         static const EnemyView empty_enemies;
         const auto& enemies = remote_enemies ? *remote_enemies : empty_enemies;
+        if (level == 8 || level == 20) {
+            const auto& encounter = authority.capture ? enemy_mirror.roster() : enemies;
+            splitjaw_music.update(world, script_level.Get(), level, shared_menu_world ? encounter : empty_enemies,
+                                  scripted || native_server_save.loading(), now);
+        }
         if (refresh_health_hud) {
             next_health_hud = now + 100;
             health_hud.sync(actor, party_health, now, stock_hud_hidden);
@@ -8412,6 +8441,7 @@ struct GameBridge::Impl {
 
     /// Yield the assigned map even when death beats the first native census.
     void hold_player_death(AActor* player) {
+        splitjaw_music.reset(); // The stock game-over sequence owns the following music.
         bool hold_enemies{};
         {
             const std::lock_guard<std::mutex> lock(mailbox);

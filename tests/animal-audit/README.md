@@ -1,6 +1,6 @@
 # Creature and map checks
 
-Results through v0.1.130. The mod sends IDs, positions and asset references. Each computer plays its own installed game assets.
+Results through v0.1.133. The mod sends IDs, positions and asset references. Each computer plays its own installed game assets.
 
 | File | What to look up |
 | --- | --- |
@@ -23,6 +23,12 @@ Crimson Splitjaw uses three stock placements on Jumping Rock (08) and three in U
 The tests used disposable copies of two saves. Each game ran an offline check with a simulated peer. The logs record which actors the engine actually created. A matching model or a replayed clip alone cannot establish that two Steam players can fight the same enemy.
 
 The [original field checks](field-coverage.csv) cover 45 Deep maps and 41 visits from alternate entrances in v0.1.129. Follow-up checks brought the total to **56 of 63** classes with a matching replica at a supported placement. Silkfang, Stingerhead, the blue Valley Croaker, Strength-sucker, the green and red Vine-blasters, and Ozen still need field confirmation.
+
+### v0.1.133 Crimson Splitjaw
+
+On Maps 08 and 20, a simulated guest entered the territory while the host stayed outside. The stock audio plugin confirmed battle track 36 on both the owner and viewer. Leaving restored tracks 15 and 17 respectively. The guest dealt 25 damage on both maps. All 1,294 sampled viewer frames matched the owner's body mesh.
+
+Both copies also replayed 22 clips. Each started 21 particle bursts, six timed emitters and nine camera shakes. Of 33 sound markers, 32 have a stock sound wave. The remaining damage cue has none assigned. The creature's Blueprint spawns two collision helpers. No projectile attack was found. Live Steam timing and audible playback still need a playtest.
 
 ### v0.1.130 follow-up
 

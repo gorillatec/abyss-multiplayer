@@ -364,11 +364,12 @@ struct EnemyPresentation {
     std::uint16_t material_id{}; ///< Local stock material lookup when two species share a body.
     std::uint16_t gauge_id{}; ///< Native EnemyId while the stock nameplate is shown. Zero hides it.
     std::int16_t gauge_z{}; ///< Height in centimeters above the replicated mesh origin.
+    bool splitjaw_battle{}; ///< Map owner's stock encounter state. Audio stays local.
     bool operator==(const EnemyPresentation& other) const {
         return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
             death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance &&
             poison == other.poison && scale_percent == other.scale_percent && material_id == other.material_id &&
-            gauge_id == other.gauge_id && gauge_z == other.gauge_z;
+            gauge_id == other.gauge_id && gauge_z == other.gauge_z && splitjaw_battle == other.splitjaw_battle;
     }
 };
 

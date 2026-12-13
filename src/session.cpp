@@ -291,6 +291,7 @@ bool valid_action(const ActionAnimation& action, std::string_view enemy_mesh = {
 }
 
 constexpr std::uint8_t EnemyGaugeMarker = 3; // After scale (0), distinct from poison colors (1, 2).
+constexpr std::uint8_t SplitjawBattleMarker = 4;
 
 /// Checks every asset role before accepting the host's optional presentation record.
 bool valid_enemy_presentation(const EnemyPresentation& presentation, std::string_view mesh) {
@@ -298,6 +299,7 @@ bool valid_enemy_presentation(const EnemyPresentation& presentation, std::string
         return path.empty() || stock_enemy_cosmetic_path(path, EnemySoundRoot);
     };
     return valid_enemy_material(mesh, presentation.material_id) &&
+        (!presentation.splitjaw_battle || mesh == StockSplitjawMesh) &&
         (presentation.gauge_id ? valid_damage_enemy_id(presentation.gauge_id) &&
             std::abs(presentation.gauge_z) <= 4096 : presentation.gauge_z == 0) &&
         presentation.scale_percent >= 10 && presentation.scale_percent <= 250 &&
@@ -2719,7 +2721,7 @@ void Session::send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint3
 void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
                                       const EnemyVisual& enemy, std::uint32_t generation) {
     static_assert(EnemyOwnerHeader + 25 + sizeof(float) + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) +
-                  6 + 5 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
+                  6 + 5 + 1 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
     auto bytes = packet(Kind::enemy_presentation, generation);
     append(bytes, viewer_epoch);
     append(bytes, feed.revision);
@@ -2742,6 +2744,7 @@ void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std:
             append(bytes, assets->gauge_id);
             append(bytes, assets->gauge_z);
         }
+        if (assets->splitjaw_battle) append(bytes, SplitjawBattleMarker);
         if (const auto& poison = assets->poison) {
             append(bytes, static_cast<std::uint8_t>(poison->color));
             append_text(bytes, poison->socket);
@@ -3050,6 +3053,11 @@ const EnemyVisual* Session::receive_enemy_detail(EnemyFeed& feed, MapId expected
             std::uint8_t marker{};
             if (!reader.read(marker) || !reader.read(assets.gauge_id) || !assets.gauge_id ||
                 !reader.read(assets.gauge_z)) return nullptr;
+        }
+        if (!reader.empty() && *reader.current() == SplitjawBattleMarker) {
+            std::uint8_t marker{};
+            if (!reader.read(marker) || enemy->mesh != StockSplitjawMesh) return nullptr;
+            assets.splitjaw_battle = true;
         }
         if (!reader.empty()) {
             EnemyPoisonEffect poison{};

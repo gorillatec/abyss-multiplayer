@@ -4313,6 +4313,9 @@ void replicates_enemy_gauge(PeerId owner) {
         bad = packet;
         bad.bytes.pop_back();
         deliver(viewer, Host, bad);
+        bad = packet;
+        bad.bytes.push_back(4); // Splitjaw battle marker on a Croaker.
+        deliver(viewer, Host, bad);
         require(received() && *received() == *skin, "invalid ID, height and truncation leave the gauge hidden");
     }
     deliver(net.sessions[packet.peer], owner, packet);
@@ -4329,6 +4332,52 @@ void replicates_enemy_gauge(PeerId owner) {
     deliver(net.sessions[hidden.peer], owner, hidden);
     net.flush();
     require(received() && *received() == *skin, "hiding the gauge keeps the same body and material");
+}
+
+// Encounter changes ride reliable presentation updates. No track number or asset path is accepted.
+void replicates_splitjaw_battle(PeerId owner) {
+    Network net{A, B};
+    auto& source = net.sessions[owner];
+    auto& viewer = net.sessions[B];
+    if (owner != Host) net.sessions[Host].update(sample(Second), 0);
+    source.update(sample(First), 0);
+    viewer.update(sample(First), 0);
+    net.flush();
+    EnemyView view{First, {{7, std::string(StockSplitjawMesh), sample(First).pose, {7200, 7200}}}};
+    auto idle = std::make_shared<EnemyPresentation>();
+    idle->gauge_id = 1110;
+    idle->gauge_z = 230;
+    view.enemies.front().presentation = idle;
+    source.update_enemies(view, 0);
+    net.flush();
+    const auto received = [&]() { return viewer.visible_enemies().enemies.front().presentation; };
+    require(received() && *received() == *idle, "a stock gauge alone does not start battle music");
+    auto fight = std::make_shared<EnemyPresentation>(*idle);
+    fight->splitjaw_battle = true;
+    view.enemies.front().presentation = fight;
+    source.update_enemies(view, 20);
+    const auto start = take(source);
+    require(start.reliable && !source.next_packet(), "one reliable Splitjaw transition");
+    if (owner == Host) {
+        auto bad = start;
+        bad.bytes.push_back(start.bytes.back());
+        deliver(viewer, Host, bad);
+        require(*received() == *idle, "duplicate battle markers are invalid");
+    }
+    deliver(net.sessions[start.peer], owner, start);
+    net.flush();
+    require(*received() == *fight, "direct and delegated viewers enter the same fight");
+    view.enemies.front().presentation = std::make_shared<EnemyPresentation>(*fight);
+    source.update_enemies(view, 40);
+    require(!source.next_packet(), "no music heartbeat while the fight continues");
+    view.enemies.front().presentation = idle;
+    source.update_enemies(view, 60);
+    const auto stop = take(source);
+    require(stop.reliable && stop.bytes.size() + 1 == start.bytes.size() && !source.next_packet(),
+            "one byte extends the stock presentation only while fighting");
+    deliver(net.sessions[stop.peer], owner, stop);
+    net.flush();
+    require(*received() == *idle, "leaving clears the flag and preserves the stock gauge");
 }
 
 // Checks both stock colors, exact shader parameters, relay, and the reliable clear.
@@ -6990,6 +7039,8 @@ int main() {
     replicates_enemy_presentation();
     replicates_enemy_gauge(Host);
     replicates_enemy_gauge(A);
+    replicates_splitjaw_battle(Host);
+    replicates_splitjaw_battle(A);
     replicates_enemy_poison(Host);
     replicates_enemy_poison(A);
     replicates_enemy_death();

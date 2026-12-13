@@ -120,7 +120,8 @@ Load a playable map on each client. This helper applies a 60 FPS cap through the
 
 ## Stock coverage
 
-- Use v0.1.129 on both computers. Test the [creature checklist](animal-audit/README.md) in the same campaign. A displayed actor is only the first check. Compare the selected target, movement, damage, recovery, material, effects and audio before and after a rejoin.
+- Use matching builds on both computers. Test the [creature checklist](animal-audit/README.md) in the same campaign. A displayed actor is only the first check. Compare the selected target, movement, damage, recovery, material, effects and audio before and after a rejoin.
+- On Maps 08 and 20, keep the host outside the Splitjaw territory while the guest enters and attacks. Both games should switch to battle music once. Stay inside until the HP plate hides, then leave. Verify the local area track returns only after the last player leaves. Repeat with the host entering first. Compare shake near a stomp with a distant camera. Check that a cutscene or death keeps control of its own soundtrack.
 - On Jumping Rock (08) and Updraft Wasteland (20), approach a Crimson Splitjaw from opposite sides. Check that both logs show the same shared ID and only one creature attacks. Have the guest aim near the head, then the tail. Verify HP changes once per confirmed hit. Repeat from out of reach and behind cover. Compare the walk effects and turn animation on both screens. Leave the map during a pursuit and check that the original local creature resumes.
 - On Inverted Arbor (14), spread the party across the area and check that up to 32 nearby enemies appear. Revisit the sleeping groups on Maps 24, 25, 26, 28, 29, 41, 46 and 47. Check for active local duplicates, then leave multiplayer and verify that the original animals wake normally.
 

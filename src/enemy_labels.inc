@@ -5,11 +5,11 @@ struct Gauge {
     std::int16_t z{};
 };
 
-/// Follow BP_EnemyCoreLogic's actual ShowHPGauge/HideHPGauge decision, including passive enemies.
+/// Advertise eligibility only. The owner's camera and local show/hide state belong to that player.
 Gauge capture(AActor* actor, const Pose& mesh) {
     auto* plate = object_field(actor, L"BP_EnemyHPGaugeComponent");
-    if (!plate || plate->GetOuterPrivate() != actor || enemy_flag(plate, L"bHided") != false ||
-        enemy_flag(plate, L"bVisible") != true || enemy_flag(actor, L"bInitializedHPGauge") != true) return {};
+    if (!plate || plate->GetOuterPrivate() != actor || enemy_flag(actor, L"bEnableGauge") != true ||
+        enemy_flag(actor, L"bInitializedHPGauge") != true) return {};
     const AnimRow row{actor->GetClassPrivate(), actor};
     const auto id = animation_field<std::int32_t>(row, L"EnemyId", L"IntProperty").value_or(0);
     const auto offset = animation_field<float>(row, L"PlateOffsetZ", L"FloatProperty");
@@ -19,6 +19,40 @@ Gauge capture(AActor* actor, const Pose& mesh) {
     return {static_cast<std::uint16_t>(id), static_cast<std::int16_t>(std::lround(height))};
 }
 
+/// Find the viewer's own copy of a placement. Rescan only for missing or newly streamed actors.
+class Territories {
+    std::unordered_map<std::uint64_t, FWeakObjectPtr> sites_;
+    ULONGLONG next_scan_{};
+public:
+    bool contains(AActor* player, std::uint64_t key, const Pose& pose, ULONGLONG now) {
+        if (!key || !usable(player)) return false;
+        auto* world = player->GetWorld();
+        const auto resolve = [&]() -> AActor* {
+            const auto found = sites_.find(key);
+            auto* actor = found == sites_.end() ? nullptr : found->second.Get();
+            return usable(actor) && actor->GetWorld() == world ? static_cast<AActor*>(actor) : nullptr;
+        };
+        auto* site = resolve();
+        if (!site && now >= next_scan_) {
+            next_scan_ = now + 1000;
+            sites_.clear();
+            const auto remember = [&](UObject* spawner) {
+                if (!usable(spawner) || spawner->GetWorld() != world) return;
+                const auto path = spawner->GetPathName();
+                if (path.starts_with(MapDirectory)) sites_.try_emplace(guest_spawn_native::placement_key(path), enemy_identity(static_cast<AActor*>(spawner)));
+            };
+            // Hidden stock residents still know their original placement on the viewer.
+            for_each_enemy(player, world, [&](AActor* enemy) {
+                remember(authoritative_spawn_source(enemy, world));
+            });
+            if (!sites_.contains(key)) for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", remember,
+                [](AActor* site) { return static_cast<UObject*>(site)->GetWorld(); });
+            site = resolve();
+        }
+        return site && StockSpawnTerritory{}.contains(site, pose);
+    }
+};
+
 /// One stock screen-space gauge per visible enemy. The Blueprint supplies its font, name and animated HP bar.
 class Plate {
     static constexpr auto Type = L"/Game/MadeInAbyss/UI/HUD/WBP_EnemyHPGauge.WBP_EnemyHPGauge_C";
@@ -26,6 +60,7 @@ class Plate {
     PlayerHealth health_{};
     std::uint16_t id_{};
     ULONGLONG next_check_{};
+    ULONGLONG show_until_{}, next_territory_{};
     bool visible_{};
     std::uint8_t visibility_{255};
 
@@ -83,6 +118,9 @@ class Plate {
     }
 
 public:
+    /// Stock show is immediate. Leaving the territory or finishing a hit starts a two-second hold.
+    void reveal(ULONGLONG now) { show_until_ = now + 2000; }
+
     /// Detach only this replica's viewport child before retiring or changing worlds.
     void clear() {
         if (auto* widget = widget_.Get()) menu_ui::no_args(widget, L"/Script/UMG.Widget:RemoveFromParent");
@@ -90,8 +128,17 @@ public:
     }
 
     /// Update only the screen position every frame. Keep visibility tests and failed loads bounded.
-    void update(UObject* controller, AActor* replica, const EnemyPresentation* data, PlayerHealth hp, ULONGLONG now) {
+    void update(UObject* controller, AActor* replica, const EnemyPresentation* data, PlayerHealth hp, ULONGLONG now,
+                Territories& sites, AActor* player, const Pose& local) {
         if (!data || !data->gauge_id || hp.current <= 0 || !usable(controller) || !usable(replica)) {
+            if (id_ || show_until_) clear();
+            return;
+        }
+        if (now >= next_territory_) {
+            next_territory_ = now + 100;
+            if (sites.contains(player, data->gauge_site, local, now)) reveal(now);
+        }
+        if (now >= show_until_) {
             if (id_) clear();
             return;
         }

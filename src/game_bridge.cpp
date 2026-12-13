@@ -2395,7 +2395,8 @@ bool valid_remote_effect(const CharacterEffect& effect, bool local_enemy_notify 
                 (effect.socket == "base-R-Forearm" && reg_asset == "PS_Reg_Atk5_01.PS_Reg_Atk5_01");
         }();
     for (const auto* name : {&effect.socket, &effect.trail_start, &effect.trail_end}) {
-        if (local_enemy_notify && name == &effect.socket && stock_enemy_notify_socket(*name)) continue;
+        if (local_enemy_notify && stock_enemy_notify_socket(*name) &&
+            (name == &effect.socket || *name != "@00")) continue;
         if (name == &effect.socket && (notify_root || reg_socket || uses_stock_root_socket(effect) ||
                                        uses_stock_curse_socket(effect) || uses_stock_poison_socket(effect))) {
             continue;
@@ -2627,7 +2628,7 @@ bool enemy_clip_burst(std::string_view clip, std::string_view path) {
 /// Copies approved stock bursts directly from the local animation.
 void read_action_particles(ActionPlayback& playback, UObject* clip, const ActionAnimation& action,
                            bool silkfang_shot = false, bool (*extra_stock)(std::string_view) = nullptr,
-                           std::vector<ActionParticle>* enemy = nullptr, std::int32_t map = -1) {
+                           std::vector<ActionParticle>* enemy = nullptr, std::int32_t map = -1, UObject* body = nullptr) {
     const auto end = action_clip_end(action, playback.length);
     const auto rows = animation_rows({clip->GetClassPrivate(), clip}, L"Notifies", L"/Script/Engine.AnimNotifyEvent", 128);
     std::size_t count{};
@@ -2669,6 +2670,11 @@ void read_action_particles(ActionPlayback& playback, UObject* clip, const Action
                 attached = scalar(data.type, L"Attached", L"BoolProperty", sizeof(std::uint32_t), extent);
             }
             const bool detached = attached && !static_cast<FBoolProperty*>(attached)->GetPropertyValueInContainer(notify);
+            // UE4.25 uses the component transform when a local particle notify names a missing
+            // bone. Keep strict socket checks for network-supplied effects and paired trails.
+            if (enemy && body && !detached && socket != FName{} &&
+                type == L"/Script/Engine.AnimNotify_PlayParticleEffect" && !has_item_socket(body, socket))
+                effect.socket.clear();
             const float when = effect.asset == StockMiningDebris ? mining_impact_time(*at) : *at;
             ActionParticle cue{std::move(effect), when, detached};
             if (enemy) enemy->push_back(std::move(cue));
@@ -4005,6 +4011,8 @@ public:
             }
             const auto poison = enemy_poison::capture(candidate.actor);
             const auto gauge = enemy_labels::capture(candidate.actor, candidate.pose);
+            const auto site = gauge.id && source->spawn_anchor ?
+                guest_spawn_native::placement_key(source->last_placement) : 0;
             bool battle = false;
             if (candidate.mesh == StockSplitjawMesh && candidate.retry_spawner &&
                 candidate.actor->GetClassPrivate()->GetPathName() == SplitjawClass) {
@@ -4015,15 +4023,17 @@ public:
             }
             if (now >= source->next_presentation) {
                 source->next_presentation = now + 1000;
-                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, poison, gauge, battle, *source);
+                sample_presentation(candidate.actor, candidate.mesh_asset, candidate.mesh, poison, gauge, site, battle, *source);
             } else if ((source->presentation ? source->presentation->poison : std::nullopt) != poison ||
                        (source->presentation && source->presentation->splitjaw_battle) != battle ||
                        (source->presentation ? source->presentation->gauge_id != gauge.id ||
-                                               source->presentation->gauge_z != gauge.z : gauge.id != 0)) {
+                                               source->presentation->gauge_z != gauge.z ||
+                                               source->presentation->gauge_site != site : gauge.id != 0)) {
                 auto next = source->presentation ? *source->presentation : EnemyPresentation{};
                 next.poison = poison;
                 next.gauge_id = gauge.id;
                 next.gauge_z = gauge.z;
+                next.gauge_site = site;
                 next.splitjaw_battle = battle;
                 save_presentation(*source, std::move(next));
             }
@@ -4396,11 +4406,16 @@ public:
     }
 
     /// The local camera and stock HUD determine which advertised nameplates can be seen.
-    void update_labels(UObject* controller, ULONGLONG now) {
+    void update_labels(UObject* controller, ULONGLONG now, AActor* player = nullptr, const Pose& local = {}) {
         for (auto& [id, replica] : replicas_) {
             replica.label.update(controller, static_cast<AActor*>(replica.actor.Get()),
-                                 replica.presentation.get(), replica.health, now);
+                                 replica.presentation.get(), replica.health, now, territories_, player, local);
         }
+    }
+
+    void reveal_hit(std::uint32_t id, ULONGLONG now) {
+        const auto found = replicas_.find(id);
+        if (found != replicas_.end()) found->second.label.reveal(now);
     }
 
     /// Preserve the last visible stock bodies while the returning host supplies their replicas.
@@ -4426,6 +4441,7 @@ public:
             }
         }
         spawn_retries_.clear();
+        territories_ = {};
         if (keep_retry && retry_map_) {
             std::erase_if(sources_, [&](const Source& source) {
                 return std::ranges::none_of(survivors_, [&](const auto& saved) { return saved.enemy.id == source.id; });
@@ -4461,11 +4477,12 @@ private:
     /// Reads render distance, cues, and terminal pose from the live actor's stock components.
     static void sample_presentation(AActor* actor, UObject* mesh, std::string_view mesh_path,
                                     const std::optional<EnemyPoisonEffect>& poison, enemy_labels::Gauge gauge,
-                                    bool battle, Source& source) {
+                                    std::uint64_t site, bool battle, Source& source) {
         EnemyPresentation assets;
         assets.poison = poison;
         assets.gauge_id = gauge.id;
         assets.gauge_z = gauge.z;
+        assets.gauge_site = site;
         assets.splitjaw_battle = battle;
         assets.material_id = stock_material_id(actor, mesh_path);
         if (auto* body = object_field(actor, L"Mesh")) {
@@ -4825,7 +4842,7 @@ private:
                     if (replica.playback.length > 0.0f && incoming != replica.idle) {
                         read_enemy_sounds(replica, clip, *incoming);
                         const bool web = incoming->asset == "/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Shot.A_1070_Shot";
-                        read_action_particles(replica.playback, clip, *incoming, web, nullptr, &replica.bursts, sdk_map);
+                        read_action_particles(replica.playback, clip, *incoming, web, nullptr, &replica.bursts, sdk_map, body);
                         if (!pending && replica.health.current > 0.0f) {
                             replica.timed.read(clip, *incoming, *length, sdk_map);
                             if (replica.mesh == StockSplitjawMesh) replica.shake.read(clip, *incoming, *length);
@@ -5039,6 +5056,7 @@ private:
     }
 
     std::vector<Source> sources_; // Bounded current capture identities.
+    enemy_labels::Territories territories_;
     std::unordered_map<std::uint32_t, Replica> replicas_; // Owned guest visual actors.
     std::unordered_map<std::uint32_t, ULONGLONG> spawn_retries_; // A failing asset must not starve the rest of the current roster.
     EnemyView captured_; // Last roster and transforms to attach animation-only changes to.
@@ -7858,7 +7876,7 @@ struct GameBridge::Impl {
         guest_enemy_view.finish_transfers(enemies, now, [&](std::uint32_t id) {
             return enemy_mirror.visual_enemy(id, world) != nullptr;
         });
-        if (!party_hud_hidden) enemy_mirror.update_labels(controller, now);
+        if (!party_hud_hidden) enemy_mirror.update_labels(controller, now, actor, pose);
         if (authority.remote) update_viewer_bird(actor, world, local_peer, enemies, now);
         if (!bodies.empty() || !fallen_allies.empty()) sync_fallen_bodies(world, bodies);
         const auto host_player = std::find_if(remotes.begin(), remotes.end(),
@@ -7887,6 +7905,7 @@ struct GameBridge::Impl {
                 if (enemy) play_stock_contact(enemy, enemy_stock_impact(assets, effect.cue));
             }
             for (const auto& impact : hit_confirmations) {
+                if (!party_hud_hidden) enemy_mirror.reveal_hit(impact.hit.enemy, now);
                 auto* enemy = enemy_mirror.visual_enemy(impact.hit.enemy, world);
                 const auto* assets = presentation(impact.hit.enemy);
                 if (play_stock_contact(enemy ? enemy : actor, enemy_stock_impact(assets, impact.cue)) && log) {
@@ -8246,6 +8265,7 @@ struct GameBridge::Impl {
                 const auto confirmed_cue = cue_asset.empty() ? std::uint8_t{} : cue;
                 if (apply_enemy_hit(enemy, companion, hit, contact)) {
                     next_enemy_capture = 0;
+                    PlayerZeroEnemyTargets::alert_splitjaw(enemy, companion, world);
                     const SharedHitEffect effect{map, hit.hit.enemy, contact.point, stock_blood_rotation(contact.normal), confirmed_cue, blood, 1};
                     play_stock_impact(host, effect, blood_asset); // The host applied damage directly, outside the stock weapon effect.
                     play_stock_contact(usable(enemy) ? enemy : host, cue_asset);
@@ -8623,11 +8643,12 @@ struct GameBridge::Impl {
     }
 
     /// Reads only the exact host projectile terminal event on the game thread.
-    void on_projectile_end(UObject* receiver, UFunction* event) noexcept {
+    void on_projectile_end(UObject* receiver, UFunction* event, void* frame) noexcept {
         if (!active.load() || !enemy_capture.load() || game_thread.load() != GetCurrentThreadId() || !receiver || !event) return;
         static const FName destroyed(L"ReceiveDestroyed", FNAME_Add);
-        if (event->GetNamePrivate() != destroyed) return;
-        try { projectile_capture.observe_end(receiver, event); }
+        static const FName hit(L"ReceiveHit", FNAME_Add);
+        if (event->GetNamePrivate() != destroyed && event->GetNamePrivate() != hit) return;
+        try { projectile_capture.observe_end(receiver, event, frame); }
         catch (...) { /* The next host tick can still retire the unobserved instance. */ }
     }
 
@@ -8869,7 +8890,7 @@ void GameBridge::start() {
                     catch (...) { shared->report("A multiplayer menu action could not be completed."); }
                 }
                 shared->on_footstep(notify, frame, true);
-                shared->on_projectile_end(receiver, notify);
+                shared->on_projectile_end(receiver, notify, frame);
                 shared->on_enemy_death_fade(receiver, notify);
                 try { shared->watch_guest_target_damage(receiver, notify, frame, true); }
                 catch (...) { shared->native_enemy_receipts.clear(); }

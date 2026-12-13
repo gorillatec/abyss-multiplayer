@@ -52,7 +52,6 @@ class PlayerZeroEnemyTargets {
         MapId map{};
         std::uint32_t appearance{};
         bool strength_sucker{}; // This tree also approaches PlayerActor before combat.
-        bool splitjaw{}; // Owns PlayerActor only. The Party service always owns TargetActor.
         bool superseded{}; // Keep stock's new target for the rest of this guest admission.
     };
 
@@ -196,8 +195,8 @@ class PlayerZeroEnemyTargets {
             object_field(bird, L"Controller") != controller || object_field(controller, L"Pawn") != bird) return;
         auto* prior = static_cast<AActor*>(lease.prior.Get());
         auto* target = usable(prior) && prior->GetWorld() == bird->GetWorld() ? prior : nullptr;
-        if (!lease.splitjaw && blackboard_target(controller) == guest) blackboard_target(controller, target, true);
-        if ((lease.strength_sucker || lease.splitjaw) && blackboard_target(controller, nullptr, false, L"PlayerActor") == guest) {
+        if (blackboard_target(controller) == guest) blackboard_target(controller, target, true);
+        if (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") == guest) {
             blackboard_target(controller, target, true, L"PlayerActor");
         }
     }
@@ -205,17 +204,6 @@ class PlayerZeroEnemyTargets {
     /// Measures proximity without running native queries for distant players.
     static float distance(Pose enemy, Pose target) {
         return std::hypot(enemy.x - target.x, enemy.y - target.y, enemy.z - target.z);
-    }
-
-    /// Keep feeding and QTEs native. A HuntingArea may remain assigned even while pursuing a Party member.
-    static bool splitjaw_pursuing(AActor* enemy, UObject* controller, AActor* guest, UWorld* world) {
-        constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
-        auto* spawner = ordinary_enemy_spawner(enemy, world);
-        return spawner && specialized_resident(spawner, enemy, world) && spawner_tracks_enemy(spawner, enemy) &&
-               enemy_flag(enemy, L"bHidden") == false && enemy_flag(guest, L"bHidden") == false &&
-               native_float(enemy, health).value_or(0.0f) > 0.0f && native_float(guest, health).value_or(0.0f) > 0.0f &&
-               distance(actor_pose(enemy), actor_pose(guest)) < CandidateRadius &&
-               blackboard_target(controller) == guest && blackboard_target(controller, nullptr, false, L"EatTarget") == nullptr;
     }
 
     /// Compares the host with the closest eligible guest under the exact stock attack conditions.
@@ -238,6 +226,32 @@ class PlayerZeroEnemyTargets {
     }
 
 public:
+    /// Finish a long passive patrol turn after a confirmed guest hit. PlayerActor is shared by
+    /// unrelated blackboards. The native Party service and the per-enemy TargetActor own combat.
+    static void alert_splitjaw(AActor* enemy, AActor* guest, UWorld* world) {
+        if (!usable(guest) || !stock_splitjaw_target_candidate(enemy) ||
+            !ordinary_enemy(enemy, world) || !enemy_has_no_qte(enemy) ||
+            native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) <= 0) return;
+        auto* controller = object_field(enemy, L"Controller");
+        if (!controller || object_field(controller, L"Pawn") != enemy ||
+            blackboard_target(controller, nullptr, false, L"EatTarget") != nullptr) return;
+        const auto target = blackboard_target(controller);
+        if (!target || (*target && *target != guest)) return;
+        auto* anim = animation_object(object_field(enemy, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        auto* clip = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+        if (!clip || !splitjaw_patrol(clip->GetPathName())) return;
+        // The stock AI waits for the montage's end notification. Cancelling it strands the task.
+        auto* speed = function(L"/Script/Engine.AnimInstance:Montage_SetPlayRate", 2, 16);
+        if (!speed || !anim->IsA(static_cast<UClass*>(speed->GetOuterPrivate()))) return;
+        auto* field = scalar(speed, L"Montage", L"ObjectProperty", sizeof(clip), speed->GetParmsSize());
+        auto* rate = scalar(speed, L"NewPlayRate", L"FloatProperty", sizeof(float), speed->GetParmsSize());
+        if (!field || !rate) return;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *field->ContainerPtrToValuePtr<UObject*>(frame.data()) = clip;
+        *rate->ContainerPtrToValuePtr<float>(frame.data()) = 3.f;
+        anim->ProcessEvent(speed, frame.data());
+    }
+
     /// Avoids reading every native pawn between blackboard scans.
     bool needs_scan(ULONGLONG now) const { return now >= next_scan_; }
 
@@ -296,18 +310,6 @@ public:
             }
             if (lease.superseded) continue;
             auto* controller = lease.controller.Get();
-            if (lease.splitjaw) {
-                const bool owned = usable(controller) && object_field(bird, L"Controller") == controller &&
-                    object_field(controller, L"Pawn") == bird && blackboard_target(controller, nullptr, false, L"PlayerActor") == guest->pawn;
-                if (!owned) {
-                    lease.superseded = true;
-                } else if (lease.prior.Get() != host || !stock_splitjaw_target_candidate(bird) ||
-                           !splitjaw_pursuing(bird, controller, guest->pawn, world)) {
-                    release(lease);
-                    lease.enemy = FWeakObjectPtr{};
-                }
-                continue;
-            }
             if (!usable(controller) || object_field(bird, L"Controller") != controller ||
                 object_field(controller, L"Pawn") != bird || blackboard_target(controller) != guest->pawn ||
                 (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") != guest->pawn)) {
@@ -333,9 +335,8 @@ public:
         const auto prior = enemy_identity(host);
         if (prior.Get() != host) return;
         visit([&](AActor* bird) {
-            const bool splitjaw = stock_splitjaw_target_candidate(bird);
             const bool strength_sucker = stock_strength_sucker_target_candidate(bird);
-            if (leases_.size() >= MaxSharedEnemies || (!splitjaw && !strength_sucker && !stock_talon_bird_target_candidate(bird)) ||
+            if (leases_.size() >= MaxSharedEnemies || (!strength_sucker && !stock_talon_bird_target_candidate(bird)) ||
                 std::any_of(leases_.begin(), leases_.end(), [&](const Lease& lease) { return lease.enemy.Get() == bird; })) return;
             const auto position = actor_pose(bird);
             // The broad phase only avoids querying stock attack points on distant birds.
@@ -344,26 +345,6 @@ public:
             }) || !ordinary_enemy(bird, world)) return;
             auto* controller = object_field(bird, L"Controller");
             if (!controller || object_field(controller, L"Pawn") != bird) return;
-            if (splitjaw) {
-                const auto selected = blackboard_target(controller);
-                const auto guest = std::find_if(guests.begin(), guests.end(), [&](const Candidate& candidate) {
-                    return selected == candidate.pawn;
-                });
-                if (guest == guests.end() || blackboard_target(controller, nullptr, false, L"PlayerActor") != host ||
-                    !splitjaw_pursuing(bird, controller, guest->pawn, world) || !between_attacks(bird)) return;
-                const auto enemy = enemy_identity(bird);
-                const auto owner = enemy_identity(static_cast<AActor*>(controller));
-                const auto victim = enemy_identity(guest->pawn);
-                if (enemy.Get() != bird || owner.Get() != controller || victim.Get() != guest->pawn) return;
-                leases_.push_back({enemy, owner, prior, victim, guest->peer, guest->map, guest->appearance, false, true});
-                if (!blackboard_target(controller, guest->pawn, true, L"PlayerActor") ||
-                    blackboard_target(controller, nullptr, false, L"PlayerActor") != guest->pawn ||
-                    blackboard_target(controller) != guest->pawn) {
-                    release(leases_.back());
-                    leases_.pop_back();
-                } else if (log) log("Splitjaw pursuit follows the guest selected by the stock Party service.");
-                return;
-            }
             if (blackboard_target(controller) != host ||
                 (strength_sucker && (blackboard_target(controller, nullptr, false, L"PlayerActor") != host ||
                                      blackboard_target(controller, nullptr, false, L"TargetFood") != nullptr)) ||

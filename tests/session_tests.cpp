@@ -4299,16 +4299,17 @@ void replicates_enemy_gauge(PeerId owner) {
     auto shown = std::make_shared<EnemyPresentation>(*skin);
     shown->gauge_id = 1191;
     shown->gauge_z = 218;
+    shown->gauge_site = 0xf23322ccddeeff11ull;
     view.enemies.front().presentation = shown;
     source.update_enemies(view, 20);
     const auto packet = take(source);
     require(packet.reliable && !source.next_packet(), "showing a gauge sends a single reliable presentation");
     if (owner == Host) {
         auto bad = packet;
-        bad.bytes.back() = 127;
+        bad.bytes[bad.bytes.size() - 9] = 127;
         deliver(viewer, Host, bad);
         bad = packet;
-        bad.bytes[bad.bytes.size() - 3] = 255;
+        bad.bytes[bad.bytes.size() - 11] = 255;
         deliver(viewer, Host, bad);
         bad = packet;
         bad.bytes.pop_back();
@@ -4327,8 +4328,8 @@ void replicates_enemy_gauge(PeerId owner) {
     view.enemies.front().presentation = skin;
     source.update_enemies(view, 60);
     const auto hidden = take(source);
-    require(hidden.reliable && hidden.bytes.size() + 5 == packet.bytes.size() && !source.next_packet(),
-            "a visible gauge costs five bytes without changing the roster");
+    require(hidden.reliable && hidden.bytes.size() + 13 == packet.bytes.size() && !source.next_packet(),
+            "an eligible gauge sends its site once without changing movement packets");
     deliver(net.sessions[hidden.peer], owner, hidden);
     net.flush();
     require(received() && *received() == *skin, "hiding the gauge keeps the same body and material");
@@ -6449,6 +6450,25 @@ void replicates_stock_projectiles() {
     require(stops.size() == 1 && std::get<StockProjectileStop>(stops.front().event).id == strand.id &&
             std::get<StockProjectileStop>(stops.front().event).kind == StockProjectileEnd::remove,
             "native strand teardown removes only the previously launched effect");
+
+    StockProjectileSpawn bubble{3, StockProjectileKind::croaker_bubble, sample(First, 20, {800, 0, 0}).pose, 1000};
+    auto bad_bubble = bubble;
+    bad_bubble.lifetime_ms = 1001;
+    require(!host.publish_projectile_spawn(First, bad_bubble), "Croaker flight ends before the delayed actor cleanup");
+    bad_bubble = bubble;
+    bad_bubble.pose.velocity = {};
+    require(!host.publish_projectile_spawn(First, bad_bubble), "reject a stopped Croaker bubble");
+    bad_bubble.pose.velocity.x = 1001;
+    require(!host.publish_projectile_spawn(First, bad_bubble), "reject speeds above ProjectileMovement.MaxSpeed");
+    require(host.publish_projectile_spawn(First, bubble) &&
+            host.publish_projectile_stop(First, {3, StockProjectileEnd::impact, {12, 24, 48}}),
+            "the map owner reports Croaker launch and contact");
+    net.flush();
+    const auto flight = viewer.take_projectile_events();
+    require(flight.size() == 2 &&
+            std::get<StockProjectileSpawn>(flight.front().event).kind == StockProjectileKind::croaker_bubble &&
+            std::get<StockProjectileStop>(flight.back().event).kind == StockProjectileEnd::impact,
+            "Croaker bubble keeps its kind and terminal effect in order");
 }
 
 // A natural guest detection is a bounded same-world request carrying only a placement key.

@@ -301,7 +301,7 @@ bool valid_enemy_presentation(const EnemyPresentation& presentation, std::string
     return valid_enemy_material(mesh, presentation.material_id) &&
         (!presentation.splitjaw_battle || mesh == StockSplitjawMesh) &&
         (presentation.gauge_id ? valid_damage_enemy_id(presentation.gauge_id) &&
-            std::abs(presentation.gauge_z) <= 4096 : presentation.gauge_z == 0) &&
+            std::abs(presentation.gauge_z) <= 4096 : !presentation.gauge_z && !presentation.gauge_site) &&
         presentation.scale_percent >= 10 && presentation.scale_percent <= 250 &&
         (!presentation.poison || valid_enemy_poison_effect(*presentation.poison)) &&
         presentation.max_draw_distance >= 0.0f && valid_scalar(presentation.max_draw_distance, MaxEnemyDrawDistance) &&
@@ -538,8 +538,11 @@ bool valid_projectile_spawn(const StockProjectileSpawn& spawn) {
         return spawn.lifetime_ms <= MaxStockStrandLifetimeMs && valid_scalar(spawn.strand_pitch, 90.0f) &&
                pose.velocity.x == 0.0f && pose.velocity.y == 0.0f && pose.velocity.z == 0.0f;
     }
+    const auto speed = std::hypot(pose.velocity.x, pose.velocity.y, pose.velocity.z);
+    if (spawn.kind == StockProjectileKind::croaker_bubble)
+        return spawn.lifetime_ms <= 1000 && speed > 0 && speed <= 1000.f;
     return spawn.kind == StockProjectileKind::vine_seed && spawn.lifetime_ms <= MaxStockProjectileLifetimeMs &&
-           std::hypot(pose.velocity.x, pose.velocity.y, pose.velocity.z) <= MaxProjectileSpeed;
+           speed <= MaxProjectileSpeed;
 }
 
 /// Identifies the two reliable host-only stock visual events.
@@ -2721,7 +2724,7 @@ void Session::send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint3
 void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
                                       const EnemyVisual& enemy, std::uint32_t generation) {
     static_assert(EnemyOwnerHeader + 25 + sizeof(float) + (MaxEnemyContactCue + 3) * (MaxAssetPath + 1) +
-                  6 + 5 + 1 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
+                  6 + 13 + 1 + MaxEnemyPoisonSocket + 26 * sizeof(float) <= MaxPacket);
     auto bytes = packet(Kind::enemy_presentation, generation);
     append(bytes, viewer_epoch);
     append(bytes, feed.revision);
@@ -2743,6 +2746,7 @@ void Session::send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std:
             append(bytes, EnemyGaugeMarker);
             append(bytes, assets->gauge_id);
             append(bytes, assets->gauge_z);
+            append(bytes, assets->gauge_site);
         }
         if (assets->splitjaw_battle) append(bytes, SplitjawBattleMarker);
         if (const auto& poison = assets->poison) {
@@ -3052,7 +3056,7 @@ const EnemyVisual* Session::receive_enemy_detail(EnemyFeed& feed, MapId expected
         if (!reader.empty() && *reader.current() == EnemyGaugeMarker) {
             std::uint8_t marker{};
             if (!reader.read(marker) || !reader.read(assets.gauge_id) || !assets.gauge_id ||
-                !reader.read(assets.gauge_z)) return nullptr;
+                !reader.read(assets.gauge_z) || !reader.read(assets.gauge_site)) return nullptr;
         }
         if (!reader.empty() && *reader.current() == SplitjawBattleMarker) {
             std::uint8_t marker{};

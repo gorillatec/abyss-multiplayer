@@ -362,14 +362,16 @@ struct EnemyPresentation {
     std::optional<EnemyPoisonEffect> poison; ///< Observed native particle active on the live actor.
     std::uint8_t scale_percent{100}; ///< Uniform world-space mesh scale, sent only on appearance changes.
     std::uint16_t material_id{}; ///< Local stock material lookup when two species share a body.
-    std::uint16_t gauge_id{}; ///< Native EnemyId while the stock nameplate is shown. Zero hides it.
+    std::uint16_t gauge_id{}; ///< Native EnemyId on actors that support a stock nameplate.
     std::int16_t gauge_z{}; ///< Height in centimeters above the replicated mesh origin.
+    std::uint64_t gauge_site{}; ///< Stock placement key, never a remote object path.
     bool splitjaw_battle{}; ///< Map owner's stock encounter state. Audio stays local.
     bool operator==(const EnemyPresentation& other) const {
         return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
             death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance &&
             poison == other.poison && scale_percent == other.scale_percent && material_id == other.material_id &&
-            gauge_id == other.gauge_id && gauge_z == other.gauge_z && splitjaw_battle == other.splitjaw_battle;
+            gauge_id == other.gauge_id && gauge_z == other.gauge_z && gauge_site == other.gauge_site &&
+            splitjaw_battle == other.splitjaw_battle;
     }
 };
 
@@ -455,6 +457,33 @@ inline StockSpawnerPlacement stock_spawner_placement(std::wstring_view name) {
 
 /// Custom spawners keep their own timers, selection and event callbacks. Only share an existing resident.
 enum class ResidentSpawner { none, simple, blueprint, kassho, reinforcement, qte };
+
+/// Authored noncombat Splitjaw turns and watch animation. Never interrupt a strike or feeding.
+inline bool splitjaw_patrol(std::wstring_view clip) {
+    return clip == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Lt.AM_1110_Wait_Turn_Lt" ||
+           clip == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Rt.AM_1110_Wait_Turn_Rt" ||
+           clip == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Watch.AM_1110_Watch";
+}
+
+/// Ordinary attacks observed in overlapping host and guest replays. Exclude scripted subdirectories.
+inline bool pausable_enemy_attack(std::wstring_view path) {
+    constexpr std::wstring_view root = L"/Game/MadeInAbyss/Enemies/";
+    if (path.substr(0, root.size()) != root) return false;
+    path.remove_prefix(root.size());
+    const auto dot = path.find(L'.');
+    const auto asset = path.substr(0, dot);
+    if (dot == path.npos || path.substr(dot + 1) != asset.substr(asset.rfind(L'/') + 1)) return false;
+    constexpr std::wstring_view verified[] = {
+        L"1040Oryx/Montages/AM_1040_Attack5", L"1130Kuongatari/Montages/AM_1130_Attack1_Start",
+        L"1180Fuchiitachi/Montages/AM_1180_Attack", L"1210Hachidori/Montages/AM_1210_Attack1",
+        L"1210Hachidori/Montages/AM_1210_Attack2", L"1270Wolf/Montages/AM_1270_Attack5",
+        L"1280Kame/Montages/AM_1280_Attack5_Start", L"1280Kame/Montages/AM_1280_Attack5_Loop",
+        L"1280Kame/Montages/AM_1280_Attack5_End",
+        L"1400Tsurufurisou/Montages/AM_1400_Attack", L"1410Tsurufurisou/Montages/AM_1410_Attack"
+    };
+    for (const auto name : verified) if (asset == name) return true;
+    return false;
+}
 
 /// The exit is already retiring. Suspending its local duplicate must not request another spawn.
 inline constexpr std::wstring_view CroakerExit =
@@ -741,7 +770,7 @@ inline constexpr std::uint16_t MaxStockProjectileLifetimeMs = 3000; ///< Native 
 inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Silkfang ground strand lifetime.
 
 /// Identifies an approved stock visual without a network-provided asset or class path.
-enum class StockProjectileKind : std::uint8_t { vine_seed = 1, silkfang_strand = 2 };
+enum class StockProjectileKind : std::uint8_t { vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3 };
 enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
 
 /// Starts a stock visual from the host's measured motion; gameplay stays on the host.

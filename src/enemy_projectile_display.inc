@@ -1,5 +1,11 @@
 /// Draws stock projectiles from the host's launch and stop without creating damage actors on guests.
 class EnemyProjectileDisplay {
+    static constexpr std::string_view Bubble =
+        "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumLoop.PS_Ene1190_SputumLoop";
+    static constexpr std::string_view BubbleHit =
+        "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumHit.PS_Ene1190_SputumHit";
+    static constexpr std::string_view BubbleEnd =
+        "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1090_Sputum.PS_Ene1090_Sputum";
     static constexpr std::string_view Seed =
         "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Seed.PS_Ene1370_Seed";
     static constexpr std::string_view Landing =
@@ -84,6 +90,7 @@ class EnemyProjectileDisplay {
     ULONGLONG next_tangent_{}; // Samples the local strand curve at 20 Hz.
     bool reported_seed_{}; // One successful stock launch diagnostic per kind and appearance.
     bool reported_strand_{};
+    bool reported_bubble_{};
 
 public:
     /// Removes the module's detached effects on map change or loss of host authority.
@@ -94,7 +101,7 @@ public:
         map_ = 0;
         appearance_ = 0;
         next_tangent_ = 0;
-        reported_seed_ = reported_strand_ = false;
+        reported_seed_ = reported_strand_ = reported_bubble_ = false;
     }
 
     /// Presents new launches and moves their stock emitters until a verified stop or expiry.
@@ -112,12 +119,14 @@ public:
             if (row.map != map) continue;
             if (const auto* launch = std::get_if<StockProjectileSpawn>(&row.event)) {
                 const bool strand = launch->kind == StockProjectileKind::silkfang_strand;
-                if ((!strand && launch->kind != StockProjectileKind::vine_seed) || shots_.size() >= MaxStockProjectiles * 2 ||
+                const bool bubble = launch->kind == StockProjectileKind::croaker_bubble;
+                if ((!strand && !bubble && launch->kind != StockProjectileKind::vine_seed) || shots_.size() >= MaxStockProjectiles * 2 ||
                     std::any_of(shots_.begin(), shots_.end(), [&](const Shot& shot) { return shot.id == launch->id; })) continue;
                 const auto& pose = launch->pose;
                 const auto horizontal = std::hypot(pose.velocity.x, pose.velocity.y);
                 const auto pitch = strand ? launch->strand_pitch : std::atan2(pose.velocity.z, horizontal) / DegreesToRadians;
-                auto* emitter = spawn_stock_particle(player, strand ? Strand : Seed, {pose.x, pose.y, pose.z}, {pitch, pose.yaw, 0.0f});
+                auto* emitter = spawn_stock_particle(player, strand ? Strand : bubble ? Bubble : Seed,
+                                                     {pose.x, pose.y, pose.z}, {pitch, pose.yaw, 0.0f});
                 if (!emitter) continue;
                 FWeakObjectPtr identity;
                 identity = emitter;
@@ -127,17 +136,21 @@ public:
                 }
                 shots_.push_back({launch->id, launch->kind, identity, pose, now, now + launch->lifetime_ms});
                 if (strand) bend_strand(emitter, 0);
-                auto& reported = strand ? reported_strand_ : reported_seed_;
+                auto& reported = strand ? reported_strand_ : bubble ? reported_bubble_ : reported_seed_;
                 if (log && !reported) {
                     reported = true;
                     log(strand ? "Guest displayed an authoritative Silkfang strand." :
+                        bubble ? "Guest displayed a Valley Croaker bubble." :
                                  "Guest displayed an authoritative Vine-stopper projectile.");
                 }
             } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
                 const auto shot = std::find_if(shots_.begin(), shots_.end(), [&](const Shot& active) { return active.id == stop->id; });
                 if (shot == shots_.end()) continue;
                 retire(shot->emitter.Get());
-                if (shot->kind == StockProjectileKind::vine_seed &&
+                if (shot->kind == StockProjectileKind::croaker_bubble && stop->kind != StockProjectileEnd::remove) {
+                    spawn_stock_particle(player, stop->kind == StockProjectileEnd::impact ? BubbleHit : BubbleEnd,
+                                         stop->position, {});
+                } else if (shot->kind == StockProjectileKind::vine_seed &&
                     (stop->kind == StockProjectileEnd::impact || stop->kind == StockProjectileEnd::vanish)) {
                     spawn_stock_particle(player, stop->kind == StockProjectileEnd::impact ? Landing : Unexploded,
                                          stop->position, {});

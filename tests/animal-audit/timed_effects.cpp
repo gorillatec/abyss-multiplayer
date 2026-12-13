@@ -53,7 +53,8 @@ std::string item_name(const std::string& path) { return path; }
 bool usable(UObject* obj) { return obj != nullptr; }
 bool enemy_notify_visible(AnimRow, int map) { return map != 38 && map >= 0; }
 bool valid_remote_effect(const CharacterEffect& effect, bool local) {
-    return local && effect.instance && stock_enemy_notify_socket(effect.socket);
+    return local && effect.instance && (effect.trail_start.empty() ? stock_enemy_notify_socket(effect.socket) :
+        stock_enemy_notify_socket(effect.trail_start) && stock_enemy_notify_socket(effect.trail_end));
 }
 
 struct RemoteEffectSlot {
@@ -61,10 +62,14 @@ struct RemoteEffectSlot {
     UObject* component{};
 };
 int spawned{}, stopped{};
+int trails_stopped{};
 std::vector<float> offsets;
 UObject* owned_effect_component(const RemoteEffectSlot& slot) { return slot.component; }
 bool destroy_visual_emitter(UObject*, UObject*) { ++stopped; return true; }
-void stop_remote_effect(RemoteEffectSlot& slot) { slot = {}; }
+void stop_remote_effect(RemoteEffectSlot& slot) {
+    if (slot.component) ++trails_stopped;
+    slot = {};
+}
 bool spawn_remote_effect(RemoteEffectSlot& slot, AActor* actor, const CharacterEffect& effect) {
     check(!slot.component);
     offsets.push_back(effect.location[1]);
@@ -140,4 +145,19 @@ int main() {
     event.fields[L"Duration"] = -1.f;
     play(8);
     check(spawned == 6);
+
+    event.fields[L"Duration"] = 1.5f;
+    type.path = L"/Script/Engine.AnimNotifyState_Trail";
+    clip.path = L"/Game/MadeInAbyss/Enemies/1070Gokouge/Animations/A_1070_Attack2.A_1070_Attack2";
+    action.asset = item_name(clip.path);
+    particle.path = L"/Game/MadeInAbyss/Effects/Enemy/1070/PS_Ene1070_Trail_01.PS_Ene1070_Trail_01";
+    state.fields[L"FirstSocketName"] = FName{"base-L-Front"};
+    state.fields[L"SecondSocketName"] = FName{"base-L-End"};
+    state.fields[L"WidthScaleMode"] = std::uint8_t{1};
+    state.fields[L"WidthScaleCurve"] = FName{"UnhandledCurve"};
+    play(8);
+    check(spawned == 6);
+    state.fields[L"WidthScaleCurve"] = FName{};
+    play(8);
+    check(spawned == 7 && trails_stopped == 1 && stopped == 6);
 }

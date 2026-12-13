@@ -604,7 +604,7 @@ class GuestEnemyView {
     }
 
     /// Never pause every montage or restart an attack that was already stopped by the game.
-    static bool set_croaker_pause(UObject* anim, UObject* clip, bool pause) {
+    static bool set_action_pause(UObject* anim, UObject* clip, bool pause) {
         if (!usable(anim) || !usable(clip) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage") != clip) return false;
         auto* query = function(L"/Script/Engine.AnimInstance:Montage_IsPlaying", 2, 16);
@@ -640,7 +640,7 @@ class GuestEnemyView {
         const auto current = components_of(actor, same ? controller : nullptr);
         if (same && saved.paused_clip.Get() && current[0] == saved.components[0]) {
             auto* anim = animation_object(current[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
-            if (anim == saved.paused_anim.Get()) set_croaker_pause(anim, saved.paused_clip.Get(), false);
+            if (anim == saved.paused_anim.Get()) set_action_pause(anim, saved.paused_clip.Get(), false);
         }
         for (std::size_t index = 0; index < current.size(); ++index) {
             if (current[index] && current[index] == saved.components[index] && saved.ticks[index]) {
@@ -662,19 +662,19 @@ class GuestEnemyView {
     }
 
     /// Confirm every live notify on the specific passive montage before suspending its duplicate.
-    static bool safe_pose(const Api& api, std::wstring_view clip, UObject* anim, UObject* active, bool croaker) {
+    static bool safe_pose(const Api& api, std::wstring_view clip, UObject* anim, UObject* active, bool croaker, bool ozen) {
         const auto playing = api.montage(anim);
         if (!playing) return false;
         if (!*playing) return true;
         // UE keeps IsAnyMontagePlaying set during blend-out even after clearing the active montage.
-        if (active ? clip.empty() || active->GetPathName() != clip : !croaker) return false;
+        if (active ? clip.empty() || active->GetPathName() != clip : ozen) return false;
         /// A combat notify from a preceding blended-out montage must already have ended.
         auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
                                anim->GetClassPrivate()->GetPropertiesSize());
         if (!notifies) return false;
         if (!notifies->ContainerPtrToValuePtr<FScriptArray>(anim)->Num()) return true;
         // Some sleep loops keep a timed cosmetic emitter active for the full clip.
-        if (active && !passive_enemy_montage(clip)) return false;
+        if (active ? !passive_enemy_montage(clip) : !croaker) return false;
         const auto states = animation_rows({anim->GetClassPrivate(), anim}, L"ActiveAnimNotifyState",
                                            L"/Script/Engine.AnimNotifyEvent", 16);
         if (states.count <= 0) return false;
@@ -730,13 +730,7 @@ class GuestEnemyView {
         std::wstring_view passive = sleep ? sleep : L"";
         // The Splitjaw can spend the whole encounter in nine-second patrol turns.
         // These stock clips contain only audio. Active notify states still veto suspension.
-        if (!ozen && active && type == SplitjawClass) {
-            constexpr const wchar_t* turns[] = {
-                L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Lt.AM_1110_Wait_Turn_Lt",
-                L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Rt.AM_1110_Wait_Turn_Rt",
-                L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Watch.AM_1110_Watch"};
-            for (const auto* path : turns) if (patrol == path) passive = path;
-        }
+        if (!ozen && type == SplitjawClass && splitjaw_patrol(patrol)) passive = patrol;
         if (!ozen && passive_enemy_montage(patrol)) passive = patrol;
         if (ozen) {
             // Wait out an attack, grab or other active montage before transferring presentation.
@@ -746,9 +740,10 @@ class GuestEnemyView {
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle3.AM_1650_Idle3"};
             for (const auto* path : idle) if (patrol == path) passive = path;
         }
-        const bool park = croaker && pausable_croaker_action(patrol);
+        const bool park = !ozen && ((croaker && pausable_croaker_action(patrol)) ||
+                          (pausable_enemy_attack(patrol) && enemy_has_no_qte(actor)));
         if (!health || *health <= 0.0f || !collision || !api.set_tick.field ||
-            (!park && !safe_pose(api, passive, anim, active, croaker)) ||
+            (!park && !safe_pose(api, passive, anim, active, croaker, ozen)) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         const auto running = api.running(saved.brain);
@@ -794,7 +789,7 @@ class GuestEnemyView {
             saved.paused_anim = anim;
             saved.paused_clip = active;
             if (saved.paused_anim.Get() != anim || saved.paused_clip.Get() != active ||
-                !set_croaker_pause(anim, active, true)) {
+                !set_action_pause(anim, active, true)) {
                 api.unlock(api.library, anim);
                 saved_.pop_back();
                 return;
@@ -996,6 +991,7 @@ public:
         }
         if (world_ != world) clear();
         if (now < next_scan_) return;
+        const bool first_scan = next_scan_ == 0;
         world_ = world;
         next_scan_ = now + 250;
         if (intercepting_spawns) {
@@ -1025,6 +1021,11 @@ public:
             const auto prior = saved_.size();
             suppress(api, actor);
             if (saved_.size() > prior) retained.insert(actor);
+            else if (first_scan && enemy_flag(actor, L"bHidden") == false) {
+                // A handoff can land between the loop and end of a stock attack. Give the
+                // new montage one tick to bind before returning to the normal 250 ms census.
+                next_scan_ = now + 1;
+            }
         })) clear();
     }
 

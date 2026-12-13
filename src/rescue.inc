@@ -54,7 +54,7 @@
         }
         const auto hp = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         auto* status = status_manager(player);
-        if (!status || !hp || *hp > 0 || !rescue_pose.movement.acquire(player)) return false;
+        if (!status || !hp || *hp > 0 || !rescue_pose.movement.acquire(player, true)) return false;
         if (++rescue_serial == 0) ++rescue_serial;
         rescue_id = rescue_serial;
         rescue_expires = game_time_ms() + RescueWindowMs;

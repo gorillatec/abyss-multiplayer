@@ -1,5 +1,5 @@
-/// Temporary defense by the current map simulator. A retained party never enters the
-/// simulator's native Party array, supporter HUD slots, inventory or save records.
+/// A surviving player lends vacant native Party slots to the deceased player's supporters.
+/// The original network owner and the local saved HiredSupporter list remain unchanged.
 class CompanionGuards {
     struct Attack {
         ActionAnimation clip;
@@ -13,6 +13,8 @@ class CompanionGuards {
         Pose pose{}, waypoint{};
         ULONGLONG sampled{}, next_path{}, next_attack{}, contact{}, finish{}, blocked_until{};
         std::uint32_t blocked{};
+        ULONGLONG next_native{};
+        bool lost_fallen{};
         std::shared_ptr<const ActionAnimation> playing;
     };
     /// Dispatch at most one path request per frame. The oldest waiting slot goes first.
@@ -26,10 +28,182 @@ class CompanionGuards {
     CompanionDisplay display_;
     std::unordered_map<PeerId, Party> parties_;
     std::unordered_map<std::uint16_t, Attack> attacks_;
-    UWorld* world_{};
+    FWeakObjectPtr player_; // The possessed pawn scopes all transient actor and fallback state.
     MapId map_{};
     ULONGLONG next_profile_{};
     bool reported_{};
+
+    /// Save only weak identities and a separate action sampler for a temporary local supporter.
+    struct Borrowed {
+        PeerId peer{};
+        std::uint32_t appearance{}, instance{};
+        std::uint16_t id{}, sequence{};
+        std::size_t remote_slot{};
+        FWeakObjectPtr mode{}, leader{};
+        CompanionCapture::Slot capture;
+        Pose pose{};
+        ULONGLONG next_sample{};
+        std::shared_ptr<const ActionAnimation> action;
+        bool matches(const RemotePlayer& party, std::size_t slot) const {
+            const auto& row = party.companions[slot];
+            return peer == party.peer && appearance == party.appearance && remote_slot == slot &&
+                   id == row.stock_id && instance == row.instance;
+        }
+    };
+    std::array<Borrowed, MaxStockCompanions> borrowed_{};
+    ULONGLONG next_admission_{};
+
+    /// Reject a slot reserved in the save even when its local pawn has not finished spawning.
+    static bool seat_available(UWorld* world, std::size_t seat) {
+        auto* game = object_field(world, L"OwningGameInstance");
+        if (!game || seat >= MaxStockCompanions) return false;
+        auto* prop = scalar(game, L"HiredSupporter", L"ArrayProperty", sizeof(FScriptArray),
+                            game->GetClassPrivate()->GetPropertiesSize());
+        auto* inner = prop ? static_cast<FArrayProperty*>(prop)->GetInner() : nullptr;
+        if (!inner || inner->GetClass().GetFName().ToString() != L"IntProperty" || inner->GetElementSize() != sizeof(int)) return false;
+        const auto* list = prop->ContainerPtrToValuePtr<FScriptArray>(game);
+        return list->Num() > static_cast<int>(seat) && list->Num() <= static_cast<int>(MaxSavedCompanions) &&
+               list->Num() <= list->Max() && list->GetData() && !static_cast<const int*>(list->GetData())[seat];
+    }
+
+    /// Remove only our exact temporary occupant. DeletePartyFromID could remove an unrelated local supporter.
+    static void release(Borrowed& loan, std::size_t seat) {
+        const auto actor_key = loan.capture.actor, mode_key = loan.mode, leader_key = loan.leader;
+        auto* pawn = static_cast<AActor*>(actor_key.Get());
+        auto* mode = static_cast<AActor*>(mode_key.Get());
+        loan = {};
+        if (!usable(pawn) || !usable(mode) || !CompanionCapture::borrowed(pawn)) return;
+        auto* world = mode->GetWorld();
+        if (!world || pawn->GetWorld() != world) return;
+        auto* slots = stock_party_slots(mode);
+        if (!slots) return;
+        auto* party = static_cast<UObject**>(slots->GetData());
+        if (party[seat + 1] == pawn) {
+            auto* clear = function(L"/Script/MadeInAbyss.MIAGameModeBase:AddParty", 2, 16);
+            auto* index = clear ? scalar(clear, L"Index", L"IntProperty", sizeof(int), clear->GetParmsSize()) : nullptr;
+            if (!index || !scalar(clear, L"Actor", L"ObjectProperty", sizeof(AActor*), clear->GetParmsSize())) return;
+            alignas(16) std::array<std::byte, 16> args{};
+            *index->ContainerPtrToValuePtr<int>(args.data()) = static_cast<int>(seat + 1);
+            mode->ProcessEvent(clear, args.data());
+            if (mode_key.Get() != mode) return;
+            slots = stock_party_slots(mode);
+            if (!slots) return;
+            auto* leader = static_cast<AActor*>(leader_key.Get());
+            party = static_cast<UObject**>(slots->GetData());
+            if (!party[seat + 1] && party[0] == leader && usable(leader) && leader->GetWorld() == world) {
+                auto* pc = object_field(leader, L"Controller");
+                auto* hide = function(L"/Script/MadeInAbyss.MIAPlayerController:ReleaseSupporterPanel", 1, sizeof(int));
+                if (pc && hide && pc->IsA(static_cast<UClass*>(hide->GetOuterPrivate())) &&
+                    scalar(hide, L"Index", L"IntProperty", sizeof(int), hide->GetParmsSize())) {
+                    auto value = static_cast<int>(seat);
+                    pc->ProcessEvent(hide, &value);
+                }
+            }
+        }
+        // A HUD callback can rebuild the Party array or retire the actor synchronously.
+        if (actor_key.Get() != pawn || mode_key.Get() != mode) return;
+        slots = stock_party_slots(mode);
+        if (!slots) return;
+        party = static_cast<UObject**>(slots->GetData());
+        if (std::find(party, party + slots->Num(), pawn) == party + slots->Num() && usable(pawn))
+            pawn->K2_DestroyActor(); // Stock unpossession also releases this pawn's AIController.
+    }
+
+    /// ASPreloadActor.Spawn assigns SupporterID and Index before FinishSpawningActor.
+    /// Native possession then assigns the AIController, its follow target and the vacant Party entry.
+    Borrowed* admit(AActor* player, UWorld* world, const RemotePlayer& party, std::size_t remote_slot,
+                    ULONGLONG now, ReplicaBudget& budget, GameBridge::Log log) {
+        const auto& sample = party.companions[remote_slot];
+        const auto profile = std::ranges::find(CompanionCapture::Stock, sample.stock_id, &CompanionCapture::Identity::wire);
+        if (profile == std::end(CompanionCapture::Stock) || profile->wire == profile->character) return nullptr;
+        auto* mode = stock_party_mode(player, world);
+        const auto* slots = stock_party_slots(mode);
+        if (!slots || static_cast<UObject* const*>(slots->GetData())[0] != player) return nullptr;
+        const auto* entries = static_cast<UObject* const*>(slots->GetData());
+        std::size_t seat = MaxStockCompanions;
+        for (std::size_t i = 0; i < MaxStockCompanions; ++i) {
+            if (!entries[i + 1] && !borrowed_[i].peer && seat_available(world, i)) {
+                if (seat == MaxStockCompanions) seat = i;
+            } else if (usable(entries[i + 1]) &&
+                       animation_field<int>({entries[i + 1]->GetClassPrivate(), entries[i + 1]}, L"SupporterID", L"IntProperty") == sample.stock_id) {
+                return nullptr; // The game has dedicated character references, notably for Reg.
+            }
+        }
+        if (seat == MaxStockCompanions || !budget.take(ReplicaBudget::character)) return nullptr;
+        next_admission_ = now + 120;
+        if (database_supporter_character(sample.stock_id) != profile->character) return nullptr;
+        const std::wstring stem(profile->stem);
+        const auto path = L"/Game/MadeInAbyss/Characters/" + stem + L"/AI/BP_" + stem + L"AI.BP_" + stem + L"AI_C";
+        auto* type = load_stock_class(path.c_str());
+        auto* base = static_cast<UClass*>(find(CompanionCapture::SupporterBase));
+        auto* set = function(L"/Script/Engine.Actor:SetOwner", 1, sizeof(UObject*));
+        if (!usable(type) || !usable(base) || !type->IsChildOf(base) || (type->GetClassFlags() & CLASS_Abstract) ||
+            !set || !scalar(set, L"NewOwner", L"ObjectProperty", sizeof(UObject*), set->GetParmsSize())) return nullptr;
+        const auto mode_key = enemy_identity(mode), leader = enemy_identity(player);
+        if (mode_key.Get() != mode || leader.Get() != player) return nullptr;
+        const auto& offset = sample.capsule->offset;
+        auto point = aligned(sample.pose, {offset[0],offset[1],offset[2]});
+        point.yaw = sample.pose.yaw + 90.f;
+        auto* pawn = spawn_actor(world, type, point, false, nullptr, [&](AActor* candidate) {
+            auto* id = scalar(candidate, L"SupporterID", L"IntProperty", sizeof(int), type->GetPropertiesSize());
+            auto* index = scalar(candidate, L"Index", L"IntProperty", sizeof(int), type->GetPropertiesSize());
+            const auto* current = stock_party_slots(mode);
+            if (!id || !index || !current || static_cast<UObject* const*>(current->GetData())[seat + 1] ||
+                !seat_available(world, seat) || !CompanionCapture::borrowed(candidate, true)) return false;
+            *id->ContainerPtrToValuePtr<int>(candidate) = sample.stock_id;
+            *index->ContainerPtrToValuePtr<int>(candidate) = static_cast<int>(seat);
+            auto* owner = player;
+            candidate->ProcessEvent(set, &owner);
+            return object_field(candidate, L"Owner") == player;
+        });
+        if (!usable(pawn)) return nullptr;
+        auto& loan = borrowed_[seat];
+        loan.peer = party.peer;
+        loan.appearance = party.appearance;
+        loan.remote_slot = remote_slot;
+        loan.instance = sample.instance;
+        loan.id = sample.stock_id;
+        loan.sequence = sample.sequence;
+        loan.pose = sample.pose;
+        loan.mode = mode_key;
+        loan.leader = leader;
+        loan.capture.actor = enemy_identity(pawn);
+        auto* controller = object_field(pawn, L"Controller");
+        const auto* current = stock_party_slots(mode);
+        if (loan.capture.actor.Get() != pawn || !current || static_cast<UObject* const*>(current->GetData())[seat + 1] != pawn ||
+            !controller || object_field(controller, L"Pawn") != pawn || CompanionCapture::stock_identity(pawn) != loan.id ||
+            !seat_available(world, seat)) {
+            release(loan, seat);
+            return nullptr;
+        }
+        if (log) log("Stock supporter joined the surviving player's party temporarily.");
+        return &loan;
+    }
+
+    static bool death_pose(const std::shared_ptr<const ActionAnimation>& action) {
+        return action && !action->looping && action->asset.find("_Die_") != std::string::npos;
+    }
+
+    /// Reuse the original party slot's network identity and stock movement and action samplers.
+    static void publish(Borrowed& loan, CompanionSample& sample, ULONGLONG now) {
+        auto* pawn = static_cast<AActor*>(loan.capture.actor.Get());
+        if (usable(pawn) && now >= loan.next_sample) {
+            loan.next_sample = now + CompanionCapture::SampleInterval;
+            if (const auto pose = CompanionCapture::mesh_pose(pawn, nullptr); pose && !(*pose == loan.pose)) {
+                loan.pose = *pose;
+                ++loan.sequence;
+            }
+            sample.action_animation = loan.action;
+            CompanionCapture::sample_action(pawn, loan.capture, sample, now);
+            // Only the original AI can resurrect its own pawn. Preserve the ending pose in other views.
+            if (sample.action_animation || !death_pose(loan.action) || PeerHealthHud::living(pawn))
+                loan.action = sample.action_animation;
+        }
+        sample.pose = loan.pose;
+        sample.sequence = loan.sequence;
+        sample.action_animation = loan.action;
+        sample.effects.reset();
+    }
 
     /// Look up only the two local stock combo tables. Borrowed rows never survive this call chain.
     template<class Key>
@@ -232,7 +406,7 @@ class CompanionGuards {
         if (guard.playing) {
             if (guard.contact && now >= guard.contact) {
                 guard.contact = 0;
-                if (attack && now < guard.finish && strike(player, body, enemies.live_enemy(world_, guard.target), center, *attack) &&
+                if (attack && now < guard.finish && strike(player, body, enemies.live_enemy(player->GetWorld(), guard.target), center, *attack) &&
                     !reported_ && log) {
                     reported_ = true;
                     log("A retained supporter hit a native enemy while guarding a teammate.");
@@ -246,7 +420,7 @@ class CompanionGuards {
         if (!attack) target = nullptr;
         if (target && target->id != guard.target) {
             // Held survivor meshes and scripted actors must not monopolize target selection.
-            auto* actor = enemies.live_enemy(world_, target->id);
+            auto* actor = enemies.live_enemy(player->GetWorld(), target->id);
             if (!usable(actor) || !ordinary_enemy_damage_target(actor)) {
                 guard.blocked = target->id;
                 guard.blocked_until = now + 1000;
@@ -287,7 +461,7 @@ class CompanionGuards {
         pose.yaw = std::atan2(aim.y-pose.y, aim.x-pose.x) / DegreesToRadians - 90.f;
         if (!usable(body) || now < guard.next_attack) return;
         guard.next_attack = now + 250;
-        auto* enemy = enemies.live_enemy(world_, target->id);
+        auto* enemy = enemies.live_enemy(player->GetWorld(), target->id);
         if (!usable(enemy) || !ordinary_enemy_damage_target(enemy) ||
             !stock_visibility(player, {center.x,center.y,center.z}, {aim.x,aim.y,aim.z+40.f},
                               std::array{player, enemy, body})) {
@@ -306,11 +480,14 @@ class CompanionGuards {
 
 public:
     void clear() {
+        for (std::size_t i = 0; i < borrowed_.size(); ++i)
+            if (borrowed_[i].peer) release(borrowed_[i], i);
+        next_admission_ = 0;
         display_.clear();
         parties_.clear();
         attacks_.clear();
         next_profile_ = map_ = 0;
-        world_ = nullptr;
+        player_ = FWeakObjectPtr{};
         reported_ = false;
     }
 
@@ -318,17 +495,37 @@ public:
     void update(AActor* player, UWorld* world, MapId map, std::vector<RemotePlayer>& retained,
                 const std::vector<RemotePlayer>& allies, ULONGLONG now, bool owns_map, GameBridge::Log log,
                 ReplicaBudget& budget, const EnemyMirror& enemies) {
-        if (world_ != world || map_ != map || retained.empty()) {
-            if (world_) clear();
+        if (player_.Get() != player || map_ != map || retained.empty()) {
+            if (map_) clear();
             if (retained.empty()) return;
         }
         if (!map || !usable(world) || !usable(player) || player->GetWorld() != world) { clear(); return; }
-        world_ = world;
-        map_ = map;
+        if (!map_) {
+            player_ = enemy_identity(player);
+            if (player_.Get() != player) return;
+            map_ = map;
+        }
         std::erase_if(retained, [&](const RemotePlayer& peer) {
             return !peer.peer || !peer.appearance || peer.combat_alive || peer.map != map ||
                 std::ranges::any_of(allies, [&](const auto& living){ return living.peer == peer.peer && living.combat_alive; });
         });
+        for (std::size_t i = 0; i < borrowed_.size(); ++i) {
+            auto& loan = borrowed_[i];
+            if (!loan.peer) continue;
+            auto* pawn = static_cast<AActor*>(loan.capture.actor.Get());
+            const auto* slots = stock_party_slots(static_cast<AActor*>(loan.mode.Get()));
+            if (!owns_map || !usable(pawn) || pawn->GetWorld() != world || loan.leader.Get() != player ||
+                !slots || static_cast<UObject* const*>(slots->GetData())[i + 1] != pawn ||
+                std::ranges::none_of(retained, [&](const auto& party) { return loan.matches(party, loan.remote_slot); })) {
+                const auto party = parties_.find(loan.peer);
+                if (party != parties_.end() && death_pose(loan.action)) {
+                    auto& guard = party->second.members[loan.remote_slot];
+                    guard.lost_fallen = true;
+                    guard.playing = loan.action;
+                }
+                release(loan, i);
+            }
+        }
         if (!owns_map) parties_.clear();
         std::erase_if(parties_, [&](const auto& pair) {
             return std::ranges::none_of(retained, [&](const auto& owner) {
@@ -337,6 +534,7 @@ public:
         });
         const auto local = actor_pose(player);
         Route request;
+        std::size_t native_count{}, fallback_count{};
         if (owns_map) for (auto& party : retained) {
             auto& saved = parties_[party.peer];
             saved.appearance = party.appearance;
@@ -353,6 +551,29 @@ public:
                     guard = {sample.instance, 0, 0, sample.stock_id, sample.sequence, sample.pose, sample.pose};
                     guard.sampled = now;
                 }
+                auto found = std::ranges::find_if(borrowed_, [&](const auto& loan){ return loan.matches(party, i); });
+                auto* active = found == borrowed_.end() ? nullptr : &*found;
+                if (!active && (guard.lost_fallen || death_pose(sample.action_animation))) {
+                    // A lost corpse must not trigger a fresh native spawn or a synthetic attack.
+                    if (guard.lost_fallen) sample.action_animation = guard.playing;
+                    ++fallback_count;
+                    continue;
+                }
+                if (!active && now >= next_admission_ && now >= guard.next_native) {
+                    guard.next_native = now + 1500;
+                    active = admit(player, world, party, i, now, budget, log);
+                }
+                if (active) {
+                    ++native_count;
+                    publish(*active, sample, now);
+                    guard.pose = sample.pose;
+                    guard.sequence = sample.sequence;
+                    guard.sampled = now;
+                    guard.playing.reset();
+                    continue;
+                }
+                ++fallback_count;
+                // Occupied local slots remain untouched. Keep the bounded visual fallback available.
                 auto profile = attacks_.find(guard.id);
                 if ((profile == attacks_.end() || (!profile->second.reach && now >= profile->second.retry_at)) &&
                     now >= next_profile_) {
@@ -377,6 +598,14 @@ public:
             member->waypoint = waypoint(player, member->pose, request.destination);
             member->next_path = now + 400;
         }
-        display_.show(player, world, map, local, retained, now, log, true, budget);
+        if (native_count && !fallback_count) {
+            if (!display_.empty()) display_.clear();
+        } else if (native_count) {
+            // Only the simulator has native actors. Keep complete samples for forwarding to everyone else.
+            auto visuals = retained;
+            for (auto& party : visuals) for (const auto& loan : borrowed_)
+                if (loan.peer && loan.matches(party, loan.remote_slot)) party.companions[loan.remote_slot] = {};
+            display_.show(player, world, map, local, visuals, now, log, true, budget);
+        } else display_.show(player, world, map, local, retained, now, log, true, budget);
     }
 };

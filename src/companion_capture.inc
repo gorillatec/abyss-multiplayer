@@ -74,6 +74,25 @@ bool stock_companion_action_particle(std::string_view path) {
 
 /// Samples visible stock supporters without taking ownership of their actors.
 class CompanionCapture {
+    friend class CompanionGuards;
+
+    /// Mark only our temporary actors before the stock Blueprint registers them with the local Party.
+    /// The mark lives on the transient actor, never on a save, class default or global actor list.
+    static bool borrowed(AActor* actor, bool mark = false) {
+        if (!actor->HasAnyFlags(RF_Transient)) return false;
+        auto* field = scalar(actor, L"Tags", L"ArrayProperty", sizeof(FScriptArray), actor->GetClassPrivate()->GetPropertiesSize());
+        auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+        if (!inner || inner->GetClass().GetFName().ToString() != L"NameProperty" || inner->GetElementSize() != sizeof(FName)) return false;
+        auto* tags = field->ContainerPtrToValuePtr<FScriptArray>(actor);
+        const auto* data = static_cast<const FName*>(tags->GetData());
+        if (tags->Num() < 0 || tags->Num() > 64 || tags->Num() > tags->Max() || (tags->Num() && !data)) return false;
+        static const FName guest(L"AbyssMultiplayer_BorrowedSupporter", FNAME_Add);
+        if (tags->Num() && std::find(data, data + tags->Num(), guest) != data + tags->Num()) return true;
+        if (!mark || tags->Num() == 64) return false;
+        const int i = tags->Add(1, sizeof(FName), alignof(FName));
+        static_cast<FName*>(tags->GetData())[i] = guest;
+        return true;
+    }
     static constexpr auto SupporterBase = L"/Script/MadeInAbyss.MIAAISupporterBase";
     static constexpr auto GenericSupporter = L"/Game/MadeInAbyss/Characters/Supporter/AI/BP_Supporter.BP_Supporter_C";
     static constexpr ULONGLONG SampleInterval = 33; // Companion motion is sampled at about 30 Hz.
@@ -485,7 +504,7 @@ public:
             auto& slot = slots_[index];
             auto& row = roster_[index];
             auto* actor = usable(supporters[index]) && supporters[index]->IsA(type) ? static_cast<AActor*>(supporters[index]) : nullptr;
-            if (!actor || pickup_world(actor) != world || enemy_flag(actor, L"bHidden").value_or(true) ||
+            if (!actor || borrowed(actor) || pickup_world(actor) != world || enemy_flag(actor, L"bHidden").value_or(true) ||
                 animation_field<std::int32_t>({actor->GetClassPrivate(), actor}, L"Index", L"IntProperty") != static_cast<std::int32_t>(index)) {
                 slot = Slot{};
                 row = {};

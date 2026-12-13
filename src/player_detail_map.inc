@@ -115,15 +115,25 @@ public:
         const float zoom = std::clamp(scale ? (*scale)[0] : 1.0f, 0.1f, 10.0f);
         const std::array marker_size{PlayerMapStampSize[0] / zoom, PlayerMapStampSize[1] / zoom};
         const Projection projection(view);
+        // Only project the local player when a rescue arrow needs a heading.
+        const auto local = std::ranges::any_of(pins, &PlayerMapPin::rescue) ?
+            projection.project(view, actor_pose(local_player)) : std::nullopt;
         active_panel_ = view;
         std::array<PeerId, MaxPlayers> shown{};
         std::size_t count{};
         for (const auto& pin : pins) {
             if (!pin.peer || count == shown.size()) continue;
-            const auto at = projection.project(view, pin.pose);
-            if (!at || (*at)[0] < (*origin)[0] || (*at)[1] < (*origin)[1] ||
-                (*at)[0] > (*origin)[0] + (*atlas)[0] || (*at)[1] > (*origin)[1] + (*atlas)[1]) continue;
-            if (markers_[pin.peer].place(canvas, tree, *at, marker_size, pin.texture)) shown[count++] = pin.peer;
+            auto at = projection.project(view, pin.pose);
+            if (!at) continue;
+            const float bearing = local ? pin.bearing(*at, *local) : 0.f;
+            if (pin.rescue) {
+                for (std::size_t i = 0; i < 2; ++i) {
+                    const float inset = std::min(marker_size[i], (*atlas)[i]) * 0.5f;
+                    (*at)[i] = std::clamp((*at)[i], (*origin)[i] + inset, (*origin)[i] + (*atlas)[i] - inset);
+                }
+            } else if ((*at)[0] < (*origin)[0] || (*at)[1] < (*origin)[1] ||
+                       (*at)[0] > (*origin)[0] + (*atlas)[0] || (*at)[1] > (*origin)[1] + (*atlas)[1]) continue;
+            if (markers_[pin.peer].place(canvas, tree, *at, marker_size, pin, bearing)) shown[count++] = pin.peer;
         }
         for (auto it = markers_.begin(); it != markers_.end();) {
             if (std::find(shown.begin(), shown.begin() + count, it->first) != shown.begin() + count) {

@@ -1,8 +1,8 @@
-/// Holds one stock controller movement-input lock for a shared loot animation.
+/// Holds one balanced controller movement lock for an interaction or deferred stock death.
 class LootMovementLock {
 public:
-    /// Owns only one input lock, without changing the pawn's movement mode or ability state.
-    bool acquire(AActor* player) {
+    /// Loot always adds its own lock. A deferred BP_OnDied can adopt the one just set by the game.
+    bool acquire(AActor* player, bool defer_death = false) {
         auto* controller = object_field(player, L"Controller");
         if (!owns_player(controller, player)) return false;
         if (controller_.Get() == controller) return true;
@@ -14,7 +14,10 @@ public:
         if (!usable(type) || !controller->IsA(type) || !movement || !stop ||
             !movement->IsA(static_cast<UClass*>(stop->GetOuterPrivate()))) return false;
         const auto identity = enemy_identity(static_cast<AActor*>(controller));
-        if (identity.Get() != controller || !set_ignored(controller, true)) return false;
+        if (identity.Get() != controller) return false;
+        const bool inherited = defer_death && ignored(controller);
+        if (!inherited && !set_ignored(controller, true)) return false;
+        inherited_death_lock_ = inherited;
         controller_ = identity;
         movement->ProcessEvent(stop, nullptr); // Prevent old walking velocity from carrying the pawn away.
         return true;
@@ -25,17 +28,27 @@ public:
         return owns_player(controller_.Get(), player);
     }
 
-    /// Releases one entry even if the controller has since possessed another pawn.
-    void release() {
+    /// On revival balance the single deferred lock. Leave it to the game on final death.
+    void release(bool revived = false) {
         auto* controller = controller_.Get();
         controller_ = FWeakObjectPtr{};
-        if (usable(controller)) set_ignored(controller, false);
+        const bool inherited = std::exchange(inherited_death_lock_, false);
+        if (usable(controller) && (!inherited || (revived && ignored(controller)))) set_ignored(controller, false);
     }
 
 private:
     static bool owns_player(UObject* controller, AActor* player) {
         return usable(player) && usable(controller) && object_field(player, L"Controller") == controller &&
                object_field(controller, L"Pawn") == player && locally_controlled(controller);
+    }
+
+    static bool ignored(UObject* controller) {
+        auto* query = function(L"/Script/Engine.Controller:IsMoveInputIgnored", 1, 8);
+        auto* result = query ? scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize()) : nullptr;
+        if (!result || !controller->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return false;
+        alignas(8) std::array<std::byte, 8> frame{};
+        controller->ProcessEvent(query, frame.data());
+        return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
     }
 
     static bool set_ignored(UObject* controller, bool value) {
@@ -49,7 +62,8 @@ private:
         return true;
     }
 
-    FWeakObjectPtr controller_; // Unreal stacks SetIgnoreMoveInput; release exactly the entry we added.
+    bool inherited_death_lock_{};
+    FWeakObjectPtr controller_; // Never clear the controller's entire ignore stack.
 };
 
 /// Borrow a real backpack pick for one dig. The original ring slot remains selected.

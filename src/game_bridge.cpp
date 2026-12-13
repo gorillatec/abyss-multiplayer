@@ -2848,6 +2848,7 @@ struct EffectIdentity {
 #include "multiplayer_menu.inc"
 #include "title_multiplayer_menu.inc"
 #include "pause_multiplayer_menu.inc"
+#include "rescue_notice.inc"
 #include "settings_multiplayer_tab.inc"
 #include "character_creation.inc"
 #include "server_save_game.inc"
@@ -5255,7 +5256,7 @@ struct RescuePose {
     }
 
     void release(AActor* actor, bool stand) {
-        movement.release();
+        movement.release(stand && movement.owns(actor));
         if (usable(actor)) {
             auto* graph = animation_object(object_field(actor, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
             CorpseWeeperCarry::stop_montage(graph, playing);
@@ -5524,6 +5525,7 @@ struct GameBridge::Impl {
     MultiplayerMenu multiplayer_menu; // Owns the stock-styled F6 widget tree.
     SettingsMultiplayerTab settings_tab; // Adds a page to the current live Settings layout.
     TitleMultiplayerMenu title_multiplayer; // Adds the entry to the live title menu.
+    RescueNotice rescue_notice;
     PauseMultiplayerMenu pause_multiplayer; // Owns the extra row on the live system menu.
     StockLoadFilter stock_load;
     bool pause_overlay{}; // Keep the stock pause screen mounted while its server panel is open.
@@ -6286,6 +6288,7 @@ struct GameBridge::Impl {
 
     /// A new session needs a fresh appearance even when it reuses the same pawn.
     void clear_local_presentation() {
+        rescue_notice.clear();
         release_rescue(static_cast<AActor*>(pawn_identity.Get()), false);
         rescue_allowed = rescue_consumed = false;
         companion_guards.clear();
@@ -6549,6 +6552,8 @@ struct GameBridge::Impl {
                 menu_ui::set(actor, L"/Script/MadeInAbyss.MIAPlayerBase:ASResetLocationInfo", L"Location",
                              L"StructProperty", std::array<float, 3>{pose.x, pose.y, pose.z});
             }
+            // Temporary AI seats must be empty before restoring the player's own hired roster.
+            if (checkpoint.stock) companion_guards.clear();
             const bool stock_restored = !checkpoint.stock || restore_player_stock(actor, *checkpoint.stock);
             const bool live_restored = !checkpoint.live || restore_player_live(actor, *checkpoint.live);
             if (log && checkpoint.stock) {
@@ -6918,16 +6923,16 @@ struct GameBridge::Impl {
         std::size_t count{};
         for (const auto& peer : peers) {
             if (count == pins.size()) break;
-            if (!peer.peer || peer.map != map || !peer.combat_alive || !finite(peer.pose)) continue;
+            if (!peer.peer || peer.map != map || (!peer.combat_alive && !peer.downed) || !finite(peer.pose)) continue;
             const auto replica = proxies.find(peer.peer);
             const bool current = replica != proxies.end() && replica->second.appearance == peer.appearance &&
                                  usable(replica->second.actor.Get());
-            if (current && refresh) {
+            if (current && refresh && !peer.downed) {
                 auto& proxy = replica->second;
                 proxy.map_portrait = player_map_portraits_.texture(local_player, peer, proxy, now);
             }
-            pins[count++] = {peer.peer, current ? replica->second.pose : peer.pose,
-                             current ? replica->second.map_portrait.Get() : nullptr};
+            pins[count++] = {peer.peer, current && !peer.downed ? replica->second.pose : peer.pose,
+                             current && !peer.downed ? replica->second.map_portrait.Get() : nullptr, peer.downed != 0};
         }
         const auto visible = std::span<const PlayerMapPin>(pins).first(count);
         player_minimap_.update(local_player, map, origin, visible, refresh);
@@ -7733,6 +7738,7 @@ struct GameBridge::Impl {
                 auto* controller = object_field(pawn, L"Controller");
                 const bool playable = map && pawn && pawn->GetWorld() == world && controller &&
                                       object_field(controller, L"Pawn") == pawn && locally_controlled(controller);
+                companion_guards.clear();
                 result = native_server_save.launch(world, std::move(*command), playable, log);
                 if (!result && playable) {
                     // The stock travel Blueprint needs an unpaused tick to finish the fade.
@@ -8092,6 +8098,8 @@ struct GameBridge::Impl {
             health_hud.sync(actor, party_health, now, stock_hud_hidden);
             name_roster = std::move(party_health);
         }
+        rescue_notice.update(controller, map, rescue_id, remotes, name_roster, now,
+                             !shared_menu_world || party_hud_hidden || multiplayer_menu.visible());
         const bool party_contact = shared_menu_world && !remotes.empty() && now >= contact_after &&
                                    actor->GetActorEnableCollision() && !stock_menu_flag(actor, L"bIsDisabled");
         present(actor, world, pose, remotes, now, party_contact, budget);
@@ -8702,6 +8710,7 @@ struct GameBridge::Impl {
 
     /// Yield the assigned map even when death beats the first native census.
     void hold_player_death(AActor* player) {
+        rescue_notice.clear();
         splitjaw_music.reset(); // The stock game-over sequence owns the following music.
         bool hold_enemies{};
         {
@@ -9196,6 +9205,7 @@ void GameBridge::stop() {
         impl_->pvp_supporters.clear();
         impl_->multiplayer_menu.close();
         impl_->pause_multiplayer.clear();
+        impl_->rescue_notice.clear();
         impl_->stock_load.update(false);
         impl_->title_multiplayer.clear();
         impl_->title_multiplayer_ready.store(false);
@@ -9206,6 +9216,7 @@ void GameBridge::stop() {
         for (auto& entry : impl_->fallen_allies) entry.second.clear();
         impl_->fallen_allies.clear();
         impl_->player_reflections.clear();
+        impl_->companion_guards.clear();
         impl_->companion_display.clear();
     }
     for (auto& callback : impl_->callbacks) {

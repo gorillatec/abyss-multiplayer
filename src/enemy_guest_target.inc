@@ -56,7 +56,7 @@ bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
     auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
     return usable(enemy) && usable(base) && enemy->IsA(base) &&
            enemy->GetClassPrivate()->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/") &&
-           (ordinary_enemy(enemy, world) || combat_ozen(enemy, world));
+           (authoritative_spawn_source(enemy, world) || combat_ozen(enemy, world));
 }
 
 /// Finds the stock target key selected by a Party-aware native service.
@@ -186,6 +186,7 @@ class EnemyGuestTargetLease {
     static constexpr ULONGLONG CensusInterval = 500; // Limits native scans for threat discovery and safe retirement.
     static constexpr ULONGLONG LeaseGrace = 1000; // Preserve the target through a short lunge or a second melee strike.
     static constexpr ULONGLONG RetryDelay = 1000; // Wait after verified cleanup before retrying initialization.
+    static constexpr ULONGLONG RecoveryDelay = 150; // Leave time for a pending guest strike to use the replacement.
     static constexpr ULONGLONG AwaitingCleanup = std::numeric_limits<ULONGLONG>::max();
     static constexpr float RetryClearance = 140.0f; // Clears two stock 60 cm capsule half-heights.
     static constexpr float NewPlacementDistance = 100.0f; // Reopen a blocked admission after the guest moves.
@@ -202,6 +203,8 @@ class EnemyGuestTargetLease {
         std::uint32_t appearance;
         ULONGLONG retry_at; // Zero refuses further attempts at the current location.
         std::optional<Pose> blocked_at; // A placement rejection can be retried at a different location.
+        ULONGLONG delay{RetryDelay};
+        bool construction_failed{}; // A replacement gets the same placement retry as a first admission.
 
         bool matches(PeerId player, MapId world_map, std::uint32_t visit) const {
             return peer == player && map == world_map && appearance == visit;
@@ -302,33 +305,7 @@ class EnemyGuestTargetLease {
     }
 
     /// Resolves the exact shipped sequence pawn without loading any peer-supplied asset.
-    static UClass* sequence_type() {
-        auto* type = find(SequenceClass);
-        if (!usable(type)) {
-            auto* call = function(L"/Script/Engine.KismetSystemLibrary:LoadClassAsset_Blocking", 2, 96, true);
-            auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
-            if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
-            auto* input = call->GetPropertyByNameInChain(L"AssetClass");
-            auto* output = scalar(call, L"ReturnValue", L"ClassProperty", sizeof(UClass*), call->GetParmsSize());
-            if (!input || input->GetElementSize() <= 0 || !output ||
-                scalar(call, L"AssetClass", L"SoftClassProperty", input->GetElementSize(), call->GetParmsSize()) != input ||
-                !FProperty::VTableLayoutMap.contains(L"InitializeValueInternal") ||
-                !FProperty::VTableLayoutMap.contains(L"ImportText_Internal") ||
-                !FProperty::VTableLayoutMap.contains(L"DestroyValueInternal")) return nullptr;
-            const auto literal = std::wstring(L"Class'") + SequenceClass + L"'"; // No session-supplied asset path.
-            alignas(16) std::array<std::byte, 96> frame{};
-            auto* data = input->ContainerPtrToValuePtr<void>(frame.data());
-            input->InitializeValue(data);
-            const auto* remainder = input->ImportText(literal.c_str(), data, 0, library, nullptr);
-            if (remainder == literal.c_str() + literal.size()) {
-                library->ProcessEvent(call, frame.data());
-                type = *output->ContainerPtrToValuePtr<UObject*>(frame.data());
-            }
-            input->DestroyValue(data);
-        }
-        return usable(type) && type->IsA<UClass>() && type->GetPathName() == SequenceClass ?
-            static_cast<UClass*>(type) : nullptr;
-    }
+    static UClass* sequence_type() { return load_stock_class(SequenceClass); }
 
     /// Returns only the stock character mesh belonging to this pawn.
     static UObject* stock_player_mesh(AActor* target) {
@@ -574,15 +551,17 @@ class EnemyGuestTargetLease {
         return enemy_identity(helper);
     }
 
-    /// Verifies that the stock holding manager and any equipped actors belong to this pawn.
-    static bool independent_items(AActor* target, AActor* host) {
+    /// Equipment is spawned as separate actors, outside the hidden combat pawn's component list.
+    static bool hide_owned_items(AActor* target, AActor* host) {
         auto* manager = object_field(target, L"HoldingItemManagerComponent");
         auto* host_manager = object_field(host, L"HoldingItemManagerComponent");
         if (!manager || manager == host_manager || manager->GetOuterPrivate() != target) return false;
         for (const auto* field : {L"CurrentHoldingItem", L"CurrentHeadLightItem", L"CurrentWhistleItem"}) {
-            auto* item = object_field(manager, field);
-            if (item && (item == object_field(host_manager, field) || item->GetWorld() != target->GetWorld() ||
-                         animation_object(item, L"/Script/Engine.Actor:GetOwner") != target)) return false;
+            auto* item = static_cast<AActor*>(object_field(manager, field));
+            if (!item) continue;
+            if (item == object_field(host_manager, field) || item->GetWorld() != target->GetWorld() ||
+                object_field(item, L"Owner") != target) return false;
+            if (enemy_flag(item, L"bHidden") == false) item->SetActorHiddenInGame(true);
         }
         return true;
     }
@@ -600,7 +579,7 @@ class EnemyGuestTargetLease {
             auto* controller = object_field(enemy, L"Controller");
             if (referenced || !controller) return;
             if (!controller->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) {
-                referenced = ordinary_enemy(enemy, world) || deep_ozen(enemy, world);
+                referenced = authoritative_spawn_source(enemy, world) || deep_ozen(enemy, world);
                 return;
             }
             const auto references = [&](FName actor_key) {
@@ -610,8 +589,8 @@ class EnemyGuestTargetLease {
                 return *out->ContainerPtrToValuePtr<UObject*>(frame.data()) == target;
             };
             referenced = references(name);
-            if (!referenced && stock_strength_sucker_target_candidate(enemy)) {
-                // The stock Strength-sucker approaches PlayerActor separately from its combat target.
+            if (!referenced && (stock_strength_sucker_target_candidate(enemy) || stock_splitjaw_target_candidate(enemy))) {
+                // Both pursuit trees can retain PlayerActor until their independent lease is released.
                 const FName player(L"PlayerActor", FNAME_Find);
                 referenced = !player.GetComparisonIndex() || references(player);
             }
@@ -686,15 +665,23 @@ class EnemyGuestTargetLease {
         return ignores_target(capsule, target) == ignore;
     }
 
-    /// A failed admission gets one retry; an integrity failure of a live lease does not.
-    void refuse_presence(AdmissionFailures& failures, bool retry = false, std::optional<Pose> blocked_at = {}) {
+    /// An interrupted live target can recover after teardown. Repeated short leases back off.
+    void refuse_presence(AdmissionFailures& failures, ULONGLONG now, bool retry, std::optional<Pose> blocked_at = {}) {
         const auto prior = std::find_if(failures.begin(), failures.end(), [&](const auto& failure) {
             return failure.matches(guest_, map_, appearance_);
         });
+        const bool recover = retry && state_ == State::active;
+        const bool construction = retry && !recover;
         if (prior == failures.end()) {
-            failures.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0, blocked_at});
+            failures.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0, blocked_at,
+                                recover ? RecoveryDelay : RetryDelay, construction});
         } else {
-            prior->retry_at = 0;
+            // A second failed construction or a lost ownership check still closes admission.
+            if (recover) prior->delay = now - prior->retry_at >= 2 * LeaseGrace ?
+                RecoveryDelay : std::min(2 * prior->delay, 4 * RetryDelay);
+            else if (construction) prior->delay = RetryDelay;
+            prior->retry_at = recover || (construction && !prior->construction_failed) ? AwaitingCleanup : 0;
+            prior->construction_failed = construction;
             prior->blocked_at = blocked_at;
         }
     }
@@ -704,7 +691,7 @@ class EnemyGuestTargetLease {
         for (auto& failure : failures) {
             if (failure.retry_at == AwaitingCleanup && failure.matches(guest_, map_, appearance_)) {
                 /// Losing a weak handle alone does not prove that the failed pawn was destroyed.
-                failure.retry_at = state_ == State::destroying ? now + RetryDelay : 0;
+                failure.retry_at = state_ == State::destroying ? now + failure.delay : 0;
                 if (failure.retry_at && log_) log_("Host cleaned up the failed guest target and scheduled one retry.");
                 break;
             }
@@ -760,15 +747,15 @@ class EnemyGuestTargetLease {
         }
         if (state_ == State::destroying || now < next_census_) return;
         next_census_ = now + CensusInterval;
-        if (!usable(target) || !usable(mode) || target->GetWorld() != mode->GetWorld() ||
-            !independent_storage(target, host, true) || !independent_items(target, host) ||
+        if (!usable(target) || !usable(mode) || object_field(target, L"Controller") || target->GetWorld() != mode->GetWorld() ||
+            !independent_storage(target, host, true) || !hide_owned_items(target, host) ||
             object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return;
         /// A stock modular load can still finish while the old target is in a Blackboard.
         hide_visuals(target);
         /// After unlease, keep any AI finishing its current action from landing another contact.
         target->SetActorEnableCollision(false);
-        if (target_referenced(target, target->GetWorld(), target)) return;
+        if (target_referenced(target, target->GetWorld(), target) || object_field(target, L"Controller")) return;
         state_ = State::destroying;
         target->K2_DestroyActor();
     }
@@ -807,7 +794,7 @@ class EnemyGuestTargetLease {
         if (retry_placement) placement.z += RetryClearance;
         auto* target = spawn(host, world, placement, floor);
         if (target) admission_stage_ = "stock item ownership";
-        if (target && independent_items(target, host)) {
+        if (target && hide_owned_items(target, host)) {
             admission_stage_ = "host capsule movement ignore";
             const auto existing = ignores_target(capsule, target);
             if (existing && !*existing) {
@@ -827,7 +814,7 @@ class EnemyGuestTargetLease {
         }
         report_admission_block(admission_stage_);
         if (began_spawn_) {
-            refuse_presence(failures, true, state_ == State::destroying ? std::optional{peer.pose} : std::nullopt);
+            refuse_presence(failures, now, true, state_ == State::destroying ? std::optional{peer.pose} : std::nullopt);
         } else {
             const bool waiting_for_animation = admission_stage_ && std::string_view(admission_stage_) == "stock host animation";
             // Wait for the next stock animation update, or give a blocked spawn location longer to clear.
@@ -852,7 +839,7 @@ public:
         auto* host = static_cast<AActor*>(host_.Get());
         auto* mode = static_cast<AActor*>(mode_.Get());
         auto* slots = stock_party_slots(mode);
-        if (!usable(pawn) || !usable(host) || !slots || slot_ <= 0 || slot_ >= slots->Num() ||
+        if (!usable(pawn) || !usable(host) || !slots || slot_ <= 0 || slot_ >= slots->Num() || object_field(pawn, L"Controller") ||
             pawn->GetWorld() != host->GetWorld() || pawn->GetWorld() != mode->GetWorld()) return std::nullopt;
         const auto* entries = static_cast<UObject**>(slots->GetData());
         return entries[0] == host && entries[slot_] == pawn ? std::optional{EnemyGuestTarget{pawn, guest_, map_, appearance_}} :
@@ -884,15 +871,23 @@ public:
         if (peer == peers.end()) { clear(now, failures); return; }
         if (now < next_move_) return;
         next_move_ = now + MoveInterval;
+        const auto interrupt = [&](const char* reason, bool recover = true) {
+            if (log_) log_(reason);
+            refuse_presence(failures, now, recover);
+            clear(now, failures);
+        };
         const auto target = active_target();
-        if (!target) { clear(now, failures); return; }
-        const auto hp = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-        if (!hp || *hp < minimum_health_ || !living_party_member(target->pawn) ||
-            !target->pawn->GetActorEnableCollision() || object_field(target->pawn, L"Controller")) {
-            refuse_presence(failures);
+        if (!target) {
+            if (auto* pawn = pawn_.Get(); usable(pawn) && object_field(pawn, L"Controller"))
+                return interrupt("Guest combat target gained a controller. Admission blocked.", false);
             clear(now, failures);
             return;
         }
+        const auto hp = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        if (!hp || *hp < minimum_health_ || !living_party_member(target->pawn))
+            return interrupt("Guest combat target failed its native health check.");
+        if (!target->pawn->GetActorEnableCollision())
+            return interrupt("Guest combat target lost collision.");
         // Existing proxies keep their seats while fighting. Quiet seats can serve a waiting guest.
         if (competing) {
             auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
@@ -905,10 +900,11 @@ public:
         } else {
             lease_until_ = now + LeaseGrace;
         }
-        if (!hide_visuals(target->pawn) || !isolate_movement(target->pawn) || !set_pose(target->pawn, peer->pose)) {
-            refuse_presence(failures);
-            clear(now, failures);
-        }
+        // Equipment can finish loading after admission. A swap must not interrupt combat.
+        hide_owned_items(target->pawn, host);
+        if (!hide_visuals(target->pawn)) return interrupt("Guest combat target lost visual isolation.");
+        if (!isolate_movement(target->pawn)) return interrupt("Guest combat target lost movement isolation.");
+        if (!set_pose(target->pawn, peer->pose)) interrupt("Guest combat target could not follow its player.");
     }
 
     /// Unleases on leaving the map or session; subsequent ticks finish retirement.
@@ -1038,7 +1034,7 @@ public:
 
     /// Advances existing leases and admits at most one native pawn per census.
     void update(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
-                ULONGLONG now, GameBridge::Log log, std::span<const PeerId> melee_peers = {}) {
+                ULONGLONG now, GameBridge::Log log, ReplicaBudget& budget, std::span<const PeerId> melee_peers = {}) {
         std::erase_if(failures_, [&](const auto& failure) {
             const auto peer = std::find_if(peers.begin(), peers.end(), [&](const auto& row) {
                 return failure.matches(row.peer, row.map, row.appearance);
@@ -1122,6 +1118,8 @@ public:
         next_strike_admit_ = now + StrikeAdmissionInterval;
         next_peer_ = (static_cast<std::size_t>(chosen->peer - peers.data()) + 1) % peers.size();
         vacant->threat_ = chosen->threat ? enemy_identity(chosen->threat) : FWeakObjectPtr{};
+        // Combat gets first use of the frame. Keep the separate cosmetic body off this tick.
+        budget.take(ReplicaBudget::character);
         vacant->admit(host, world, *chosen->peer, chosen->retry, *floor, now, failures_);
     }
 

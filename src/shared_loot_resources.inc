@@ -534,7 +534,7 @@ private:
         const bool minigame = name == minigame_name;
         const bool crystal = name == crystal_name;
         if (!minigame && !crystal && name != stone_name) return std::nullopt;
-        if (!usable(world) || pickup_world(actor) != world || !actor->HasAnyFlags(RF_WasLoaded) ||
+        if (!world || pickup_world(actor) != world || !usable(world) || !actor->HasAnyFlags(RF_WasLoaded) ||
             !actor->GetPathName().starts_with(MapDirectory)) return std::nullopt;
         constexpr std::wstring_view Stone = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint.BP_GM_MiningPoint_C";
         constexpr std::wstring_view Crystal = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MiningPoint_Crystal.BP_GM_MiningPoint_Crystal_C";
@@ -600,7 +600,8 @@ private:
 
     /// Suppresses the guest's local ore while preserving its exact original actor state for F8.
     bool suppress_legacy_ore(AActor* actor, const MiningNode& node) {
-        if (!usable(actor) || node.minigame || pickup_world(actor) != guest_world_) return false;
+        auto* world = guest_world_.Get();
+        if (!world || !usable(actor) || node.minigame || pickup_world(actor) != world) return false;
         const auto prior = std::find_if(hidden_.begin(), hidden_.end(), [actor](const VisibilityLease& lease) {
             return lease.actor.Get() == actor;
         });

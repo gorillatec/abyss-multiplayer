@@ -48,10 +48,24 @@ bool map08_vine_stopper_spawner(UObject* spawner) {
         std::wstring_view(L"ABDEFG").find(path.back()) != std::wstring_view::npos && spawns_only(spawner, Enemy);
 }
 
+/// The two shipped butterfly schedules retire their residents when the native player leaves.
+/// A guest's presence alone cannot keep a manually dequeued pawn in combat.
+bool butterfly_schedule(std::wstring_view table) {
+    return table == L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawn.DT_ChouSpawn" ||
+           table == L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawnForMap33.DT_ChouSpawnForMap33";
+}
+
+/// Only called on verified stock placements. Keep their actual residents eligible for sharing.
+bool native_butterfly_population(AActor* spawner) {
+    static const FName from_table(L"BP_SpawnFromTable_C", FNAME_Add);
+    if (spawner->GetClassPrivate()->GetNamePrivate() != from_table) return false;
+    auto* table = object_field(spawner, L"DataTable");
+    return table && butterfly_schedule(table->GetPathName());
+}
+
 /// The stock table Blueprint has an unconditional eligibility event. Its story subclasses do not.
 bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view path) {
     constexpr auto Blueprint = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnFromTable.BP_SpawnFromTable_C";
-    constexpr auto ChouTable = L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawn.DT_ChouSpawn";
     if (path != Blueprint || !usable(native) || native != find(L"/Script/MadeInAbyss.MIASpawnFromTable")) {
         return false;
     }
@@ -60,9 +74,10 @@ bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view p
     if (!field || field->GetOwnerVariant().ToUObject() != native) return false;
     auto* source = *field->ContainerPtrToValuePtr<UObject*>(spawner);
     auto* table_class = static_cast<UClass*>(find(L"/Script/Engine.DataTable"));
-    if (!usable(source) || !usable(table_class) || !source->IsA(table_class) || source->GetPathName() != ChouTable) {
-        return false;
-    }
+    if (!usable(source) || !usable(table_class) || !source->IsA(table_class)) return false;
+    const auto table = source->GetPathName();
+    if (!butterfly_schedule(table) &&
+        table != L"/Game/MadeInAbyss/Core/AI/Spawner/DT_FrogSpawn3.DT_FrogSpawn3") return false;
     auto* rows = static_cast<UDataTable*>(source)->GetRowStruct().Get();
     return usable(rows) && rows == find(L"/Script/MadeInAbyss.SpawnTableData");
 }
@@ -125,6 +140,8 @@ bool ordinary_spawner(UObject* spawner, UWorld* world) {
 
 constexpr std::wstring_view ForestCorpseWeeperClass =
     L"/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C";
+constexpr std::wstring_view SplitjawClass =
+    L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/AI/BP_1110Benikuchinawa.BP_1110Benikuchinawa_C";
 
 /// A and B run stock random selection and event callbacks. Only their existing birds are shared.
 bool forest_corpse_weeper_spawner(UObject* spawner, UWorld* world) {
@@ -137,12 +154,6 @@ bool forest_corpse_weeper_spawner(UObject* spawner, UWorld* world) {
         type->GetPathName() == L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" &&
         enemy_flag(spawner, L"bCheckStopRandomSpawn").value_or(false) && spawns_only(spawner, ForestCorpseWeeperClass) &&
         simple_spawner_without_qte(spawner, native);
-}
-
-/// Verifies the resident's native source separately from permission to execute that spawner.
-bool shared_resident_source(UObject* spawner, AActor* resident, UWorld* world) {
-    return ordinary_spawner(spawner, world) ||
-        (resident->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass && forest_corpse_weeper_spawner(spawner, world));
 }
 
 constexpr std::wstring_view SilkfangClass =
@@ -212,6 +223,8 @@ bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
     return std::find(entries, entries + count, actor) != entries + count;
 }
 
+#include "bird_handoff.inc"
+
 /// Finds only the native world creature's owner, excluding stock story or sequence actors.
 AActor* silkfang_enemy_spawner(AActor* actor, UWorld* world) {
     if (!usable(actor) || actor->GetClassPrivate()->GetPathName() != SilkfangClass ||
@@ -239,6 +252,61 @@ bool enemy_has_no_qte(AActor* actor) {
     auto* sequence = scalar(actor, L"QteSequencePlayer", L"ObjectProperty", sizeof(UObject*),
                             actor->GetClassPrivate()->GetPropertiesSize());
     return sequence && !*sequence->ContainerPtrToValuePtr<UObject*>(actor);
+}
+
+/// Accept only a canonical generated class in the stock directory, such as BP_Name.BP_Name_C.
+std::wstring_view stock_blueprint_package(std::wstring_view path, std::wstring_view root) {
+    if (!path.starts_with(root)) return {};
+    path.remove_prefix(root.size());
+    const auto dot = path.find(L'.');
+    if (dot == path.npos || !path.ends_with(L"_C")) return {};
+    const auto package = path.substr(0, dot);
+    return package.substr(package.rfind(L'/') + 1) == path.substr(dot + 1, path.size() - dot - 3) ?
+        package : std::wstring_view{};
+}
+
+/// Observe the stock game's selection without executing a lottery or a scripted spawn on another machine.
+bool specialized_resident(UObject* spawner, AActor* resident, UWorld* world) {
+    if (!usable(spawner) || !usable(world) || spawner->GetWorld() != world ||
+        !spawner->HasAnyFlags(RF_WasLoaded) || spawner->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) ||
+        enemy_flag(spawner, L"bEventBattle") != false) return false;
+    const auto path = spawner->GetPathName();
+    if (!path.starts_with(MapDirectory)) return false;
+    const auto invoke = enemy_flag(spawner, L"bInvokeEvent");
+    auto* type = spawner->GetClassPrivate();
+    if (!invoke || !usable(type)) return false;
+    const auto enemy = resident->GetClassPrivate()->GetPathName();
+    const auto kind = stock_resident_spawner(std::wstring_view(path).substr(MapDirectory.size()),
+        stock_blueprint_package(type->GetPathName(), L"/Game/MadeInAbyss/Core/AI/Spawner/"),
+        stock_blueprint_package(enemy, L"/Game/MadeInAbyss/Enemies/"), *invoke);
+    if (kind == ResidentSpawner::none || !spawns_only(spawner, enemy) || !enemy_has_no_qte(resident)) return false;
+    auto* native = find(L"/Script/MadeInAbyss.MIASpawnSimple");
+    auto* base = type->GetSuperClass();
+    if (!usable(native) || !usable(base)) return false;
+    if (kind == ResidentSpawner::qte) {
+        // The native finish sequence owns its actors. Only lend a live, tracked roaming resident.
+        return base == native && player_campaign(world) == Campaign::deep && spawner_tracks_enemy(spawner, resident);
+    }
+    if (kind == ResidentSpawner::reinforcement) {
+        if (base != find(L"/Script/MadeInAbyss.MIASpawnReinforce")) return false;
+        const AnimRow config{type, spawner};
+        return animation_field<std::int32_t>(config, L"RefillNum", L"IntProperty") == 3 &&
+               animation_field<std::int32_t>(config, L"RefillConditions", L"IntProperty") ==
+                   (path.ends_with(L"Spawn_Fuchiitachi_F_1") ? 2 : 3);
+    }
+    if (kind == ResidentSpawner::blueprint && base->GetPathName() !=
+        L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C") return false;
+    if (kind == ResidentSpawner::kassho && base != find(L"/Script/MadeInAbyss.MIASpawnKassho")) return false;
+    return (kind == ResidentSpawner::simple ? base == native : base->GetSuperClass() == native) &&
+           simple_spawner_without_qte(spawner, native);
+}
+
+/// Resident admission is deliberately separate from permission to execute the spawner.
+bool shared_resident_source(UObject* spawner, AActor* resident, UWorld* world) {
+    return ordinary_spawner(spawner, world) ||
+        (resident->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass &&
+            (forest_handoff.owns(spawner) || forest_corpse_weeper_spawner(spawner, world))) ||
+        specialized_resident(spawner, resident, world);
 }
 
 /// Allows a local Silkfang to be suspended only outside its live stock QTE.
@@ -342,7 +410,7 @@ AActor* placed_ordinary_spawner(AActor* candidate, UWorld* world) {
         index.refresh_at = now + 200;
         index.owners.clear();
         if (!for_each_stock_actor(candidate, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* spawner) {
-            if (!ordinary_spawner(spawner, world) && !forest_corpse_weeper_spawner(spawner, world)) return;
+            // This is a lookup index only. Validate the exact resident and source at the point of use.
             const auto* spawned = stock_spawned_enemies(spawner);
             if (!spawned || !spawned->Num()) return;
             const auto identity = enemy_identity(spawner);
@@ -353,7 +421,7 @@ AActor* placed_ordinary_spawner(AActor* candidate, UWorld* world) {
                 auto [found, added] = index.owners.try_emplace(residents[row], identity);
                 if (!added && found->second.Get() != spawner) found->second = FWeakObjectPtr{};
             }
-        })) index.owners.clear();
+        }, placement_world)) index.owners.clear();
     }
     const auto found = index.owners.find(candidate);
     auto* spawner = found == index.owners.end() ? nullptr : static_cast<AActor*>(found->second.Get());
@@ -381,6 +449,14 @@ AActor* authoritative_spawn_source(AActor* enemy, UWorld* world) {
     if (auto* ordinary = ordinary_enemy_spawner(enemy, world)) return ordinary;
     auto* silkfang = silkfang_enemy_spawner(enemy, world);
     return silkfang && enemy_has_no_qte(enemy) ? silkfang : nullptr;
+}
+
+/// Event notification alone does not make an ambient animal a scripted battle.
+bool verified_event_resident(AActor* enemy, UObject* spawner) {
+    auto* world = enemy->GetWorld();
+    return specialized_resident(spawner, enemy, world) || view_only_silkfang(enemy, world) ||
+           (enemy->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass &&
+            forest_corpse_weeper_spawner(spawner, world) && enemy_has_no_qte(enemy));
 }
 
 /// Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
@@ -462,7 +538,17 @@ class GuestEnemyView {
         bool collision{}; // Original actor collision flag.
         bool hidden{}; // A dormant stock plant can already be hidden before the lease.
         bool brain_locked{}; // Only the engine lock this view acquired may be released.
+        bool disabled_here{}; // Restore only a native disable flag acquired for this resident.
+        bool stand_in{}; // Its frozen mesh covers a same-map authority change until the replica is ready.
+        FWeakObjectPtr paused_anim, paused_clip; // Only the exact montage paused by this lease can resume.
     };
+
+    struct Transfer {
+        FWeakObjectPtr actor;
+        std::uint32_t id;
+    };
+    std::vector<Transfer> transfers_;
+    ULONGLONG transfer_until_{};
 
     /// Retains the exact native spawner and its pre-session ticking state.
     struct SavedSpawner {
@@ -515,23 +601,64 @@ class GuestEnemyView {
     static bool still_suspended(const Api& api, const Saved& saved, AActor* actor, bool ozen = false) {
         auto* controller = object_field(actor, L"Controller");
         if (!same_controller(saved, actor, controller) || components_of(actor, controller) != saved.components ||
-            !enemy_flag(actor, L"bHidden").value_or(false) || api.collision(actor).value_or(true) ||
+            enemy_flag(actor, L"bHidden") != !saved.stand_in || api.collision(actor).value_or(true) ||
             (saved.brain_locked && !api.paused(saved.brain).value_or(false))) return false;
         // S4024 resumes character and movement ticks even on a disabled, hidden pawn.
         // Its controller and the paused behavior tree determine whether it can fight.
         if (ozen) return saved.brain_locked && !api.running(saved.brain).value_or(true) &&
                          !static_cast<AActor*>(controller)->IsActorTickEnabled() &&
                          enemy_flag(actor, L"bIsDisabled").value_or(false);
+        // The game's distance manager can wake a hidden pawn's movement and mesh ticks.
+        // Reapply the tick pause without briefly restoring a second AI every census.
+        auto* ai = static_cast<AActor*>(controller);
+        if (ticks_stopped(api, saved, actor, ai)) return true;
+        if (!saved.brain_locked || ai->IsActorTickEnabled() || api.running(saved.brain).value_or(true)) return false;
+        if (actor->IsActorTickEnabled()) actor->SetActorTickEnabled(false);
+        for (auto* part : saved.components) {
+            if (part && api.tick(part).value_or(false)) api.set_tick(part, false);
+        }
         return ticks_stopped(api, saved, actor, static_cast<AActor*>(controller));
+    }
+
+    /// Never pause every montage or restart an attack that was already stopped by the game.
+    static bool set_action_pause(UObject* anim, UObject* clip, bool pause) {
+        if (!usable(anim) || !usable(clip) ||
+            animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage") != clip) return false;
+        auto* query = function(L"/Script/Engine.AnimInstance:Montage_IsPlaying", 2, 16);
+        auto* stop = function(L"/Script/Engine.AnimInstance:Montage_Pause", 1, 8);
+        auto* resume = function(L"/Script/Engine.AnimInstance:Montage_Resume", 1, 8);
+        if (!query || !stop || !resume || !scalar(stop, L"Montage", L"ObjectProperty", sizeof(clip), 8) ||
+            !scalar(resume, L"Montage", L"ObjectProperty", sizeof(clip), 8)) return false;
+        auto* input = scalar(query, L"Montage", L"ObjectProperty", sizeof(clip), query->GetParmsSize());
+        auto* result = scalar(query, L"ReturnValue", L"BoolProperty", 1, query->GetParmsSize());
+        if (!input || !result) return false;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *input->ContainerPtrToValuePtr<UObject*>(frame.data()) = clip;
+        const auto playing = [&] {
+            anim->ProcessEvent(query, frame.data());
+            return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+        };
+        if (playing() != pause) return false;
+        anim->ProcessEvent(pause ? stop : resume, &clip);
+        return playing() != pause;
     }
 
     /// Restores visibility and gameplay flags before allowing the original AI to resume.
     static void restore(const Api& api, const Saved& saved) {
         auto* actor = static_cast<AActor*>(saved.actor.Get());
         if (!usable(actor)) return;
+        if (saved.disabled_here && enemy_flag(actor, L"bIsDisabled") == true) {
+            const BoolCall disable(L"/Script/MadeInAbyss.MIACharacterBase:SetDisable", L"bDisable");
+            disable(actor, false);
+            if (saved.actor.Get() != actor || !usable(actor)) return;
+        }
         auto* controller = object_field(actor, L"Controller");
         const bool same = same_controller(saved, actor, controller);
         const auto current = components_of(actor, same ? controller : nullptr);
+        if (same && saved.paused_clip.Get() && current[0] == saved.components[0]) {
+            auto* anim = animation_object(current[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+            if (anim == saved.paused_anim.Get()) set_action_pause(anim, saved.paused_clip.Get(), false);
+        }
         for (std::size_t index = 0; index < current.size(); ++index) {
             if (current[index] && current[index] == saved.components[index] && saved.ticks[index]) {
                 api.set_tick(current[index], true);
@@ -551,18 +678,48 @@ class GuestEnemyView {
         }
     }
 
-    /// Permits an authored passive loop only after all active notify states have ended.
-    static bool safe_pose(const Api& api, const wchar_t* passive_montage, UObject* anim) {
-        if (!api.montage(anim).value_or(true)) {
-            return true;
-        }
-        if (!passive_montage || !usable(anim)) return false;
-        auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-        if (!active || active->GetPathName() != passive_montage) return false;
+    /// Confirm every live notify on the specific passive montage before suspending its duplicate.
+    static bool safe_pose(const Api& api, std::wstring_view clip, UObject* anim, UObject* active, bool croaker, bool ozen) {
+        const auto playing = api.montage(anim);
+        if (!playing) return false;
+        if (!*playing) return true;
+        // UE keeps IsAnyMontagePlaying set during blend-out even after clearing the active montage.
+        if (active ? clip.empty() || active->GetPathName() != clip : ozen) return false;
         /// A combat notify from a preceding blended-out montage must already have ended.
         auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
                                anim->GetClassPrivate()->GetPropertiesSize());
-        return notifies && notifies->ContainerPtrToValuePtr<FScriptArray>(anim)->Num() == 0;
+        if (!notifies) return false;
+        if (!notifies->ContainerPtrToValuePtr<FScriptArray>(anim)->Num()) return true;
+        // Some sleep loops keep a timed cosmetic emitter active for the full clip.
+        if (active ? !passive_enemy_montage(clip) : !croaker) return false;
+        const auto states = animation_rows({anim->GetClassPrivate(), anim}, L"ActiveAnimNotifyState",
+                                           L"/Script/Engine.AnimNotifyEvent", 16);
+        if (states.count <= 0) return false;
+        for (int i = 0; i < states.count; ++i) {
+            auto* state = animation_field<UObject*>(states.row(i), L"NotifyStateClass", L"ObjectProperty").value_or(nullptr);
+            if (!usable(state)) return false;
+            const auto path = state->GetClassPrivate()->GetPathName();
+            // Only the native protection tag on these passive clips may survive the handoff.
+            if (path == L"/Script/MadeInAbyss.MIAANS_GameplayTags") {
+                auto* owner = state->GetOuterPrivate();
+                if (!usable(owner)) return false;
+                if (clip.starts_with(L"/Game/MadeInAbyss/Enemies/1300Takaashigani/Montages/AM_1300_Sleep")) {
+                    const auto name = owner->GetPathName();
+                    if (!name.starts_with(L"/Game/MadeInAbyss/Enemies/1300Takaashigani/") || !passive_enemy_montage(name)) return false;
+                } else {
+                    if (!croaker || (active && owner != active)) return false;
+                    const auto name = owner->GetPathName();
+                    if (name != CroakerEnter && name != CroakerExit) return false;
+                }
+                const auto tags = animation_tags({state->GetClassPrivate(), state});
+                static const FName protection(L"State.Invincible", FNAME_Find);
+                if (tags.count == 1 && protection != FName{} &&
+                    animation_field<FName>(tags.row(0), L"TagName", L"NameProperty") == protection) continue;
+            }
+            if (path != L"/Script/Engine.AnimNotifyState_TimedParticleEffect" &&
+                path != L"/Script/MadeInAbyss.MIAANS_TimedParticleEffect") return false;
+        }
+        return true;
     }
 
     /// Waits for an idle or passive stock sleep pose and verifies that native AI paused.
@@ -582,25 +739,34 @@ class GuestEnemyView {
         auto* anim = animation_object(saved.components[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto collision = api.collision(actor);
-        // A hovering Corpse-Weeper can remain in its idle montage between attacks.
-        const auto* passive = actor->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass ?
-            L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_Idle.AM_1100_Move_Idle" : sleep;
+        const auto type = actor->GetClassPrivate()->GetPathName();
+        const bool croaker = type.starts_with(L"/Game/MadeInAbyss/Enemies/1190Frog/AI/");
+        if (croaker && !enemy_has_no_qte(actor)) return;
+        auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+        const auto patrol = active ? active->GetPathName() : std::wstring{};
+        std::wstring_view passive = sleep ? sleep : L"";
+        // The Splitjaw can spend the whole encounter in nine-second patrol turns.
+        // These stock clips contain only audio. Active notify states still veto suspension.
+        if (!ozen && type == SplitjawClass && splitjaw_patrol(patrol)) passive = patrol;
+        if (!ozen && passive_enemy_montage(patrol)) passive = patrol;
         if (ozen) {
             // Wait out an attack, grab or other active montage before transferring presentation.
-            auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
             constexpr const wchar_t* idle[] = {
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle1.AM_1650_Idle1",
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle2.AM_1650_Idle2",
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle3.AM_1650_Idle3"};
-            if (active) for (const auto* path : idle) if (active->GetPathName() == path) passive = path;
+            for (const auto* path : idle) if (patrol == path) passive = path;
         }
-        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, passive, anim) ||
+        const bool park = !ozen && ((croaker && pausable_croaker_action(patrol)) ||
+                          (pausable_enemy_attack(patrol) && enemy_has_no_qte(actor)));
+        if (!health || *health <= 0.0f || !collision || !api.set_tick.field ||
+            (!park && !safe_pose(api, passive, anim, active, croaker, ozen)) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         const auto running = api.running(saved.brain);
         const auto paused = api.paused(saved.brain);
         saved.brain_locked = running.value_or(false) && !paused.value_or(true);
-        if (ozen && !saved.brain_locked) return; // Never assume ownership of a scripted AI pause.
+        if ((ozen || park) && !saved.brain_locked) return; // Never assume ownership of a scripted AI pause.
         if (saved.brain_locked) {
             if (!api.lock.ready(api.library) || !api.unlock.ready(api.library)) return;
         } else {
@@ -625,11 +791,41 @@ class GuestEnemyView {
             saved.ticks[index] = *enabled;
         }
 
+        saved.stand_in = !saved.hidden && !ozen && std::ranges::any_of(transfers_,
+            [actor](const Transfer& row) { return row.actor.Get() == actor; });
         saved_.push_back(saved); // Keep a restore record before changing any native state.
         if (saved.brain_locked) {
             api.lock(api.library, anim);
             if (!api.paused(saved.brain).value_or(false)) {
                 api.unlock(api.library, anim);
+                saved_.pop_back();
+                return;
+            }
+        }
+        if (park) {
+            saved.paused_anim = anim;
+            saved.paused_clip = active;
+            if (saved.paused_anim.Get() != anim || saved.paused_clip.Get() != active ||
+                !set_action_pause(anim, active, true)) {
+                api.unlock(api.library, anim);
+                saved_.pop_back();
+                return;
+            }
+            saved_.back() = saved;
+        }
+        // Use the stock disable state on Splitjaw, whose distance manager wakes it even when hidden.
+        if (saved.brain_locked && actor->GetClassPrivate()->GetPathName() == SplitjawClass &&
+            enemy_flag(actor, L"bIsDisabled") == false) {
+            const BoolCall disable(L"/Script/MadeInAbyss.MIACharacterBase:SetDisable", L"bDisable");
+            disable(actor, true);
+            if (saved.actor.Get() != actor || !usable(actor)) {
+                saved_.pop_back();
+                return;
+            }
+            saved_.back().disabled_here = saved.disabled_here = enemy_flag(actor, L"bIsDisabled") == true;
+            if (!same_controller(saved, actor, object_field(actor, L"Controller")) ||
+                components_of(actor, controller) != saved.components || !api.paused(saved.brain).value_or(false)) {
+                restore(api, saved);
                 saved_.pop_back();
                 return;
             }
@@ -652,8 +848,8 @@ class GuestEnemyView {
             saved_.pop_back();
             return;
         }
-        actor->SetActorHiddenInGame(true);
-        if (!enemy_flag(actor, L"bHidden").value_or(false)) {
+        actor->SetActorHiddenInGame(!saved.stand_in);
+        if (enemy_flag(actor, L"bHidden") != !saved.stand_in) {
             restore(api, saved);
             saved_.pop_back();
             return;
@@ -661,7 +857,7 @@ class GuestEnemyView {
         if (ozen) {
             ozen_ = saved_.back();
             saved_.pop_back(); // This event spawner must never send a normal spawn request.
-        } else notice_existing_guest_spawn(actor);
+        } else if (patrol != CroakerExit) notice_existing_guest_spawn(actor);
     }
 
     /// Releases the tick lease for a live spawner without changing its spawn stack or timers.
@@ -695,10 +891,37 @@ class GuestEnemyView {
                 spawners_.push_back({identity, actor->IsActorTickEnabled()});
                 actor->SetActorTickEnabled(false);
             }
-        });
+        }, placement_world);
     }
 
 public:
+    /// Only a former owner may associate its native pawn with this exact network ID.
+    void retain_mesh(UWorld* world, FWeakObjectPtr actor, std::uint32_t id, ULONGLONG now) {
+        world_ = world;
+        transfers_.push_back({actor, id});
+        transfer_until_ = now + 1000;
+    }
+
+    /// Retire the old visual in the same frame that its replacement appears.
+    template<class Ready>
+    void finish_transfers(const EnemyView& view, ULONGLONG now, Ready ready) {
+        if (transfers_.empty()) return;
+        std::erase_if(transfers_, [&](const Transfer& row) {
+            auto* actor = static_cast<AActor*>(row.actor.Get());
+            if (!usable(actor) || actor->GetWorld() != world_) return true;
+            const auto found = std::ranges::find(view.enemies, row.id, &EnemyVisual::id);
+            if (now < transfer_until_ && !ready(row.id) &&
+                (!view.map || (found != view.enemies.end() && found->health.current > 0))) return false;
+            for (auto& saved : saved_) {
+                if (!saved.stand_in || saved.actor.Get() != actor) continue;
+                saved.stand_in = false;
+                actor->SetActorHiddenInGame(true);
+                break;
+            }
+            return true;
+        });
+    }
+
     /// A display mesh can exist only while this visit's own stock boss is safely suspended.
     std::uint32_t bind_ozen(AActor* player, UWorld* world, const EnemyView& view, ULONGLONG now, GameBridge::Log log) {
         if (world_ != world) return 0; // The initial guest scan must establish this world first.
@@ -785,6 +1008,7 @@ public:
         }
         if (world_ != world) clear();
         if (now < next_scan_) return;
+        const bool first_scan = next_scan_ == 0;
         world_ = world;
         next_scan_ = now + 250;
         if (intercepting_spawns) {
@@ -814,11 +1038,17 @@ public:
             const auto prior = saved_.size();
             suppress(api, actor);
             if (saved_.size() > prior) retained.insert(actor);
+            else if (first_scan && enemy_flag(actor, L"bHidden") == false) {
+                // A handoff can land between the loop and end of a stock attack. Give the
+                // new montage one tick to bind before returning to the normal 250 ms census.
+                next_scan_ = now + 1;
+            }
         })) clear();
     }
 
     /// Releases every suspension immediately on lease loss, map travel or leaving multiplayer.
     void clear() {
+        transfers_.clear();
         release_ozen();
         ozen_id_ = 0;
         finished_ozen_ = 0;

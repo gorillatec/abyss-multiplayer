@@ -373,6 +373,46 @@ int main() {
             worlds.checkpoints(copy->id).load(SecondPlayer) && worlds.find(oldest->id),
             "delete did not retire only the requested listing and leave a recoverable save");
 
+    require(!supported_level(0) && valid_server_save_location(0, 0) &&
+            valid_server_save_location(60, 100210) && valid_server_save_location(80, 200100) &&
+            valid_server_save_location(1, 200210) && valid_server_save_location(50, 10000000),
+            "stock Orth, introduction and descent save locations must reopen");
+    require(!valid_server_save_location(27, 200210) && !valid_server_save_location(36, 200210) &&
+            !valid_server_save_location(51, 200210) && !valid_server_save_location(255, 200210) &&
+            !valid_server_save_location(1, -1) && !valid_server_save_location(1, 10000001),
+            "temporary maps or invalid events cannot replace a readable server save");
+    ServerSaveCommand scheduled{ServerSaveOperation::persist};
+    require(scheduled.automatic() && !ServerSaveCommand{ServerSaveOperation::return_title}.automatic(),
+            "a scheduled native save can be skipped during death or travel, but leaving cannot");
+    scheduled.request = 1;
+    require(!scheduled.automatic(), "a server switch needs a definite flush result even during travel");
+
+    ServerSaveSchedule schedule;
+    using Reason = ServerSaveSchedule::Reason;
+    schedule.enter(1000);
+    require(!schedule.allow_periodic(1500) && schedule.poll(1999) == Reason::none &&
+            schedule.poll(2000) == Reason::arrival && schedule.poll(2999) == Reason::none &&
+            schedule.poll(3000) == Reason::arrival, "settle a map first and retry an unavailable pawn sparsely");
+    schedule.written(3000);
+    require(schedule.poll(4000) == Reason::none && !schedule.allow_periodic(3500) &&
+            schedule.allow_periodic(4000), "coalesce automatic writes after the stock save succeeds");
+    schedule.begin_balloon();
+    schedule.end_balloon(4100, true);
+    require(schedule.poll(5000) == Reason::none, "cancelling a balloon should not create a save");
+    schedule.begin_balloon();
+    schedule.written(5100);
+    schedule.end_balloon(5200, false);
+    require(schedule.poll(6000) == Reason::none, "stock Mail Balloon save must not be duplicated");
+    schedule.begin_balloon();
+    schedule.end_balloon(6100, false);
+    require(schedule.poll(6349) == Reason::none && schedule.poll(6350) == Reason::balloon,
+            "completed Mail Balloon use without a native save must schedule one");
+    schedule.enter(6450);
+    require(schedule.poll(7350) == Reason::none && schedule.poll(7450) == Reason::arrival,
+            "new world supersedes the old balloon action");
+    schedule.written(7500);
+    require(schedule.poll(10000) == Reason::none, "saved destination should not require another automatic write");
+
     const auto native = server_save_slot(FirstPlayer, SecondPlayer, oldest->id);
     require(valid_server_save_slot(native) && native != server_save_slot(SecondPlayer, SecondPlayer, oldest->id) &&
             native != server_save_slot(FirstPlayer, SecondPlayer, newest->id) &&

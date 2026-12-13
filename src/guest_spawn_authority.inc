@@ -43,7 +43,7 @@ public:
             const bool ordinary = ordinary_spawner(spawner, world);
             const bool silkfang = !ordinary && !pending_.empty() &&
                 shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner);
-            if (!ordinary && !silkfang) return;
+            if ((!ordinary && !silkfang) || (ordinary && native_butterfly_population(spawner))) return;
             if (!preferred.Get() && !pending_.empty()) {
                 const auto key = guest_spawn_placement_key(spawner);
                 bool matches_request{};
@@ -87,7 +87,7 @@ public:
             if (!occupied) return;
             const auto identity = enemy_identity(spawner); // Engine-owned weak reference to the exact placement.
             if (identity.Get() == spawner) allowed_.push_back(identity);
-        });
+        }, placement_world);
         if (auto* spawner = static_cast<AActor*>(preferred.Get()); usable(spawner)) {
             const bool spawned = activate_guest_spawn(spawner, known_silkfang);
             if (spawned) std::erase_if(pending_, [placement](const Pending& row) {

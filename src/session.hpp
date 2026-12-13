@@ -66,7 +66,12 @@ public:
 
     /// Samples the local player at a monotonic millisecond timestamp.
     void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false,
-                bool retain_owner_enemies = false);
+                bool retain_owner_enemies = false, bool dead = false);
+    /// Only a living, nearby teammate can ask the host to revive this specific visit.
+    bool request_rescue(PeerId target, std::uint32_t appearance, std::uint32_t token);
+    std::uint32_t take_rescue();
+    std::vector<RemotePlayer> orphaned_parties() const;
+    void update_guards(const std::vector<RemotePlayer>& parties);
 
     /// Advances each registered add-on's same-map handshake and lease.
     void set_mod_channels(const std::set<ModChannelKey>& channels);
@@ -141,6 +146,15 @@ public:
     bool send_silkfang_trap(const HostSilkfangTrap& event);
     /// Drains verified web events for the local stock pawn.
     std::vector<SilkfangTrap> take_silkfang_traps();
+
+    /// Relays a locally observed throw without echoing it to its owner.
+    bool publish_throw(const PlayerThrowEvent& event);
+    /// Drains authenticated launches and stops for this map visit.
+    std::vector<PlayerThrowEvent> take_throws();
+    /// Forward one witnessed, bounded cosmetic event within the same encounter.
+    bool publish_scene_cue(SceneCue cue);
+    /// Consume the ordered events once on the receiving game thread.
+    std::vector<SceneCue> take_scene_cues();
 
     /// Publishes one native projectile visual to authenticated viewers of this encounter.
     bool publish_projectile_spawn(MapId map, const StockProjectileSpawn& spawn);
@@ -223,6 +237,9 @@ private:
     struct Presence {
         MapId map{};
         std::uint32_t epoch{};
+        std::uint32_t downed{};
+        std::uint64_t downed_since{};
+        bool rescue_sent{};
         std::uint16_t sequence{};
         Pose pose{};
         std::uint32_t level{}; // Native map number, when travel is supported.
@@ -235,6 +252,20 @@ private:
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
         CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
+        std::uint32_t last_cue{}, cue_count{};
+        std::uint64_t next_mine_cue{}, cue_window{};
+        struct Flights {
+            std::uint32_t latest{};
+            std::uint64_t next_launch{};
+            struct Flight {
+                std::uint32_t id{};
+                std::uint64_t expires{};
+                std::uint8_t bounce{};
+                std::uint32_t item{};
+                std::array<float, 3> origin{};
+            };
+            std::array<Flight, MaxPlayerThrows> active{};
+        } flights{};
     };
 
     /// Keeps a small sliding window of unique detection requests per peer.
@@ -492,6 +523,12 @@ private:
 
     /// Resolves one host-only visual packet against the current reliable world scope.
     void receive_projectile(const std::uint8_t* bytes, std::size_t size);
+    void receive_throw(PeerId sender, const std::uint8_t* bytes, std::size_t size);
+    void receive_scene_cue(PeerId sender, const std::uint8_t* bytes, std::size_t size);
+    bool route_scene_cue(Presence& source, const SceneCue& cue);
+    std::vector<SceneCue> scene_cues_;
+    bool relay_throw(Presence& source, const PlayerThrowEvent& event);
+    void clear_peer_effects(PeerId peer);
     /// Releases active visuals and undelivered events for the outgoing encounter.
     void clear_projectiles();
     /// Keeps projectile traffic below the reliable session's general queue budget.
@@ -504,7 +541,7 @@ private:
     /// Validates and applies a reliable loot roster or delta from the host.
     void receive_loot_roster(const std::uint8_t* bytes, std::size_t size);
     /// Validates a guest claim against the current host view and peer state.
-    void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size, bool verified_pick = false);
     void receive_mining_completion(PeerId peer, const Guest& guest, const std::uint8_t* bytes, std::size_t size);
     /// Applies a host grant or decline for a pending guest loot claim.
     void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
@@ -544,8 +581,32 @@ private:
     std::vector<PvpStrike> pvp_strikes_; // Host checks contacts live. Guests receive only their approved damage.
 
     /// One local presence, host-side guests, and rendered remote presences on guests.
+    struct GuardParty {
+        Presence actors;
+        std::uint32_t appearance{};
+        std::uint64_t sent_at{};
+    };
+    std::map<PeerId, GuardParty> guards_;
+    std::uint32_t approved_rescue_{};
+    void change_life(std::uint32_t token, bool dead);
+    void begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance);
+    void end_guard(PeerId peer);
+    void send_guard(PeerId viewer, const Presence& viewer_state, PeerId peer, const GuardParty& party);
+    void send_life(PeerId viewer, std::uint32_t visit, PeerId subject, std::uint32_t appearance, std::uint32_t token);
+    bool approve_rescue(PeerId sender, PeerId target, std::uint32_t appearance, std::uint32_t token);
+    void receive_party_event(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    void relay_guard(PeerId sender, PeerId peer, GuardParty& party, std::size_t slot, bool action);
     Presence local_{};
     std::map<PeerId, Guest> guests_;
+    // Only the active delegated owner tracks per-viewer combat cooldowns and reliable loot delta bases.
+    std::map<PeerId, Guest> map_viewers_;
+    bool runs_map() const;
+    std::uint32_t map_appearance() const {
+        return role_ == SessionRole::guest ? assigned_enemy_generation_ : local_appearance_;
+    }
+    std::map<PeerId, Guest>& map_viewers();
+    bool send_map_event(PeerId peer, std::vector<std::uint8_t> bytes);
+    void receive_map_event(PeerId sender, const std::uint8_t* bytes, std::size_t size);
     std::map<PeerId, Presence> replicas_;
     std::optional<PlayerCheckpoint> local_checkpoint_{};
 
@@ -609,6 +670,7 @@ private:
     std::uint32_t received_shared_hit_serial_{}; // Last verified cosmetic impact from this host.
     std::vector<SharedHitEffect> shared_hit_effects_; // Bounded guest inbox awaiting the game thread.
 
+    std::vector<PlayerThrowEvent> throw_events_; // Reliable arrival order, independent of enemy ownership.
     /// Remembers a launch long enough to match its stop without a continuous feed.
     struct ProjectileLife {
         std::uint64_t expires{}; ///< Local monotonic deadline including brief stop grace.

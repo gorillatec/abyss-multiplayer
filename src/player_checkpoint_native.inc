@@ -144,7 +144,7 @@ std::int32_t selected_item(AActor* actor, UObject* status) {
 /// Refuses custom or unknown IDs before catalog-backed gameplay code can consume them.
 bool known_item(std::set<std::int32_t>& known, std::int32_t id) {
     if (known.contains(id)) return true;
-    if (id <= 0 || !read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
+    if (id <= 0 || !read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
         L"/Script/MadeInAbyss.MIAItemInfomation", id, [](AnimRow) { return true; })) return false;
     known.insert(id);
     return true;
@@ -212,18 +212,23 @@ bool set_money(UObject* instance, std::int32_t* current, std::int32_t saved) {
     return *current == saved;
 }
 
+/// Change the actor in hand without consuming an item or changing the ring selection.
+bool change_hand(AActor* actor, std::int32_t item) {
+    auto* manager = object_field(actor, L"HoldingItemManagerComponent");
+    auto* change = function(L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent:ChangeHoldingItem", 1, 8);
+    if (!manager || manager->GetOuterPrivate() != actor || !change ||
+        !manager->IsA(static_cast<UClass*>(change->GetOuterPrivate()))) return false;
+    alignas(16) std::array<std::byte, 8> frame{};
+    auto* id = stock_int({change, frame.data(), change->GetParmsSize()}, L"ItemId");
+    if (!id) return false;
+    *id = item;
+    manager->ProcessEvent(change, frame.data());
+    return usable(actor) && held_item_id(actor) == item;
+}
+
 /// Uses the stock selector to refresh the weapon or handheld object after inventory changes.
 bool select_item(AActor* actor, UObject* status, std::int32_t item) {
-    if (item <= 0) {
-        if (held_item_id(actor) == 0) return true;
-        auto* manager = object_field(actor, L"HoldingItemManagerComponent");
-        auto* clear = function(L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent:ChangeHoldingItem", 1, 8);
-        if (!manager || !clear || !manager->IsA(static_cast<UClass*>(clear->GetOuterPrivate()))) return false;
-        alignas(16) std::array<std::byte, 8> frame{};
-        if (!stock_int({clear, frame.data(), clear->GetParmsSize()}, L"ItemId")) return false;
-        manager->ProcessEvent(clear, frame.data()); // Stock event actors also use ID 0 for bare hands.
-        return held_item_id(actor) == 0;
-    }
+    if (item <= 0) return held_item_id(actor) == 0 || change_hand(actor, 0);
     if (item == selected_item(actor, status)) return true;
     auto* select = function(L"/Script/MadeInAbyss.MIACharacterStatus:ChangeSelectItemById", 2, 16);
     if (!status || !select || !status->IsA(static_cast<UClass*>(select->GetOuterPrivate()))) return false;
@@ -258,7 +263,7 @@ bool set_companions(UObject* instance, FScriptArray* roster, const std::vector<s
     auto* id = stock_int(args, L"SupporterID");
     if (!index || !id) return false;
     for (std::size_t i = 0; i < saved.size(); ++i) {
-        if (saved[i] > 0 && !read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
+        if (saved[i] > 0 && !read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
             L"/Script/MadeInAbyss.MIASupporterInfo", saved[i], [](AnimRow) { return true; })) return false;
     }
     for (std::size_t i = 0; i < saved.size(); ++i) {
@@ -325,7 +330,7 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
         }
     }
     if (saved.backpack_id > 0 && saved.backpack_id != *backpack_id &&
-        !read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
+        !read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
             L"/Script/MadeInAbyss.MIAItemInfomation", saved.backpack_id, [](AnimRow row) {
                 auto kind = animation_field<std::uint8_t>(row, L"Kind", L"EnumProperty");
                 if (!kind) kind = animation_field<std::uint8_t>(row, L"Kind", L"ByteProperty");

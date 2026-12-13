@@ -1,0 +1,80 @@
+stock_id,name,class_path,routes,routed,authored_levels,evidence,primary_levels,primary_natives,primary_captured,primary_seeded,primary_matching_visible,primary_scale_matched,primary_ai_inert_all,primary_visible_overlap,primary_ai_running_overlap,primary_restored,alternate_levels,alternate_natives,alternate_captured,alternate_seeded,alternate_matching_visible,alternate_scale_matched,alternate_ai_inert_all,alternate_visible_overlap,alternate_ai_running_overlap,alternate_restored,alternate_materials_read,alternate_materials_matching,alternate_materials_native_matching,alternate_native_comparable_confirmed,alternate_native_material_disagreements
+1010,Neritantan,/Game/MadeInAbyss/Enemies/1010Neritantan/AI/BP_1010Neritantan.BP_1010Neritantan_C,ordinary,1,"21,22,23,25,26,28,29",matching replica,"23,25,29",8,8,8,8,8,8,0,0,8,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1020,Tachikanata,/Game/MadeInAbyss/Enemies/1020Zarigani/AI/BP_1020Zarigani.BP_1020Zarigani_C,resident,1,"6,7",matching replica,"6,7",2,2,2,2,2,2,0,0,2,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1021,Tachikanata (Azure),/Game/MadeInAbyss/Enemies/1020Zarigani/AI/BP_1021Zarigani.BP_1021Zarigani_C,resident,1,"12,13,14,15,17,19",matching replica,"12,13,14,17,19",6,6,6,6,6,6,0,0,6,"13,14,17,19",8,8,8,8,8,8,0,0,8,8,8,8,8,0
+1022,Tachikanata (Ancestor),/Game/MadeInAbyss/Enemies/1020Zarigani/AI/BP_1022Zarigani.BP_1022Zarigani_C,resident,1,26,matching replica,26,2,2,2,2,2,2,0,0,2,26,1,1,1,1,1,1,0,0,1,1,1,1,1,0
+1040,Horncrier,/Game/MadeInAbyss/Enemies/1040Oryx/AI/BP_1040Oryx.BP_1040Oryx_C,ordinary,1,"2,8,9",matching replica,"2,9",8,8,8,8,8,7,0,0,8,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1041,Horncrier (Ancestor),/Game/MadeInAbyss/Enemies/1040Oryx/AI/BP_1041Oryx.BP_1041Oryx_C,ordinary,1,11,matching replica,,0,0,0,0,0,0,0,0,0,11,10,10,10,10,10,10,0,0,10,10,10,10,10,0
+1042,Horncrier (Subspecies),/Game/MadeInAbyss/Enemies/1040Oryx/AI/BP_1042Oryx.BP_1042Oryx_C,local|ordinary,1,"30,33,38",matching replica,"33,38",11,11,11,11,11,11,0,0,11,"33,38",7,7,7,7,7,7,0,0,7,7,7,7,7,0
+1070,Silkfang,/Game/MadeInAbyss/Enemies/1070Gokouge/AI/BP_1070Gokouge.BP_1070Gokouge_C,encounter|local,1,"1,2,3,4,6,7,9",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1080,Inbyo,/Game/MadeInAbyss/Enemies/1080Inbyou/AI/BP_1080Inbyou.BP_1080Inbyou_C,local|ordinary|resident,1,"12,13,14,15",matching replica,"12,14,15",8,8,8,8,8,8,0,0,8,"13,14",16,16,16,16,16,16,0,0,16,16,16,16,16,0
+1090,Ottobas,/Game/MadeInAbyss/Enemies/1090Ottobus/AI/BP_1090Ottobus.BP_1090Ottobus_C,local,0,18,native only,18,1,0,0,0,0,0,0,0,0,18,1,0,0,0,0,0,0,0,0,0,0,0,0,0
+1100,Corpse-weeper,/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C,resident,1,"10,11",matching replica,11,3,3,3,3,3,3,0,0,3,11,6,6,6,6,6,6,0,0,6,6,6,6,6,0
+1110,Crimson Splitjaw,/Game/MadeInAbyss/Enemies/1110Benikuchinawa/AI/BP_1110Benikuchinawa.BP_1110Benikuchinawa_C,local|resident,1,"8,20,26",matching replica,"8,20,26",3,2,2,2,2,2,0,0,2,"20,26",2,1,1,1,1,1,0,0,1,1,1,1,1,0
+1110,Crimson Splitjaw,/Game/MadeInAbyss/Enemies/1110Benikuchinawa/AI/BP_1110BenikuchinawaQTE.BP_1110BenikuchinawaQTE_C,local,0,2,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1120,Madokajack,/Game/MadeInAbyss/Enemies/1120Madokajaku/AI/BP_1120Madokajaku.BP_1120Madokajaku_C,resident,1,"21,22,25,28",matching replica,"21,25",3,3,3,3,3,3,0,0,3,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1130,Amaranthine-deceptor,/Game/MadeInAbyss/Enemies/1130Kuongatari/AI/BP_1130Kuongatari.BP_1130Kuongatari_C,resident,1,"37,39,40,44",matching replica,,0,0,0,0,0,0,0,0,0,"40,44",14,14,10,9,9,9,0,0,9,9,9,9,9,0
+1140,Orb Piercer,/Game/MadeInAbyss/Enemies/1140Tamaugachi/AI/BP_1140Tamaugachi.BP_1140Tamaugachi_C,local,0,"30,33",native only,33,1,0,0,0,0,0,0,0,0,33,2,0,0,0,0,0,0,0,0,0,0,0,0,0
+1140,Orb Piercer,/Game/MadeInAbyss/Enemies/1140Tamaugachi/AI/BP_1140TamaugachiRock.BP_1140TamaugachiRock_C,local,0,38,native only,,0,0,0,0,0,0,0,0,0,38,1,0,0,0,0,0,0,0,0,0,0,0,0,0
+1150,Stingerhead,/Game/MadeInAbyss/Enemies/1150KasshoGashira/AI/BP_1150Kassho.BP_1150Kassho_C,resident,1,"41,46,47",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1050,Hammerbeak,/Game/MadeInAbyss/Enemies/1160Onituchibashi/AI/BP_1050Tuchibashi.BP_1050Tuchibashi_C,ordinary,1,"3,5,6,7,9",matching replica,"3,5,6,7,9",13,13,13,13,13,13,0,0,13,"3,7",8,8,8,8,8,8,0,0,8,8,8,8,8,0
+1160,Giant-hammerbeak,/Game/MadeInAbyss/Enemies/1160Onituchibashi/AI/BP_1160Onituchibashi.BP_1160Onituchibashi_C,ordinary,1,"14,15",matching replica,"14,15",6,6,6,5,5,5,0,0,6,14,10,10,10,10,10,10,0,0,10,10,10,10,10,0
+1170,Sakawatari,/Game/MadeInAbyss/Enemies/1170BlueBird/AI/BP_1170BlueBird.BP_1170BlueBird_C,ordinary,1,5,matching replica,5,1,1,1,1,1,1,0,0,1,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1180,Man-toyer,/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180Fuchiitachi.BP_1180Fuchiitachi_C,local|ordinary|resident,1,"1,2,3,4,5,6,7,8,9,14,31,32",matching replica,"1,2,3,4,5,6,7,8,9,32",70,70,68,68,68,67,1,0,68,"3,4,7",59,59,59,59,59,59,0,0,59,59,59,59,59,0
+1190,Valley Croaker,/Game/MadeInAbyss/Enemies/1190Frog/AI/BP_1190BlueFrog.BP_1190BlueFrog_C,local|ordinary,1,"18,19,20",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1191,Valley Croaker (Jumper),/Game/MadeInAbyss/Enemies/1190Frog/AI/BP_1191GreenFrog.BP_1191GreenFrog_C,local|ordinary,1,"18,19,20",captured only,20,3,3,0,0,0,0,0,0,0,19,2,0,0,0,0,0,0,0,0,0,0,0,0,0
+1192,Valley Croaker (Extreme),/Game/MadeInAbyss/Enemies/1190Frog/AI/BP_1192YellowFrog.BP_1192YellowFrog_C,local|ordinary,1,"18,19,20",captured only,20,1,1,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1200,Pupa-carrier,/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1200Chou.BP_1200Chou_C,ordinary,1,"10,11,14,17,18,19,20",matching replica,"17,18",6,6,2,2,2,2,0,0,2,"19,20",3,3,1,1,1,0,0,0,0,1,0,0,1,0
+1201,Pupa-carrier (Rare),/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1201Chou.BP_1201Chou_C,ordinary,1,"30,32,33,34,35,37,38,39,40,41,42,43,44,45,46,47,48",matching replica,,0,0,0,0,0,0,0,0,0,33,8,8,4,4,4,1,0,0,1,4,1,1,2,0
+1202,Strength-sucker,/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1202Chou.BP_1202Chou_C,ordinary,1,"1,2,3,4,5,6,7,8,9,11,12,13,14,15,21,22,23,24,25,26,28,29",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1210,Stinger,/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210Hachidori.BP_1210Hachidori_C,ordinary,1,"5,6,7,13",matching replica,"5,6",2,2,2,2,2,2,0,0,2,7,3,3,3,3,3,3,0,0,3,3,3,3,3,0
+1211,Stinger (Ancestor),/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1211Hachidori.BP_1211Hachidori_C,ordinary,1,"10,11,12,13,14,15",matching replica,"10,11,12,13,14",23,23,23,23,23,23,0,0,23,"11,13,14",26,26,26,26,26,26,0,0,26,26,26,26,26,0
+1212,Stinger (Subspecies),/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1212Hachidori.BP_1212Hachidori_C,ordinary,1,"33,34,35,37,38",matching replica,"35,37,38",7,7,7,7,7,7,0,0,7,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1220,Yomotsubi,/Game/MadeInAbyss/Enemies/1220Suzumushi/AI/BP_1220Suzumushi.BP_1220Suzumushi_C,ordinary,1,"13,14,17,18",matching replica,"13,14,17,18",17,17,17,17,17,17,0,0,17,"13,14,17,18",20,20,20,20,20,20,0,0,20,20,20,20,20,0
+1221,Yomotsubi (Ancestor),/Game/MadeInAbyss/Enemies/1220Suzumushi/AI/BP_1221Suzumushi.BP_1221Suzumushi_C,ordinary|resident,1,"28,29",matching replica,"28,29",5,5,5,5,5,5,0,0,5,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1222,Yomotsubi (Rare),/Game/MadeInAbyss/Enemies/1220Suzumushi/AI/BP_1222Suzumushi.BP_1222Suzumushi_C,ordinary,1,33,matching replica,33,1,1,1,1,1,1,0,0,1,33,2,2,2,2,2,2,0,0,2,2,2,2,2,0
+1230,Rock-licker,/Game/MadeInAbyss/Enemies/1230Yamori/AI/BP_1230Yamori.BP_1230Yamori_C,resident,1,"21,22,23,25,26,28,29",matching replica,"21,22,23,25,26,28,29",44,44,44,44,44,44,0,0,44,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1240,Rock-walker,/Game/MadeInAbyss/Enemies/1240Kuwagata/AI/BP_1240Kuwagata2.BP_1240Kuwagata2_C,ordinary,1,"21,22,23,24,25,26,28,29,30,34",matching replica,"22,23",4,4,4,4,4,4,0,0,4,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1250,Man-toyer (Rare),/Game/MadeInAbyss/Enemies/1250Fuchiitachi/AI/BP_1250Fuchiitachi.BP_1250Fuchiitachi_C,,0,,matching replica,32,1,1,1,1,1,1,0,0,1,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1260,Head-tail,/Game/MadeInAbyss/Enemies/1260Morokutokage/AI/BP_1260Morokutokage.BP_1260Morokutokage_C,local,0,"3,30,32",native only,32,1,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1261,Head-tail (Subspecies),/Game/MadeInAbyss/Enemies/1260Morokutokage/AI/BP_1261Morokutokage.BP_1261Morokutokage_C,local,0,"39,40",native only,"39,40",3,0,0,0,0,0,0,0,0,39,2,0,0,0,0,0,0,0,0,0,0,0,0,0
+1270,Kudara,/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1270Wolf.BP_1270Wolf_C,local|ordinary,1,37,matching replica,37,3,3,3,3,3,3,0,0,3,37,3,3,3,3,3,3,0,0,3,3,3,3,3,0
+1271,Kudara (Shadow),/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1271Wolf.BP_1271Wolf_C,ordinary,1,"39,40,41,44,45,46,47,48",matching replica,"41,44,46,47",6,6,6,6,6,6,0,0,6,"39,40,41,44,45,46,47",27,27,27,27,27,27,0,0,27,27,27,27,27,0
+1280,Mountain-spinner,/Game/MadeInAbyss/Enemies/1280Kame/AI/BP_1280Kame.BP_1280Kame_C,ordinary,1,"21,23,24",matching replica,"21,23,24",8,8,8,8,8,8,0,0,8,24,1,1,1,1,1,1,0,0,1,1,1,1,1,0
+1281,Mountain-spinner (Fire),/Game/MadeInAbyss/Enemies/1280Kame/AI/BP_1281Kame.BP_1281Kame_C,local|ordinary,1,"24,29",matching replica,24,12,12,12,12,12,12,0,0,12,24,12,12,12,12,12,12,0,0,12,12,12,12,12,0
+1282,Mountain-spinner (Ice),/Game/MadeInAbyss/Enemies/1280Kame/AI/BP_1282Kame.BP_1282Kame_C,local|ordinary,1,"23,24",matching replica,23,2,2,2,2,2,2,0,0,2,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1290,Light-eater,/Game/MadeInAbyss/Enemies/1290Kujaku/AI/BP_1290Kujaku.BP_1290Kujaku_C,resident,1,"34,35",matching replica,"34,35",2,2,2,2,2,2,0,0,2,34,1,1,1,1,1,1,0,0,1,1,1,1,1,0
+1300,Footing-slicer,/Game/MadeInAbyss/Enemies/1300Takaashigani/AI/BP_1300Takaashigani.BP_1300Takaashigani_C,local|resident,1,"41,46,47",matching replica,"41,46,47",4,4,4,4,4,0,4,4,4,"41,46,47",9,9,9,9,9,9,0,0,9,9,9,9,9,0
+1310,Tidal-freezer,/Game/MadeInAbyss/Enemies/1310LeafySeadragon/AI/BP_1310LeafySeadragon.BP_1310LeafySeadragon_C,resident,1,"42,43",matching replica,"42,43",2,2,2,2,2,2,0,0,2,"42,43",3,3,3,3,3,3,0,0,3,3,3,3,3,0
+1320,Ink Flower,/Game/MadeInAbyss/Enemies/1320Ryugunotsukai/AI/BP_1320Ryugunotsukai.BP_1320Ryugunotsukai_C,resident,1,"39,40,45,48",matching replica,"40,45,48",3,3,3,3,3,3,0,0,3,"39,40,45",4,4,4,4,4,4,0,0,4,4,4,4,4,0
+1330,End-jumper,/Game/MadeInAbyss/Enemies/1330Musasabi/AI/BP_1330Musasabi.BP_1330Musasabi_C,resident,1,"22,25,28,30",matching replica,"22,25,28",16,16,16,16,16,16,0,0,16,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1340,Octoliar,/Game/MadeInAbyss/Enemies/1340Tako/AI/BP_1340Tako.BP_1340Tako_C,resident,1,"39,40,41,45",matching replica,"39,41",5,5,5,5,5,5,0,0,5,"39,40,41,45",23,23,23,23,23,23,0,0,23,23,23,23,23,0
+1350,Spikewalker,/Game/MadeInAbyss/Enemies/1350Harinezumi/AI/BP_1350Harinezumi.BP_1350Harinezumi_C,ordinary,1,"12,13,15,18,20",matching replica,"12,13,15,18",28,28,28,28,28,28,0,0,28,"13,20",4,4,4,4,4,4,0,0,4,4,4,4,4,0
+1370,Vine-stopper,/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C,ordinary|resident,1,"3,8,9,10",matching replica,"8,10",3,3,3,3,3,3,0,0,3,3,7,7,7,7,7,7,0,0,7,7,7,7,7,0
+1371,Vine-stopper,/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1371Houdai.BP_1371Houdai_C,ordinary,1,"2,3,7",matching replica,3,3,3,3,3,3,3,0,0,3,7,2,2,2,2,2,2,0,0,2,2,2,2,2,0
+1380,Akatsutsuso,/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1380Houdai.BP_1380Houdai_C,ordinary,1,"17,18,33,34,38",matching replica,17,2,2,2,2,2,2,0,0,2,"17,18",6,6,6,6,6,6,0,0,6,6,6,6,6,0
+1390,Aotsutsuso,/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1390Houdai.BP_1390Houdai_C,ordinary,1,"17,18,33,34,38",matching replica,,0,0,0,0,0,0,0,0,0,"17,33",6,6,6,6,6,6,0,0,6,6,6,6,6,0
+1400,Vine-binder,/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400Tsurufurisou.BP_1400Tsurufurisou_C,ordinary,1,"4,7,10,11,33,35,38",matching replica,4,3,3,3,3,3,3,0,0,3,"4,7,11,33",12,12,12,12,12,12,0,0,12,12,12,12,12,0
+1410,Vine-binder (Subspecies),/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1410Tsurufurisou.BP_1410Tsurufurisou_C,ordinary,1,"6,7,10,11,26,33,35,38",matching replica,"6,7,26",5,5,5,5,5,5,0,0,5,33,2,2,2,2,2,2,0,0,2,2,2,2,2,0
+1420,Vine-blaster (Green),/Game/MadeInAbyss/Enemies/1420BakuhaShokubutu/AI/BP_1420BakuhaShokubutu.BP_1420BakuhaShokubutu_C,resident,1,13,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1421,Vine-blaster (Blue),/Game/MadeInAbyss/Enemies/1420BakuhaShokubutu/AI/BP_1421BakuhaShokubutu.BP_1421BakuhaShokubutu_C,resident,1,"13,17",matching replica,17,3,3,3,3,3,3,0,0,3,17,1,1,1,1,1,1,0,0,1,1,1,1,1,0
+1422,Vine-blaster (Red),/Game/MadeInAbyss/Enemies/1420BakuhaShokubutu/AI/BP_1422BakuhaShokubutu.BP_1422BakuhaShokubutu_C,resident,1,"33,38",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1430,Swarm-shocker (Blue),/Game/MadeInAbyss/Enemies/1450Kurage/AI/BP_1430KurageS.BP_1430KurageS_C,ordinary,1,"39,40,41,42,43,44,45,46,47,48",matching replica,"39,41,43,44",11,11,11,11,11,11,0,0,11,"39,41,43,44,45",18,18,18,18,18,18,0,0,18,18,18,18,18,0
+1440,Swarm-shocker (Purple),/Game/MadeInAbyss/Enemies/1450Kurage/AI/BP_1440KurageM.BP_1440KurageM_C,ordinary,1,"40,41,42,43,45,46,47,48",matching replica,45,3,3,3,3,3,3,0,0,3,"42,43",4,4,4,4,4,4,0,0,4,4,4,4,4,0
+1450,Swarm-shocker (Orange),/Game/MadeInAbyss/Enemies/1450Kurage/AI/BP_1450KurageL.BP_1450KurageL_C,ordinary,1,"41,42,43,45,46",matching replica,,0,0,0,0,0,0,0,0,0,41,3,3,3,3,3,3,0,0,3,3,3,3,3,0
+1530,Shroombear,/Game/MadeInAbyss/Enemies/1530Takeguma/AI/BP_1530Takeguma.BP_1530Takeguma_C,ordinary,1,"30,31,32,37,38",matching replica,"30,37",15,15,15,15,15,15,0,0,15,37,9,9,9,9,9,9,0,0,9,9,9,9,9,0
+1600,Inter. Device,/Game/MadeInAbyss/Enemies/1600Interferer1/AI/BP_1600Interferer1.BP_1600Interferer1_C,local,0,9,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1610,Inter. Device,/Game/MadeInAbyss/Enemies/1610Interferer2/AI/BP_1610Interferer2.BP_1610Interferer2_C,local,0,19,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1620,Inter. Device,/Game/MadeInAbyss/Enemies/1620Interferer3/AI/BP_1620Interferer3.BP_1620Interferer3_C,local,0,29,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1630,Inter. Device,/Game/MadeInAbyss/Enemies/1630Interferer4/AI/BP_1630Interferer4.BP_1630Interferer4_C,local,0,38,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1640,Inter. Device,/Game/MadeInAbyss/Enemies/1640Interferer5/AI/BP_1640Interferer5.BP_1640Interferer5_C,local,0,41,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1650,Ozen,/Game/MadeInAbyss/Enemies/1650Ozen/AI/BP_1650Ozen.BP_1650Ozen_C,encounter,1,19,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1651,Ozen,/Game/MadeInAbyss/Enemies/1651Ozen/AI/BP_1651Ozen.BP_1651Ozen_C,local,0,16,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1660,Bondrewd,/Game/MadeInAbyss/Enemies/1660Bondrewd/AI/BP_1660Bondrewd.BP_1660Bondrewd_C,local,0,49,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1670,Detchuanga,/Game/MadeInAbyss/Enemies/1670Dechuanga/AI/BP_1670Dechuanga.BP_1670Dechuanga_C,local,0,46,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1680,Tiare,/Game/MadeInAbyss/Enemies/1680Tiare/AI/BP_1680Tiare.BP_1680Tiare_C,local,0,50,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1690,Foreign Cave Raider,/Game/MadeInAbyss/Enemies/1690Explorer1/AI/BP_1690Explorer1.BP_1690Explorer1_C,local,0,"11,19,40,48",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1700,Foreign Cave Raider,/Game/MadeInAbyss/Enemies/1700Explorer2/AI/BP_1700Explorer2.BP_1700Explorer2_C,local,0,"11,19,29,40,48",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1710,Foreign Cave Raider,/Game/MadeInAbyss/Enemies/1710Explorer3/AI/BP_1710Explorer3.BP_1710Explorer3_C,local,0,"19,40,48",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1720,Foreign Cave Raider,/Game/MadeInAbyss/Enemies/1720Explorer4/AI/BP_1720Explorer4.BP_1720Explorer4_C,local,0,"19,29,48",unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+1730,Foreign Cave Raider,/Game/MadeInAbyss/Enemies/1730Explorer5/AI/BP_1730Explorer5.BP_1730Explorer5_C,local,0,48,unobserved,,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,0,0,0,0

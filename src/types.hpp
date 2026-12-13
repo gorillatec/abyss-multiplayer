@@ -184,14 +184,16 @@ struct CharacterEffect {
 inline constexpr std::string_view StockItemEffects = "/Game/MadeInAbyss/Effects/Item/"; ///< Shipped item particle packages.
 inline constexpr std::string_view StockAssaultParticle =
     "/Game/MadeInAbyss/Effects/Character/0001/PS_Chr0001_Assault_01.PS_Chr0001_Assault_01"; ///< Authored pickaxe and machete movement burst.
+inline constexpr std::string_view StockMiningDebris =
+    "/Game/MadeInAbyss/Effects/Map/Gimmick/GM_Mining/PS_Rock_Debris_01.PS_Rock_Debris_01"; ///< Seeker digging impact.
 inline constexpr std::string_view StockCurseVomit =
     "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting.PS_AbyssCurse_Vomiting";
 inline constexpr std::string_view StockCurseVomitDeep =
     "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting_Level5.PS_AbyssCurse_Vomiting_Level5";
 
-/// These stock bursts are authored by attack notifies. The action owns their playback.
+/// Swing and digging notifies own these bursts. Do not send a second emitter event.
 inline bool authored_swing_burst(std::string_view path) {
-    if (path == StockAssaultParticle) return true;
+    if (path == StockAssaultParticle || path == StockMiningDebris) return true;
     constexpr std::array<std::string_view, 11> assets{
         "Machete/PS_QTE_Slash", "Machete/PS_Slash", "Stick/PS_Pickel_Combo_Charge_05_Smoke",
         "Stick/PS_QTE_Stick_Trail", "Stick/PS_QTE_Stick_Wind_01", "Stick/PS_QTE_Stick_Wind_02",
@@ -299,9 +301,9 @@ struct PeerHealth {
     std::shared_ptr<const std::wstring> display_name{}; ///< Resolved locally through Steam for the HUD.
 };
 
-inline constexpr std::size_t MaxSharedEnemies = 24; ///< One bounded roster for the party's active encounters.
+inline constexpr std::size_t MaxSharedEnemies = 32; ///< One bit per resident in the sparse pose and HP masks.
 inline constexpr std::size_t MaxEnemyMeshPath = 128; ///< Stock enemy mesh packages fit in one roster row.
-inline constexpr std::size_t MaxSessionPayload = 4096; ///< Fits a complete reliable roster without fragmentation in the mod.
+inline constexpr std::size_t MaxSessionPayload = 5504; ///< Fits the largest reliable roster. Movement remains sparse.
 inline constexpr std::uint8_t MaxEnemyContactCue = 5; ///< Stock impact fields in Pickel, Machete, Gun, Bow, Reg order.
 inline constexpr std::uint8_t MaxEnemyContactBlood = 1; ///< Selects the native enemy's configured particle.
 inline constexpr float MaxEnemyDrawDistance = 10'000'000.0f; ///< Upper bound for a stock mesh draw distance in centimeters.
@@ -361,10 +363,18 @@ struct EnemyPresentation {
     float death_position{}; ///< Sequence-local time at the end of the stock montage segment.
     float max_draw_distance{}; ///< Effective maximum on the host mesh. Zero disables distance culling.
     std::optional<EnemyPoisonEffect> poison; ///< Observed native particle active on the live actor.
+    std::uint8_t scale_percent{100}; ///< Uniform world-space mesh scale, sent only on appearance changes.
+    std::uint16_t material_id{}; ///< Local stock material lookup when two species share a body.
+    std::uint16_t gauge_id{}; ///< Native EnemyId on actors that support a stock nameplate.
+    std::int16_t gauge_z{}; ///< Height in centimeters above the replicated mesh origin.
+    std::uint64_t gauge_site{}; ///< Stock placement key, never a remote object path.
+    bool splitjaw_battle{}; ///< Map owner's stock encounter state. Audio stays local.
     bool operator==(const EnemyPresentation& other) const {
         return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
             death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance &&
-            poison == other.poison;
+            poison == other.poison && scale_percent == other.scale_percent && material_id == other.material_id &&
+            gauge_id == other.gauge_id && gauge_z == other.gauge_z && gauge_site == other.gauge_site &&
+            splitjaw_battle == other.splitjaw_battle;
     }
 };
 
@@ -381,10 +391,31 @@ inline bool stock_enemy_cosmetic_path(std::string_view path, std::string_view ro
 inline constexpr std::string_view EnemySoundRoot = "/Game/MadeInAbyss/Sounds/";
 inline constexpr std::string_view EnemyParticleRoot = "/Game/MadeInAbyss/Effects/";
 
+/// Only used for a notify read from a local stock enemy animation. Never used to admit network strings.
+inline bool stock_enemy_notify_socket(std::string_view name) {
+    return name == "@00" || (name.size() <= 64 &&
+        name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == name.npos);
+}
+
+inline constexpr std::size_t MaxEnemyClipCues = 32;
+inline constexpr std::string_view StockCorpseWeeperMesh = "/Game/MadeInAbyss/Enemies/1100Nakikabane/Meshes/SK_1100_Body.SK_1100_Body";
+inline constexpr std::string_view StockSplitjawMesh =
+    "/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Meshes/SK_1110_Body.SK_1110_Body";
+
+/// Only a broad-phase bound. The map owner checks actual reach on the animated physics asset.
+inline constexpr float SplitjawBroadPhaseCm = 1550.0f; // Imported sphere 1214 + pivot offset 22 + 275 cm reach.
+
+/// A body following a wall or banking through the air cannot be positioned by yaw alone.
+inline bool stock_pitch_and_roll(std::string_view mesh) {
+    return mesh == StockCorpseWeeperMesh || mesh == StockSplitjawMesh ||
+        mesh == "/Game/MadeInAbyss/Enemies/1230Yamori/Meshes/SK_1230_Body.SK_1230_Body" ||
+        mesh == "/Game/MadeInAbyss/Enemies/1330Musasabi/Meshes/SK_1330_Body.SK_1330_Body" ||
+        mesh == "/Game/MadeInAbyss/Enemies/1340Tako/Meshes/SK_1340_Body.SK_1340_Body";
+}
+
 /// The stock 1200 family shares one mesh and uses a different body material for each variant.
 enum class MothVariant : std::uint8_t { stock_1200, stock_1201, strength_sucker };
 inline constexpr std::string_view StockMothMesh = "/Game/MadeInAbyss/Enemies/1200Chou/Meshes/SK_1200_Body.SK_1200_Body";
-inline constexpr std::string_view StockCorpseWeeperMesh = "/Game/MadeInAbyss/Enemies/1100Nakikabane/Meshes/SK_1100_Body.SK_1100_Body";
 
 /// Forest bird placements notify stock story logic and can only supply existing residents.
 enum class StockSpawnerPlacement { unsupported, ambient, forest_bird };
@@ -396,10 +427,14 @@ inline bool stock_spawner_event_flags(StockSpawnerPlacement kind, std::optional<
            invoke_event == (kind == StockSpawnerPlacement::forest_bird);
 }
 
+inline constexpr std::wstring_view Map13Hummingbird = L"13/Map13.Map13:PersistentLevel.Spawn_Hachidori_A9";
+
 /// Classifies an authored enemy spawner path relative to the stock Maps directory.
 inline StockSpawnerPlacement stock_spawner_placement(std::wstring_view name) {
+    if (name == Map13Hummingbird) return StockSpawnerPlacement::ambient;
     const auto digits = name.substr(0, 2);
-    if (digits.size() != 2 || digits.find_first_not_of(L"0123456789") != name.npos) return StockSpawnerPlacement::unsupported;
+    if (digits.size() != 2 || digits == L"00" || digits.find_first_not_of(L"0123456789") != name.npos)
+        return StockSpawnerPlacement::unsupported;
     name.remove_prefix(digits.size());
     const auto consume = [&name](std::wstring_view prefix) {
         if (name.substr(0, prefix.size()) != prefix) return false;
@@ -407,8 +442,13 @@ inline StockSpawnerPlacement stock_spawner_placement(std::wstring_view name) {
         return true;
     };
     if (!consume(L"/Enemies/M") || !consume(digits) || !consume(L"_Enemies")) return StockSpawnerPlacement::unsupported;
-    const bool deep = (digits == L"10" || digits == L"11") && consume(L"_D");
-    if (!consume(L".M") || !consume(digits) || !consume(L"_Enemies") || (deep && !consume(L"_D")) ||
+    const auto suffix = name.substr(0, name.find(L'.'));
+    const bool deep = suffix == L"_D" && (digits == L"10" || digits == L"11" || digits == L"37");
+    const bool shared = suffix == L"_HD" && (digits == L"02" || digits == L"09");
+    const bool split = suffix.size() == 2 && suffix[0] == L'_' && suffix[1] >= L'A' &&
+        ((digits == L"30" && suffix[1] <= L'D') || ((digits == L"42" || digits == L"43") && suffix[1] <= L'C'));
+    if (!suffix.empty() && !deep && !shared && !split) return StockSpawnerPlacement::unsupported;
+    if (!consume(suffix) || !consume(L".M") || !consume(digits) || !consume(L"_Enemies") || !consume(suffix) ||
         !consume(L":PersistentLevel.") || name.empty() || name.find_first_of(L"./:") != name.npos) return StockSpawnerPlacement::unsupported;
     // The Forest of Temptation's Deep supplement contains two stock Corpse-Weeper spawners.
     if (deep && digits == L"10") {
@@ -416,6 +456,146 @@ inline StockSpawnerPlacement stock_spawner_placement(std::wstring_view name) {
             StockSpawnerPlacement::forest_bird : StockSpawnerPlacement::unsupported;
     }
     return StockSpawnerPlacement::ambient;
+}
+
+/// Custom spawners keep their own timers, selection and event callbacks. Only share an existing resident.
+enum class ResidentSpawner { none, simple, blueprint, kassho, reinforcement, qte };
+
+/// Authored noncombat Splitjaw turns and watch animation. Never interrupt a strike or feeding.
+inline bool splitjaw_patrol(std::wstring_view clip) {
+    return clip == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Lt.AM_1110_Wait_Turn_Lt" ||
+           clip == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Rt.AM_1110_Wait_Turn_Rt" ||
+           clip == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Watch.AM_1110_Watch";
+}
+
+/// Ordinary attacks observed in overlapping host and guest replays. Exclude scripted subdirectories.
+inline bool pausable_enemy_attack(std::wstring_view path) {
+    constexpr std::wstring_view root = L"/Game/MadeInAbyss/Enemies/";
+    if (path.substr(0, root.size()) != root) return false;
+    path.remove_prefix(root.size());
+    const auto dot = path.find(L'.');
+    const auto asset = path.substr(0, dot);
+    if (dot == path.npos || path.substr(dot + 1) != asset.substr(asset.rfind(L'/') + 1)) return false;
+    constexpr std::wstring_view verified[] = {
+        L"1040Oryx/Montages/AM_1040_Attack5", L"1130Kuongatari/Montages/AM_1130_Attack1_Start",
+        L"1180Fuchiitachi/Montages/AM_1180_Attack", L"1210Hachidori/Montages/AM_1210_Attack1",
+        L"1210Hachidori/Montages/AM_1210_Attack2", L"1270Wolf/Montages/AM_1270_Attack5",
+        L"1280Kame/Montages/AM_1280_Attack5_Start", L"1280Kame/Montages/AM_1280_Attack5_Loop",
+        L"1280Kame/Montages/AM_1280_Attack5_End",
+        L"1400Tsurufurisou/Montages/AM_1400_Attack", L"1410Tsurufurisou/Montages/AM_1410_Attack"
+    };
+    for (const auto name : verified) if (asset == name) return true;
+    return false;
+}
+
+/// The exit is already retiring. Suspending its local duplicate must not request another spawn.
+inline constexpr std::wstring_view CroakerExit =
+    L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Exit.AM_1190_Exit";
+inline constexpr std::wstring_view CroakerEnter =
+    L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Enter.AM_1190_Enter";
+
+/// These locomotion and attack clips can be paused on a suspended, non-scripted Croaker.
+inline bool pausable_croaker_action(std::wstring_view path) {
+    constexpr std::wstring_view prefix = L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/";
+    if (path.substr(0, prefix.size()) != prefix) return false;
+    path.remove_prefix(prefix.size());
+    const auto dot = path.find(L'.');
+    if (dot == path.npos || path.substr(0, dot) != path.substr(dot + 1)) return false;
+    const auto name = path.substr(0, dot);
+    return name == L"AM_1190_Move_Fwd" || name == L"AM_1190_Move_Bwd" ||
+           name == L"AM_1190_Move_Lt" || name == L"AM_1190_Move_Rt" ||
+           name == L"AM_1190_Shot" || name == L"AM_1190_Shot_Up" ||
+           name == L"AM_1190_A_1190_BiteAttack" || name == L"AM_1190_A_1190_RocketJump" ||
+           name == L"AM_1190_JumpPress";
+}
+
+/// Stock noncombat poses, including the entry and retreat of a roaming Croaker.
+inline bool passive_enemy_montage(std::wstring_view path) {
+    if (path == CroakerExit || path == CroakerEnter ||
+        path == L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Rotate.AM_1190_Rotate") return true;
+    constexpr std::wstring_view root = L"/Game/MadeInAbyss/Enemies/";
+    if (path.substr(0, root.size()) != root) return false;
+    path.remove_prefix(root.size());
+    const auto slash = path.find(L'/');
+    if (slash < 4 || slash == path.npos || path.substr(slash, 13) != L"/Montages/AM_") return false;
+    const auto id = path.substr(0, 4);
+    const auto name = path.substr(slash + 10);
+    const auto dot = name.find(L'.');
+    if (dot == name.npos || dot < 9 || name.substr(0, dot) != name.substr(dot + 1) ||
+        name.substr(3, 4) != id || name[7] != L'_') return false;
+    const auto clip = name.substr(8, dot - 8);
+    const auto family = path.substr(0, slash);
+    if (family == L"1090Ottobus")
+        return clip == L"Idle2" || clip == L"Turn_L_Lt" || clip == L"Turn_L_Rt" ||
+               clip == L"Turn_S_Lt" || clip == L"Turn_S_Rt";
+    if (family == L"1140Tamaugachi") return clip == L"Idle_Turn_Lt" || clip == L"Idle_Turn_Rt";
+    if (family == L"1260Morokutokage") return clip == L"Idle2_Start" || clip == L"Idle2_End";
+    if (id == L"1300") return clip == L"Sleep" || clip == L"Sleep_Ac1" || clip == L"Sleep_Ac2" || clip == L"Sleep_Shake";
+    if (clip == L"Sleep") return id == L"1020" || id == L"1220" || id == L"1280";
+    if (clip == L"Idle_B") return id == L"1190" || id == L"1220" || id == L"1230" || id == L"1240";
+    if (clip == L"Idle_Seek") return id == L"1330";
+    if (clip == L"Idle" || clip == L"Idle_Turn_Lt" || clip == L"Idle_Turn_Rt")
+        return id == L"1070" || id == L"1080" || id == L"1150";
+    if (clip == L"Idle_A" || clip == L"Idle_C") return id == L"1190";
+    if (id != L"1330" && id != L"1070" && id != L"1100" && id != L"1160" && id != L"1170") return false;
+    return clip == L"Move_Fwd" || clip == L"Move_Bwd" || clip == L"Move_Lt" || clip == L"Move_Rt" ||
+           clip == L"Move_Glide" || clip == L"Move_GoUp" || clip == L"Move_Idle" ||
+           (id == L"1330" && (clip == L"Move_BwdLt" || clip == L"Move_BwdRt" ||
+                              clip == L"Move_FwdLt" || clip == L"Move_FwdRt"));
+}
+
+inline ResidentSpawner stock_resident_spawner(std::wstring_view placement, std::wstring_view type,
+                                               std::wstring_view enemy, bool invoke) {
+    using Kind = ResidentSpawner;
+    if (stock_spawner_placement(placement) != StockSpawnerPlacement::ambient) return Kind::none;
+    const auto map = placement.substr(0, 2);
+    const auto name = placement.substr(placement.rfind(L'.') + 1);
+    // Stock finishers have authored cameras even during ordinary patrol. Never start these spawners.
+    if (!invoke && type == L"BP_SpawnMorokutokage" && name == L"Spawn_Morokutokage_A" &&
+        ((map == L"32" && enemy == L"1260Morokutokage/AI/BP_1260Morokutokage") ||
+         ((map == L"39" || map == L"40") && enemy == L"1260Morokutokage/AI/BP_1261Morokutokage")))
+        return Kind::qte;
+    if (type == L"BP_SpawnSimple" && invoke && name.substr(0, 6) == L"Spawn_") {
+        if (map == L"18" && enemy == L"1090Ottobus/AI/BP_1090Ottobus" &&
+            (name == L"Spawn_Ottobus_A" || name == L"Spawn_Ottobus_B")) return Kind::qte;
+        if (map == L"38" && enemy == L"1140Tamaugachi/AI/BP_1140TamaugachiRock" &&
+            name == L"Spawn_Tamaugachi_A_0") return Kind::qte;
+        if (enemy == L"1140Tamaugachi/AI/BP_1140Tamaugachi") {
+            if (map == L"33" && (name == L"Spawn_Tamaugachi_A1" || name == L"Spawn_Tamaugachi_B1" ||
+                                name == L"Spawn_Tamaugachi_C1")) return Kind::qte;
+            constexpr std::wstring_view prefix = L"Spawn_Tamaugachi_";
+            if (map == L"30" && name.size() == prefix.size() + 1 && name.substr(0, prefix.size()) == prefix &&
+                name.back() >= L'A' && name.back() <= L'D' &&
+                placement.substr(0, placement.find(L'.')).back() == name.back()) return Kind::qte;
+        }
+        constexpr std::wstring_view residents[] = {
+            L"1020Zarigani/AI/BP_1020Zarigani", L"1020Zarigani/AI/BP_1021Zarigani", L"1020Zarigani/AI/BP_1022Zarigani",
+            L"1080Inbyou/AI/BP_1080Inbyou", L"1100Nakikabane/AI/BP_1100Nakikabane", L"1220Suzumushi/AI/BP_1221Suzumushi",
+            L"1290Kujaku/AI/BP_1290Kujaku", L"1300Takaashigani/AI/BP_1300Takaashigani",
+            L"1310LeafySeadragon/AI/BP_1310LeafySeadragon", L"1320Ryugunotsukai/AI/BP_1320Ryugunotsukai"};
+        for (const auto expected : residents) if (enemy == expected) return Kind::simple;
+    }
+    if (type == L"BP_SpawnReinforce" && !invoke && map == L"08" && enemy == L"1180Fuchiitachi/AI/BP_1180Fuchiitachi" &&
+        (name == L"Spawn_Fuchiitachi_E" || name == L"Spawn_Fuchiitachi_F_1" || name == L"Spawn_Fuchiitachi_L"))
+        return Kind::reinforcement;
+    if (type == L"BP_SpawnBenikuchinawa" && invoke && (map == L"08" || map == L"20") &&
+        enemy == L"1110Benikuchinawa/AI/BP_1110Benikuchinawa" &&
+        (name == L"Spawn_Benikuchinawa_A" || name == L"Spawn_Benikuchinawa_B" || name == L"Spawn_Benikuchinawa_C"))
+        return Kind::simple;
+    if (type == L"BP_SpawnMadokajaku" && invoke && enemy == L"1120Madokajaku/AI/BP_1120Madokajaku")
+        return Kind::simple;
+    if (type == L"BP_SpawnKassho" && invoke && enemy == L"1150KasshoGashira/AI/BP_1150Kassho")
+        return Kind::kassho;
+    if (type == L"BP_SpawnPlayerIsInside" && invoke && enemy == L"1130Kuongatari/AI/BP_1130Kuongatari")
+        return Kind::blueprint;
+    if (type == L"BP_SpawnWallCrawler" && (enemy == L"1230Yamori/AI/BP_1230Yamori" ||
+        (!invoke && (enemy == L"1330Musasabi/AI/BP_1330Musasabi" || enemy == L"1340Tako/AI/BP_1340Tako"))))
+        return Kind::blueprint;
+    if (type == L"BP_SpawnBakuhaShokubutu" && !invoke &&
+        (enemy == L"1370HoudaiShokubutsu/AI/BP_1370Houdai" || enemy == L"1420BakuhaShokubutu/AI/BP_1420BakuhaShokubutu" ||
+         enemy == L"1420BakuhaShokubutu/AI/BP_1421BakuhaShokubutu" || enemy == L"1420BakuhaShokubutu/AI/BP_1422BakuhaShokubutu"))
+        return Kind::blueprint;
+    return Kind::none;
 }
 
 /// Squared distance in cm from a talon to the center segment of the vertical player capsule.
@@ -484,7 +664,7 @@ struct EnemyVisual {
     std::shared_ptr<const EnemyPresentation> presentation{}; ///< Cached native cosmetic assets.
     BirdCarry carry{}; ///< Only a living Corpse-Weeper can hold a player.
     std::uint32_t carry_visit{}; ///< Session-supplied lifetime of the captive's map presence.
-    std::array<std::uint8_t, 2> flight_angles{}; ///< Stock Corpse-Weeper mesh pitch and roll, in 1/256 turns.
+    std::array<std::uint8_t, 2> flight_angles{}; ///< Mesh pitch and roll, in 1/256 turns.
     std::shared_ptr<const EnemySpawnAnchor> spawn_anchor{}; ///< Reliable restore data sent when the native source changes.
 };
 
@@ -593,7 +773,7 @@ inline constexpr std::uint16_t MaxStockProjectileLifetimeMs = 3000; ///< Native 
 inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Silkfang ground strand lifetime.
 
 /// Identifies an approved stock visual without a network-provided asset or class path.
-enum class StockProjectileKind : std::uint8_t { vine_seed = 1, silkfang_strand = 2 };
+enum class StockProjectileKind : std::uint8_t { vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3 };
 enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
 
 /// Starts a stock visual from the host's measured motion; gameplay stays on the host.
@@ -618,6 +798,42 @@ struct StockProjectileEvent {
     std::variant<StockProjectileSpawn, StockProjectileStop> event;
 };
 
+/// Cosmetic evidence from a stock actor or a verified mining interaction.
+enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine };
+inline constexpr std::size_t MaxSceneCues = 32;
+struct SceneCue {
+    SceneCueKind kind{};
+    MapId map{};
+    Pose position{}; // Only the origin is transmitted. Rotation and animation come from local assets.
+    std::uint16_t node{};
+    std::uint8_t stage{};
+    PeerId peer{}; // The host binds the following values to the sender's current visit.
+    std::uint32_t appearance{}, generation{}, serial{};
+};
+
+/// One native throw. Only its launch carries the observed mesh and motion. Bounces carry only a corrected pose.
+struct PlayerThrowEvent {
+    MapId map{};
+    PeerId peer{}; // Supplied by the host from the authenticated connection.
+    std::uint32_t appearance{};
+    std::uint32_t id{}; // Per thrower, monotonically increasing within this visit.
+    std::string mesh;
+    bool skeletal{};
+    Pose pose;
+    float gravity{}; // Signed vertical acceleration in cm/s².
+    float scale{1};
+    float pitch{}, roll{};
+    std::array<float, 3> spin{}; // Native RotatingMovement pitch, yaw and roll per second.
+    std::uint8_t bounce{}; // An empty mesh with no bounce means the flight has stopped.
+    std::uint32_t item{}; // Native item identity, or zero for an unverified cosmetic flight.
+    bool landed{}; // True only when the original projectile created its registered stock item.
+    float remaining{}; // Seconds on a live native device at landing. Zero never starts a new timer.
+};
+inline constexpr std::uint8_t MaxThrowBounces = 12; // Bound repeated contacts on slopes.
+inline constexpr std::size_t MaxPlayerThrows = 4; // Per player, including overlapping flights.
+inline constexpr std::uint64_t ThrowLifetimeMs = 8000; // Safety expiry for a missing terminal event.
+inline constexpr std::size_t MaxThrowEvents = MaxPlayers * MaxPlayerThrows * 2;
+
 /// A reliable guest detection event, authenticated before reaching the host game thread.
 struct GuestSpawnRequest {
     PeerId peer{};
@@ -634,6 +850,13 @@ inline constexpr std::size_t MaxHostLootSources = MaxPlayers * MaxSharedLoot; //
 inline constexpr std::size_t MaxHostLootPayload = 64 * 1024; // Only reliable host loot snapshots and deltas.
 inline constexpr std::size_t MaxPendingLootPerPeer = 16; // A larger display window does not enlarge claim queues.
 inline constexpr std::uint8_t LootRosterOpcode = 19; // Shared by the session codec and transport size check.
+inline constexpr std::uint8_t MapEventOpcode = 0xD7;
+inline constexpr std::size_t MapEventHeader = 1 + sizeof(std::uint32_t) + sizeof(PeerId);
+
+/// Only a reliable stock loot roster can exceed the small message limit on a delegated map.
+inline bool routed_loot(const std::uint8_t* data, std::size_t size) {
+    return size > MapEventHeader && data[0] == MapEventOpcode && data[MapEventHeader] == LootRosterOpcode;
+}
 inline constexpr std::size_t MaxLootStacks = 8;
 inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
@@ -721,7 +944,7 @@ struct LootBodyTransform {
     }
 };
 
-/// Stock overlap primitive in world centimeters, independent of the rendered mesh.
+/// Stock overlap volume in world centimetres. Carcasses use an enclosing sphere before the mesh query.
 struct LootReach {
     std::array<float, 3> offset{}; ///< The collision center relative to the authoritative anchor, in world axes.
     float radius{}; ///< A zero radius marks a display-only source.
@@ -850,6 +1073,9 @@ struct LootView {
 /// Mining completions retain a separate bound around the authored rock.
 inline constexpr float MiningClaimReachCm = 250.0f;
 
+/// Stock pick IDs accepted by both the guest's hand swap and the host's ore check.
+inline constexpr bool mining_pick(std::int32_t id) { return id >= 4396 && id <= 4402; }
+
 /// Measures distance from a pickup's interaction anchor.
 inline float loot_distance_squared(const Pose& player, const Pose& anchor) {
     const auto x = player.x - anchor.x, y = player.y - anchor.y, z = player.z - anchor.z;
@@ -900,8 +1126,9 @@ inline bool close_to_loot(const Pose& player, const LootVisual& item) {
     return overlaps_loot(player, loot_forward(player), item);
 }
 
-/// Selects the nearest anchor among overlapping claimable host sources.
-inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player) {
+/// Only nearby carcasses need an exact physics query. A missed body cannot mask another pickup.
+template<class TouchesCarcass>
+inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& player, TouchesCarcass touches) {
     if (view.map != map) return 0;
     const auto forward = loot_forward(player);
     float closest{};
@@ -909,10 +1136,10 @@ inline std::uint32_t nearest_loot(const LootView& view, MapId map, const Pose& p
     for (const auto& item : view.items) {
         if (!overlaps_loot(player, forward, item)) continue;
         const auto distance = loot_distance_squared(player, item.pose);
-        if (!id || distance <= closest) {
-            closest = distance;
-            id = item.id;
-        }
+        if (id && distance > closest) continue;
+        if (item.kind == LootKind::corpse && !touches(item)) continue;
+        closest = distance;
+        id = item.id;
     }
     return id;
 }
@@ -964,8 +1191,13 @@ inline bool same_stock_name(std::string_view left, std::string_view right) {
                       [&](char a, char b) { return lower(a) == lower(b); });
 }
 
+/// The shipped Interference Unit uses this spelling only for its own mesh folder.
+inline constexpr std::string_view StockInterferer2Mesh =
+    "/Game/MadeInAbyss/Enemies/1610Interferer2/Mashes/SK_1610_Body.SK_1610_Body";
+
 /// Allows only canonical stock enemy mesh names. The bridge also verifies the Unreal asset class.
 inline bool stock_enemy_mesh(std::string_view path) {
+    if (path == StockInterferer2Mesh) return true;
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
     const auto slash = path.rfind('/');
     const auto dot = path.find('.');
@@ -985,6 +1217,9 @@ inline constexpr std::string_view DeepOzenMesh =
 /// Resolves the authored animation family for the stock enemy mesh.
 inline std::string_view stock_enemy_animation_family(std::string_view mesh) {
     if (mesh == DeepOzenMesh) return "/Game/MadeInAbyss/Enemies/1650Ozen";
+    if (mesh == StockInterferer2Mesh) return "/Game/MadeInAbyss/Enemies/1610Interferer2";
+    if (mesh == "/Game/MadeInAbyss/Enemies/1390HoudaiShokubutsu/Meshes/SK_1390_Body.SK_1390_Body")
+        return "/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu";
     constexpr std::string_view Hammerbeak =
         "/Game/MadeInAbyss/Enemies/1050Tuchibashi/Meshes/SK_1050_Body.SK_1050_Body";
     constexpr std::string_view RareManToyer =
@@ -1032,6 +1267,22 @@ inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) 
                std::string_view::npos &&
            slash != std::string_view::npos && dot != std::string_view::npos && dot > slash + 1 &&
            same_stock_name(clip.substr(slash + 1, dot - slash - 1), clip.substr(dot + 1));
+}
+
+/// Terminal clip for a corpse received without its live enemy's death montage.
+inline std::string stock_corpse_animation(std::string_view mesh) {
+    constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
+    const auto family = stock_enemy_animation_family(mesh);
+    if (family.size() < Root.size() + 4) return {};
+    const auto id = family.substr(Root.size(), 4);
+    // Stock DeadAsset montages can finish on a separate still, landing or fall.
+    const char* suffix = "_Die";
+    if (id == "1020" || id == "1220") suffix = "_Corpse";
+    else if (id == "1100" || id == "1120" || id == "1130" || id == "1160" ||
+             id == "1200" || id == "1210" || id == "1320") suffix = "_Die_End";
+    else if (id == "1230" || id == "1330" || id == "1340") suffix = "_FallToDie";
+    const auto name = "A_" + std::string(id) + suffix;
+    return std::string(family) + "/Animations/" + name + "." + name;
 }
 
 /// Only the stock Hammerbeak death flight continues using live enemy motion at zero HP.
@@ -1137,6 +1388,10 @@ inline constexpr bool large_player_checkpoint_packet(std::uint8_t opcode, bool f
     return from_host ? opcode == PlayerJoinOpcode || opcode == PlayerRestoreOpcode : opcode == PlayerDetailsOpcode;
 }
 
+inline constexpr std::uint64_t RescueWindowMs = 10000;
+inline constexpr float RescueHealth = 30.f;
+inline constexpr float RescueRadius = 180.f; ///< Unreal units, measured from pawn to pawn.
+
 /// Snapshot of the local controlled pawn.
 struct LocalPlayer {
     MapId map{}; ///< Current playable map.
@@ -1153,6 +1408,7 @@ struct LocalPlayer {
     CompanionRoster companions{}; ///< Stock supporters owned by this player's current map visit.
     std::shared_ptr<const PlayerStockCheckpoint> stock{}; ///< Latest native persistent player data.
     std::optional<PlayerLiveCheckpoint> live{}; ///< Live conditions and movement observations.
+    std::uint32_t downed{}; ///< Nonzero only for this specific knockdown on the controlled pawn.
 };
 
 /// Durable player location and optional native stats. Resuming clears velocity.
@@ -1180,6 +1436,7 @@ struct RemotePlayer {
     std::shared_ptr<const std::string> locomotion_animation{}; ///< Peer-selected stock BlendSpace key or directional clip.
     bool combat_alive{true}; ///< Derived from authenticated health already sent for this peer.
     CompanionRoster companions{}; ///< Stock supporters from this exact authenticated appearance.
+    std::uint32_t downed{}; ///< Current rescue window, bound to this visit.
 };
 
 } // namespace abyss

@@ -200,9 +200,22 @@ class SharedLootDisplay {
     }
 
 public:
+    /// The same host row can be a newly killed enemy or a body loaded on rejoin.
+    bool touches_carcass(UWorld* world, const LootVisual& item, const EnemyMirror& enemies,
+                         std::span<UObject* const> contacts) const {
+        if (contacts.empty()) return false;
+        auto* actor = item.enemy ? enemies.visual_enemy(item.enemy, world) : nullptr;
+        if (!actor) {
+            const auto found = display_.find(item.id);
+            if (found == display_.end() || found->second.kind != LootKind::corpse) return false;
+            actor = static_cast<AActor*>(found->second.actor.Get());
+        }
+        return SharedLootNative::stock_corpse_reachable(actor, contacts);
+    }
+
     /// Reconciles display-only loot actors with the authoritative same-map roster.
     void show(UWorld* world, MapId map, Pose player, const LootView& view, const EnemyMirror& enemies,
-              const SharedLootNative& native, ULONGLONG now, GameBridge::Log log) {
+              const SharedLootNative& native, ULONGLONG now, GameBridge::Log log, ReplicaBudget& budget) {
         if (view.map != map) {
             clear();
             return;
@@ -231,6 +244,7 @@ public:
                 }
                 if (carve_loot(entry->second.kind)) {
                     const bool corpse = entry->second.kind == LootKind::corpse;
+                    if (corpse && (!item || item->fade_ms) && actor->GetActorEnableCollision()) actor->SetActorEnableCollision(false);
                     death.update(actor, now, item ? item->fade_ms : 0, corpse && item && !item->fade_ms, log,
                                  corpse ? MaxCorpseFadeMs : MaxFishFadeMs);
                 }
@@ -270,8 +284,18 @@ public:
             }
         }
         if (now < spawn_at_) return;
-        spawn_at_ = now + 100; // Avoid searching or loading all the meshes on every frame.
         std::erase_if(retry_at_, [&](const auto& retry) { return !find_item(retry.first); });
+        while (budget.take(ReplicaBudget::pickup)) {
+            if (!spawn_nearest(world, player, view, enemies, now, log)) {
+                spawn_at_ = now + 100; // Nothing pending. Resume the inexpensive idle cadence.
+                break;
+            }
+        }
+    }
+
+    /// Pick from the current authoritative snapshot so travel or pickup never leaves stale work queued.
+    bool spawn_nearest(UWorld* world, Pose player, const LootView& view, const EnemyMirror& enemies,
+                       ULONGLONG now, GameBridge::Log log) {
         const LootVisual* nearest_source{};
         const LootVisual* retry_source{}; // Give new items priority over a failed or still-streaming asset.
         auto oldest = now;
@@ -280,7 +304,7 @@ public:
             if (item.fade_ms) continue; // An unseen corpse must not pop into existence just to fade.
             const auto distance = distance_from(item, player);
             if (distance >= nearest_distance) continue;
-            if (display_.contains(item.id) || mirrored(item)) continue;
+            if (display_.contains(item.id) || (item.enemy && enemies.visual_enemy(item.enemy, world))) continue;
             if (const auto retry = retry_at_.find(item.id); retry != retry_at_.end()) {
                 if (retry->second <= oldest) {
                     oldest = retry->second;
@@ -292,7 +316,7 @@ public:
             nearest_distance = distance;
         }
         if (!nearest_source) nearest_source = retry_source;
-        if (!nearest_source) return;
+        if (!nearest_source) return false;
         if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
@@ -301,16 +325,17 @@ public:
                 show_pickup_sparkle(actor, visual, *nearest_source, now);
                 display_.emplace(nearest_source->id, std::move(visual));
                 retry_at_.erase(nearest_source->id);
-                return;
+                return true;
             }
             actor->K2_DestroyActor();
         }
         retry_at_[nearest_source->id] = now + 1500;
+        return true;
     }
 
     /// Presents the host's exact collected look even if this save has no native plant at that spot.
     void show_harvested(UWorld* world, Pose player, const std::vector<HarvestedPlant>& plants,
-                        const SharedLootNative& native, ULONGLONG now) {
+                        const SharedLootNative& native, ULONGLONG now, ReplicaBudget& budget) {
         const auto find_plant = [&](std::uint64_t placement) -> const HarvestedPlant* {
             const auto found = std::ranges::lower_bound(plants, placement, {}, &HarvestedPlant::placement);
             return found != plants.end() && found->placement == placement ? &*found : nullptr;
@@ -332,7 +357,6 @@ public:
             }
         }
         std::erase_if(harvest_retry_, [&](const auto& retry) { return !find_plant(retry.first); });
-        if (now < harvest_spawn_at_) return;
         const HarvestedPlant* nearest{};
         float nearest_distance = SpawnRange * SpawnRange;
         for (const auto& plant : plants) {
@@ -344,8 +368,7 @@ public:
             nearest = &plant;
             nearest_distance = range;
         }
-        if (!nearest) return;
-        harvest_spawn_at_ = now + 40; // A late join can reveal many plants without loading them all in one frame.
+        if (!nearest || !budget.take(ReplicaBudget::pickup)) return;
         if (auto* actor = spawn_harvest(world, *nearest)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
@@ -372,7 +395,7 @@ public:
         for (auto& [placement, entry] : harvested_) retire_harvested(entry);
         harvested_.clear();
         harvest_retry_.clear();
-        renew_at_ = spawn_at_ = harvest_spawn_at_ = 0;
+        renew_at_ = spawn_at_ = 0;
     }
 
 private:
@@ -501,18 +524,6 @@ private:
         return true;
     }
 
-    /// Restores the cooked half-scale used by both legacy mining mesh components.
-    static bool apply_ore_scale(UObject* component) {
-        constexpr std::array<float, 3> stock_scale{.5f, .5f, .5f};
-        auto* call = function(L"/Script/Engine.SceneComponent:SetWorldScale3D", 1, 16);
-        auto* value = call ? scalar(call, L"NewScale", L"StructProperty", sizeof(stock_scale), call->GetParmsSize()) : nullptr;
-        if (!value || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
-        alignas(16) std::array<std::byte, 16> frame{};
-        std::memcpy(value->ContainerPtrToValuePtr<void>(frame.data()), stock_scale.data(), sizeof(stock_scale));
-        component->ProcessEvent(call, frame.data());
-        return true;
-    }
-
     /// Uses a stock mesh or a stock collection marker on an inert actor.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
         const bool marker = item.kind == LootKind::gather_marker;
@@ -541,8 +552,9 @@ private:
             ready = spawn_remote_effect(marker_slot, actor, effect);
         } else if (ready && item.kind == LootKind::corpse) {
             ready = corpse_pose(component, mesh, item.mesh);
+            if (ready) EnemyMirror::bind_carcass(actor, component, mesh);
         } else if (ready && item.kind == LootKind::ore) {
-            ready = apply_ore_scale(component);
+            ready = set_visual_scale(component, 0.5f);
         }
         if (ready && renew(actor)) return actor;
         actor->K2_DestroyActor();
@@ -564,7 +576,6 @@ private:
     std::unordered_map<std::uint64_t, ULONGLONG> harvest_retry_; // Bounded retries while stock packages stream in.
     ULONGLONG renew_at_{};
     ULONGLONG spawn_at_{};
-    ULONGLONG harvest_spawn_at_{};
 };
 
 /// Borrows the local player's shipped action prompt only while stock has no action selected.

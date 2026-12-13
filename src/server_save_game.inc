@@ -3,9 +3,49 @@ class NativeServerSave {
 public:
     bool active() const noexcept { return active_.load(); }
     bool loading() const { return launch_.has_value(); }
+    /// A stock autosave can arrive after the session closes but before the defeated pawn leaves.
+    void block_defeat(UWorld* world) { defeated_ = world ? EffectIdentity(world) : EffectIdentity{}; }
+    bool defeated(UWorld* world) const { return world && defeated_.matches(world); }
     UObject* instance() const { return instance_.Get(); }
     /// Only the game thread uses this to keep Continue out of an active server load.
     bool leaving_title() const { return launch_ && launch_->from_title; }
+
+    /// Match the specific world instance so even a retry of the same map gets a fresh schedule.
+    ServerSaveSchedule& schedule(UWorld* world) {
+        if (!visit_.matches(world)) {
+            visit_ = EffectIdentity(world);
+            schedule_.enter(game_time_ms());
+        }
+        return schedule_;
+    }
+
+    /// The stock Mail Balloon ability consumes the item, then opens the save screen.
+    /// Only a completed use by this process's local player can request the fallback write.
+    void balloon_event(UObject* ability, UFunction* event, void* frame, AActor* player) {
+        static const FName begin(L"K2_ActivateAbility", FNAME_Add), end(L"K2_OnEndAbility", FNAME_Add);
+        const auto name = event->GetNamePrivate();
+        if (name != begin && name != end) return;
+        constexpr auto path = L"/Game/MadeInAbyss/Core/Abilities/GA_Player_UseBulletinShip.GA_Player_UseBulletinShip_C";
+        static const FName balloon(L"GA_Player_UseBulletinShip_C", FNAME_Add);
+        if (!usable(ability) || ability->GetClassPrivate()->GetNamePrivate() != balloon ||
+            ability->GetClassPrivate() != find(path) || !usable(player) || loading()) return;
+        auto* avatar = function(L"/Script/GameplayAbilities.GameplayAbility:GetAvatarActorFromActorInfo", 1, 8);
+        auto* owner = avatar ? scalar(avatar, L"ReturnValue", L"ObjectProperty", sizeof(UObject*),
+                                       avatar->GetParmsSize()) : nullptr;
+        auto* world = player->GetWorld();
+        if (!owner || !usable(world) || game_instance(world) != instance() ||
+            !ability->IsA(static_cast<UClass*>(avatar->GetOuterPrivate()))) return;
+        alignas(8) std::array<std::byte, 8> args{};
+        ability->ProcessEvent(avatar, args.data());
+        if (*owner->ContainerPtrToValuePtr<UObject*>(args.data()) != player) return;
+        if (name == begin) {
+            schedule(world).begin_balloon();
+        } else if (frame && event->GetNumParms() == 1) {
+            auto* flag = scalar(event, L"bWasCancelled", L"BoolProperty", 1, event->GetParmsSize());
+            if (flag) schedule(world).end_balloon(game_time_ms(),
+                static_cast<FBoolProperty*>(flag)->GetPropertyValueInContainer(frame));
+        }
+    }
 
     /// The first stock save comes after character setup, before the first descent briefing.
     bool in_opening(bool creation_only = false) const {
@@ -97,6 +137,7 @@ public:
         }
         instance_ = game;
         owner_thread_ = GetCurrentThreadId();
+        visit_ = {};
         slot_ = command.slot;
         campaign_ = command.campaign;
         active_.store(true);
@@ -162,7 +203,8 @@ public:
     }
 
     /// Saves complete native state into the active server profile on the game thread.
-    bool persist(UWorld* world, GameBridge::Log log = nullptr, std::wstring_view expected = {}) const {
+    bool persist(UWorld* world, GameBridge::Log log = nullptr, std::wstring_view expected = {}) {
+        if (defeated(world)) return false;
         if (!expected.empty() && slot_ != expected) {
             if (log) log("Server save cancelled because the active multiplayer slot changed.");
             return false;
@@ -175,7 +217,8 @@ public:
         auto* make = function(L"/Script/MadeInAbyss.MIAGameInstance:MakeSaveData", 1, 8);
         auto* level_save = make ? scalar(make, L"LevelSave", L"BoolProperty", 1, make->GetParmsSize()) : nullptr;
         auto* cleanup = function(L"/Script/MadeInAbyss.MIAGameInstance:CleanupSaveData", 0, 0);
-        if (!active() || !usable(world) || title(world) || launch_ || !game || game != game_instance(world)) {
+        if (!active() || !usable(world) || title(world) || launch_ || !game || game != game_instance(world) ||
+            GetCurrentThreadId() != owner_thread_ || player_campaign(world) != campaign_) {
             if (log) log("Server save copy: the active native world changed before it could be captured.");
             return false;
         }
@@ -191,16 +234,17 @@ public:
         static_cast<FBoolProperty*>(level_save)->SetPropertyValueInContainer(frame.data(), false);
         game->ProcessEvent(make, frame.data());
         auto* save = object_field(game, L"CurrentSaveGame");
-        const bool valid = save_matches(save, campaign_);
+        const bool valid = save_matches(save, campaign_); // write_slot also verifies the location header.
         const bool saved = valid && write_slot(save, slot_);
         game->ProcessEvent(cleanup, nullptr);
-        if (!saved && log) log(valid ? "Server save copy: the native serializer could not write the dedicated slot."
+        if (saved) schedule(world).written(game_time_ms());
+        if (!saved && log) log(valid ? "Server save copy: invalid destination or failed native slot write."
                                     : "Server save copy: the stock snapshot was unavailable or had the wrong campaign.");
         return saved;
     }
 
     /// Duplicates the user's local native snapshot without replacing any existing slot.
-    bool duplicate(UWorld* world, const ServerSaveCommand& command, GameBridge::Log log) const {
+    bool duplicate(UWorld* world, const ServerSaveCommand& command, GameBridge::Log log) {
         if (command.slot == command.destination || !valid_server_save_slot(command.slot) ||
             !valid_server_save_slot(command.destination)) return false;
         const auto target = slot_exists(command.destination);
@@ -397,6 +441,8 @@ private:
     }
 
     static bool write_slot(UObject* save, const std::wstring& slot) {
+        // A transient travel header must never replace the last loadable server save.
+        if (!save_location(save)) return false;
         alignas(16) std::array<std::byte, 32> frame{};
         auto* call = function(L"/Script/Engine.GameplayStatics:SaveGameToSlot", 4, frame.size(), true);
         auto* object = call ? scalar(call, L"SaveGameObject", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize()) : nullptr;
@@ -429,8 +475,9 @@ private:
                              header.type->GetStructureSize());
         if (!map || !event) return std::nullopt;
         const auto scenario = *event->ContainerPtrToValuePtr<std::int32_t>(header.data);
-        if (scenario < 0 || scenario > 10000000) return std::nullopt;
-        return SaveLocation{*map->ContainerPtrToValuePtr<std::uint8_t>(header.data), scenario};
+        const auto level = *map->ContainerPtrToValuePtr<std::uint8_t>(header.data);
+        if (!valid_server_save_location(level, scenario)) return std::nullopt;
+        return SaveLocation{level, scenario};
     }
 
     /// The stock LoadGame completion applies the full game-instance data and fires OnLoadCompleted.
@@ -445,11 +492,14 @@ private:
         return ready->GetPropertyValueInContainer(game);
     }
 
-    bool save_current(UObject* game) const {
+    bool save_current(UObject* game) {
         // A late callback from the outgoing pawn must never write to the next server's file.
-        if (launch_ && game->GetWorld() == launch_->source.Get()) return false;
+        auto* world = game->GetWorld();
+        if (!usable(world) || defeated(world) || (launch_ && world == launch_->source.Get())) return false;
         auto* save = object_field(game, L"CurrentSaveGame");
-        return save_matches(save, campaign_) && write_slot(save, slot_);
+        if (!save_matches(save, campaign_) || !write_slot(save, slot_)) return false;
+        schedule(world).written(game_time_ms());
+        return true;
     }
 
     /// Answers the existing stock menu callbacks after redirecting a numbered save or load.
@@ -473,6 +523,8 @@ private:
             }
         }
         active_.store(false);
+        defeated_ = {};
+        visit_ = {};
         intro_until_ = 0;
         creator_ = {};
         completions_.clear();
@@ -515,7 +567,7 @@ private:
             } else {
                 auto* save = read_slot(self->slot_);
                 const auto location = save_matches(save, self->campaign_) ? save_location(save) : std::nullopt;
-                if (location && (!location->map || supported_level(location->map)) && apply_profile(receiver, save))
+                if (location && apply_profile(receiver, save))
                     return; // Already completed by the engine exactly once.
             }
             if (auto* complete_flag = game_bool(receiver, L"bSaveLoadCompleted")) {
@@ -569,6 +621,8 @@ private:
     std::atomic<bool> active_{};
     DWORD owner_thread_{};
     FWeakObjectPtr instance_;
+    EffectIdentity visit_, defeated_;
+    ServerSaveSchedule schedule_;
     std::wstring slot_;
     Campaign campaign_{};
     std::optional<PendingLaunch> launch_;

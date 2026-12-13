@@ -24,6 +24,16 @@ bool stock_strength_sucker_target_candidate(UObject* enemy) {
     return tree && tree == find(Behavior);
 }
 
+/// The ordinary Splitjaw uses TargetActor for Party selection and PlayerActor for pursuit and attack cones.
+bool stock_splitjaw_target_candidate(UObject* enemy) {
+    if (!usable(enemy) || enemy->GetClassPrivate()->GetPathName() != SplitjawClass) return false;
+    auto* tree = object_field(enemy, L"BTAsset");
+    auto* board = object_field(enemy, L"BBAsset");
+    return tree && board &&
+           tree->GetPathName() == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/AI/BT_1110Benikuchinawa.BT_1110Benikuchinawa" &&
+           board->GetPathName() == L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/AI/BB_1110Benikuchinawa.BB_1110Benikuchinawa";
+}
+
 /// Lends audited player-zero enemies the authenticated stock guest pawn as an attack target.
 class PlayerZeroEnemyTargets {
     friend class PvpSupporters; // Share the checked, per-controller TargetActor accessors.
@@ -120,7 +130,7 @@ class PlayerZeroEnemyTargets {
         auto* base = find(L"/Script/MadeInAbyss.MIASpawnBase");
         auto* point_class = find(Checkpoint);
         if (!owner || !usable(base) || !usable(point_class) ||
-            (!ordinary_spawner(owner, world) && !forest_corpse_weeper_spawner(owner, world))) return false;
+            !shared_resident_source(owner, bird, world)) return false;
         auto* field = scalar(owner, L"CheckPoints", L"ArrayProperty", sizeof(FScriptArray), owner->GetClassPrivate()->GetPropertiesSize());
         auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
         if (!inner || field->GetOwnerVariant().ToUObject() != base || inner->GetArrayDim() != 1 ||
@@ -216,6 +226,32 @@ class PlayerZeroEnemyTargets {
     }
 
 public:
+    /// Finish a long passive patrol turn after a confirmed guest hit. PlayerActor is shared by
+    /// unrelated blackboards. The native Party service and the per-enemy TargetActor own combat.
+    static void alert_splitjaw(AActor* enemy, AActor* guest, UWorld* world) {
+        if (!usable(guest) || !stock_splitjaw_target_candidate(enemy) ||
+            !ordinary_enemy(enemy, world) || !enemy_has_no_qte(enemy) ||
+            native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) <= 0) return;
+        auto* controller = object_field(enemy, L"Controller");
+        if (!controller || object_field(controller, L"Pawn") != enemy ||
+            blackboard_target(controller, nullptr, false, L"EatTarget") != nullptr) return;
+        const auto target = blackboard_target(controller);
+        if (!target || (*target && *target != guest)) return;
+        auto* anim = animation_object(object_field(enemy, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        auto* clip = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+        if (!clip || !splitjaw_patrol(clip->GetPathName())) return;
+        // The stock AI waits for the montage's end notification. Cancelling it strands the task.
+        auto* speed = function(L"/Script/Engine.AnimInstance:Montage_SetPlayRate", 2, 16);
+        if (!speed || !anim->IsA(static_cast<UClass*>(speed->GetOuterPrivate()))) return;
+        auto* field = scalar(speed, L"Montage", L"ObjectProperty", sizeof(clip), speed->GetParmsSize());
+        auto* rate = scalar(speed, L"NewPlayRate", L"FloatProperty", sizeof(float), speed->GetParmsSize());
+        if (!field || !rate) return;
+        alignas(16) std::array<std::byte, 16> frame{};
+        *field->ContainerPtrToValuePtr<UObject*>(frame.data()) = clip;
+        *rate->ContainerPtrToValuePtr<float>(frame.data()) = 3.f;
+        anim->ProcessEvent(speed, frame.data());
+    }
+
     /// Avoids reading every native pawn between blackboard scans.
     bool needs_scan(ULONGLONG now) const { return now >= next_scan_; }
 
@@ -308,7 +344,8 @@ public:
                 return distance(position, guest.pose) < CandidateRadius;
             }) || !ordinary_enemy(bird, world)) return;
             auto* controller = object_field(bird, L"Controller");
-            if (!controller || object_field(controller, L"Pawn") != bird || blackboard_target(controller) != host ||
+            if (!controller || object_field(controller, L"Pawn") != bird) return;
+            if (blackboard_target(controller) != host ||
                 (strength_sucker && (blackboard_target(controller, nullptr, false, L"PlayerActor") != host ||
                                      blackboard_target(controller, nullptr, false, L"TargetFood") != nullptr)) ||
                 !between_attacks(bird)) return;

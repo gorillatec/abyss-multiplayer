@@ -63,23 +63,25 @@ static void apply_bird_companion_curse_damage(AActor* companion, float amount) {
     library->ProcessEvent(apply, frame.data());
 }
 
-/// Gives a held local Party companion a short stock symptom and the layer's applicable HP loss.
-void apply_bird_companion_curse(AActor* companion, AActor* local_player, const BirdCurseLayer& info) {
+/// Reg's supporter ID can be unset on the stock AI pawn. Its character ID is stable.
+bool carried_reg(AActor* supporter) {
+    return animation_field<std::int32_t>({supporter->GetClassPrivate(), supporter}, L"CharaID", L"IntProperty") == 20;
+}
+
+/// Keep the timed effect on the grip that started it. Layer damage is independent of the visual.
+void apply_bird_companion_curse(AActor* companion, AActor* local_player, const BirdCurseLayer& info,
+                                RemoteEffectSlot& symptom) {
     auto* supporter = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAISupporterBase"));
     if (!usable(companion) || !usable(local_player) || !usable(supporter) || !companion->IsA(supporter) ||
         companion->GetWorld() != local_player->GetWorld()) return;
 
-    constexpr std::string_view symptom =
-        "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting.PS_AbyssCurse_Vomiting";
-    constexpr std::string_view deep_symptom =
-        "/Game/MadeInAbyss/Effects/Common/Abnormal_State/PS_AbyssCurse_Vomiting_Level5.PS_AbyssCurse_Vomiting_Level5";
-    if (auto* mesh = object_field(companion, L"Mesh")) {
-        RemoteEffectSlot slot;
+    // Reg's airborne curse clip has a sound cue but no human vomiting emitter.
+    if (auto* mesh = object_field(companion, L"Mesh"); mesh && !carried_reg(companion)) {
         CharacterEffect effect;
-        effect.asset = info.layer == 5 ? deep_symptom : symptom;
+        effect.asset = info.layer == 5 ? StockCurseVomitDeep : StockCurseVomit;
         effect.socket = "base-Neck"; // Stock airborne Curse animation notify placement.
         effect.location = {8.0f, -9.0f, 0.0f};
-        spawn_remote_effect(slot, companion, effect, false, true, mesh);
+        spawn_remote_effect(symptom, companion, effect, false, true, mesh);
     }
 
     // Supporters lack the avatar's ailment gauges. Only the deeper layers supply stock HP loss.

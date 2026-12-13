@@ -9,6 +9,7 @@
 #include "server_save_game.hpp"
 
 namespace abyss {
+class Session;
 
 /// Hands plain snapshots between networking and the live Unreal game thread.
 class GameBridge {
@@ -35,7 +36,10 @@ public:
     struct RetryHold {
         bool host_loot{}; ///< Keeps the lobby host's existing loot on a retry.
         MapId enemy_map{}; ///< A confirmed death of the local enemy simulator on this map.
+        bool dead{}; ///< Confirmed local death including a guest who did not own the map.
     };
+    /// Exchange teammate rescue actions and temporarily unaccompanied supporters.
+    void exchange_party(Session& session);
     /// Reads the pawn and its retry hold from the same game-thread snapshot.
     std::optional<LocalPlayer> local_player(RetryHold* retry = nullptr) const;
     /// Queues an authoritative checkpoint to apply to the local pawn on the game thread.
@@ -114,6 +118,8 @@ public:
     };
     /// Drains stock hit visuals observed on the authoritative game thread.
     std::vector<WitnessedHit> take_witnessed_hits();
+    /// Swaps remote flight events for throws observed on the locally controlled pawn.
+    std::vector<PlayerThrowEvent> exchange_throws(std::vector<PlayerThrowEvent> incoming);
     /// Drains real stock projectile launches and stops observed on the host.
     std::vector<StockProjectileEvent> take_host_projectiles();
     /// Queues confirmed stock impact effects for local presentation.

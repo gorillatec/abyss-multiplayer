@@ -1,5 +1,7 @@
-/// Reads native enemy seed flights and strands on the host. Collision and damage stay native.
+/// Observe stock flights and beams on the map owner. Collision and damage stay native.
 class EnemyProjectileCapture {
+    static constexpr auto Bubble = L"/Game/MadeInAbyss/Enemies/1190Frog/Blueprints/BP_Ene1190_Sputum.BP_Ene1190_Sputum_C";
+    static constexpr auto BubbleEffect = L"/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumLoop.PS_Ene1190_SputumLoop";
     static constexpr auto Seed = L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/Blueprints/BP_Ene1370_Bullet.BP_Ene1370_Bullet_C";
     static constexpr auto Strand = L"/Game/MadeInAbyss/Enemies/1070Gokouge/Blueprints/BP_Ene1070_String.BP_Ene1070_String_C";
     static constexpr auto BulletBase = L"/Game/MadeInAbyss/Core/Projectiles/BP_BulletBase.BP_BulletBase_C";
@@ -30,6 +32,10 @@ class EnemyProjectileCapture {
         auto* instigator = object_field(actor, L"Instigator");
         if (!owner || (instigator && owner != instigator)) return false;
         const auto type = owner->GetClassPrivate()->GetPathName();
+        if (kind == StockProjectileKind::croaker_bubble) {
+            return type.starts_with(L"/Game/MadeInAbyss/Enemies/1190Frog/AI/") &&
+                   ordinary_enemy(static_cast<AActor*>(owner), world) && enemy_has_no_qte(static_cast<AActor*>(owner));
+        }
         if (kind == StockProjectileKind::silkfang_strand) {
             return type == SilkfangClass && view_only_silkfang(static_cast<AActor*>(owner), world);
         }
@@ -57,7 +63,7 @@ class EnemyProjectileCapture {
     }
 
     /// Measures the current visual origin and stock movement, also honoring the authored range limit.
-    static std::optional<StockProjectileSpawn> capture_seed(AActor* actor) {
+    static std::optional<StockProjectileSpawn> capture_flight(AActor* actor, StockProjectileKind kind) {
         auto* movement = object_field(actor, L"ProjectileMovement");
         auto* type = find(L"/Script/Engine.ProjectileMovementComponent");
         if (!movement || movement->GetClassPrivate() != type) return std::nullopt;
@@ -69,11 +75,12 @@ class EnemyProjectileCapture {
         if (!std::isfinite(speed) || speed <= 0.0f) return std::nullopt;
 
         const auto flight = AnimRow{actor->GetClassPrivate(), actor};
-        const auto duration = animation_field<float>(flight, L"LifeTime", L"FloatProperty");
-        const auto elapsed = animation_field<float>(flight, L"StartTime", L"FloatProperty");
-        const auto range = animation_field<float>(flight, L"LifeRange", L"FloatProperty");
+        const bool bubble = kind == StockProjectileKind::croaker_bubble;
+        const auto duration = animation_field<float>(flight, bubble ? L"Lifetime" : L"LifeTime", L"FloatProperty");
+        const auto elapsed = bubble ? std::optional{0.f} : animation_field<float>(flight, L"StartTime", L"FloatProperty");
+        const auto range = animation_field<float>(flight, bubble ? L"MaxRange" : L"LifeRange", L"FloatProperty");
         const auto origin = animation_field<std::array<float, 3>>(flight, L"StartLocation", L"StructProperty");
-        auto* emitter = effect_component(actor, SeedEffect);
+        auto* emitter = effect_component(actor, bubble ? BubbleEffect : SeedEffect);
         std::array<float, 3> point{};
         if (!duration || !elapsed || !range || !origin || !emitter ||
             !components(emitter, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
@@ -85,14 +92,14 @@ class EnemyProjectileCapture {
         Pose pose{point[0], point[1], point[2], location.yaw,
                   {(*velocity)[0], (*velocity)[1], (*velocity)[2]}};
         if (!finite(pose) || !std::isfinite(traveled) || !std::isfinite(remaining) || remaining <= 0.0f) return std::nullopt;
-        return StockProjectileSpawn{0, StockProjectileKind::vine_seed, pose,
-            static_cast<std::uint16_t>(std::clamp(std::ceil(remaining), 1.0f, static_cast<float>(MaxStockProjectileLifetimeMs)))};
+        return StockProjectileSpawn{0, kind, pose,
+            static_cast<std::uint16_t>(std::clamp(std::ceil(remaining), 1.0f, bubble ? 1000.f : float(MaxStockProjectileLifetimeMs)))};
     }
 
     /// Reads the Silkfang trap's static beam transform and remaining stock lifetime.
     static std::optional<StockProjectileSpawn> capture(AActor* actor, StockProjectileKind kind) {
         if (!stock_owner(actor, kind)) return std::nullopt;
-        if (kind == StockProjectileKind::vine_seed) return capture_seed(actor);
+        if (kind != StockProjectileKind::silkfang_strand) return capture_flight(actor, kind);
         auto* emitter = effect_component(actor, StrandEffect);
         std::array<float, 3> point{}, rotation{};
         const auto remaining = animation_field<float>({actor->GetClassPrivate(), actor}, L"TimeRemaining", L"FloatProperty");
@@ -110,9 +117,10 @@ public:
     void observe(AActor* actor) {
         if (records_.size() >= MaxStockProjectiles || !usable(actor)) return;
         const auto type = actor->GetClassPrivate()->GetPathName();
-        if ((type != Seed && type != Strand) ||
+        if ((type != Seed && type != Strand && type != Bubble) ||
             std::any_of(records_.begin(), records_.end(), [actor](const Record& row) { return row.actor.Get() == actor; })) return;
-        const auto kind = type == Seed ? StockProjectileKind::vine_seed : StockProjectileKind::silkfang_strand;
+        const auto kind = type == Bubble ? StockProjectileKind::croaker_bubble :
+                          type == Seed ? StockProjectileKind::vine_seed : StockProjectileKind::silkfang_strand;
         if (kind == StockProjectileKind::silkfang_strand &&
             std::count_if(records_.begin(), records_.end(), [](const Record& row) {
                 return row.kind == StockProjectileKind::silkfang_strand;
@@ -122,19 +130,29 @@ public:
         const auto now = game_time_ms();
         const auto launch = capture(actor, kind);
         const auto position = launch ? launch->pose : actor_pose(actor);
-        const auto limit = kind == StockProjectileKind::vine_seed ? MaxStockProjectileLifetimeMs : MaxStockStrandLifetimeMs;
+        const auto limit = kind == StockProjectileKind::silkfang_strand ? MaxStockStrandLifetimeMs : MaxStockProjectileLifetimeMs;
         records_.push_back({identity, kind, now, now + limit + StopGrace, launch,
                             std::nullopt, {position.x, position.y, position.z}});
     }
 
-    /// Captures the exact result of BP_BulletBase:ReceiveDestroyed after stock classified the end.
-    void observe_end(UObject* object, UFunction* event) {
+    /// Croakers disable the flight on contact but leave the empty actor alive for another 1.5 seconds.
+    void observe_end(UObject* object, UFunction* event, void* frame) {
         static const FName destroyed(L"ReceiveDestroyed", FNAME_Add);
-        if (records_.empty() || !event || event->GetNamePrivate() != destroyed || !object) return;
+        static const FName hit_event(L"ReceiveHit", FNAME_Add);
+        if (records_.empty() || !event || !object) return;
         const auto row = std::find_if(records_.begin(), records_.end(), [object](const Record& record) {
             return record.actor.Get() == object;
         });
-        if (row == records_.end() || row->end || !usable(object) || event->GetNumParms() != 0) return;
+        if (row == records_.end() || row->end || !usable(object)) return;
+        if (event->GetNamePrivate() == hit_event) {
+            if (!frame || row->kind != StockProjectileKind::croaker_bubble || event->GetOuterPrivate() != find(Bubble) ||
+                static_cast<AActor*>(object)->GetActorEnableCollision()) return;
+            auto* point = scalar(event, L"HitLocation", L"StructProperty", sizeof(row->position), event->GetParmsSize());
+            if (point) row->position = *point->ContainerPtrToValuePtr<std::array<float, 3>>(frame);
+            row->end = StockProjectileStop{0, StockProjectileEnd::impact, row->position};
+            return;
+        }
+        if (event->GetNamePrivate() != destroyed || event->GetNumParms() != 0) return;
         if (row->kind == StockProjectileKind::silkfang_strand) {
             if (event->GetOuterPrivate() == find(Strand)) row->end = StockProjectileStop{0, StockProjectileEnd::remove, row->position};
             return;
@@ -168,6 +186,9 @@ public:
                 const auto& pose = row->launch->pose;
                 row->position = {pose.x, pose.y, pose.z};
                 spawn(*row->launch);
+            }
+            if (!row->end && alive && row->kind == StockProjectileKind::croaker_bubble && !actor->GetActorEnableCollision()) {
+                row->end = StockProjectileStop{0, StockProjectileEnd::vanish, terminal_position(actor).value_or(row->position)};
             }
             if (row->end || !alive || now >= row->expires) {
                 auto terminal = row->end.value_or(StockProjectileStop{0, StockProjectileEnd::remove, row->position});

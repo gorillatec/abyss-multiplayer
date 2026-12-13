@@ -55,7 +55,6 @@ class CompanionDisplay {
     };
     std::unordered_map<PeerId, Owner> owners_;
     MapId map_{};
-    ULONGLONG next_spawn_{}; // Spreads new body and outfit construction across frames.
 
     static std::string blend_path(std::string_view stem) {
         const bool seeker = stem.starts_with("Seeker_");
@@ -394,12 +393,11 @@ public:
         for (auto& [peer, owner] : owners_) for (auto& replica : owner.slots) retire(replica);
         owners_.clear();
         map_ = 0;
-        next_spawn_ = 0;
     }
 
     /// Presents same-map stock companions independently of their player owner's render actor.
     void show(AActor* local, UWorld* world, MapId map, Pose local_pose, const std::vector<RemotePlayer>& players,
-              ULONGLONG now, GameBridge::Log log, bool contact) {
+              ULONGLONG now, GameBridge::Log log, bool contact, ReplicaBudget& budget) {
         if (map_ != map || !map || !usable(world)) clear();
         if (!map || !usable(world)) return;
         map_ = map;
@@ -431,8 +429,7 @@ public:
                 }
                 if (!row.stock_id || !row.instance || !row.assets || !finite(row.pose)) continue;
                 if (usable(replica.actor.Get())) update(local, world, local_pose, replica, row, now, contact);
-                else if (now >= next_spawn_ && now >= replica.retry_at) {
-                    next_spawn_ = now + 150;
+                else if (now >= replica.retry_at && budget.take(ReplicaBudget::character)) {
                     replica.retry_at = now + 1500;
                     if (spawn(world, replica, row, now) && log) log("Remote stock companion visual created.");
                 }

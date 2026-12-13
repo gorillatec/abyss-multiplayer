@@ -187,6 +187,7 @@ private:
         focus(plate_.Get(), selected);
     }
 
+public:
     static std::optional<std::uint8_t> visibility_of(UObject* widget) {
         auto* field = widget ? scalar(widget, L"Visibility", L"EnumProperty", 1,
                                        widget->GetClassPrivate()->GetPropertiesSize()) : nullptr;
@@ -198,6 +199,7 @@ private:
         return menu_ui::set(widget, L"/Script/UMG.Widget:SetVisibility", L"InVisibility", L"EnumProperty", value);
     }
 
+private:
     FWeakObjectPtr layout_, owner_, box_, slot_, row_, plate_, button_; ///< Owned by the widget tree.
     std::array<FWeakObjectPtr, 6> stock_plates_{}; ///< OldIndex uses physical plates even when actions are hidden.
     menu_ui::PlateMotion motion_; ///< Follow Options even when the native submenu animates locally.
@@ -206,4 +208,103 @@ private:
     std::optional<std::uint8_t> suspended_; ///< Visibility before the server overlay opened.
     int parked_index_{-1}; ///< An external mouse selection can move the live cursor without an unhover event.
     bool selected_{}; ///< The injected row has focus instead of the parked stock cursor.
+};
+
+/// Stock OnKeyDown and PCControls both resolve a logical cursor through the action list.
+/// Keep the physical plates intact, just as the game's optional Give Up filter does.
+class StockLoadFilter {
+    struct Menu {
+        FWeakObjectPtr root;
+        bool filtered{};
+        std::uint8_t plate_mode{}, gap_mode{};
+    } pause_, death_;
+
+    static FScriptArray* array(UObject* widget, const wchar_t* name, bool objects) {
+        if (!widget) return nullptr;
+        auto* field = scalar(widget, name, L"ArrayProperty", sizeof(FScriptArray),
+                             widget->GetClassPrivate()->GetPropertiesSize());
+        auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+        if (!inner || inner->GetClass().GetFName().ToString() != (objects ? L"ObjectProperty" : L"IntProperty") ||
+            inner->GetElementSize() != (objects ? sizeof(UObject*) : sizeof(int))) return nullptr;
+        auto* list = field->ContainerPtrToValuePtr<FScriptArray>(widget);
+        return list->Num() > 0 && list->Num() <= 6 && list->Num() <= list->Max() && list->GetData() ? list : nullptr;
+    }
+
+    static UObject* child(UObject* panel, const wchar_t* name, int index) {
+        auto* list = array(panel, name, true);
+        auto* widget = list && index < list->Num() ? static_cast<UObject**>(list->GetData())[index] : nullptr;
+        return usable(widget) ? widget : nullptr;
+    }
+
+    static void sync(Menu& menu, bool death, bool hide) {
+        if (menu.filtered == hide) return;
+        auto* root = menu.root.Get();
+        if (!root) return;
+        auto* actions = array(root, death ? L"FuncIndex" : L"FuncIdxList", false);
+        auto* cursor = object_field(root, L"ListCursor");
+        if (!actions || !cursor) return;
+        const int count = actions->Num();
+        const auto* ids = static_cast<const int*>(actions->GetData());
+        if (ids[0] != 0 || (hide && (count < 2 || ids[1] != 1)) ||
+            (!hide && (count >= (death ? 3 : 6) || (count > 1 && ids[1] == 1)))) return;
+        auto* panel = death ? object_field(root, L"WBP_GameOverChoicePanel") : root;
+        auto* plate = child(panel, death ? L"ChoicePlates" : L"SysMenuButtons", 1);
+        // HideButton offsets by the leading decorative spacer. HidePlate uses the plate index directly.
+        auto* gap = child(panel, death ? L"ChoiceSpacers" : L"ButtonSpacers", death ? 1 : 2);
+        const auto plate_mode = PauseMultiplayerMenu::visibility_of(plate);
+        const auto gap_mode = PauseMultiplayerMenu::visibility_of(gap);
+        const int index = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex");
+        auto* init = function(L"/Script/MadeInAbyss.ListCursor:Initialize", 3, 12);
+        if (!plate_mode || !gap_mode || index < 0 || index >= count || !init || init->GetParmsSize() != 12 ||
+            menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListSize") != count) return;
+
+        if (hide) {
+            menu.plate_mode = *plate_mode;
+            menu.gap_mode = *gap_mode;
+            actions->Remove(1, 1, sizeof(int), alignof(int));
+        } else {
+            actions->Insert(1, 1, sizeof(int), alignof(int));
+            static_cast<int*>(actions->GetData())[1] = 1;
+        }
+        menu.filtered = hide;
+        // Both Blueprints initialize one page. Preserve the focused action across a session change.
+        std::array<int, 3> args{actions->Num(), actions->Num(), index == 0 ? 0 : index + (hide ? -1 : 1)};
+        cursor->ProcessEvent(init, args.data());
+        PauseMultiplayerMenu::visibility(plate, hide ? 1 : menu.plate_mode);
+        PauseMultiplayerMenu::visibility(gap, hide ? 1 : menu.gap_mode);
+        if (hide && index == 1) {
+            if (!death) menu_ui::focus_choice(cursor, root, 0);
+            else if (auto* focus = root->GetFunctionByNameInChain(L"SetPlateFocus");
+                     usable(focus) && focus->GetNumParms() == 1 && focus->GetParmsSize() == sizeof(int)) {
+                int first{};
+                root->ProcessEvent(focus, &first);
+            }
+        }
+    }
+
+public:
+    void after_event(UObject* widget, UFunction* event, bool running) {
+        if (!widget || !event) return;
+        static const FName construct(L"Construct", FNAME_Add), destruct(L"Destruct", FNAME_Add);
+        const auto name = event->GetNamePrivate();
+        if (name != construct && name != destruct) return;
+        static const FName pause(L"WBP_SysMenuLayout_C", FNAME_Add), death(L"WBP_GameOver_C", FNAME_Add);
+        const auto type = widget->GetClassPrivate()->GetNamePrivate();
+        if (type != pause && type != death) return;
+        auto& menu = type == death ? death_ : pause_;
+        if (name == destruct && widget != menu.root.Get()) return;
+        if (name == destruct || widget != menu.root.Get()) {
+            sync(menu, type == death, false);
+            menu = {};
+        }
+        if (name == construct) {
+            menu.root = widget;
+            sync(menu, type == death, running);
+        }
+    }
+
+    void update(bool running) {
+        sync(pause_, false, running);
+        sync(death_, true, running);
+    }
 };

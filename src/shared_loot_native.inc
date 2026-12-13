@@ -31,6 +31,7 @@ class SharedLootNative {
         std::int32_t fruit_slot{-1}; // An attached apple always belongs to one native tree socket.
         EffectIdentity sparkle_component{}, sparkle_asset{}; // Keep the authored transform stable until activation changes.
         ULONGLONG next_sparkle_attempt{}; // Let a newly loaded component finish its stock initialization.
+        ULONGLONG settle_at{}; ///< Recheck a dying mesh once after the stock death animation settles.
     };
 
     /// Saved visibility and collision state for a carcass source mesh.
@@ -116,8 +117,9 @@ class SharedLootNative {
     std::vector<MiningCompletion> completed_mines_; // Newly finished stock excavations for the network pump.
     SharedGlassRocks glass_rocks_; // Tracks only audited stock breakable barriers.
     std::vector<VisibilityLease> hidden_;
-    UWorld* host_world_{};
-    UWorld* guest_world_{};
+    // A streamed actor can begin play after a retry has collected the old world, before a new pawn tick.
+    FWeakObjectPtr host_world_;
+    FWeakObjectPtr guest_world_;
     MapId map_{};
     std::uint32_t next_id_{};
     ULONGLONG next_host_sample_{};
@@ -432,6 +434,7 @@ private:
 
 #include "shared_loot_operations.inc"
 #include "shared_loot_resources.inc"
+#include "mining_effects.inc"
 #include "shared_loot_quest.inc"
 #include "shared_pickup_drops.inc"
 #include "shared_pickup_fish.inc"
@@ -618,23 +621,23 @@ private:
         completed_mines_.clear();
         for (const auto& prior : hidden_) restore(prior);
         hidden_.clear();
-        guest_world_ = nullptr;
+        guest_world_ = FWeakObjectPtr{};
         next_guest_sample_ = 0;
     }
 
     /// Holds one reversible visibility lease when the current guest world owns a duplicate.
-    void suppress_actor(AActor* actor, const LootView* view = nullptr) {
-        if (!usable(actor) || pickup_world(actor) != guest_world_) return;
-        auto* dead = corpse_enemy(actor, guest_world_);
+    void suppress_actor(AActor* actor, UWorld* world, const LootView* view = nullptr) {
+        if (!world || world != guest_world_.Get() || !usable(actor) || pickup_world(actor) != world) return;
+        auto* dead = corpse_enemy(actor, world);
         const auto state = std::find_if(hidden_.begin(), hidden_.end(), [actor](const auto& prior) {
             return prior.actor.Get() == actor;
         });
         if (state == hidden_.end()) {
-            const auto gathering = dead ? std::nullopt : gather(actor, guest_world_, false);
-            if (dead ? !ordinary_enemy(dead, guest_world_) || !corpse_ready(actor) :
-                !gathering && !ground(actor, guest_world_) && !fish_on_ground(actor, false) &&
-                    !quest_pickup(actor, guest_world_, false) && !tree_apple(actor, guest_world_) &&
-                    !explorer_pack(actor, guest_world_, false)) return;
+            const auto gathering = dead ? std::nullopt : gather(actor, world, false);
+            if (dead ? !ordinary_enemy(dead, world) || !corpse_ready(actor) :
+                !gathering && !ground(actor, world) && !fish_on_ground(actor, false) &&
+                    !quest_pickup(actor, world, false) && !tree_apple(actor, world) &&
+                    !explorer_pack(actor, world, false)) return;
             auto prior = hide(actor, !dead);
             if (!prior) return;
             if (gathering) {
@@ -721,7 +724,8 @@ private:
 public:
     /// Handles only the caller-verified stock death timeline update for this native enemy.
     bool observe_fade(AActor* enemy, std::uint32_t enemy_id, ULONGLONG now) {
-        if (!usable(enemy) || !map_ || !usable(host_world_) || pickup_world(enemy) != host_world_) return false;
+        auto* world = static_cast<UWorld*>(host_world_.Get());
+        if (!world || !map_ || !usable(enemy) || pickup_world(enemy) != world) return false;
         const auto published = std::find_if(sources_.begin(), sources_.end(), [&](const auto& entry) {
             return entry.second.kind == SourceKind::corpse && entry.second.corpse.Get() == enemy;
         });
@@ -734,7 +738,7 @@ public:
             start_corpse_fade(source, enemy, now, remaining);
         } else {
             if (!enemy_id || sources_.count(enemy) ||
-                (!ordinary_enemy(enemy, host_world_) && !view_only_silkfang(enemy, host_world_)) ||
+                (!ordinary_enemy(enemy, world) && !view_only_silkfang(enemy, world)) ||
                 std::count_if(sources_.begin(), sources_.end(), [](const auto& entry) {
                     return entry.second.fade_only;
                 }) >= static_cast<std::ptrdiff_t>(MaxSharedEnemies)) return false;
@@ -752,10 +756,12 @@ public:
         return true;
     }
 
+    bool tracking(UWorld* world, MapId map) const { return world && host_world_.Get() == world && map_ == map; }
+
     std::optional<LootView> capture(AActor* player, UWorld* world, MapId map,
                                     const std::vector<RemotePlayer>& peers, const EnemyMirror& enemies, ULONGLONG now) {
         if (!usable(world) || !map) return std::nullopt;
-        if (host_world_ != world || map_ != map) {
+        if (!tracking(world, map)) {
             sources_.clear();
             spent_mines_.clear();
             spent_gathers_.clear();
@@ -809,6 +815,7 @@ public:
             const auto name = type->GetNamePrivate();
             if (name == stone_mine || name == crystal_mine || name == new_mine) {
                 if (const auto mine = mining_node(actor, world); mine && mine->index < GlassRockIndexBit) {
+                    watch_mine(actor, *mine, player, map);
                     if (!mine->minigame) {
                         const auto prior = sources_.find(actor);
                         const bool known = prior != sources_.end() && prior->second.actor.Get() == actor &&
@@ -999,6 +1006,7 @@ public:
                 source = sources_.insert_or_assign(entry.actor, Source{identity, corpse, entry.kind,
                     entry.index, entry.item, std::move(*visual), false, std::nullopt}).first;
                 source->second.fruit_slot = entry.fruit_slot;
+                if (entry.kind == SourceKind::corpse) source->second.settle_at = now + 1000;
             }
             auto& cached = source->second;
             if (cached.consumed) continue;
@@ -1023,7 +1031,12 @@ public:
                     }
                 }
             }
-            if (moved || !valid_loot_reach(cached.visual.reach)) {
+            if (cached.settle_at && now >= cached.settle_at) {
+                cached.settle_at = 0;
+                if (const auto body = corpse_body(entry.corpse, object_field(entry.corpse, L"Mesh"))) cached.visual.body = body;
+                if (const auto reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, cached.visual.pose))
+                    cached.visual.reach = *reach;
+            } else if (moved || !valid_loot_reach(cached.visual.reach)) {
                 cached.visual.reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, cached.visual.pose).value_or(LootReach{});
             }
             view.items.push_back(cached.visual);
@@ -1033,7 +1046,7 @@ public:
 
     /// Commits the reported rock on the host only after checking the actual stock placement and reach.
     bool finish_mining(const GuestMiningCompletion& completed, UWorld* world) {
-        if (world != host_world_ || completed.node.map != map_) return false;
+        if (!tracking(world, completed.node.map)) return false;
         const auto entry = host_mines_.find(completed.node.index);
         if (entry == host_mines_.end()) return false;
         auto* actor = static_cast<AActor*>(entry->second.Get());
@@ -1053,7 +1066,7 @@ public:
             if (report) report(reason);
             return std::nullopt;
         };
-        if (!usable(player) || player->GetWorld() != world || world != host_world_ || !claim.peer ||
+        if (!usable(player) || player->GetWorld() != world || world != host_world_.Get() || !claim.peer ||
             claim.map != map_ || !claim.id || !claim.appearance || !finite(claim.claimant)) {
             return decline("Host declined shared loot because the current map or claimant changed.");
         }
@@ -1066,16 +1079,13 @@ public:
         if (!usable(actor) || pickup_world(actor) != world) {
             return decline("Host declined shared loot because its native actor was unavailable.");
         }
-        const auto pose = actor_pose(actor);
-        auto* corpse = static_cast<AActor*>(source.corpse.Get());
-        const auto reach = stock_loot_reach(actor, source.kind, corpse, pose);
-        LootVisual current_volume; // The live native shape may have moved since the previous reliable snapshot.
-        current_volume.pose = pose;
-        current_volume.kind = source.visual.kind;
-        if (reach) current_volume.reach = *reach;
-        if (!reach || !close_to_loot(claim.claimant, current_volume) ||
-            (source.kind == SourceKind::corpse && !stock_corpse_reachable(player, corpse, claim.claimant))) {
-            return decline("Host declined shared loot because the native source was out of reach.");
+        if (source.kind != SourceKind::corpse) {
+            LootVisual current; // A drop may have moved since the last reliable snapshot.
+            current.pose = actor_pose(actor);
+            current.kind = source.visual.kind;
+            current.reach = stock_loot_reach(actor, source.kind, nullptr, current.pose).value_or(LootReach{});
+            if (!close_to_loot(claim.claimant, current))
+                return decline("Host declined shared loot because the native source was out of reach.");
         }
         if (source.kind == SourceKind::ore) {
             const auto node = mining_node(actor, world);
@@ -1088,6 +1098,11 @@ public:
             if (!source.rolled || source.rolled->empty() || !commit_mining(actor, *node)) {
                 return decline("Host could not finish the stock excavation.");
             }
+            // A shared legacy claim bypasses the rock Blueprint's own PlayAnimation call.
+            remember_mine(actor, *node);
+            mining_contact(actor, map_, node->index, node->terminal_count);
+            show_mining({SceneCueKind::mine, map_, actor_pose(actor), static_cast<std::uint16_t>(node->index),
+                         static_cast<std::uint8_t>(node->terminal_count)}, world, game_time_ms());
             source.consumed = true;
             next_host_sample_ = 0;
             if (report) report("Host awarded one shared ore deposit.");
@@ -1098,6 +1113,8 @@ public:
             if (!enemy || source.corpse.Get() != enemy || !corpse_ready(actor) || !stock_idle(actor)) {
                 return decline("Host declined shared loot because the native carcass was unavailable for cutting.");
             }
+            if (!stock_corpse_reachable(enemy, carcass_contacts(player, claim.claimant)))
+                return decline("Host declined shared loot because the carcass was out of reach.");
             if (!source.rolled) source.rolled = carve_items(actor);
             if (!source.rolled) return decline("Host declined shared loot because the stock carcass items could not be read.");
             LootGrant grant{claim.peer, claim.map, claim.id, *source.rolled};
@@ -1176,7 +1193,7 @@ public:
             clear_guest();
             return;
         }
-        if (guest_world_ != world) {
+        if (guest_world_.Get() != world) {
             clear_guest();
             guest_world_ = world;
         }
@@ -1197,9 +1214,10 @@ public:
             restore(prior);
             return true;
         });
-        for_each_stock_actor(player, world, GimmickClass, [this, view, player](AActor* actor) {
-            if (glass_rocks_.mirror(player, actor, guest_world_, view->depleted_mines)) return;
-            if (const auto mine = mining_node(actor, guest_world_); mine && mine->index < GlassRockIndexBit) {
+        for_each_stock_actor(player, world, GimmickClass, [this, view, player, world](AActor* actor) {
+            if (glass_rocks_.mirror(player, actor, world, view->depleted_mines)) return;
+            if (const auto mine = mining_node(actor, world); mine && mine->index < GlassRockIndexBit) {
+                watch_mine(actor, *mine, player, view->map);
                 if (!mine->minigame) {
                     suppress_legacy_ore(actor, *mine);
                     return;
@@ -1224,7 +1242,7 @@ public:
                 }
                 mirror_mining(actor, *mine, false);
             } else {
-                suppress_actor(actor, view);
+                suppress_actor(actor, world, view);
             }
         }, pickup_world);
     }
@@ -1234,7 +1252,8 @@ public:
 
     /// Identifies a still-selected suppressed local pickup without claiming unrelated stock actions.
     bool suppressed_loot(UObject* actor) const {
-        return guest_world_ && usable(actor) && actor->GetWorld() == guest_world_ &&
+        auto* world = guest_world_.Get();
+        return world && usable(actor) && actor->GetWorld() == world &&
                std::any_of(hidden_.begin(), hidden_.end(), [actor](const VisibilityLease& prior) {
                    return prior.actor.Get() == actor;
                });
@@ -1242,22 +1261,24 @@ public:
 
     /// Stock BeginPlay may precede pickup-state registration, so the bounded census retries discovery.
     void actor_started(AActor* actor) {
-        if (!guest_world_) return;
-        if (const auto mine = mining_node(actor, guest_world_); mine && !mine->minigame) {
+        auto* world = static_cast<UWorld*>(guest_world_.Get());
+        if (!world || !usable(actor) || pickup_world(actor) != world) return;
+        if (const auto mine = mining_node(actor, world); mine && !mine->minigame) {
             suppress_legacy_ore(actor, *mine);
         } else {
-            suppress_actor(actor);
+            suppress_actor(actor, world);
         }
     }
 
     /// Restores all temporarily hidden stock loot and clears retained host state.
     void clear() {
+        clear_impacts();
         clear_guest();
         sources_.clear();
         spent_mines_.clear();
         spent_gathers_.clear();
         host_mines_.clear();
-        host_world_ = nullptr;
+        host_world_ = FWeakObjectPtr{};
         map_ = 0;
         next_host_sample_ = 0;
     }

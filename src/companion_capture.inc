@@ -1,26 +1,3 @@
-/// Reads one stock database row with its exact native reflected lifetime.
-template <class Read>
-auto read_companion_row(const wchar_t* name, const wchar_t* type_path, std::int32_t id, Read read) -> decltype(read(AnimRow{})) {
-    auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
-    auto* query = function(name, 2, 512, true);
-    if (!usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) return {};
-    const auto size = query->GetParmsSize();
-    auto* key = scalar(query, L"ID", L"IntProperty", sizeof(id), size);
-    auto* result = query->GetPropertyByNameInChain(L"ReturnValue");
-    auto* type = result && result->GetClass().GetFName().ToString() == L"StructProperty" ?
-        static_cast<FStructProperty*>(result)->GetStruct().Get() : nullptr;
-    if (!key || !usable(type) || type->GetPathName() != type_path || type->GetStructureSize() <= 0 ||
-        scalar(query, L"ReturnValue", L"StructProperty", type->GetStructureSize(), size) != result) return {};
-    alignas(16) std::array<std::byte, 512> frame{};
-    *key->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = id;
-    result->InitializeValue_InContainer(frame.data());
-    const auto destroy = [result](void* params) { result->DestroyValue_InContainer(params); };
-    const std::unique_ptr<void, decltype(destroy)> cleanup{frame.data(), destroy};
-    library->ProcessEvent(query, frame.data());
-    const AnimRow row{type, result->ContainerPtrToValuePtr<void>(frame.data())};
-    return animation_field<std::int32_t>(row, L"ID", L"IntProperty") == id ? read(row) : decltype(read(row)){};
-}
-
 /// Resolves the stock table key to the actual character. Only witnessed rows enter the cache.
 std::optional<std::int32_t> database_supporter_character(std::uint16_t id) {
     if (!stock_companion_id(id) || id == 150 || id == 490 || id == 530) return std::nullopt;
@@ -28,7 +5,7 @@ std::optional<std::int32_t> database_supporter_character(std::uint16_t id) {
     static std::size_t next{};
     const auto cached = std::ranges::find_if(rows, [id](const auto& row) { return row.first == id; });
     if (cached != rows.end()) return cached->second;
-    const auto character = read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
+    const auto character = read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
         L"/Script/MadeInAbyss.MIASupporterInfo", id, [](AnimRow row) {
             return animation_field<std::int32_t>(row, L"CharaID", L"IntProperty");
         });
@@ -82,7 +59,7 @@ std::string database_companion_blend(std::int32_t character) {
     static std::size_t next{};
     const auto cached = std::ranges::find_if(rows, [character](const auto& row) { return row.first == character; });
     if (cached != rows.end()) return cached->second;
-    auto path = read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAModularCharaInfo",
+    auto path = read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAModularCharaInfo",
         L"/Script/MadeInAbyss.MIAModularCharaInfo", character, [](AnimRow row) { return companion_soft_path(row, L"IdleBlendSpace"); });
     if (!companion_blend_path(path)) return {};
     rows[next++ % rows.size()] = {character, path};
@@ -97,6 +74,25 @@ bool stock_companion_action_particle(std::string_view path) {
 
 /// Samples visible stock supporters without taking ownership of their actors.
 class CompanionCapture {
+    friend class CompanionGuards;
+
+    /// Mark only our temporary actors before the stock Blueprint registers them with the local Party.
+    /// The mark lives on the transient actor, never on a save, class default or global actor list.
+    static bool borrowed(AActor* actor, bool mark = false) {
+        if (!actor->HasAnyFlags(RF_Transient)) return false;
+        auto* field = scalar(actor, L"Tags", L"ArrayProperty", sizeof(FScriptArray), actor->GetClassPrivate()->GetPropertiesSize());
+        auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+        if (!inner || inner->GetClass().GetFName().ToString() != L"NameProperty" || inner->GetElementSize() != sizeof(FName)) return false;
+        auto* tags = field->ContainerPtrToValuePtr<FScriptArray>(actor);
+        const auto* data = static_cast<const FName*>(tags->GetData());
+        if (tags->Num() < 0 || tags->Num() > 64 || tags->Num() > tags->Max() || (tags->Num() && !data)) return false;
+        static const FName guest(L"AbyssMultiplayer_BorrowedSupporter", FNAME_Add);
+        if (tags->Num() && std::find(data, data + tags->Num(), guest) != data + tags->Num()) return true;
+        if (!mark || tags->Num() == 64) return false;
+        const int i = tags->Add(1, sizeof(FName), alignof(FName));
+        static_cast<FName*>(tags->GetData())[i] = guest;
+        return true;
+    }
     static constexpr auto SupporterBase = L"/Script/MadeInAbyss.MIAAISupporterBase";
     static constexpr auto GenericSupporter = L"/Game/MadeInAbyss/Characters/Supporter/AI/BP_Supporter.BP_Supporter_C";
     static constexpr ULONGLONG SampleInterval = 33; // Companion motion is sampled at about 30 Hz.
@@ -297,10 +293,14 @@ class CompanionCapture {
             return;
         }
         const auto& previous = row.action_animation;
+        // Reg's stock fall montage loops its one section. A wrap is still the same carry.
+        static const FName reg_fall(L"AM_0025_Jump_Loop", FNAME_Add);
+        const bool falling = row.stock_id == 2 && current->montage->GetNamePrivate() == reg_fall;
+        const bool looping = current->looping || falling;
         const bool restarted = !previous || !slot.montage.matches(current->montage) || !slot.sequence.matches(current->sequence) ||
-            slot.action_segment != current->segment_start || slot.action_elapsed - current->segment_elapsed > 0.04f ||
+            slot.action_segment != current->segment_start || (!falling && slot.action_elapsed - current->segment_elapsed > 0.04f) ||
             previous->clip_start != current->clip_start || previous->clip_end != current->clip_end;
-        const bool changed = restarted || std::abs(previous->play_rate - current->rate) > 0.05f || previous->looping != current->looping;
+        const bool changed = restarted || std::abs(previous->play_rate - current->rate) > 0.05f || previous->looping != looping;
         slot.action_segment = current->segment_start;
         slot.action_elapsed = current->segment_elapsed;
         if (!changed) return;
@@ -320,7 +320,7 @@ class CompanionCapture {
         action->clip_start = current->clip_start;
         action->clip_end = current->clip_end;
         action->blend_out = montage_blend_out(current->montage);
-        action->looping = current->looping;
+        action->looping = looping;
         if (restarted) {
             ActionPlayback marked; // Decode the render-only notifies once, without starting their original events.
             marked.length = action_length(current->sequence).value_or(0.0f);
@@ -484,7 +484,7 @@ public:
             auto& slot = slots_[index];
             auto& row = roster_[index];
             auto* actor = usable(supporters[index]) && supporters[index]->IsA(type) ? static_cast<AActor*>(supporters[index]) : nullptr;
-            if (!actor || pickup_world(actor) != world || enemy_flag(actor, L"bHidden").value_or(true) ||
+            if (!actor || borrowed(actor) || pickup_world(actor) != world || enemy_flag(actor, L"bHidden").value_or(true) ||
                 animation_field<std::int32_t>({actor->GetClassPrivate(), actor}, L"Index", L"IntProperty") != static_cast<std::int32_t>(index)) {
                 slot = Slot{};
                 row = {};

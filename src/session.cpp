@@ -25,7 +25,7 @@ enum class Kind : std::uint8_t {
     enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
     map_event = MapEventOpcode, map_member, throw_launch, throw_stop, throw_bounce, throw_landed,
-    party_life = 0xE1, rescue, guard_start, guard_stop, guard_pose, guard_action,
+    party_life = 0xE1, rescue, guard_start, guard_stop, guard_pose, guard_action, scene_cue,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
     enemy_health = 0xD2, party_roles, party_command, pvp_party_contact, pvp_party_damage
 };
@@ -1260,7 +1260,7 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 void Session::on_peer_left(PeerId peer) {
     if (role_ == SessionRole::host) end_guard(peer);
     if (peer == host_peer_) { guards_.clear(); approved_rescue_ = 0; }
-    clear_throws(peer);
+    clear_peer_effects(peer);
     blocked_since_.erase(peer);
     overloaded_.erase(peer);
     for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
@@ -1624,6 +1624,10 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
         receive_party_event(peer, bytes, size, reliable);
         return;
     }
+    if (bytes[0] == static_cast<std::uint8_t>(Kind::scene_cue)) {
+        if (reliable) receive_scene_cue(peer, bytes, size);
+        return;
+    }
     if (throw_packet(static_cast<Kind>(bytes[0]))) {
         if (reliable) receive_throw(peer, bytes, size);
         return;
@@ -1824,7 +1828,10 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     local_.rescue_sent = false;
     if (role_ == SessionRole::guest) guards_.clear();
     else if (map) end_guard(local_id_);
-    clear_throws(local_id_);
+    clear_peer_effects(local_id_);
+    scene_cues_.clear();
+    local_.last_cue = local_.cue_count = 0;
+    local_.next_mine_cue = local_.cue_window = 0;
     local_.flights = {};
     throw_events_.clear();
     clear_mod_channel_scope();
@@ -4332,6 +4339,7 @@ std::vector<SilkfangTrap> Session::take_silkfang_traps() {
 }
 
 #include "player_throw_session.inc"
+#include "scene_cue_session.inc"
 #include "party_session.inc"
 
 bool Session::can_queue_projectiles(std::size_t viewers, bool spawning) const {
@@ -5254,7 +5262,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             }
         }
         next.campaign = static_cast<Campaign>(campaign);
-        clear_throws(peer);
+        clear_peer_effects(peer);
         const MapId prior_map = guest.presence.map;
         const auto prior_appearance = guest.appearance;
         for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
@@ -5629,7 +5637,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
                     return opcode == Kind::loot_claim || opcode == Kind::mining_complete;
                 }), outbox_.end());
             }
-            clear_throws(subject);
+            clear_peer_effects(subject);
             map_viewers_.erase(subject);
             replicas_.erase(found);
         }
@@ -5693,7 +5701,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
                 last_projectile_spawn_ = 0;
                 loot_requests_.clear(); // Earlier reliable awards precede the new host appearance.
             }
-            if (found != replicas_.end()) clear_throws(subject);
+            if (found != replicas_.end()) clear_peer_effects(subject);
             replicas_.insert_or_assign(subject, next);
         }
     } else if (found != replicas_.end() && found->second.epoch == appearance &&
@@ -5708,7 +5716,7 @@ bool Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
         return false;
     }
     const auto kind = queued_kind(bytes);
-    if ((subject && !throw_packet(kind)) || enemy_packet(kind)) {
+    if ((subject && !throw_packet(kind) && kind != Kind::scene_cue) || enemy_packet(kind)) {
         const bool state = replaceable_state_packet(bytes); // Enemy batches use subject zero to keep motion independent.
         const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [=](const Pending& pending) {
             if (pending.packet.peer != peer || pending.subject != subject) return false;

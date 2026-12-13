@@ -154,6 +154,10 @@ public:
     bool publish_throw(const PlayerThrowEvent& event);
     /// Drains authenticated launches and stops for this map visit.
     std::vector<PlayerThrowEvent> take_throws();
+    /// Forward one witnessed, bounded cosmetic event within the same encounter.
+    bool publish_scene_cue(SceneCue cue);
+    /// Consume the ordered events once on the receiving game thread.
+    std::vector<SceneCue> take_scene_cues();
 
     /// Publishes one native projectile visual to authenticated viewers of this encounter.
     bool publish_projectile_spawn(MapId map, const StockProjectileSpawn& spawn);
@@ -253,6 +257,8 @@ private:
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
         CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
+        std::uint32_t last_cue{}, cue_count{};
+        std::uint64_t next_mine_cue{}, cue_window{};
         struct Flights {
             std::uint32_t latest{};
             std::uint64_t next_launch{};
@@ -523,8 +529,11 @@ private:
     /// Resolves one host-only visual packet against the current reliable world scope.
     void receive_projectile(const std::uint8_t* bytes, std::size_t size);
     void receive_throw(PeerId sender, const std::uint8_t* bytes, std::size_t size);
+    void receive_scene_cue(PeerId sender, const std::uint8_t* bytes, std::size_t size);
+    bool route_scene_cue(Presence& source, const SceneCue& cue);
+    std::vector<SceneCue> scene_cues_;
     bool relay_throw(Presence& source, const PlayerThrowEvent& event);
-    void clear_throws(PeerId peer);
+    void clear_peer_effects(PeerId peer);
     /// Releases active visuals and undelivered events for the outgoing encounter.
     void clear_projectiles();
     /// Keeps projectile traffic below the reliable session's general queue budget.

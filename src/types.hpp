@@ -795,6 +795,19 @@ struct StockProjectileEvent {
     std::variant<StockProjectileSpawn, StockProjectileStop> event;
 };
 
+/// Cosmetic evidence from a stock actor or a verified mining interaction.
+enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine };
+inline constexpr std::size_t MaxSceneCues = 32;
+struct SceneCue {
+    SceneCueKind kind{};
+    MapId map{};
+    Pose position{}; // Only the origin is transmitted. Rotation and animation come from local assets.
+    std::uint16_t node{};
+    std::uint8_t stage{};
+    PeerId peer{}; // The host binds the following values to the sender's current visit.
+    std::uint32_t appearance{}, generation{}, serial{};
+};
+
 /// One native throw. Only its launch carries the observed mesh and motion. Bounces carry only a corrected pose.
 struct PlayerThrowEvent {
     MapId map{};

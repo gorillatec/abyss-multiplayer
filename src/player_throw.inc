@@ -1,4 +1,5 @@
 #include "throw_landing.inc"
+#include "timed_item_visual.inc"
 
 /// One visual path for the stock player throw classes. Only the map owner can register a remote landing.
 class PlayerThrows {
@@ -13,6 +14,7 @@ class PlayerThrows {
         ULONGLONG retry_at{};
         unsigned attempts{};
         bool created{}, owns_world{};
+        TimedItemVisual device;
     };
     std::vector<Flight> local_, remote_; // Game-thread weak identities only.
     std::uint32_t serial_{};
@@ -113,6 +115,7 @@ class PlayerThrows {
     }
 
     static void retire(const Flight& flight) {
+        flight.device.clear();
         if (auto* actor = static_cast<AActor*>(flight.actor.Get()); usable(actor)) actor->K2_DestroyActor();
     }
 
@@ -355,6 +358,8 @@ public:
                 continue;
             }
             if (event.landed) {
+                if (!it->device.started && budget.take(ReplicaBudget::pickup)) it->device.start(actor, event, event.remaining - age);
+                it->device.fade(event.remaining - age, now);
                 if (now >= it->retry_at) {
                     if (!it->retry_at) set_pose(actor, event.pose, event.pitch, event.roll);
                     renew(actor);

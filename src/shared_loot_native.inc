@@ -434,6 +434,7 @@ private:
 
 #include "shared_loot_operations.inc"
 #include "shared_loot_resources.inc"
+#include "mining_effects.inc"
 #include "shared_loot_quest.inc"
 #include "shared_pickup_drops.inc"
 #include "shared_pickup_fish.inc"
@@ -814,6 +815,7 @@ public:
             const auto name = type->GetNamePrivate();
             if (name == stone_mine || name == crystal_mine || name == new_mine) {
                 if (const auto mine = mining_node(actor, world); mine && mine->index < GlassRockIndexBit) {
+                    watch_mine(actor, *mine, player, map);
                     if (!mine->minigame) {
                         const auto prior = sources_.find(actor);
                         const bool known = prior != sources_.end() && prior->second.actor.Get() == actor &&
@@ -1096,6 +1098,11 @@ public:
             if (!source.rolled || source.rolled->empty() || !commit_mining(actor, *node)) {
                 return decline("Host could not finish the stock excavation.");
             }
+            // A shared legacy claim bypasses the rock Blueprint's own PlayAnimation call.
+            remember_mine(actor, *node);
+            mining_contact(actor, map_, node->index, node->terminal_count);
+            show_mining({SceneCueKind::mine, map_, actor_pose(actor), static_cast<std::uint16_t>(node->index),
+                         static_cast<std::uint8_t>(node->terminal_count)}, world, game_time_ms());
             source.consumed = true;
             next_host_sample_ = 0;
             if (report) report("Host awarded one shared ore deposit.");
@@ -1210,6 +1217,7 @@ public:
         for_each_stock_actor(player, world, GimmickClass, [this, view, player, world](AActor* actor) {
             if (glass_rocks_.mirror(player, actor, world, view->depleted_mines)) return;
             if (const auto mine = mining_node(actor, world); mine && mine->index < GlassRockIndexBit) {
+                watch_mine(actor, *mine, player, view->map);
                 if (!mine->minigame) {
                     suppress_legacy_ore(actor, *mine);
                     return;
@@ -1264,6 +1272,7 @@ public:
 
     /// Restores all temporarily hidden stock loot and clears retained host state.
     void clear() {
+        clear_impacts();
         clear_guest();
         sources_.clear();
         spent_mines_.clear();

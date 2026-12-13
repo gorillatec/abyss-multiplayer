@@ -149,6 +149,19 @@ UObject* object_field(UObject* object, const wchar_t* name) {
     return usable(value) ? value : nullptr;
 }
 
+/// Borrow a checked array only until the next reflected call.
+FScriptArray* stock_array_view(UObject* owner, const wchar_t* name, const wchar_t* kind, int stride) {
+    if (!usable(owner)) return nullptr;
+    auto* field = scalar(owner, name, L"ArrayProperty", sizeof(FScriptArray),
+                         owner->GetClassPrivate()->GetPropertiesSize());
+    auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
+    if (stride <= 0 || !inner || inner->GetElementSize() != stride ||
+        inner->GetClass().GetFName().ToString() != kind) return nullptr;
+    auto* rows = field->ContainerPtrToValuePtr<FScriptArray>(owner);
+    return rows->Num() >= 0 && rows->Num() <= 64 && rows->Num() <= rows->Max() &&
+           (!rows->Num() || rows->GetData()) ? rows : nullptr;
+}
+
 /// Validates the exact reflected function before interpreting its parameter frame.
 UFunction* function(const wchar_t* path, unsigned count, std::size_t capacity, bool is_static = false) {
     auto* object = find(path);
@@ -3577,6 +3590,7 @@ void notice_existing_guest_spawn(AActor* actor);
 #include "guest_spawn_authority.inc"
 #include "enemy_projectile_capture.inc"
 #include "enemy_projectile_display.inc"
+#include "encounter_effects.inc"
 /// Reads one stock database row with its exact native reflected lifetime.
 template <class Read>
 auto read_stock_row(const wchar_t* name, const wchar_t* type_path, std::int32_t id, Read read) -> decltype(read(AnimRow{})) {
@@ -3916,7 +3930,7 @@ class EnemyMirror {
         std::array<SoundMark, MaxEnemyClipCues> sound_marks{};
         std::vector<ActionParticle> bursts; // Only allocate storage for effects found on this clip.
         EnemyTimedEffects timed;
-        SplitjawShake shake;
+        EnemyNotifyTrack notifies;
         float burst_phase{-1.0f};
         std::size_t sound_count{};
         float sound_phase{-1.0f}; // Last phase considered for audio.
@@ -4375,6 +4389,7 @@ public:
                 if (corpse) {
                     replica.poison.clear();
                     replica.timed.clear();
+                    replica.notifies.clear();
                     if (replica.health.current > 0.0f) {
                         replica.health.current = 0.0f;
                         actor->SetActorEnableCollision(false);
@@ -4440,7 +4455,10 @@ public:
             const auto* poison = enemy.health.current > 0.0f && !replica.death_appearance.fade_started() &&
                 enemy.presentation && enemy.presentation->poison ? &*enemy.presentation->poison : nullptr;
             replica.poison.update(actor, poison, now);
-            if (pending || enemy.health.current <= 0.0f || replica.death_appearance.fade_started()) replica.timed.clear();
+            if (pending || enemy.health.current <= 0.0f || replica.death_appearance.fade_started()) {
+                replica.timed.clear();
+                replica.notifies.clear();
+            }
             if (replica.death_appearance.fade_started()) continue;
             const bool defeated = enemy.health.current <= 0.0f && replica.health.current > 0.0f;
             if (!(replica.health == enemy.health)) {
@@ -4544,6 +4562,7 @@ public:
             for (auto& [id, replica] : replicas_) {
                 replica.poison.clear();
                 replica.timed.clear();
+                replica.notifies.clear();
             }
         }
         spawn_retries_.clear();
@@ -4911,7 +4930,7 @@ private:
         if (incoming != replica.animation && (!incoming || !replica.animation ||
             incoming->instance != replica.animation->instance || incoming->asset != replica.animation->asset)) {
             replica.timed.clear(); // A blend can delay the next clip. Stop the outgoing emitter immediately.
-            replica.shake.clear();
+            replica.notifies.clear();
         }
         if (incoming != replica.animation && (replica.montage.disabled || now >= replica.montage.blend_until)) {
             const auto prior = replica.animation;
@@ -4951,7 +4970,7 @@ private:
                         read_action_particles(replica.playback, clip, *incoming, web, nullptr, &replica.bursts, sdk_map, body);
                         if (!pending && replica.health.current > 0.0f) {
                             replica.timed.read(clip, *incoming, *length, sdk_map);
-                            if (replica.mesh == StockSplitjawMesh) replica.shake.read(clip, *incoming, *length);
+                            replica.notifies.read(clip, *incoming, *length);
                         }
                     }
                 }
@@ -4960,12 +4979,12 @@ private:
         if (!replica.animation || replica.playback.length <= 0.0f) return;
         const float phase = phase_at();
         const bool displayed = replica.montage.disabled ? seek_sequence(replica.playback, phase) : seek_montage(replica.montage, phase);
-        if (!displayed) replica.timed.clear();
+        if (!displayed) { replica.timed.clear(); replica.notifies.clear(); }
         if (displayed) {
             present_enemy_sounds(actor, replica, phase, log);
             const bool wrapped = replica.animation->looping && phase + 0.01f < replica.burst_phase;
             replica.timed.show(actor, phase, wrapped);
-            if (!pending && replica.health.current > 0) replica.shake.show(actor, phase);
+            if (!pending && replica.health.current > 0) replica.notifies.show(actor, phase, wrapped);
             if (wrapped) {
                 for (auto& cue : replica.bursts) cue.played = false;
             }
@@ -5153,6 +5172,7 @@ private:
         replica.label.clear();
         replica.poison.clear();
         replica.timed.clear();
+        replica.notifies.clear();
         if (auto* face = static_cast<AActor*>(replica.ozen_face.Get()); usable(face)) face->K2_DestroyActor();
         if (auto* actor = static_cast<AActor*>(replica.actor.Get()); usable(actor)) {
             actor->SetActorEnableCollision(false);
@@ -5330,6 +5350,10 @@ struct GameBridge::Impl {
     EnemyProjectileCapture projectile_capture; // Observes real host projectiles on the game thread.
     EnemyProjectileDisplay projectile_display; // Guest-only visual effects without stock projectile actors.
     PlayerThrows player_throws;
+    EncounterEffects encounter_effects;
+    struct QueuedCue { SceneCue cue; ULONGLONG expires; };
+    std::vector<SceneCue> outgoing_cues;
+    std::vector<QueuedCue> incoming_cues, pending_cues;
     std::vector<StockProjectileEvent> outgoing_projectiles;
     std::vector<StockProjectileEvent> incoming_projectiles;
     std::uint32_t incoming_projectile_appearance{}; // Matches the host appearance in the same party snapshot.
@@ -6293,6 +6317,9 @@ struct GameBridge::Impl {
         rescue_allowed = rescue_consumed = false;
         companion_guards.clear();
         player_throws.clear();
+        encounter_effects.clear();
+        loot_native.clear_impacts();
+        pending_cues.clear();
         companion_capture.clear();
         outfit.reset();
         next_outfit_sample = 0;
@@ -6413,6 +6440,8 @@ struct GameBridge::Impl {
         pending_spawn_requests.clear();
         outgoing_projectiles.clear();
         incoming_projectiles.clear();
+        incoming_cues.clear();
+        outgoing_cues.clear();
         incoming_silkfang_traps.clear();
         outgoing_silkfang_traps.clear();
         incoming_projectile_appearance = 0;
@@ -7955,6 +7984,7 @@ struct GameBridge::Impl {
         std::vector<SharedHitEffect> remote_hits;
         std::vector<SilkfangTrap> remote_silkfang_traps;
         std::vector<StockProjectileEvent> stock_projectiles;
+        std::vector<QueuedCue> effects;
         std::vector<PeerHealth> party_health; // Copied only when the HUD is due for an update.
         std::optional<EnemyView> enemies_sample; // Read the native world outside the mailbox lock.
         EnemyAuthority authority; // Copy the complete lease before touching native actors.
@@ -7966,6 +7996,7 @@ struct GameBridge::Impl {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
             dead_parties = guardian_parties;
+            effects.swap(incoming_cues);
             if (carry_fallen_enabled) bodies = desired_bodies;
             if (desired_enemy_authority.map == map) {
                 authority = desired_enemy_authority;
@@ -8141,6 +8172,30 @@ struct GameBridge::Impl {
         projectile_display.update(actor, map, shared_world ? host : 0, shared_world ? host_player->appearance : 0,
                                   remote_projectiles, now, log);
         update_shared_loot(actor, world, pose, remotes, now, hosting, budget);
+        if (shared_menu_world) {
+            const auto emit = [&](const SceneCue& cue) {
+                const std::lock_guard lock(mailbox);
+                if (outgoing_cues.size() < MaxSceneCues) outgoing_cues.push_back(cue);
+            };
+            encounter_effects.update(world, map, hosting, now, emit);
+            loot_native.update_impacts(world, map, now, emit);
+            for (const auto& event : effects) {
+                if (event.cue.map == map && event.cue.generation == authority.generation && pending_cues.size() < MaxSceneCues)
+                    pending_cues.push_back(event);
+            }
+            std::erase_if(pending_cues, [&](const QueuedCue& queued) {
+                const auto& cue = queued.cue;
+                if (now >= queued.expires || cue.map != map || cue.generation != authority.generation || scripted ||
+                    !std::ranges::any_of(remotes, [&](const auto& peer) {
+                        return peer.peer == cue.peer && peer.appearance == cue.appearance && peer.map == cue.map;
+                    })) return true;
+                if (cue.kind != SceneCueKind::mine && (authority.capture || authority.remote != cue.peer)) return true;
+                if (!budget.take(ReplicaBudget::pickup)) return false;
+                if (cue.kind == SceneCueKind::mine) return loot_native.show_mining(cue, world, now);
+                encounter_effects.show(actor, cue, now);
+                return true;
+            });
+        }
         if (shared_world) {
             const auto presentation = [&](std::uint32_t id) -> const EnemyPresentation* {
                 const auto row = std::ranges::find(enemies.enemies, id, &EnemyVisual::id);
@@ -8888,9 +8943,12 @@ struct GameBridge::Impl {
 
     /// Handles new guest-owned stock actors before their first presented world frame where possible.
     void on_begin_play(AActor* actor) noexcept {
-        if (!active.load() || game_thread.load() != GetCurrentThreadId() || busy.test_and_set()) {
-            return;
+        if (!active.load() || game_thread.load() != GetCurrentThreadId()) return;
+        // Stock enemy effects can start synchronously inside a guest hit applied by the map owner.
+        if (enemy_capture.load()) {
+            try { encounter_effects.observe(actor); } catch (...) { /* Preserve the native effect. */ }
         }
+        if (busy.test_and_set()) return;
         try {
             if (enemy_capture.load()) projectile_capture.observe(actor);
             if (session_running.load()) player_throws.observe(actor);
@@ -9120,7 +9178,11 @@ void GameBridge::start() {
             if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
                 try { shared->before_server_save_event(receiver, notify, frame); }
                 catch (...) { shared->report("The stock save event could not be handled safely."); }
-                if (shared->session_running.load()) shared->player_throws.before_stop(receiver, notify);
+                if (shared->session_running.load()) {
+                    shared->player_throws.before_stop(receiver, notify);
+                    try { shared->loot_native.on_mining_hit(receiver, notify, shared->pawn_identity, shared->world_hint); }
+                    catch (...) { /* The normal mining census can still observe the animation. */ }
+                }
                 try { shared->observe_ozen_victory(receiver, notify, frame); } catch (...) { /* Preserve the stock event. */ }
                 shared->loot_prompt.stock_event(receiver, notify);
                 if (const auto source = shared->loot_prompt.activation(receiver, notify)) {
@@ -9216,6 +9278,7 @@ void GameBridge::stop() {
         for (auto& entry : impl_->fallen_allies) entry.second.clear();
         impl_->fallen_allies.clear();
         impl_->player_reflections.clear();
+        impl_->encounter_effects.clear();
         impl_->companion_guards.clear();
         impl_->companion_display.clear();
     }
@@ -9398,11 +9461,22 @@ std::optional<bool> GameBridge::take_restore_result() {
 void GameBridge::exchange_party(Session& session) {
     std::optional<Impl::HelpRequest> request;
     std::vector<RemotePlayer> updates;
+    std::vector<SceneCue> outgoing;
+    auto incoming = session.take_scene_cues();
     {
         const std::lock_guard lock(impl_->mailbox);
+        outgoing.swap(impl_->outgoing_cues);
+        if (!incoming.empty()) {
+            const auto deadline = game_time_ms() + 300; // Do not play a backlog of stale impacts after a loading screen.
+            for (const auto& cue : incoming) {
+                if (impl_->incoming_cues.size() >= MaxSceneCues) break;
+                impl_->incoming_cues.push_back({cue, deadline});
+            }
+        }
         request = std::exchange(impl_->help_request, std::nullopt);
         updates.swap(impl_->guardian_updates);
     }
+    for (const auto& cue : outgoing) session.publish_scene_cue(cue);
     if (request) session.request_rescue(request->peer, request->appearance, request->token);
     if (!updates.empty()) session.update_guards(updates);
     auto parties = session.orphaned_parties();
@@ -9474,6 +9548,8 @@ void GameBridge::set_spawn_role(bool hosting, bool guest) {
     if (impl_->spawn_role != role) {
         impl_->help_request.reset();
         impl_->help_approved = 0;
+        impl_->incoming_cues.clear();
+        impl_->outgoing_cues.clear();
         impl_->guardian_parties.clear();
         impl_->guardian_updates.clear();
         impl_->carry_fallen_enabled.store(false);

@@ -5,23 +5,11 @@ constexpr auto Apple = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM
 constexpr auto AppleParent = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple_Logic.BP_GM_Apple_Logic_C";
 constexpr auto LureParent = L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_LureItemBase.BP_GM_LureItemBase_C";
 
-/// Borrow a checked array only until the next reflected call.
-FScriptArray* array(UObject* owner, const wchar_t* name, const wchar_t* kind, int stride) {
-    auto* field = scalar(owner, name, L"ArrayProperty", sizeof(FScriptArray),
-                         owner->GetClassPrivate()->GetPropertiesSize());
-    auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
-    if (stride <= 0 || !inner || inner->GetElementSize() != stride ||
-        inner->GetClass().GetFName().ToString() != kind) return nullptr;
-    auto* rows = field->ContainerPtrToValuePtr<FScriptArray>(owner);
-    return rows->Num() >= 0 && rows->Num() <= 64 && rows->Num() <= rows->Max() &&
-           (!rows->Num() || rows->GetData()) ? rows : nullptr;
-}
-
 /// BP_MIAGameInstance.InitializeMapGimmicks pairs these two local arrays by index.
 std::wstring lure_class(UObject* game, std::int32_t item) {
     const int stride = FSoftObjectPtr::StaticSize();
-    auto* ids = array(game, L"LureItemIds", L"IntProperty", sizeof(item));
-    auto* classes = array(game, L"LureItemClasses", L"SoftClassProperty", stride);
+    auto* ids = stock_array_view(game, L"LureItemIds", L"IntProperty", sizeof(item));
+    auto* classes = stock_array_view(game, L"LureItemClasses", L"SoftClassProperty", stride);
     if (!ids || !classes || ids->Num() != classes->Num()) return {};
     for (int i = 0; i < ids->Num(); ++i) {
         if (static_cast<const std::int32_t*>(ids->GetData())[i] != item) continue;
@@ -47,7 +35,7 @@ bool matches(UObject* object, std::int32_t item, bool timed) {
 
 /// BP_Projectile_3901Apple adds the stock sequence tag after AddGimmick.
 bool tag_apple(AActor* actor) {
-    auto* tags = array(actor, L"Tags", L"NameProperty", sizeof(FName));
+    auto* tags = stock_array_view(actor, L"Tags", L"NameProperty", sizeof(FName));
     if (!tags) return false;
     static const FName hide(L"HideInSequence", FNAME_Add);
     const auto* names = static_cast<const FName*>(tags->GetData());

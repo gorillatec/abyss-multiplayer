@@ -1,9 +1,12 @@
-/// Discard stale flight packets before a reconnect, map transition or replacement appearance.
-void Session::clear_throws(PeerId peer) {
+/// Discard stale throws and cosmetic cues before a reconnect, map transition or replacement appearance.
+void Session::clear_peer_effects(PeerId peer) {
+    scene_cues_.erase(std::remove_if(scene_cues_.begin(), scene_cues_.end(),
+        [peer](const SceneCue& row) { return row.peer == peer; }), scene_cues_.end());
     throw_events_.erase(std::remove_if(throw_events_.begin(), throw_events_.end(),
         [peer](const auto& row) { return row.peer == peer; }), throw_events_.end());
     outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& row) {
-        return (row.subject == peer || row.packet.peer == peer) && throw_packet(queued_kind(row.packet.bytes));
+        return (row.subject == peer || row.packet.peer == peer) && (throw_packet(queued_kind(row.packet.bytes)) ||
+                queued_kind(row.packet.bytes) == Kind::scene_cue);
     }), outbox_.end());
 }
 

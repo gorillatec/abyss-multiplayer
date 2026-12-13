@@ -1,0 +1,118 @@
+/// A stock, cosmetic-only post process host. The Croaker explosion Blueprint also deals
+/// damage, so only its local templates and curve may be used on a viewer.
+class EncounterEffects {
+    static constexpr auto Roar = L"/Game/MadeInAbyss/Effects/Enemy/1090/BluePrints/BP_1090RoarPP.BP_1090RoarPP_C";
+    static constexpr auto Blast = L"/Game/MadeInAbyss/Enemies/1190Frog/Blueprints/BP_Ene1190_Explosion.BP_Ene1190_Explosion_C";
+    struct Observed { FWeakObjectPtr actor; SceneCueKind kind; };
+    std::vector<Observed> observed_;
+    struct Active { FWeakObjectPtr actor; ULONGLONG expires; };
+    std::vector<Active> active_;
+
+    /// Use the harmless stock effect's sphere and timeline with the explosion's native settings.
+    static bool configure_blast(AActor* effect, UClass* source) {
+        auto* sphere = object_field(effect, L"PParea");
+        auto* screen = object_field(effect, L"PostProcess");
+        auto* timeline = object_field(effect, L"PostProcessCurve");
+        auto* shape = find((std::wstring(Blast) + L":Sphere_GEN_VARIABLE").c_str());
+        auto* settings = find((std::wstring(Blast) + L":PostProcess_GEN_VARIABLE").c_str());
+        auto* curve = find((std::wstring(Blast) + L":CurveFloat_0").c_str());
+        if (!sphere || !screen || !timeline || !usable(shape) || !usable(settings) || !usable(curve) ||
+            curve->GetOuterPrivate() != source || curve->GetClassPrivate() != find(L"/Script/Engine.CurveFloat") ||
+            shape->GetOuterPrivate() != source || settings->GetOuterPrivate() != source ||
+            sphere->GetClassPrivate() != shape->GetClassPrivate() || screen->GetClassPrivate() != settings->GetClassPrivate() ||
+            timeline->GetClassPrivate() != find(L"/Script/Engine.TimelineComponent")) return false;
+        const auto radius = animation_field<float>({shape->GetClassPrivate(), shape}, L"SphereRadius", L"FloatProperty");
+        auto* config = screen->GetPropertyByNameInChain(L"Settings");
+        auto* set_radius = function(L"/Script/Engine.SphereComponent:SetSphereRadius", 2, 8);
+        auto* set_curve = function(L"/Script/Engine.TimelineComponent:SetFloatCurve", 2, 16);
+        auto* set_length = function(L"/Script/Engine.TimelineComponent:SetTimelineLength", 1, 8);
+        if (!radius || !(*radius > 0 && *radius <= 5000) || !config ||
+            config->GetClass().GetFName().ToString() != L"StructProperty" ||
+            static_cast<FStructProperty*>(config)->GetStruct().Get() != find(L"/Script/Engine.PostProcessSettings") ||
+            !set_radius || !set_curve || !set_length) return false;
+        auto* r = scalar(set_radius, L"InSphereRadius", L"FloatProperty", sizeof(float), set_radius->GetParmsSize());
+        auto* c = scalar(set_curve, L"NewFloatCurve", L"ObjectProperty", sizeof(UObject*), set_curve->GetParmsSize());
+        auto* t = scalar(set_curve, L"FloatTrackName", L"NameProperty", sizeof(FName), set_curve->GetParmsSize());
+        auto* length = scalar(set_length, L"NewLength", L"FloatProperty", sizeof(float), set_length->GetParmsSize());
+        if (!r || !c || !t || !length) return false;
+        config->CopyCompleteValue(config->ContainerPtrToValuePtr<void>(screen),
+                                  config->ContainerPtrToValuePtr<void>(settings));
+        alignas(16) std::array<std::byte, 16> args{};
+        *r->ContainerPtrToValuePtr<float>(args.data()) = *radius;
+        sphere->ProcessEvent(set_radius, args.data());
+        *c->ContainerPtrToValuePtr<UObject*>(args.data()) = curve;
+        *t->ContainerPtrToValuePtr<FName>(args.data()) = FName(L"BlendWeight", FNAME_Add);
+        timeline->ProcessEvent(set_curve, args.data());
+        *length->ContainerPtrToValuePtr<float>(args.data()) = 0.8f; // The cooked PostProcessCurve length.
+        timeline->ProcessEvent(set_length, args.data());
+        return true;
+    }
+
+public:
+    /// Capture a real activation, independent of which enemy variant or ability created it.
+    void observe(AActor* actor) {
+        if (!usable(actor) || observed_.size() >= MaxSceneCues) return;
+        static const FName roar(L"BP_1090RoarPP_C", FNAME_Add), blast(L"BP_Ene1190_Explosion_C", FNAME_Add);
+        auto* type = actor->GetClassPrivate();
+        const auto name = type->GetNamePrivate();
+        if ((name != roar && name != blast) || type->GetPathName() != (name == roar ? Roar : Blast) ||
+            std::ranges::any_of(observed_, [actor](const auto& entry) { return entry.actor.Get() == actor; })) return;
+        const auto key = enemy_identity(actor);
+        if (key.Get() == actor) observed_.push_back({key, name == roar ? SceneCueKind::roar : SceneCueKind::blast});
+    }
+
+    /// Delay one tick so the Blueprint can finish attachment before sampling the effect origin.
+    template<class Emit>
+    void update(UWorld* world, MapId map, bool owner, ULONGLONG now, Emit emit) {
+        for (const auto& entry : observed_) {
+            auto* actor = static_cast<AActor*>(entry.actor.Get());
+            if (!owner || !usable(actor) || actor->GetWorld() != world) continue;
+            auto* screen = object_field(actor, L"PostProcess");
+            const auto pose = actor_pose(actor);
+            if (screen && screen->GetOuterPrivate() == actor && finite(pose)) emit(SceneCue{entry.kind, map, pose});
+        }
+        observed_.clear();
+        std::erase_if(active_, [=](const Active& entry) {
+            auto* actor = static_cast<AActor*>(entry.actor.Get());
+            if (!usable(actor)) return true;
+            if (!owner && actor->GetWorld() == world && now < entry.expires) return false;
+            actor->K2_DestroyActor();
+            return true;
+        });
+    }
+
+    /// The stock timeline applies spatial attenuation locally and destroys its own visual actor.
+    bool show(AActor* player, const SceneCue& event, ULONGLONG now) {
+        if (!usable(player) || !finite(event.position) || active_.size() >= 8 ||
+            (event.kind != SceneCueKind::roar && event.kind != SceneCueKind::blast)) return false;
+        const bool blast = event.kind == SceneCueKind::blast;
+        auto* source = blast ? load_stock_class(Blast) : nullptr;
+        if (blast && usable(source)) {
+            auto* particle = find((std::wstring(Blast) + L":ParticleSystem_GEN_VARIABLE").c_str());
+            auto* asset = usable(particle) && particle->GetOuterPrivate() == source ? object_field(particle, L"Template") : nullptr;
+            const auto offset = usable(particle) ? animation_field<std::array<float,3>>(
+                {particle->GetClassPrivate(), particle}, L"RelativeLocation", L"StructProperty") : std::nullopt;
+            if (asset && offset && asset->GetPathName().starts_with(L"/Game/MadeInAbyss/Effects/Enemy/1190/"))
+                spawn_stock_particle(player, item_name(asset->GetPathName()), {event.position.x, event.position.y,
+                    event.position.z + (*offset)[2]}, {});
+        }
+        auto* type = load_stock_class(Roar);
+        if (!usable(type) || (blast && !usable(source))) return false;
+        auto* actor = spawn_actor(player->GetWorld(), type, event.position, true);
+        if (!actor) return false;
+        const auto key = enemy_identity(actor);
+        if (key.Get() != actor || (blast && !configure_blast(actor, source))) {
+            actor->K2_DestroyActor();
+            return false;
+        }
+        active_.push_back({key, now + (blast ? 1100 : 2800)});
+        return true;
+    }
+
+    void clear() {
+        observed_.clear();
+        for (auto& entry : active_)
+            if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) actor->K2_DestroyActor();
+        active_.clear();
+    }
+};

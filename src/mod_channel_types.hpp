@@ -4,9 +4,6 @@
 
 namespace abyss {
 
-/// Gameplay role of this endpoint, independent of transport and Unreal.
-enum class SessionRole { idle, host, guest };
-
 /// An add-on's namespaced protocol and its exact version.
 struct ModChannelKey {
     std::string name;

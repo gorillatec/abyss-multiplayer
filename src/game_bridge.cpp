@@ -2695,6 +2695,23 @@ bool same_held_visual(const HeldItemAppearance& a, const HeldItemAppearance& b) 
     return true;
 }
 
+/// Publish binding changes immediately, but wait for two matching samples before changing a grip.
+void update_held_grip(std::shared_ptr<const HeldItemAppearance>& held,
+                      std::optional<HeldItemAppearance>& pending, std::optional<HeldItemAppearance> current) {
+    if (!current) {
+        held.reset();
+    } else if (!held || !same_held_binding(*held, *current)) {
+        held = std::make_shared<const HeldItemAppearance>(std::move(*current));
+    } else if (!same_held_visual(*held, *current)) {
+        if (!pending || !same_held_visual(*pending, *current)) {
+            pending = std::move(current);
+            return;
+        }
+        held = std::make_shared<const HeldItemAppearance>(std::move(*current));
+    }
+    pending.reset();
+}
+
 /// Matches only a freshly validated object. UE4SS does not assign missing weak serials.
 struct EffectIdentity {
     EffectIdentity() = default;
@@ -2862,6 +2879,17 @@ struct EffectCapture {
     std::array<NotifyParticle, 8> bound{};
     std::size_t bound_count{};
     std::uint32_t serial{};
+
+    /// Keep fresh native bindings even if the published effect identities are unchanged.
+    bool replace(EffectCapture&& current) {
+        const auto end = current.active.begin() + current.count;
+        std::sort(current.active.begin(), end,
+                  [](const LocalEffect& a, const LocalEffect& b) { return a.details->instance < b.details->instance; });
+        const bool same = current.count == count && std::equal(current.active.begin(), end, active.begin(),
+            [](const LocalEffect& a, const LocalEffect& b) { return a.details == b.details; });
+        *this = std::move(current);
+        return !same;
+    }
 
     std::uint32_t next() {
         if (++serial == 0) {
@@ -4849,7 +4877,7 @@ bool pin_callbacks() {
 /// Owns engine handles on the game thread and exports only plain snapshots.
 struct GameBridge::Impl {
     /// Authenticated multiplayer role, independent of the active enemy simulator.
-    enum class SpawnRole { idle, host, guest };
+    using SpawnRole = SessionRole;
     std::atomic<bool> session_running{false}; // Multiplayer menus keep this shared world running.
     std::atomic<bool> enemy_capture{false}; // Existing native combat hooks run only for a host-owned encounter.
     std::atomic<bool> guest_triggers_host_spawns{false}; // Enabled only for the verified shipping executable.
@@ -5228,21 +5256,7 @@ struct GameBridge::Impl {
     std::shared_ptr<const HeldItemAppearance> local_held_item(AActor* actor, ULONGLONG now) {
         if (now >= next_held_sample) {
             next_held_sample = now + 100;
-            auto current = capture_held_item(actor);
-            if (!current) {
-                held_item.reset();
-                pending_grip.reset();
-            } else if (!held_item || !same_held_binding(*held_item, *current)) {
-                held_item = std::make_shared<const HeldItemAppearance>(std::move(*current));
-                pending_grip.reset();
-            } else if (same_held_visual(*held_item, *current)) {
-                pending_grip.reset();
-            } else if (pending_grip && same_held_visual(*pending_grip, *current)) {
-                held_item = std::make_shared<const HeldItemAppearance>(std::move(*current));
-                pending_grip.reset();
-            } else {
-                pending_grip = std::move(current);
-            }
+            update_held_grip(held_item, pending_grip, capture_held_item(actor));
         }
         return held_item;
     }
@@ -5395,14 +5409,7 @@ struct GameBridge::Impl {
         if (held_mesh) {
             collect_effects(held_root, held_mesh, nullptr, EffectAnchor::held_item, observed_effects, current);
         }
-        std::sort(current.active.begin(), current.active.begin() + current.count,
-                  [](const LocalEffect& a, const LocalEffect& b) { return a.details->instance < b.details->instance; });
-        const bool same = current.count == observed_effects.count &&
-                          std::equal(current.active.begin(), current.active.begin() + current.count,
-                                     observed_effects.active.begin(),
-                                     [](const LocalEffect& a, const LocalEffect& b) { return a.details == b.details; });
-        observed_effects = std::move(current);
-        if (!same) {
+        if (observed_effects.replace(std::move(current))) {
             effects.reset();
             if (observed_effects.count) {
                 auto next = std::make_shared<CharacterEffects>();
@@ -8807,10 +8814,9 @@ std::shared_ptr<const EnemyView> GameBridge::local_enemies(std::uint32_t generat
     return impl_->local_enemy_view;
 }
 
-void GameBridge::set_spawn_role(bool hosting, bool guest) {
+void GameBridge::set_spawn_role(SessionRole role) {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (!impl_->active.load()) return;
-    const auto role = hosting == guest ? Impl::SpawnRole::idle : hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
     if (impl_->spawn_role != role) {
         impl_->carry_fallen_enabled.store(false);
         impl_->desired_bodies.clear();

@@ -73,7 +73,7 @@ public:
     /// Copies the local owner's roster. A missed game sample is distinct from a cleared world.
     std::shared_ptr<const EnemyView> local_enemies(std::uint32_t generation) const;
     /// Tracks this player's lobby role independently of per-map enemy authority.
-    void set_spawn_role(bool hosting, bool guest);
+    void set_spawn_role(SessionRole role);
     /// Enemy simulation assignment for the currently playable world.
     struct EnemyAuthority {
         MapId map{}; ///< Associates the lease with this map's native pawn.

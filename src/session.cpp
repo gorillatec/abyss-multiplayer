@@ -1421,27 +1421,23 @@ std::optional<PlayerCheckpoint> Session::party_destination(PeerId player) const 
     return destination;
 }
 
-std::size_t Session::bring_guests(PeerId issuer, std::optional<PeerId> target) {
-    if (role_ != SessionRole::host) return 0;
+bool Session::bring_guests(PeerId issuer, std::optional<PeerId> target) {
+    if (role_ != SessionRole::host) return false;
     const auto destination = party_destination(issuer);
-    if (!destination) return 0;
-    std::size_t sent{}; // Skip guests in other campaigns or loading a saved checkpoint.
+    if (!destination) return false;
+    bool sent{}; // Skip guests in other campaigns or loading a saved checkpoint.
     for (const auto& member : guests_) {
         const auto peer = member.first;
         if ((!target || *target == peer) && permitted(issuer, PartyAction::bring, peer) &&
-            queue_peer_restore(peer, *destination, true)) ++sent;
+            queue_peer_restore(peer, *destination, true)) sent = true;
     }
     return sent;
 }
 
-std::size_t Session::teleport_to_host(std::optional<PeerId> target) {
-    return bring_guests(local_id_, target);
-}
-
 bool Session::execute_party_action(PeerId issuer, PartyAction action, PeerId target) {
     switch (action) {
-    case PartyAction::bring: return bring_guests(issuer, target) != 0;
-    case PartyAction::bring_all: return bring_guests(issuer, std::nullopt) != 0;
+    case PartyAction::bring: return bring_guests(issuer, target);
+    case PartyAction::bring_all: return bring_guests(issuer, std::nullopt);
     case PartyAction::visit: {
         const auto destination = party_destination(target);
         if (!destination) return false;
@@ -3509,17 +3505,21 @@ void Session::reconcile_enemy_maps() {
     for (auto& [peer, guest] : guests_) {
         const auto& presence = guest.presence;
         const auto found = enemy_maps_.find({presence.campaign, presence.map});
-        if (found != enemy_maps_.end() && found->second.owner == local_id_ && (found->second.retrying || found->second.handoff) &&
-            guest.enemy_revision != enemy_feed_.revision) {
+        const auto* map = found != enemy_maps_.end() && found->second.owner != local_id_ ? &found->second : nullptr;
+        const auto generation = map ? map->generation : 0;
+        const auto send_host_baseline = [&] {
             send_enemies(enemy_feed_, peer, presence.epoch, true);
             for (const auto& row : enemy_feed_.view.enemies) {
                 if (row.presentation) send_enemy_presentation(enemy_feed_, peer, presence.epoch, row);
             }
             guest.enemy_revision = enemy_feed_.revision;
+        };
+        if (guest.enemy_owner_generation == generation) {
+            if (found != enemy_maps_.end() && !map && (found->second.retrying || found->second.handoff) &&
+                guest.enemy_revision != enemy_feed_.revision) send_host_baseline();
+            continue;
         }
-        const auto* map = found != enemy_maps_.end() && found->second.owner != local_id_ ? &found->second : nullptr;
-        const auto generation = map ? map->generation : 0;
-        if (guest.enemy_owner_generation == generation) continue;
+        // Drop the old generation before publishing the new owner and its baseline.
         outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
             const auto kind = queued_kind(pending.packet.bytes);
             return pending.packet.peer == peer &&
@@ -3553,10 +3553,7 @@ void Session::reconcile_enemy_maps() {
                 enqueue(peer, true, std::move(ready));
             }
         } else if (handoff && !map) {
-            send_enemies(enemy_feed_, peer, presence.epoch, true);
-            for (const auto& row : enemy_feed_.view.enemies)
-                if (row.presentation) send_enemy_presentation(enemy_feed_, peer, presence.epoch, row);
-            guest.enemy_revision = enemy_feed_.revision;
+            send_host_baseline();
         }
     }
 }

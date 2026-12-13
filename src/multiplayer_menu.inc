@@ -689,20 +689,20 @@ private:
     /// A cached lobby becomes selectable as soon as Steam starts or completes a search.
     static bool can_join(const MenuView& view) {
         return !view.connected && !view.joining_public && view.can_browse_public && !view.public_lobbies.empty() &&
-               (view.public_search == MenuLobbySearch::ready || view.public_search == MenuLobbySearch::searching);
+               (view.public_search == PublicLobbySearch::ready || view.public_search == PublicLobbySearch::searching);
     }
 
     /// Keep status changes independent from the rows while Steam refreshes the same results.
     void browser_status() {
         if (!status_) return;
-        const bool searching = view_->public_search == MenuLobbySearch::searching;
+        const bool searching = view_->public_search == PublicLobbySearch::searching;
         const wchar_t* text = L"";
         if (view_->joining_public) text = L"Joining server…";
         else if (!view_->can_browse_public) text = L"Waiting for Steam…";
         else if (view_->public_join_failed) text = L"Could not join. Refresh and try again.";
-        else if (view_->public_search == MenuLobbySearch::failed) text = L"Search failed. Try Refresh.";
+        else if (view_->public_search == PublicLobbySearch::failed) text = L"Search failed. Try Refresh.";
         else if (view_->public_lobbies.empty())
-            text = view_->public_search == MenuLobbySearch::ready ? L"No public servers found" : L"Searching Steam…";
+            text = view_->public_search == PublicLobbySearch::ready ? L"No public servers found" : L"Searching Steam…";
         caption(status_, text);
         set_enabled(refresh_, view_->can_browse_public && !searching && !view_->joining_public);
     }
@@ -817,7 +817,7 @@ private:
         }
         begin_list(Left, 200, Body, view_->bans.size());
         for (const auto& ban : view_->bans) {
-            row(Control::unban, ban.id, ban.name.empty() ? std::to_wstring(ban.id) : ban.name,
+            row(Control::unban, ban.peer, ban.display_name,
                 L"Unban", view_->can_manage_bans);
         }
     }
@@ -832,7 +832,7 @@ private:
             options.at(count++) = {control, label, enabled};
         };
         if (choice.control == Control::pick_server) {
-            option(Control::start_server, L"Start Server", view_->can_start_server);
+            option(Control::start_server, L"Start Server", view_->can_create);
             option(Control::server_options, L"Server Options");
             option(Control::duplicate_server, L"Duplicate", !view_->busy);
             option(Control::delete_server, L"Delete", !view_->busy && view_->active_server != choice.id);
@@ -1145,7 +1145,7 @@ private:
 
     const MenuServerSave* server(std::uint64_t id) const { return by_id(view_->server_list(), id); }
     const MenuPlayer* member(std::uint64_t id) const { return by_id(view_->players, id); }
-    const MenuPublicLobby* public_lobby(std::uint64_t id) const { return by_id(view_->public_lobbies, id); }
+    const PublicLobby* public_lobby(std::uint64_t id) const { return by_id(view_->public_lobbies, id); }
     std::wstring slot_name(std::uint64_t id) const {
         const auto* slot = by_id(view_->slot_list(), id);
         return slot ? slot->name : L"";
@@ -1226,7 +1226,7 @@ private:
                    can_join(v) != can_join(old);
         case Page::create: return v.can_create != old.can_create;
         case Page::load: return v.hosted_servers != old.hosted_servers || v.can_create != old.can_create ||
-                                v.can_start_server != old.can_start_server || v.busy != old.busy;
+                                v.busy != old.busy;
         case Page::server_options: return v.hosted_servers != old.hosted_servers || v.busy != old.busy;
         case Page::checkpoints: return v.slots != old.slots || v.host_world_ready != old.host_world_ready;
         case Page::bans: return v.bans != old.bans || v.can_manage_bans != old.can_manage_bans;
@@ -1251,7 +1251,7 @@ private:
             const auto* updated = by_id(next.public_lobbies, return_to_.id);
             return can_join(next) && current && updated && current->name == updated->name;
         }
-        if (return_to_.control != Control::pick_server || next.can_start_server != view_->can_start_server) return false;
+        if (return_to_.control != Control::pick_server || next.can_create != view_->can_create) return false;
         const auto* current = server(return_to_.id);
         const auto* updated = by_id(next.server_list(), return_to_.id);
         return current && updated && current->name == updated->name;

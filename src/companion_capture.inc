@@ -126,9 +126,7 @@ class CompanionCapture {
         FWeakObjectPtr locomotion{}; ///< Last active AI blend, even when its path was unsupported.
         std::optional<HeldItemAppearance> pending_grip; // Offsets settle before another descriptor is sent.
         ULONGLONG next_held{};
-        EffectIdentity montage{}, sequence{}; // The actual stock action segment on this companion.
-        float action_segment{}, action_elapsed{};
-        std::uint32_t action_instance{}; // Reliable action identity, independent of movement updates.
+        ActionCapture action;
         std::array<std::string, 4> action_particles; // The same checked authored bursts the receiver presents.
         ULONGLONG retain_particles_until{}; // Prevents replay of a lingering emitter after the action ends.
         EffectCapture observed{}; // Live emitters attached to the local native body.
@@ -292,44 +290,17 @@ class CompanionCapture {
             row.action_animation.reset();
             return;
         }
-        const auto& previous = row.action_animation;
         // Reg's stock fall montage loops its one section. A wrap is still the same carry.
         static const FName reg_fall(L"AM_0025_Jump_Loop", FNAME_Add);
         const bool falling = row.stock_id == 2 && current->montage->GetNamePrivate() == reg_fall;
-        const bool looping = current->looping || falling;
-        const bool restarted = !previous || !slot.montage.matches(current->montage) || !slot.sequence.matches(current->sequence) ||
-            slot.action_segment != current->segment_start || (!falling && slot.action_elapsed - current->segment_elapsed > 0.04f) ||
-            previous->clip_start != current->clip_start || previous->clip_end != current->clip_end;
-        const bool changed = restarted || std::abs(previous->play_rate - current->rate) > 0.05f || previous->looping != looping;
-        slot.action_segment = current->segment_start;
-        slot.action_elapsed = current->segment_elapsed;
-        if (!changed) return;
-        auto path = action_path(current->sequence);
-        if (path.empty() || current->rate > 16.0f) {
-            row.action_animation.reset();
-            return;
-        }
-        if (restarted && ++slot.action_instance == 0) ++slot.action_instance;
-        slot.montage = EffectIdentity(current->montage);
-        slot.sequence = EffectIdentity(current->sequence);
-        auto action = std::make_shared<ActionAnimation>();
-        action->asset = std::move(path);
-        action->instance = slot.action_instance;
-        action->position = current->position;
-        action->play_rate = current->rate;
-        action->clip_start = current->clip_start;
-        action->clip_end = current->clip_end;
-        action->blend_out = montage_blend_out(current->montage);
-        action->looping = looping;
-        if (restarted) {
+        if (slot.action.update(*current, row.action_animation, falling)) {
             ActionPlayback marked; // Decode the render-only notifies once, without starting their original events.
             marked.length = action_length(current->sequence).value_or(0.0f);
-            if (marked.length > 0.0f) read_action_particles(marked, current->sequence, *action, false, stock_companion_action_particle);
+            if (marked.length > 0.0f) read_action_particles(marked, current->sequence, *row.action_animation, false, stock_companion_action_particle);
             for (std::size_t index = 0; index < slot.action_particles.size(); ++index) {
                 slot.action_particles[index] = std::move(marked.particles[index].effect.asset);
             }
         }
-        row.action_animation = std::move(action);
     }
 
     /// Observes only this companion's stock body attachments and confirmed native hit contacts.

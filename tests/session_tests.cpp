@@ -820,6 +820,15 @@ void routes_party_teleports_and_slot_restores() {
     other.campaign = Campaign::deep;
     auto incompatible = current;
     incompatible.campaign = Campaign::hello;
+    {
+        Network isolated{different_campaign};
+        auto& leader = isolated.sessions[Host];
+        leader.update(current, 30);
+        isolated.sessions[different_campaign].update(incompatible, 30);
+        isolated.flush();
+        require(!leader.request_party_action(PartyAction::bring_all) && !leader.next_packet(),
+                "bring all reports failure and queues nothing when every guest is in another campaign");
+    }
     host.update(current, 30);
     first.update(current, 30);
     second.update(current, 30);

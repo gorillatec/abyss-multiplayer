@@ -426,9 +426,7 @@ private:
             view.public_lobbies = transport_.public_lobbies();
         }
         view.can_manage_bans = steam_ready_ && role_ != SessionRole::guest;
-        if (view.can_manage_bans) {
-            for (auto& ban : transport_.banned_players()) view.bans.push_back({ban.peer, std::move(ban.display_name)});
-        }
+        if (view.can_manage_bans) view.bans = transport_.banned_players();
         view.slots = menu_slots_;
         view.hosted_servers = hosted_servers_;
         view.pvp_enabled = session_.pvp_enabled();

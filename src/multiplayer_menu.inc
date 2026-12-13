@@ -817,7 +817,7 @@ private:
         }
         begin_list(Left, 200, Body, view_->bans.size());
         for (const auto& ban : view_->bans) {
-            row(Control::unban, ban.id, ban.name.empty() ? std::to_wstring(ban.id) : ban.name,
+            row(Control::unban, ban.peer, ban.display_name,
                 L"Unban", view_->can_manage_bans);
         }
     }

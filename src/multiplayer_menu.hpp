@@ -54,19 +54,12 @@ struct MenuPlayer {
     bool operator==(const MenuPlayer&) const = default;
 };
 
-/// A host's persisted ban and the last Steam name obtained for that account.
-struct MenuBan {
-    PeerId id{};
-    std::wstring name;
-    bool operator==(const MenuBan&) const = default;
-};
-
 /// Supplies labels and permissions without exposing Steam or disk I/O to Unreal.
 struct MenuView {
     std::wstring server_name;
     std::shared_ptr<const std::vector<MenuSlot>> slots; ///< Replaced only when the slot catalog changes.
     std::vector<MenuPlayer> players;
-    std::vector<MenuBan> bans;
+    std::vector<BannedPlayer> bans;
     std::vector<PublicLobby> public_lobbies;
     PublicLobbySearch public_search{};
     bool connected{};

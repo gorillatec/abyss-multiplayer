@@ -26,12 +26,6 @@ struct TransportEvent {
     bool reliable{};
 };
 
-/// A locally stored moderation entry, identified by account and labeled with the last known persona.
-struct BannedPlayer {
-    PeerId peer{};
-    std::wstring display_name;
-};
-
 /// Owns the Steam lobby and its star of peer connections.
 /// The caller uses this object on one thread. Steam callbacks only post to an inbox.
 class SteamTransport {

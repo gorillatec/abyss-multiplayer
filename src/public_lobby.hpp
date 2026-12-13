@@ -1,9 +1,18 @@
 #pragma once
 
+#include "types.hpp"
+
 #include <cstdint>
 #include <string>
 
 namespace abyss {
+
+/// A locally persisted ban and the last known Steam persona.
+struct BannedPlayer {
+    PeerId peer{};
+    std::wstring display_name;
+    bool operator==(const BannedPlayer&) const = default;
+};
 
 /// One compatible, joinable lobby returned by Steam matchmaking.
 struct PublicLobby {

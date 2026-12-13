@@ -41,6 +41,30 @@ inline std::wstring server_save_slot(PeerId local, PeerId host, std::uint64_t se
     return L"AbyssMP_" + std::to_wstring(local) + L"_" + std::to_wstring(host) + L"_" + std::to_wstring(server);
 }
 
+/// Only a confirmed SaveGame call from an active balloon may select one of the four rows.
+/// Entry (0) is independent of the selectable rows (1..4) and ordinary reconnect writes.
+class RecoveryVisit {
+public:
+    void enter(bool resuming) {
+        *this = {};
+        if (!resuming) pending_ = 0;
+    }
+    void begin_balloon() { balloon_ = true; }
+    bool choosing() const { return balloon_; }
+    void end_balloon() { balloon_ = false; }
+    bool choose(int row) {
+        if (!balloon_ || row < 0 || row >= 4) return false;
+        pending_ = row + 1;
+        return true;
+    }
+    std::optional<int> pending() const { return pending_; }
+    void completed() { pending_.reset(); }
+
+private:
+    bool balloon_{};
+    std::optional<int> pending_;
+};
+
 /// Commands submitted by the session pump and serviced on Unreal's game thread.
 enum class ServerSaveOperation { launch, persist, duplicate, return_title };
 

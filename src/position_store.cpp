@@ -1,5 +1,6 @@
 #include "position_store.hpp"
 #include "player_checkpoint_codec.hpp"
+#include "server_save_game.hpp"
 
 #include <algorithm>
 #include <array>
@@ -584,6 +585,89 @@ static std::filesystem::path host_data_root(PeerId host) noexcept {
                std::to_wstring(host);
     } catch (...) {
         return {};
+    }
+}
+
+RecoveryStore::RecoveryStore(fs::path directory, std::wstring_view slot) {
+    if (!directory.empty() && valid_server_save_slot(slot))
+        file_ = directory / (std::wstring(slot) + L".recovery");
+}
+
+RecoveryStore RecoveryStore::local(std::wstring_view slot) {
+    if (!valid_server_save_slot(slot)) return {{}, {}};
+    constexpr std::wstring_view prefix = L"AbyssMP_";
+    const auto root = host_data_root(std::stoull(std::wstring(slot.substr(prefix.size()))));
+    return {root.empty() ? root : root / L"recovery", slot};
+}
+
+static bool complete_recovery(const PlayerCheckpoint& p) {
+    return valid(p) && supported_level(p.level) && p.vitals && p.vitals->health > 0 &&
+           p.live && p.stock && valid_player_details(p);
+}
+
+std::optional<RecoveryStore::Slots> RecoveryStore::read(int& active) const {
+    if (file_.empty()) return std::nullopt;
+    std::ifstream file(file_, std::ios::binary);
+    if (!file) {
+        std::error_code error;
+        if (fs::exists(file_, error) || error) return std::nullopt;
+        return Slots{};
+    }
+    std::istringstream header(read_line(file));
+    std::string signature;
+    unsigned count{};
+    if (!(header >> signature >> active >> count) || signature != "ABYSS_RECOVERY_1" ||
+        count == 0 || count > 5 || !(header >> std::ws).eof()) return std::nullopt;
+    Slots result;
+    std::vector<char> buffer(MaxRecordBytes + 64);
+    for (unsigned i = 0; i < count; ++i) {
+        std::istringstream line(read_line(file, buffer.data(), buffer.size()));
+        line.imbue(std::locale::classic());
+        int index{};
+        if (!(line >> index) || index < 0 || index > 4) return std::nullopt;
+        auto point = read_checkpoint(line);
+        if (!point || !complete_recovery(*point) || !result.emplace(index, std::move(*point)).second)
+            return std::nullopt;
+    }
+    if (!result.count(active) || file.peek() != std::char_traits<char>::eof() || file.bad()) return std::nullopt;
+    return result;
+}
+
+RecoveryStore::Slots RecoveryStore::history() const {
+    int active{};
+    return read(active).value_or(Slots{});
+}
+
+std::optional<PlayerCheckpoint> RecoveryStore::latest(MapId map, std::uint32_t level, Campaign campaign,
+                                                       int* selected) const {
+    int active{};
+    auto rows = read(active);
+    if (!rows || rows->empty()) return std::nullopt;
+    auto& p = rows->at(active);
+    if (p.map != map || p.level != level || p.campaign != campaign) return std::nullopt;
+    if (selected) *selected = active;
+    return std::move(p);
+}
+
+bool RecoveryStore::save(int index, const PlayerCheckpoint& point) const noexcept {
+    if (index < 0 || index > 4 || !complete_recovery(point)) return false;
+    try {
+        int active{};
+        auto rows = read(active);
+        if (!rows) return false;
+        rows->insert_or_assign(index, point);
+        std::ostringstream record;
+        record.imbue(std::locale::classic());
+        record << std::setprecision(std::numeric_limits<float>::max_digits10)
+               << "ABYSS_RECOVERY_1 " << index << ' ' << rows->size() << '\n';
+        for (const auto& [number, snapshot] : *rows) {
+            record << number << ' ';
+            if (!write_checkpoint(record, snapshot, ' ')) return false;
+        }
+        fs::create_directories(file_.parent_path());
+        return commit(file_, record.str());
+    } catch (...) {
+        return false;
     }
 }
 

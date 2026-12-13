@@ -6,6 +6,7 @@
 #include "bird_flight_progress.hpp"
 #include "bird_retry.hpp"
 #include "player_checkpoint_codec.hpp"
+#include "position_store.hpp"
 #include "action_timing.hpp"
 #include "pose_buffer.hpp"
 #include "replica_budget.hpp"
@@ -2881,6 +2882,7 @@ struct EffectIdentity {
 #include "rescue_notice.inc"
 #include "settings_multiplayer_tab.inc"
 #include "character_creation.inc"
+std::optional<PlayerCheckpoint> capture_recovery(AActor*, MapId, std::uint32_t, Campaign);
 #include "server_save_game.inc"
 #include "player_map_widgets.inc"
 #include "player_map_portraits.inc"
@@ -5280,6 +5282,43 @@ std::optional<bool> checkpoint_player_tag(AActor* actor, const wchar_t* name);
 #include "shared_loot_animation.inc"
 #include "player_colors.inc"
 #include "player_checkpoint_live.inc"
+
+/// Sample the possessed pawn at the save event, independently of the lower-rate network caches.
+std::optional<PlayerCheckpoint> capture_recovery(AActor* actor, MapId map, std::uint32_t level, Campaign campaign) {
+    if (!usable(actor) || !map || !supported_level(level)) return std::nullopt;
+    const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+    if (!health || !(*health > 0)) return std::nullopt;
+    PlayerCheckpoint point{map, level, campaign, actor_pose(actor)};
+    point.pose.velocity = {};
+    point.vitals = read_vitals(status_manager(actor), *health);
+    point.stock = capture_player_stock(actor);
+    point.live = capture_player_live(actor);
+    if (!finite(point.pose) || !point.stock || !point.live || !point.vitals ||
+        !valid_player_vitals(*point.vitals) || !valid_player_details(point)) return std::nullopt;
+    return point;
+}
+
+/// Apply the saved stack counts exactly once. A rollback never grants items on top of current stacks.
+bool restore_recovery(AActor* actor, const PlayerCheckpoint& point) {
+    if (!usable(actor) || !finite(point.pose) || !point.stock || !point.live || !point.vitals ||
+        !valid_player_details(point) || !valid_player_vitals(*point.vitals)) return false;
+    const auto& at = point.pose;
+    if (!(point.live->flags & PlayerLiveCheckpoint::Climbing)) {
+        if (!actor->K2_TeleportTo({at.x, at.y, at.z}, {0.0, at.yaw, 0.0})) return false;
+        const auto landed = actor_pose(actor);
+        menu_ui::set(actor, L"/Script/MadeInAbyss.MIAPlayerBase:ASResetLocationInfo", L"Location",
+                     L"StructProperty", std::array<float, 3>{landed.x, landed.y, landed.z});
+    }
+    if (!same_stock_checkpoint(capture_player_stock(actor), point.stock) &&
+        !restore_player_stock(actor, *point.stock)) return false;
+    const bool conditions = restore_player_live(actor, *point.live);
+    auto* status = status_manager(actor);
+    const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+    const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
+    if (!status || !hp || !maximum || !(*maximum > 0)) return false;
+    const auto current = read_vitals(status, *hp);
+    return current && restore_vitals(actor, status, *current, *point.vitals, *maximum) && conditions;
+}
 #include "player_status_particles.inc"
 
 /// Borrow the local Seeker's authored knockdown and rising montages, without running the defeat sequence.
@@ -7955,10 +7994,16 @@ struct GameBridge::Impl {
             guest_enemy_view.clear();
             return;
         }
+        if (shared_menu_world && !scripted && !downed() && native_server_save.active() &&
+            (same_retry || (now >= contact_after && native_server_save.needs_entry(world, map, now) &&
+                            server_snapshot_ready(world, now, false)))) {
+            native_server_save.observe_entry(actor, map, level, campaign, same_retry, now, log);
+        }
         if (retry_pawn && !death->health_restored && death->campaign == campaign &&
             shared_menu_world && PeerHealthHud::living(actor)) {
             // Hold publication briefly if the replacement's native status component is still initializing.
             if (!restore_respawn_health(actor, *death, now - possessed_at < 1000)) return;
+            pose = actor_pose(actor); // Publish the actual recovery location on the first living frame.
         }
         const auto health = local_health(actor, now); // Session health changes travel reliably.
         // Some scripted deaths skip the player's Blueprint notifications. Require both
@@ -8802,7 +8847,7 @@ struct GameBridge::Impl {
         }
     }
 
-    /// Fill life and satiety once on the replacement pawn. Leave its stock stamina and inventory intact.
+    /// Apply the last personal save on a replacement pawn. Older worlds without one retain stock recovery.
     bool restore_respawn_health(AActor* player, const PlayerDeath& death, bool wait_for_gauges = true) {
         const auto current = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto maximum = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
@@ -8816,6 +8861,19 @@ struct GameBridge::Impl {
             if (!player_death || player_death->observed_at != death.observed_at ||
                 player_death->health_restored || restore_request || spawn_role == SpawnRole::idle) return true;
             player_death->health_restored = true;
+        }
+        if (death.map == map) {
+            if (const auto saved = native_server_save.recovery_point(map, level, campaign)) {
+                companion_guards.clear();
+                suspend_party_contact(game_time_ms());
+                const bool applied = restore_recovery(player, *saved);
+                next_health_sample = next_live_sample = next_stock_sample = next_outfit_sample = next_held_sample = 0;
+                sampled_stock.reset();
+                sampled_live.reset();
+                if (log) log(applied ? "Restored the personal multiplayer checkpoint on Retry." :
+                                       "Could not apply the complete multiplayer checkpoint on Retry.");
+                return true;
+            }
         }
         const bool restored = vitals && restore_vitals(player, status, *vitals,
             PlayerVitals{*maximum, 100.f, vitals->stamina}, *maximum);
@@ -9220,6 +9278,8 @@ void GameBridge::start() {
                 const auto thread = shared->game_thread.load();
                 if (shared->active.load() && (!thread || thread == GetCurrentThreadId())) {
                     try {
+                        if (thread && native_server_save.active())
+                            native_server_save.after_balloon_list(receiver, notify, shared->log);
                         shared->stock_load.after_event(receiver, notify, shared->session_running.load());
                         if (shared->session_running.load()) shared->player_throws.threw(receiver, notify, frame);
                         if (shared->pause_multiplayer.after_event(receiver, notify, frame, shared->log))

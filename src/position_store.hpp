@@ -23,6 +23,22 @@ struct CheckpointSlot {
 using CheckpointRecord = std::pair<PeerId, PlayerCheckpoint>;
 using CheckpointRecords = std::vector<CheckpointRecord>;
 
+/// Local multiplayer recovery points. A single atomic record keeps the selected row and its data together.
+class RecoveryStore {
+public:
+    using Slots = std::map<int, PlayerCheckpoint>;
+    RecoveryStore(std::filesystem::path directory, std::wstring_view slot);
+    static RecoveryStore local(std::wstring_view slot);
+    bool save(int index, const PlayerCheckpoint& point) const noexcept;
+    Slots history() const;
+    std::optional<PlayerCheckpoint> latest(MapId map, std::uint32_t level, Campaign campaign,
+                                           int* selected = nullptr) const;
+
+private:
+    std::optional<Slots> read(int& active) const;
+    std::filesystem::path file_;
+};
+
 /// One host-owned directory of reconnect checkpoints for a co-op world.
 class PositionStore {
 public:

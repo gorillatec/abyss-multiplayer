@@ -19,6 +19,111 @@ public:
         return schedule_;
     }
 
+    bool needs_entry(UWorld* world, MapId map, ULONGLONG now) const {
+        return !recovery_world_.matches(world) || recovery_map_ != map ||
+               (recovery_.pending() == 0 && now >= recovery_retry_);
+    }
+
+    /// Start a new entry checkpoint only for a real visit. A reconnect and Retry preserve the last selection.
+    void observe_entry(AActor* pawn, MapId map, std::uint32_t level, Campaign campaign, bool retry, ULONGLONG now,
+                       GameBridge::Log log) {
+        auto* world = pawn->GetWorld();
+        if (!active() || loading() || !map || !supported_level(level) || campaign != campaign_ ||
+            !usable(world) || game_instance(world) != instance()) return;
+        if (!recovery_world_.matches(world) || recovery_map_ != map) {
+            const bool resume = (retry || resuming_) && recovery_store().latest(map, level, campaign).has_value();
+            recovery_.enter(resume);
+            recovery_world_ = EffectIdentity(world);
+            recovery_map_ = map;
+            recovery_level_ = level;
+            recovery_retry_ = now;
+            resuming_ = false;
+            balloon_player_ = {};
+            balloon_screen_ = {};
+        }
+        if (retry || recovery_.pending() != 0 || now < recovery_retry_ || defeated(world) || in_opening(true)) return;
+        recovery_retry_ = now + 1000;
+        const auto point = capture_recovery(pawn, map, level, campaign);
+        if (!point || !recovery_store().save(0, *point)) return;
+        recovery_.completed();
+        if (log) log("Saved the local multiplayer entrance checkpoint.");
+    }
+
+    /// A death never consumes another player's save or the latest reconnect position.
+    std::optional<PlayerCheckpoint> recovery_point(MapId map, std::uint32_t level, Campaign campaign) const {
+        if (!active() || loading() || campaign != campaign_) return {};
+        return recovery_store().latest(map, level, campaign);
+    }
+
+    /// WBP_SaveLayout stores four rows per campaign. Its save cursor normally masks off
+    /// the first row. Only a locally owned balloon gets all four selectable rows.
+    void after_balloon_list(UObject* layout, UFunction* event, GameBridge::Log log) {
+        static const FName listed(L"OnListupCompleted", FNAME_Add);
+        if (!event || event->GetNamePrivate() != listed || !recovery_.choosing() ||
+            !usable(layout) || !usable(layout->GetWorld()) || !recovery_world_.matches(layout->GetWorld()) ||
+            layout->GetClassPrivate() != find(L"/Game/MadeInAbyss/UI/Save/WBP_SaveLayout.WBP_SaveLayout_C") ||
+            !stock_menu_flag(layout, L"bSaveFlag")) return;
+        auto* panel = object_field(layout, L"WBP_SaveSlotPanel");
+        auto* cursor = object_field(layout, L"CurrentCursor");
+        auto* init = function(L"/Script/MadeInAbyss.MenuCursor:InitMenuCursor", 4, 16);
+        auto* enable = panel ? instance_event(panel, L"SetAutoDisable", 1, 8) : nullptr;
+        auto* select = instance_event(layout, L"SetSlotIndex", 2, 8);
+        auto* focus = instance_event(layout, L"SetSlotFocus", 1, 8);
+        auto* array = game_property(layout, L"HeaderList", L"ArrayProperty", sizeof(FScriptArray));
+        auto* item = array ? static_cast<FArrayProperty*>(array)->GetInner() : nullptr;
+        auto* type = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.SaveHeader"));
+        if (!cursor || !enable || !select || !focus || !init ||
+            animation_field<int>({layout->GetClassPrivate(), layout}, L"MaxSlot", L"IntProperty") != 4 ||
+            !cursor->IsA(static_cast<UClass*>(init->GetOuterPrivate())) ||
+            !usable(type) || !item || item->GetClass().GetFName().ToString() != L"StructProperty" ||
+            static_cast<FStructProperty*>(item)->GetStruct().Get() != type ||
+            item->GetElementSize() != type->GetStructureSize()) return;
+        auto* rows = array->ContainerPtrToValuePtr<FScriptArray>(layout);
+        auto* state = scalar(type, L"State", L"ByteProperty", 1, type->GetStructureSize());
+        auto* number = scalar(type, L"SlotNo", L"ByteProperty", 1, type->GetStructureSize());
+        auto* hello = scalar(select, L"bHello", L"BoolProperty", 1, select->GetParmsSize());
+        auto* index = scalar(select, L"InSlot", L"IntProperty", 4, select->GetParmsSize());
+        if (!state || !number || !hello || !index || rows->Num() != 8 || rows->Max() < 8 || !rows->GetData() ||
+            !scalar(focus, L"Index", L"IntProperty", 4, focus->GetParmsSize()) ||
+            !scalar(enable, L"bFlag", L"BoolProperty", 1, enable->GetParmsSize())) return;
+        const auto history = recovery_store().history();
+        // The widget owns this copy. Leave the game's single-player SlotInfos untouched.
+        for (int i = 0; i < rows->Num(); ++i) {
+            auto* header = static_cast<std::byte*>(rows->GetData()) + i * item->GetElementSize();
+            item->DestroyValue(header);
+            item->InitializeValue(header);
+            const int row = i % 4;
+            if ((i < 4) != (campaign_ == Campaign::hello) || !history.contains(row + 1)) continue;
+            auto* save = read_slot(balloon_slot(row));
+            if (!save_matches(save, campaign_)) continue;
+            const auto source = menu_ui::struct_storage(save, save, save->GetClassPrivate()->GetPropertiesSize(),
+                                                       L"SaveHeader", L"/Script/MadeInAbyss.SaveHeader");
+            if (source.type != type) continue;
+            item->CopyCompleteValue(header, source.data);
+            *state->ContainerPtrToValuePtr<std::uint8_t>(header) = 1;
+            *number->ContainerPtrToValuePtr<std::uint8_t>(header) = static_cast<std::uint8_t>(row);
+        }
+        alignas(16) std::array<std::byte, 16> args{};
+        for (const auto* key : {L"InListSize", L"InPageSize", L"InSelectBit", L"InListIndex"}) {
+            auto* param = scalar(init, key, L"IntProperty", 4, init->GetParmsSize());
+            if (!param) return;
+            const std::wstring_view k(key);
+            *param->ContainerPtrToValuePtr<int>(args.data()) = k == L"InSelectBit" ? 15 : k == L"InListIndex" ? 0 : 4;
+        }
+        cursor->ProcessEvent(init, args.data());
+        args.fill(std::byte{});
+        panel->ProcessEvent(enable, args.data());
+        static_cast<FBoolProperty*>(hello)->SetPropertyValueInContainer(args.data(), campaign_ == Campaign::hello);
+        *index->ContainerPtrToValuePtr<int>(args.data()) = 0;
+        layout->ProcessEvent(select, args.data());
+        args.fill(std::byte{});
+        layout->ProcessEvent(focus, args.data());
+        menu_ui::set_text(object_field(layout, L"TextBlock_HelpMessage"), L"/Script/UMG.TextBlock:SetText",
+                          L"InText", L"Choose a balloon save. The top row is separate from map entry.");
+        balloon_screen_ = EffectIdentity(layout);
+        if (log) log("Opened four private multiplayer balloon slots.");
+    }
+
     /// The stock Mail Balloon ability consumes the item, then opens the save screen.
     /// Only a completed use by this process's local player can request the fallback write.
     void balloon_event(UObject* ability, UFunction* event, void* frame, AActor* player) {
@@ -40,8 +145,16 @@ public:
         if (*owner->ContainerPtrToValuePtr<UObject*>(args.data()) != player) return;
         if (name == begin) {
             schedule(world).begin_balloon();
+            if (recovery_world_.matches(world) && !defeated(world)) {
+                balloon_player_ = EffectIdentity(player);
+                balloon_screen_ = {};
+                recovery_.begin_balloon();
+            }
         } else if (frame && event->GetNumParms() == 1) {
             auto* flag = scalar(event, L"bWasCancelled", L"BoolProperty", 1, event->GetParmsSize());
+            recovery_.end_balloon();
+            balloon_player_ = {};
+            balloon_screen_ = {};
             if (flag) schedule(world).end_balloon(game_time_ms(),
                 static_cast<FBoolProperty*>(flag)->GetPropertyValueInContainer(frame));
         }
@@ -308,6 +421,9 @@ public:
             launch_.reset();
             if (arrived) {
                 // Map 80 starts its sequence after travel. Only fresh Deep profiles have a creator.
+                recovery_world_ = {};
+                recovery_ = {};
+                resuming_ = !fresh;
                 if (fresh && campaign_ == Campaign::deep) intro_until_ = game_time_ms() + 15000;
                 // Character creation may take as long as the player needs. Let the game save after setup.
                 if (log) log(fresh ? "Multiplayer opening loaded at Belchero." : "Multiplayer save destination reached.");
@@ -409,7 +525,12 @@ private:
 
     /// Binds the dedicated slot name into a fresh native invocation stack.
     static bool slot_call(UFunction* call, void* frame, const std::wstring& slot) {
-        if (!call || !valid_server_save_slot(slot)) return false;
+        const auto name_view = std::wstring_view(slot);
+        constexpr std::wstring_view suffix = L"_Point_";
+        const auto start = name_view.rfind(suffix);
+        const bool personal = start != name_view.npos && start + suffix.size() + 1 == name_view.size() &&
+            name_view.back() >= L'1' && name_view.back() <= L'4' && valid_server_save_slot(name_view.substr(0, start));
+        if (!call || (!personal && !valid_server_save_slot(slot))) return false;
         auto* name = scalar(call, L"SlotName", L"StrProperty", sizeof(FString), call->GetParmsSize());
         auto* user = scalar(call, L"UserIndex", L"IntProperty", sizeof(std::int32_t), call->GetParmsSize());
         auto* library = find(L"/Script/Engine.Default__GameplayStatics");
@@ -492,12 +613,42 @@ private:
         return ready->GetPropertyValueInContainer(game);
     }
 
-    bool save_current(UObject* game) {
+    RecoveryStore recovery_store() const { return RecoveryStore::local(slot_); }
+
+    std::wstring balloon_slot(int row) const { return slot_ + L"_Point_" + std::to_wstring(row + 1); }
+
+    /// Retry uses a dedicated native snapshot when the last point was a balloon.
+    /// The matching live record supplies exact coordinates, vitals and timed conditions.
+    UObject* retry_save(UObject* game) const {
+        if (defeated(game->GetWorld())) {
+            int selected{};
+            if (recovery_store().latest(recovery_map_, recovery_level_, campaign_, &selected) && selected > 0) {
+                auto* saved = read_slot(balloon_slot(selected - 1));
+                const auto header = save_matches(saved, campaign_) ? save_location(saved) : std::nullopt;
+                if (header && static_cast<std::uint32_t>(header->map ? header->map : 60) == recovery_level_)
+                    return saved;
+            }
+        }
+        return read_slot(slot_);
+    }
+
+    bool save_current(UObject* game, int row, bool hello, UObject* caller) {
         // A late callback from the outgoing pawn must never write to the next server's file.
         auto* world = game->GetWorld();
         if (!usable(world) || defeated(world) || (launch_ && world == launch_->source.Get())) return false;
         auto* save = object_field(game, L"CurrentSaveGame");
-        if (!save_matches(save, campaign_) || !write_slot(save, slot_)) return false;
+        if (!save_matches(save, campaign_)) return false;
+        if (recovery_.choosing() && usable(caller) &&
+            caller->GetClassPrivate() == find(L"/Game/MadeInAbyss/UI/Save/WBP_SaveLayout.WBP_SaveLayout_C")) {
+            if (!balloon_screen_.matches(caller)) return false;
+            auto* player = static_cast<AActor*>(balloon_player_.weak.Get());
+            if (!usable(player) || player->GetWorld() != world || !recovery_world_.matches(world) ||
+                hello != (campaign_ == Campaign::hello) || !recovery_.choose(row)) return false;
+            const auto point = capture_recovery(player, recovery_map_, recovery_level_, campaign_);
+            if (!point || !write_slot(save, balloon_slot(row)) || !write_slot(save, slot_) ||
+                !recovery_store().save(row + 1, *point)) return false;
+            recovery_.completed();
+        } else if (!write_slot(save, slot_)) return false;
         schedule(world).written(game_time_ms());
         return true;
     }
@@ -525,6 +676,9 @@ private:
         active_.store(false);
         defeated_ = {};
         visit_ = {};
+        recovery_ = {};
+        recovery_world_ = balloon_player_ = balloon_screen_ = {};
+        resuming_ = false;
         intro_until_ = 0;
         creator_ = {};
         completions_.clear();
@@ -547,10 +701,10 @@ private:
             original(receiver, stack, result);
             return;
         }
+        std::int32_t slot{-1};
+        std::uint32_t hello{};
         if (stack.Code()) {
             if constexpr (operation != Guard::system) {
-                std::int32_t slot{};
-                std::uint32_t hello{};
                 stack.Step(stack.Object(), &slot);
                 stack.Step(stack.Object(), &hello);
             }
@@ -563,9 +717,9 @@ private:
         } else {
             bool success = false;
             if constexpr (operation == Guard::save) {
-                success = self->save_current(receiver);
+                success = self->save_current(receiver, slot, hello != 0, stack.Object());
             } else {
-                auto* save = read_slot(self->slot_);
+                auto* save = self->retry_save(receiver);
                 const auto location = save_matches(save, self->campaign_) ? save_location(save) : std::nullopt;
                 if (location && apply_profile(receiver, save))
                     return; // Already completed by the engine exactly once.
@@ -623,6 +777,12 @@ private:
     FWeakObjectPtr instance_;
     EffectIdentity visit_, defeated_;
     ServerSaveSchedule schedule_;
+    RecoveryVisit recovery_;
+    EffectIdentity recovery_world_, balloon_player_, balloon_screen_;
+    MapId recovery_map_{};
+    std::uint32_t recovery_level_{};
+    ULONGLONG recovery_retry_{};
+    bool resuming_{};
     std::wstring slot_;
     Campaign campaign_{};
     std::optional<PendingLaunch> launch_;

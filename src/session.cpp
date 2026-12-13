@@ -946,6 +946,19 @@ bool valid_attachment(const std::shared_ptr<const HeldItemAppearance>& parent, c
            item.stance.empty() && valid_item(item);
 }
 
+/// Items and effects encode location, rotation and scale in the same order.
+template <typename T>
+bool read_transform(Reader& reader, T& target) {
+    for (auto* components : {&target.location, &target.rotation, &target.scale}) {
+        for (auto& value : *components) {
+            if (!reader.scalar(value, 36000)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// Reads item state atomically so a malformed message cannot clear existing equipment.
 bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output, bool allow_child = false) {
     if (reader.empty()) {
@@ -958,13 +971,7 @@ bool read_item(Reader& reader, std::shared_ptr<const HeldItemAppearance>& output
     if (!reader.text(item->mesh) || !reader.text(item->socket, MaxSocketName) || !reader.read(skeletal) || skeletal > 1) {
         return false;
     }
-    for (auto* components : {&item->location, &item->rotation, &item->scale}) {
-        for (auto& value : *components) {
-            if (!reader.scalar(value, 36000)) {
-                return false;
-            }
-        }
-    }
+    if (!read_transform(reader, *item)) return false;
     item->skeletal = skeletal != 0;
     if (!reader.text(item->stance, MaxHeldStanceLength) || (!allow_child && !reader.empty()) ||
         !valid_item(*item) || (output && *output == *item)) {
@@ -1035,13 +1042,7 @@ bool read_effects(Reader& reader, std::shared_ptr<const CharacterEffects>& outpu
             return false;
         }
         effect.anchor = static_cast<EffectAnchor>(anchor);
-        for (auto* components : {&effect.location, &effect.rotation, &effect.scale}) {
-            for (auto& value : *components) {
-                if (!reader.scalar(value, 36000)) {
-                    return false;
-                }
-            }
-        }
+        if (!read_transform(reader, effect)) return false;
     }
     if (!reader.empty() || !valid_effects(*effects) || (output && *output == *effects)) {
         return false;

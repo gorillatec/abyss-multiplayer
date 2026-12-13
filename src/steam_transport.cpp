@@ -392,7 +392,6 @@ struct SteamTransport::Impl {
             close_session();
             return;
         }
-        lobby_host_id_ = local_id_;
         lobby_server_id_ = server_on_create_;
         lobby_campaign_ = campaign_on_create_;
         role_ = TransportRole::host;
@@ -668,7 +667,6 @@ struct SteamTransport::Impl {
             close_session();
             return;
         }
-        lobby_host_id_ = host;
         lobby_server_id_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyServerKey));
         lobby_campaign_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyCampaignKey)) == 1
             ? Campaign::hello : Campaign::deep;
@@ -1009,7 +1007,6 @@ struct SteamTransport::Impl {
             matchmaking_->SetLobbyJoinable(lobby_, false);
         }
         public_lobby_ = false;
-        lobby_host_id_ = 0;
         lobby_server_id_ = 0;
         lobby_campaign_ = Campaign::deep;
         for (const auto& entry : connections_) {
@@ -1083,7 +1080,6 @@ struct SteamTransport::Impl {
     std::uint64_t lobby_server_id_{}; // World ID published by the authenticated lobby owner.
     Campaign campaign_on_create_{Campaign::deep};
     Campaign lobby_campaign_{Campaign::deep};
-    PeerId lobby_host_id_{}; // Steam identity for namespacing remote world saves.
     std::map<HSteamNetConnection, Connection> connections_;
     std::map<PeerId, PersonaLabel> personas_; // Display text for connected lobby peers.
     BanStore bans_; // Local storage shared across this host's lobbies.
@@ -1142,7 +1138,6 @@ bool SteamTransport::lobby_pending() const { return impl_->request_ != Request::
 std::wstring SteamTransport::lobby_name() const { return impl_->lobby_name(); }
 std::uint64_t SteamTransport::lobby_server_id() const { return impl_->lobby_server_id_; }
 Campaign SteamTransport::lobby_campaign() const { return impl_->lobby_campaign_; }
-PeerId SteamTransport::lobby_host_id() const { return impl_->lobby_host_id_; }
 void SteamTransport::leave() { impl_->leave(); }
 void SteamTransport::disconnect(PeerId peer) { impl_->disconnect(peer); }
 bool SteamTransport::peer_connected(PeerId peer) const { return impl_->peer_connected(peer); }

@@ -80,9 +80,6 @@ public:
     /// Drains only the specified add-on's events.
     std::vector<ModChannelEvent> take_mod_channel_events(const ModChannelKey& key);
 
-    /// Enemy identity survives a confirmed owner retry, independently of the pawn's visibility.
-    bool owner_enemies_suspended() const { return retry_enemy_map_.has_value(); }
-
     /// Existing stock loot awards must leave before a returning host advertises its pawn again.
     bool host_loot_suspended() const { return suspended_loot_campaign_.has_value(); }
 

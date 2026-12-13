@@ -93,8 +93,6 @@ public:
     std::uint64_t lobby_server_id() const;
     /// Selects the stock campaign before the guest loads its isolated save.
     Campaign lobby_campaign() const;
-    /// Returns the verified Steam host that owns the advertised world.
-    PeerId lobby_host_id() const;
 
     /// Ends this client's participation in the current session.
     void leave();

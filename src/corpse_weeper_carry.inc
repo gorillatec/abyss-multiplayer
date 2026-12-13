@@ -1,5 +1,6 @@
 /// Drives one ordinary Corpse-Weeper and the locally possessed captive using their stock components.
 class CorpseWeeperCarry {
+    friend struct RescuePose; // Share the checked stock montage start and stop operations.
     friend class BirdRagdoll; // The cosmetic constraint uses the same two stock talon bones.
 public:
     /// One validated same-map target, with its real or replicated capsule and local visual actor.

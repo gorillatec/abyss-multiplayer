@@ -73,6 +73,22 @@ int main() {
     remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(*second));
     require(!match(49), "dead residents and animals from other placements or classes cannot fill a missing survivor");
 
+    require(forest_restore(ForestSite::absent, ForestSite::queued, false) == ForestRestore::sibling &&
+            forest_restore(ForestSite::queued, ForestSite::absent, false) == ForestRestore::source,
+            "the winning authored site can resume when its lottery partner has been discarded");
+    require(forest_restore(ForestSite::absent, ForestSite::absent, true) == ForestRestore::temporary &&
+            forest_restore(ForestSite::absent, ForestSite::absent, false) == ForestRestore::wait,
+            "a streaming gap cannot by itself authorize a temporary site");
+    for (const auto site : {ForestSite::absent, ForestSite::waiting, ForestSite::queued, ForestSite::occupied}) {
+        require(forest_restore(site, ForestSite::occupied, true) == ForestRestore::wait &&
+                forest_restore(ForestSite::occupied, site, true) == ForestRestore::wait,
+                "a living native resident always prevents another recovery spawn");
+    }
+    require(forest_restore(ForestSite::waiting, ForestSite::absent, true) == ForestRestore::wait &&
+            forest_restore(ForestSite::waiting, ForestSite::waiting, true) == ForestRestore::wait,
+            "the tutorial fallback cannot override the stock readiness check");
+
+
     const auto a = L"/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Nakikabane_A";
     const auto b = L"/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Nakikabane_B";
     const auto bird = L"/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100Nakikabane.BP_1100Nakikabane_C";

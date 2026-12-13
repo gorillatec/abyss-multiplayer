@@ -63,7 +63,7 @@ public:
                 const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
                 if (!spawner || !hp || *hp <= 0) continue;
                 position = actor_pose(actor);
-                placement = spawner->GetPathName();
+                placement = forest_handoff.placement(spawner);
                 row.health.current = std::min(*hp, row.health.maximum);
             } else if (now - source->last_living_at > 1000) continue; // Cleanup can precede the local death callback.
             if (placement.empty() || source->last_class.empty() || !finite(position)) continue;
@@ -133,7 +133,7 @@ private:
         const auto type = actor->GetClassPrivate()->GetPathName();
         if (std::ranges::none_of(survivors_, [&](const auto& row) { return !row.original_present && row.enemy_class == type; })) return true;
         if (!spawner) return true;
-        const auto placement = spawner->GetPathName();
+        const auto placement = forest_handoff.placement(spawner);
         auto index = nearest_retry_enemy(survivors_, placement, type, position,
             imported_retry_ ? mesh : std::string_view{}, imported_retry_ ? capture_moth_variant(actor, mesh) : MothVariant{});
         bool move = true;
@@ -181,21 +181,29 @@ private:
         }
     }
 
-    /// Both Forest placements belong to one lottery. Follow the local roll only when both are vacant.
-    AActor* queued_forest_retry(UWorld* world, AActor* source, const EnemyRetryRecord& saved) const {
-        const auto* other = forest_lottery_peer(saved.placement, saved.enemy_class);
-        if (!other || !forest_lottery_retry(survivors_, other, saved.enemy_class, 1)) return nullptr;
-        auto* peer = find(other);
-        if (!forest_corpse_weeper_spawner(peer, world)) return nullptr;
-        for (auto* placement : {static_cast<UObject*>(source), peer}) {
+    /// Follow the locally winning site or replace one previously live bird suppressed by DeepEvent10.
+    bool resume_forest(UWorld* world, UObject* source, const EnemyRetryRecord& saved, const wchar_t* other) {
+        if (!forest_lottery_retry(survivors_, other, saved.enemy_class, 1)) return false;
+        auto* sibling = find(other);
+        const auto state = [&](UObject* placement) {
+            if (!usable(placement)) return ForestSite::absent;
+            if (!forest_corpse_weeper_spawner(placement, world)) return ForestSite::occupied;
             const auto* residents = stock_spawned_enemies(placement);
-            if (!residents || residents->Num()) return nullptr;
+            if (!residents || residents->Num()) return ForestSite::occupied;
+            return requested_guest_spawn_status(static_cast<AActor*>(placement), true) == RequestedSpawnStatus::queued ?
+                ForestSite::queued : ForestSite::waiting;
+        };
+        auto* script = !usable(source) && !usable(sibling) ? resolve_script_level(world) : nullptr;
+        const bool stopped = script && enemy_flag(script, L"bStopRandomSpawn") == true &&
+                             enemy_flag(script, L"bIsPlayEvent") == false;
+        switch (forest_restore(state(source), state(sibling), stopped)) {
+        case ForestRestore::source: return activate_guest_spawn(static_cast<AActor*>(source), false, saved.enemy_class);
+        case ForestRestore::sibling: return activate_guest_spawn(static_cast<AActor*>(sibling), false, saved.enemy_class);
+        case ForestRestore::temporary: return forest_handoff.resume(world, script, saved);
+        default: return false;
         }
-        for (auto* placement : {source, static_cast<AActor*>(peer)}) {
-            if (requested_guest_spawn_status(placement, true) == RequestedSpawnStatus::queued) return placement;
-        }
-        return nullptr;
     }
+
 
     /// Consume at most one stock queue per census. Back off when no placement can supply a resident.
     void retry_stock_spawn(UWorld* world, ULONGLONG now, const Pose& origin, const std::vector<RemotePlayer>& peers) {
@@ -205,13 +213,14 @@ private:
             const auto& saved = survivors_[retry_cursor_++ % survivors_.size()];
             if (saved.original_present) continue;
             auto* source = find(saved.placement.c_str());
-            if (!usable(source) || source->GetPathName() != saved.placement) continue;
-            if (imported_retry_ && forest_corpse_weeper_spawner(source, world)) {
-                auto* ready = queued_forest_retry(world, static_cast<AActor*>(source), saved);
-                if (!ready) continue;
-                if (activate_guest_spawn(ready, false, saved.enemy_class)) next_retry_spawn_ = now;
-                break;
+            if (imported_retry_) {
+                if (const auto* sibling = forest_lottery_peer(saved.placement, saved.enemy_class)) {
+                    if (!resume_forest(world, source, saved, sibling)) continue;
+                    next_retry_spawn_ = now;
+                    break;
+                }
             }
+            if (!usable(source) || source->GetPathName() != saved.placement) continue;
             if (!ordinary_spawner(source, world)) continue;
             auto* spawner = static_cast<AActor*>(source);
             const bool resume = imported_retry_ || !spawns_only(source, saved.enemy_class);

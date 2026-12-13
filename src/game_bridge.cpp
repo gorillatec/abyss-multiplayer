@@ -1,4 +1,5 @@
 #include "game_bridge.hpp"
+#include "session.hpp"
 #include "enemy_materials.hpp"
 #include "enemy_retry.hpp"
 #include "bird_animal_contact.hpp"
@@ -47,6 +48,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <set>
@@ -1584,7 +1586,8 @@ UClass* load_stock_class(const wchar_t* path) {
 
 /// Uses UE4.25's reflected transform envelope for deferred stock-actor spawning.
 AActor* spawn_actor(UWorld* world, UClass* type, Pose pose, bool start_noncolliding = false,
-                    const FTransform::FTransform_AsPre500* native = nullptr) {
+                    const FTransform::FTransform_AsPre500* native = nullptr,
+                    const std::function<bool(AActor*)>& configure = {}) {
     using Transform = FTransform::FTransform_AsPre500;
     const float half_yaw = pose.yaw * DegreesToRadians * 0.5f;
     const Transform transform = native ? *native : Transform{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
@@ -1621,6 +1624,10 @@ AActor* spawn_actor(UWorld* world, UClass* type, Pose pose, bool start_noncollid
         return nullptr;
     }
     if (!native) actor->SetFlags(RF_Transient);
+    if (configure && !configure(actor)) {
+        actor->K2_DestroyActor();
+        return nullptr;
+    }
     if (start_noncolliding) actor->SetActorEnableCollision(false); // Configure new movement shapes before overlap registration.
     alignas(16) std::array<std::byte, 80> closing{};
     *input->ContainerPtrToValuePtr<AActor*>(closing.data()) = actor;
@@ -2154,6 +2161,9 @@ struct Proxy {
     FWeakObjectPtr actor;
     RemotePlayerCollision collision; // Uses the same buffered pawn position as the visible body.
     PlayerNameTag name_tag; // The label has the same map lifetime as this replica.
+    std::shared_ptr<const std::wstring> rescue_label;
+    std::uint32_t rescue_token{};
+    bool rescue_near{};
     FWeakObjectPtr held_actor; // Inert visual for the current hand item.
     std::shared_ptr<const HeldItemAppearance> held_item; // Applied descriptor and asset cache key.
     std::array<RemoteEffectSlot, 4> effects; // Bounded active cosmetic emitters.
@@ -3237,7 +3247,9 @@ class PeerHealthHud {
         if (!name || !max || !health || !job || !input || !text) {
             return false;
         }
-        const FString display{peer.display_name ? peer.display_name->c_str() : L"Steam player"};
+        auto label = peer.display_name ? *peer.display_name : std::wstring(L"Steam player");
+        if (peer.health.current <= 0) label += L" (Dead)";
+        const FString display{label.c_str()};
         alignas(16) std::array<std::byte, 48> conversion{};
         alignas(16) std::array<std::byte, 48> frame{};
         input->InitializeValue_InContainer(conversion.data());
@@ -3351,7 +3363,7 @@ public:
             auto row = std::ranges::find(rows_, peer.peer, &Row::peer);
             if (row != rows_.end()) {
                 /// Steam can supply the name shortly after the health row first appears.
-                if (row->display_name != peer.display_name) {
+                if (row->display_name != peer.display_name || (row->health.current <= 0) != (peer.health.current <= 0)) {
                     if (initialize(widget(*row), peer)) {
                         row->display_name = peer.display_name;
                         row->health = peer.health;
@@ -4084,7 +4096,7 @@ public:
             if (usable(candidate.retry_spawner)) {
                 if (!source->spawn_anchor || source->last_spawner.Get() != candidate.retry_spawner) {
                     source->last_spawner = candidate.retry_spawner;
-                    source->last_placement = candidate.retry_spawner->GetPathName();
+                    source->last_placement = forest_handoff.placement(candidate.retry_spawner);
                     source->last_class = candidate.actor->GetClassPrivate()->GetPathName();
                     const auto placement = item_name(source->last_placement);
                     const auto enemy_class = item_name(source->last_class);
@@ -4523,6 +4535,7 @@ public:
     /// A verified retry retains weak source identities. Ordinary travel and session teardown discard them.
     void clear(bool keep_retry = false, bool keep_replicas = false) {
         bird_poses_.tick(nullptr, game_time_ms());
+        forest_handoff.clear();
         if (!keep_replicas) {
             for (auto& [id, replica] : replicas_) retire(replica);
             replicas_.clear();
@@ -5204,12 +5217,54 @@ std::optional<bool> checkpoint_player_tag(AActor* actor, const wchar_t* name);
 #include "companion_capture.inc"
 #include "pvp_supporters.inc"
 #include "companion_visual.inc"
+#include "companion_guard.inc"
 #include "player_reflections.inc"
 #include "player_checkpoint_native.inc"
 #include "shared_loot_animation.inc"
 #include "player_colors.inc"
 #include "player_checkpoint_live.inc"
 #include "player_status_particles.inc"
+
+/// Borrow the local Seeker's authored knockdown and rising montages, without running the defeat sequence.
+struct RescuePose {
+    LootMovementLock movement;
+    EffectIdentity playing{};
+    ULONGLONG next_check{};
+
+    static UObject* montage(AActor* actor, std::uint8_t phase) {
+        auto* call = function(L"/Script/MadeInAbyss.MIASeekerBase:GetDyingAndDeathMontage", 2, 24);
+        if (!call || !usable(actor) || !actor->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return nullptr;
+        const auto size = call->GetParmsSize();
+        auto* type = scalar(call, L"Type", L"EnumProperty", 1, size);
+        auto* result = scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
+        if (!type || !result) return nullptr;
+        alignas(16) std::array<std::byte, 24> frame{};
+        *type->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = phase;
+        actor->ProcessEvent(call, frame.data());
+        return *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+    }
+
+    void update(AActor* player, ULONGLONG now) {
+        if (now < next_check) return;
+        next_check = now + 180;
+        auto* graph = animation_object(object_field(player, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        auto* current = animation_object(graph, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+        if (current && playing.matches(current)) return;
+        auto* loop = montage(player, 0); // EMIASeekerDyingAndDeathType::KnockdownLoop
+        if (usable(loop) && CorpseWeeperCarry::play_montage(player, loop)) playing = EffectIdentity(loop);
+    }
+
+    void release(AActor* actor, bool stand) {
+        movement.release();
+        if (usable(actor)) {
+            auto* graph = animation_object(object_field(actor, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+            CorpseWeeperCarry::stop_montage(graph, playing);
+            if (stand) CorpseWeeperCarry::play_montage(actor, montage(actor, 1)); // KnockdownToStandup
+        }
+        playing = {};
+        next_check = 0;
+    }
+};
 
 /// Protects the callback code and native spawn detour for the process lifetime.
 bool pin_callbacks() {
@@ -5411,6 +5466,9 @@ struct GameBridge::Impl {
         bool health_restored{}; // Never heal subsequent hits while waiting to publish a replacement.
     };
     std::optional<PlayerDeath> player_death; // Guarded by the network mailbox.
+    std::uint32_t rescue_id{}; // Read on the game thread only.
+    bool downed() const { return rescue_id != 0; }
+#include "rescue.inc"
     std::optional<RestoreRequest> restore_request; // Pending local game-thread work.
     std::optional<bool> restore_result; // Consumed once by the network pump.
     std::uint64_t restore_generation{}; // Increasing request identity.
@@ -5951,7 +6009,7 @@ struct GameBridge::Impl {
         std::vector<CorpseWeeperCarry::Candidate> candidates;
         std::array<unsigned, 3> supporter_counts{}; // Native Party, authenticated remote Party, and slots without a live capsule.
         const auto local_body = CorpseWeeperCarry::capsule_target(player, {self, 0});
-        if (local_body) candidates.push_back(*local_body);
+        if (local_body && !downed()) candidates.push_back(*local_body);
         const auto add_party = [&](PeerId owner, const CompanionRoster& companions, const RemotePlayer* peer) {
             for (std::size_t i = 0; i < companions.size(); ++i) {
                 const auto& companion = companions[i];
@@ -5977,7 +6035,7 @@ struct GameBridge::Impl {
         add_party(self, party, nullptr);
         for (const auto& peer : peers) {
             if (!peer.peer || peer.map != map || !peer.appearance || !peer.combat_alive) continue;
-            if (finite(peer.pose)) {
+            if (!peer.downed && finite(peer.pose)) {
                 const auto proxy = proxies.find(peer.peer);
                 const auto* display = proxy != proxies.end() && proxy->second.appearance == peer.appearance ? &proxy->second : nullptr;
                 const auto native = guest_targets.active_target(peer.peer);
@@ -6095,7 +6153,7 @@ struct GameBridge::Impl {
                 captive && native_float(captive, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0) > 0 :
                 std::any_of(peers.begin(), peers.end(), [&](const RemotePlayer& peer) {
                     if (peer.peer != grip.victim || peer.appearance != captive_appearance || peer.map != map) return false;
-                    if (!grip.companion_slot) return peer.combat_alive;
+                    if (!grip.companion_slot) return peer.combat_alive && !peer.downed;
                     return grip.companion_slot <= peer.companions.size() &&
                            peer.companions[grip.companion_slot - 1].instance == grip.companion_instance;
                 });
@@ -6200,6 +6258,13 @@ struct GameBridge::Impl {
             }
         }
         if (grip.death_serial || grip.victim != self || grip == abandoned_grip) return;
+        if (!grip.companion_slot && downed()) {
+            captive_movement.release_victim();
+            abandoned_grip = grip;
+            const std::lock_guard lock(mailbox);
+            outgoing_bird_shot = BirdShot{carrying_bird, grip, 0, self};
+            return;
+        }
         auto* bird = enemy_mirror.visual_enemy(carrying_bird, world);
         auto* captive = local_captive(player, grip);
         if (captive && guest_combat_world(player, world) && now - grip_started_ < 10000 &&
@@ -6221,6 +6286,9 @@ struct GameBridge::Impl {
 
     /// A new session needs a fresh appearance even when it reuses the same pawn.
     void clear_local_presentation() {
+        release_rescue(static_cast<AActor*>(pawn_identity.Get()), false);
+        rescue_allowed = rescue_consumed = false;
+        companion_guards.clear();
         player_throws.clear();
         companion_capture.clear();
         outfit.reset();
@@ -6950,12 +7018,19 @@ struct GameBridge::Impl {
                     report("Unreal rejected a remote body transform.");
                 }
             }
-            proxy.collision.update(proxy.pose, pose, contact && peer.combat_alive);
+            proxy.collision.update(proxy.pose, pose, contact && peer.combat_alive && !peer.downed);
             animate(proxy, actor, next, now, peer.action_animation, peer.held_item.get(), peer.locomotion_animation.get());
             if (!party_hud_hidden) {
                 const auto name = std::ranges::find(name_roster, peer.peer, &PeerHealth::peer);
-                sync_name_tag(proxy, actor, world, pose, camera,
-                              name == name_roster.end() ? nullptr : name->display_name, now);
+                const auto label = name == name_roster.end() ? nullptr : name->display_name;
+                const bool in_reach = peer.downed && !downed() && loot_distance_squared(peer.pose, pose) <= RescueRadius * RescueRadius;
+                if (proxy.rescue_token != peer.downed || proxy.rescue_near != in_reach) {
+                    proxy.rescue_token = peer.downed;
+                    proxy.rescue_near = in_reach;
+                    proxy.rescue_label = peer.downed ? std::make_shared<const std::wstring>(
+                        (label ? *label : L"Teammate") + std::wstring(in_reach ? L"  [E] Revive" : L"  Down")) : nullptr;
+                }
+                sync_name_tag(proxy, actor, world, pose, camera, peer.downed ? proxy.rescue_label : label, now);
             }
             const auto effects_started = sync_remote_effects(proxy, peer.effects, now);
             if (log && effects_started.particle && !logged_remote_particle) {
@@ -7541,6 +7616,56 @@ struct GameBridge::Impl {
         }
     }
 
+    /// Reject a stale, dead or partially initialized pawn at the instant of the native snapshot.
+    bool server_snapshot_ready(UWorld* world, ULONGLONG now, bool exiting) {
+        if (!usable(world) || world != world_hint || !map || !supported_level(level) || native_server_save.defeated(world) || downed() ||
+            native_server_save.loading() || native_server_save.in_opening(true) || now < contact_after ||
+            mining_hand.active() || object_field(native_server_save.instance(), L"CurrentSaveGame")) return false;
+        {
+            const std::lock_guard lock(mailbox);
+            if (player_death || restore_request || !local || local->downed ||
+                local->map != map || local->level != level || local->campaign != campaign) return false;
+        }
+        auto* player = static_cast<AActor*>(pawn_identity.Get());
+        auto* controller = object_field(player, L"Controller");
+        if (!controller || player->GetWorld() != world || object_field(controller, L"Pawn") != player ||
+            !locally_controlled(controller) || !PeerHealthHud::living(player) ||
+            (!exiting && stock_menu_flag(player, L"bIsDisabled")) || stock_menu_flag(controller, L"bIsChgMapBusy") ||
+            scripted_placement(world, controller, now)) return false;
+        const auto hp = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        return hp && *hp > 0.0f && std::isfinite(*hp);
+    }
+
+    /// Flush before stock teardown while the instance, world and local pawn still belong together.
+    void before_server_save_event(UObject* receiver, UFunction* event, void* frame) {
+        if (!event || !receiver || !native_server_save.active() || native_server_save.loading() || exit_deadline) return;
+        static const FName shutdown(L"ReceiveShutdown", FNAME_Add), leave(L"CallOpenLevel", FNAME_Add);
+        const auto name = event->GetNamePrivate();
+        if (name != shutdown && name != leave) {
+            static const FName begin(L"K2_ActivateAbility", FNAME_Add), end(L"K2_OnEndAbility", FNAME_Add);
+            if (name == begin || name == end)
+                native_server_save.balloon_event(receiver, event, frame, static_cast<AActor*>(pawn_identity.Get()));
+            return;
+        }
+        auto* game = native_server_save.instance();
+        if (!game || event->GetNumParms() || event->GetOuterPrivate() != receiver->GetClassPrivate()) return;
+        if (name == shutdown) {
+            if (receiver != game) return;
+        } else {
+            // CallOpenLevel sets bReturnTitle only after invoking OnClosedSysMenu. Read the action it will use.
+            constexpr auto layout = L"/Game/MadeInAbyss/UI/HUD/WBP_SysMenuLayout.WBP_SysMenuLayout_C";
+            if (receiver->GetClassPrivate() != find(layout) || receiver->GetWorld() != game->GetWorld() ||
+                animation_field<std::int32_t>({receiver->GetClassPrivate(), receiver}, L"SelectIndex", L"IntProperty") != 5)
+                return;
+        }
+        auto* world = game->GetWorld();
+        if (!server_snapshot_ready(world, game_time_ms(), true)) {
+            if (log) log("Exit during death or travel. Keeping the last completed multiplayer save.");
+            return;
+        }
+        if (native_server_save.persist(world, log) && log) log("Saved the multiplayer character before stock exit.");
+    }
+
     /// Keep the save guard active until the title has replaced the multiplayer world.
     std::optional<bool> finish_server_exit(UWorld* world) {
         if (!native_server_save.active()) return true;
@@ -7550,11 +7675,7 @@ struct GameBridge::Impl {
         if (title_dispatched || native_server_save.loading() || !usable(world) || !game ||
             object_field(game, L"CurrentSaveGame")) return std::nullopt;
         // Do not overwrite a valid character with an unfinished introduction or a death scene.
-        auto* player = static_cast<AActor*>(pawn_identity.Get());
-        auto* controller = object_field(player, L"Controller");
-        const bool playing = controller && !native_server_save.in_opening(true) &&
-                             player->GetWorld() == world && PeerHealthHud::living(player) &&
-                             !scripted_placement(world, controller, now);
+        const bool playing = server_snapshot_ready(world, now, true);
         if (playing && !native_server_save.persist(world, log)) return false;
         if (!playing && log) log("Leaving during a transition. Keeping the last completed multiplayer save.");
         menu_pause_suppressed = false;
@@ -7570,6 +7691,11 @@ struct GameBridge::Impl {
         if (!context) context = pawn_identity.Get();
         auto* world = context ? context->GetWorld() : nullptr;
         auto completed = native_server_save.update(world, log);
+        const auto now = game_time_ms();
+        auto* schedule = native_server_save.active() && !native_server_save.loading() && session_running.load() &&
+            !exit_deadline && world && world == world_hint && map && supported_level(level) ?
+            &native_server_save.schedule(world) : nullptr;
+        auto reason = ServerSaveSchedule::Reason::none;
         if (!multiplayer_menu.visible() && !menu_toggle_until.load()) native_server_save.finish_name_edit();
         if (exit_deadline) {
             const auto result = finish_server_exit(world);
@@ -7584,26 +7710,21 @@ struct GameBridge::Impl {
         {
             const std::lock_guard lock(mailbox);
             if (completed) server_save_results.push_back(*completed);
-            if (exit_deadline || server_save_commands.empty() || server_save_results.size() >= 8) return;
-            if (!usable(world) && server_save_commands.front().operation == ServerSaveOperation::launch) return;
-            command = std::move(server_save_commands.front());
-            server_save_commands.erase(server_save_commands.begin());
-            if (command->automatic() && (player_death || restore_request || !local ||
-                local->map != map || local->level != level || local->campaign != campaign)) return;
+            if (exit_deadline || server_save_results.size() >= 8) return;
+            if (server_save_commands.empty()) {
+                if (!schedule || (reason = schedule->poll(now)) == ServerSaveSchedule::Reason::none) return;
+                command.emplace(ServerSaveCommand{ServerSaveOperation::persist});
+            } else {
+                if (!usable(world) && server_save_commands.front().operation == ServerSaveOperation::launch) return;
+                command = std::move(server_save_commands.front());
+                server_save_commands.erase(server_save_commands.begin());
+                if (command->automatic() && schedule && !schedule->allow_periodic(now)) return;
+            }
         }
         const auto operation = command->operation;
         const auto request = command->request;
         // Possession, health and travel can change between scheduling and this game-thread tick.
-        if (command->automatic()) {
-            auto* player = static_cast<AActor*>(pawn_identity.Get());
-            auto* controller = object_field(player, L"Controller");
-            const auto now = game_time_ms();
-            if (!usable(world) || world != world_hint || !map || !supported_level(level) || now < contact_after ||
-                !controller || player->GetWorld() != world || object_field(controller, L"Pawn") != player ||
-                !locally_controlled(controller) || !PeerHealthHud::living(player) || mining_hand.active() ||
-                stock_menu_flag(player, L"bIsDisabled") || stock_menu_flag(controller, L"bIsChgMapBusy") ||
-                scripted_placement(world, controller, now)) return;
-        }
+        if (command->automatic() && !server_snapshot_ready(world, now, false)) return;
         std::optional<bool> result;
         try {
             switch (operation) {
@@ -7622,8 +7743,15 @@ struct GameBridge::Impl {
                 }
                 break;
             }
-            case ServerSaveOperation::persist: result = native_server_save.persist(world, log, command->slot); break;
-            case ServerSaveOperation::duplicate: result = native_server_save.duplicate(world, *command, log); break;
+            case ServerSaveOperation::persist:
+                result = !downed() && !retry_snapshot() && native_server_save.persist(world, log, command->slot);
+                if (*result && log && reason != ServerSaveSchedule::Reason::none)
+                    log(reason == ServerSaveSchedule::Reason::arrival ? "Saved the multiplayer character after map entry." :
+                                                                       "Saved the multiplayer character after Mail Balloon use.");
+                break;
+            case ServerSaveOperation::duplicate:
+                result = !native_server_save.defeated(world) && !downed() && !retry_snapshot() && native_server_save.duplicate(world, *command, log);
+                break;
             case ServerSaveOperation::return_title:
                 exit_request = request;
                 exit_deadline = game_time_ms() + 45000;
@@ -7746,6 +7874,9 @@ struct GameBridge::Impl {
         }
         if (map && !settings_tab.selected() && !pause_overlay) tick_multiplayer_menu(controller);
         const bool scripted = map && shared_menu_world && scripted_placement(world, controller, now);
+        rescue_allowed = shared_menu_world && !scripted && !death && !native_server_save.loading() &&
+                         !stock_menu_flag(controller, L"bIsChgMapBusy");
+        if (update_rescue(actor, now)) return;
         hide_party_hud(scripted || stock_hud_hidden);
         if (scripted) {
             if (now >= contact_after) suspend_party_contact(now);
@@ -7791,7 +7922,9 @@ struct GameBridge::Impl {
         }
         LocalPlayer current{map, pose, level, campaign};
         current.health = health;
-        current.vitals = sampled_vitals;
+        current.downed = rescue_id;
+        if (downed()) current.pose.velocity = {};
+        else current.vitals = sampled_vitals;
         // Opening sequences and departing pawns never publish appearance or checkpoints.
         const bool publish = !scripted && !native_server_save.loading();
         if (shared_menu_world) current.action_animation = local_action_animation(actor, now);
@@ -7806,11 +7939,11 @@ struct GameBridge::Impl {
         if (shared_menu_world) current.companions = companion_capture.sample(actor, now);
         const auto attack = current.action_animation ? current.action_animation->instance : 0;
         check_party_lives(actor, current.companions, now);
-        if (shared_menu_world && publish && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
+        if (shared_menu_world && publish && !downed() && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
         current.stock = sampled_stock;
         current.live = sampled_live;
         const bool refresh_health_hud = !party_hud_hidden && now >= next_health_hud;
-        std::vector<RemotePlayer> remotes;
+        std::vector<RemotePlayer> remotes, dead_parties;
         std::vector<GuestSpawnRequest> spawn_requests;
         std::vector<StockProjectileEvent> remote_projectiles;
         std::vector<SharedHitEffect> remote_hits;
@@ -7826,6 +7959,7 @@ struct GameBridge::Impl {
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             remotes = desired;
+            dead_parties = guardian_parties;
             if (carry_fallen_enabled) bodies = desired_bodies;
             if (desired_enemy_authority.map == map) {
                 authority = desired_enemy_authority;
@@ -7916,6 +8050,7 @@ struct GameBridge::Impl {
                 local = std::move(current);
                 local_at = now;
                 if (death) {
+                    native_server_save.block_defeat(nullptr);
                     player_death.reset(); // Publish the new pose and end the death hold together.
                     if (log) log(same_retry && death->owner_enemies ? "Map owner respawned on the retained enemy map." :
                                              "The gameplay pawn returned after the stock death sequence.");
@@ -7962,6 +8097,12 @@ struct GameBridge::Impl {
         present(actor, world, pose, remotes, now, party_contact, budget);
         if (!party_hud_hidden) update_player_map(actor, pose, remotes, now);
         companion_display.show(actor, world, map, pose, remotes, now, log, party_contact, budget);
+        offer_rescue(pose, remotes);
+        companion_guards.update(actor, world, map, dead_parties, remotes, now, authority.capture, log, budget, enemy_mirror);
+        if (authority.capture && !dead_parties.empty()) {
+            const std::lock_guard lock(mailbox);
+            guardian_updates = std::move(dead_parties);
+        }
         update_pvp(actor, world, remotes, attack, now);
         player_reflections.update(actor, world, proxies, companion_display, now);
         auto bound_ozen = guest_enemy_view.bind_ozen(actor, world,
@@ -8107,7 +8248,7 @@ struct GameBridge::Impl {
         }
         const unsigned input = loot_button.exchange(0);
         const bool shortcut = (input & 1u) != 0;
-        const bool interact_key = (input & 2u) != 0;
+        const bool interact_key = !downed() && !rescue_consumed && (input & 2u) != 0;
         const auto prompted = std::exchange(stock_loot_request, 0);
         const auto has_pickups = [](const LootView& stock) {
             return std::any_of(stock.items.begin(), stock.items.end(), [](const LootVisual& item) {
@@ -8566,6 +8707,7 @@ struct GameBridge::Impl {
         {
             const std::lock_guard<std::mutex> lock(mailbox);
             if (player_death || spawn_role == SpawnRole::idle || !map || !supported_level(level)) return;
+            native_server_save.block_defeat(world_hint);
             const bool hold_loot = spawn_role == SpawnRole::host;
             hold_enemies = desired_enemy_authority.map == map && desired_enemy_authority.capture;
             player_death = PlayerDeath{map, campaign, EffectIdentity(player), game_time_ms(), hold_loot,
@@ -8625,6 +8767,11 @@ struct GameBridge::Impl {
             return true;
         }
         if (receiver == pawn_hint && receiver == pawn_identity.Get()) {
+            auto* player = static_cast<AActor*>(receiver);
+            if (downed()) {
+                if (PeerHealthHud::living(player)) return true;
+                release_rescue(player, false);
+            } else if (name == died && begin_rescue(player)) return true;
             pvp_supporters.clear(); // The owner's defeat ends every local retaliation order.
             bool corrected{};
             if (relayed_death_enemy_ && relayed_death_pawn_.Get() == receiver) {
@@ -8962,6 +9109,8 @@ void GameBridge::start() {
                 return;
             }
             if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
+                try { shared->before_server_save_event(receiver, notify, frame); }
+                catch (...) { shared->report("The stock save event could not be handled safely."); }
                 if (shared->session_running.load()) shared->player_throws.before_stop(receiver, notify);
                 try { shared->observe_ozen_victory(receiver, notify, frame); } catch (...) { /* Preserve the stock event. */ }
                 shared->loot_prompt.stock_event(receiver, notify);
@@ -9109,7 +9258,7 @@ std::optional<LocalPlayer> GameBridge::local_player(RetryHold* retry) const {
     }
     std::lock_guard<std::mutex> lock(impl_->mailbox);
     if (const auto& death = impl_->player_death) {
-        if (retry) *retry = {death->host_loot, death->owner_enemies ? death->map : 0};
+        if (retry) *retry = {death->host_loot, death->owner_enemies ? death->map : 0, true};
         return std::nullopt;
     }
     auto player = impl_->local;
@@ -9235,6 +9384,23 @@ std::optional<bool> GameBridge::take_restore_result() {
     return std::exchange(impl_->restore_result, std::nullopt);
 }
 
+void GameBridge::exchange_party(Session& session) {
+    std::optional<Impl::HelpRequest> request;
+    std::vector<RemotePlayer> updates;
+    {
+        const std::lock_guard lock(impl_->mailbox);
+        request = std::exchange(impl_->help_request, std::nullopt);
+        updates.swap(impl_->guardian_updates);
+    }
+    if (request) session.request_rescue(request->peer, request->appearance, request->token);
+    if (!updates.empty()) session.update_guards(updates);
+    auto parties = session.orphaned_parties();
+    const auto approval = session.take_rescue();
+    const std::lock_guard lock(impl_->mailbox);
+    if (approval) impl_->help_approved = approval;
+    impl_->guardian_parties = std::move(parties);
+}
+
 void GameBridge::publish_remotes(std::vector<RemotePlayer> players, std::vector<PeerHealth> health,
                                  std::vector<StockProjectileEvent> projectiles, std::vector<SharedHitEffect> hits,
                                  std::vector<SilkfangTrap> traps) {
@@ -9295,6 +9461,10 @@ void GameBridge::set_spawn_role(bool hosting, bool guest) {
     if (!impl_->active.load()) return;
     const auto role = hosting == guest ? Impl::SpawnRole::idle : hosting ? Impl::SpawnRole::host : Impl::SpawnRole::guest;
     if (impl_->spawn_role != role) {
+        impl_->help_request.reset();
+        impl_->help_approved = 0;
+        impl_->guardian_parties.clear();
+        impl_->guardian_updates.clear();
         impl_->carry_fallen_enabled.store(false);
         impl_->desired_bodies.clear();
         impl_->reported_bodies.clear();

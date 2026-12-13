@@ -72,6 +72,19 @@ inline std::optional<std::size_t> nearest_retry_enemy(const std::vector<EnemyRet
     return best;
 }
 
+/// A lottery can retire the losing site or, in Deep's tutorial, both sites. Reuse an
+/// authored queue first and consider an isolated replacement only when neither exists.
+enum class ForestSite { absent, occupied, queued, waiting };
+enum class ForestRestore { wait, source, sibling, temporary };
+
+inline ForestRestore forest_restore(ForestSite source, ForestSite sibling, bool stopped) {
+    if (source == ForestSite::occupied || sibling == ForestSite::occupied) return ForestRestore::wait;
+    if (source == ForestSite::queued) return ForestRestore::source;
+    if (sibling == ForestSite::queued) return ForestRestore::sibling;
+    if (source == ForestSite::absent && sibling == ForestSite::absent && stopped) return ForestRestore::temporary;
+    return ForestRestore::wait;
+}
+
 /// The Deep Forest lottery has two authored choices. Never infer a sibling from an arbitrary path.
 inline const wchar_t* forest_lottery_peer(std::wstring_view source, std::wstring_view enemy_class) {
     constexpr auto source_a = L"/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Nakikabane_A";

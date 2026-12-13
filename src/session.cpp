@@ -25,6 +25,7 @@ enum class Kind : std::uint8_t {
     enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
     map_event = MapEventOpcode, map_member, throw_launch, throw_stop, throw_bounce, throw_landed,
+    party_life = 0xE1, rescue, guard_start, guard_stop, guard_pose, guard_action,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
     enemy_health = 0xD2, party_roles, party_command, pvp_party_contact, pvp_party_damage
 };
@@ -1257,6 +1258,8 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 }
 
 void Session::on_peer_left(PeerId peer) {
+    if (role_ == SessionRole::host) end_guard(peer);
+    if (peer == host_peer_) { guards_.clear(); approved_rescue_ = 0; }
     clear_throws(peer);
     blocked_since_.erase(peer);
     overloaded_.erase(peer);
@@ -1572,6 +1575,8 @@ std::vector<PeerRestoreResult> Session::take_peer_restore_results() {
 }
 
 void Session::sample_guest_checkpoint(PeerId peer, Guest& guest) {
+    const auto health = peer_health_.find(peer);
+    if (guest.presence.downed || (health != peer_health_.end() && health->second.current <= 0)) return;
     if (guest.checkpoint_state == CheckpointState::failed || guest.pending_restore_serial) return;
     const auto& presence = guest.presence;
     PlayerCheckpoint point{presence.map, presence.level, presence.campaign, presence.pose, guest.vitals};
@@ -1613,6 +1618,10 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
         return;
     }
     if (size > (host_loot ? MaxHostLootPayload : details ? MaxPlayerCheckpointPacket : MaxPacket)) {
+        return;
+    }
+    if (bytes[0] >= static_cast<std::uint8_t>(Kind::party_life) && bytes[0] <= static_cast<std::uint8_t>(Kind::guard_action)) {
+        receive_party_event(peer, bytes, size, reliable);
         return;
     }
     if (throw_packet(static_cast<Kind>(bytes[0]))) {
@@ -1659,7 +1668,7 @@ bool Session::changed(const Pose& old_pose, const Pose& new_pose) {
            dx * dx + dy * dy + dz * dz >= MovementThresholdCm * MovementThresholdCm;
 }
 
-void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot, bool retain_owner_enemies) {
+void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot, bool retain_owner_enemies, bool dead) {
     now_ms_ = now_ms;
     bool restore_expired = false;
     for (auto& [peer, guest] : guests_) {
@@ -1699,8 +1708,17 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
     if (role_ == SessionRole::idle) {
         return;
     }
-    if (player) {
+    const bool same_visit = player && local_.map && player->map == local_.map &&
+                            player->campaign == local_.campaign && player->level == local_.level;
+    const bool stood_up = same_visit && local_.downed && !player->downed;
+    if (dead) {
+        // A dying pawn can vanish between health samples. Publish zero before withdrawing the visit.
+        publish_health(PlayerHealth{0.f, local_health_ ? local_health_->maximum : 1.f});
+        if (local_.map) change_life(0, true);
+        player.reset();
+    } else if (player) {
         publish_health(player->health);
+        if (same_visit && player->downed != local_.downed) change_life(player->downed, false);
     }
     const auto retry_world = retry_enemy_map_.value_or(EnemyMapKey{local_.campaign, local_.map});
     const bool dying_owner = retain_owner_enemies && local_enemy_owner() && player &&
@@ -1723,8 +1741,9 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         return;
     }
     latest_local_pose_ = *pose;
-    if (role_ == SessionRole::guest) latest_local_stock_ = player->stock;
-    if (role_ == SessionRole::host) {
+    const bool can_checkpoint = !player->downed && (!local_health_ || local_health_->current > 0);
+    if (role_ == SessionRole::guest && can_checkpoint) latest_local_stock_ = player->stock;
+    if (role_ == SessionRole::host && can_checkpoint) {
         PlayerCheckpoint point{player->map, player->level, player->campaign, *pose};
         if (valid_checkpoint(point)) {
             point.pose.velocity = {};
@@ -1742,7 +1761,10 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
             local_checkpoint_ = point;
         }
     }
-    if (local_.map != player->map || local_.level != player->level || local_.campaign != player->campaign) {
+    if (!same_visit) {
+        // A join or a completed restore can be the first observation of a downed pawn.
+        local_.downed = player->downed;
+        local_.downed_since = now_ms_;
         change_map(player->map, *pose, player->level, player->campaign);
         publish_local_assets(player->appearance_assets);
         publish_local_details(*player);
@@ -1758,6 +1780,12 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
             (!local_health_ || local_health_->current > 0.0f) &&
             (!found->second.host_claim_at || now_ms >= found->second.host_claim_at))
             reconcile_enemy_maps(); // A source without a verified placement must not block the host indefinitely.
+    }
+    if (stood_up && can_checkpoint && role_ == SessionRole::guest) {
+        // Establish the first living checkpoint even if the rescued player stays put.
+        send_local_pose(*pose, true);
+        last_motion_ms_ = now_ms;
+        pending_settlement_ = has_velocity(*pose);
     }
     publish_local_assets(player->appearance_assets);
     publish_local_details(*player);
@@ -1791,6 +1819,11 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot,
                          bool retain_owner_enemies) {
     const MapId prior_map = local_.map;
+    approved_rescue_ = 0;
+    if (!map) local_.downed = 0;
+    local_.rescue_sent = false;
+    if (role_ == SessionRole::guest) guards_.clear();
+    else if (map) end_guard(local_id_);
     clear_throws(local_id_);
     local_.flights = {};
     throw_events_.clear();
@@ -1837,12 +1870,16 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     local_.companion_detail_revisions = {};
     companion_motion_ms_ = now_ms_;
     companion_settle_at_.fill(0);
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [this, holding, returning](const Pending& pending) {
+    // On death, the guest's final roster precedes its life notice. The host in turn has
+    // already queued a guard baseline for every survivor. Keep both until delivery.
+    const bool guarding = !map && (guards_.count(local_id_) ||
+        (role_ == SessionRole::guest && local_health_ && local_health_->current <= 0));
+    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [this, holding, returning, guarding](const Pending& pending) {
         const auto kind = static_cast<Kind>(pending.packet.bytes.front());
         return kind == Kind::peer_teleport || pvp_intent(kind) || pvp_receipt(kind) ||
                (role_ == SessionRole::guest && (kind == Kind::owned_enemy ||
                     (kind == Kind::map_event && !(holding && queued_event(pending.packet, Kind::loot_grant))))) ||
-               (pending.subject == local_id_ && companion_packet(kind));
+               (!guarding && pending.subject == local_id_ && companion_packet(kind));
     }), outbox_.end());
     pending_settlement_ = has_velocity(pose);
     if (role_ == SessionRole::host) {
@@ -1869,6 +1906,7 @@ void Session::send_map() {
         append(bytes, local_.level);
         append(bytes, static_cast<std::uint8_t>(local_.campaign));
         append_player_pose(bytes, local_.pose);
+        if (local_.downed) append(bytes, local_.downed); // No additional bytes on ordinary visits.
     } else if (retry_enemy_map_) {
         append(bytes, assigned_enemy_generation_); // Only the current delegated owner can reserve this assignment.
     }
@@ -1914,7 +1952,8 @@ void Session::send_local_pose(const Pose& pose, bool reliable) {
         append(bytes, local_.epoch);
         append(bytes, local_.sequence);
         append_player_pose(bytes, local_.pose);
-        enqueue(host_peer_, reliable, std::move(bytes), local_id_);
+        // A downed pose must not overtake the reliable life transition and become a checkpoint.
+        enqueue(host_peer_, reliable || local_.downed, std::move(bytes), local_id_);
     }
 }
 
@@ -2162,6 +2201,7 @@ void Session::send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subj
         }
         const auto recipient = guests_.find(viewer);
         if (recipient != guests_.end() && recipient->second.presence.campaign == presence.campaign) {
+            if (presence.downed) send_life(viewer, viewer_epoch, subject, appearance, presence.downed);
             for (std::size_t slot = 0; slot < presence.companions.size(); ++slot) {
                 if (presence.companions[slot].stock_id) send_companions(viewer, viewer_epoch, subject, presence, appearance, slot, true);
             }
@@ -2340,6 +2380,7 @@ void Session::publish_health(std::optional<PlayerHealth> health) {
 }
 
 void Session::publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t now_ms) {
+    if (local_.downed || (local_health_ && local_health_->current <= 0)) return;
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || !report_vitals_ || now_ms < next_vitals_ms_ ||
         !vitals || vitals == reported_vitals_ || !valid_player_vitals(*vitals)) {
         return;
@@ -2352,6 +2393,7 @@ void Session::publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t n
 }
 
 void Session::publish_checkpoint_details(const LocalPlayer& player, std::uint64_t now_ms) {
+    if (player.downed || (local_health_ && local_health_->current <= 0)) return;
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || active_peer_restore_ ||
         !report_checkpoint_details_) return;
     if (details_epoch_ != local_.epoch) {
@@ -4290,6 +4332,7 @@ std::vector<SilkfangTrap> Session::take_silkfang_traps() {
 }
 
 #include "player_throw_session.inc"
+#include "party_session.inc"
 
 bool Session::can_queue_projectiles(std::size_t viewers, bool spawning) const {
     const auto queued = std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& message) {
@@ -5145,6 +5188,11 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         }
         return;
     }
+    const auto can_checkpoint = [&] {
+        const auto status = peer_health_.find(peer);
+        return !guest.presence.downed && (status == peer_health_.end() || status->second.current > 0);
+    };
+    if ((kind == Kind::vitals || kind == Kind::player_details) && !can_checkpoint()) return;
     if (kind == Kind::vitals) {
         PlayerVitals vitals{}; // The authenticated connection identifies the guest.
         if (guest.checkpoint_state == CheckpointState::writable && reliable && read_vitals(reader, vitals)) {
@@ -5192,8 +5240,11 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             return;
         }
         std::uint32_t retry_generation{};
-        if (!reader.empty()) {
-            if (next.map || !reader.read(retry_generation) || !retry_generation || !reader.empty()) return;
+        if (next.map && !reader.empty()) {
+            if (!reader.read(next.downed) || !next.downed || !reader.empty()) return;
+            next.downed_since = now_ms_;
+        } else if (!reader.empty()) {
+            if (!reader.read(retry_generation) || !retry_generation || !reader.empty()) return;
             const auto map = enemy_maps_.find({guest.presence.campaign, guest.presence.map});
             if (map == enemy_maps_.end() || map->second.owner != peer || map->second.owner_epoch != guest.presence.epoch ||
                 map->second.generation != retry_generation) {
@@ -5218,9 +5269,10 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             [peer](const auto& pending) { return pending.peer == peer; }), loot_claims_.end());
         mining_completions_.erase(std::remove_if(mining_completions_.begin(), mining_completions_.end(),
             [peer](const auto& pending) { return pending.peer == peer; }), mining_completions_.end());
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
+        const bool guarding = !next.map && guards_.count(peer);
+        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer, guarding](const Pending& pending) {
             const auto opcode = queued_kind(pending.packet.bytes);
-            return (companion_packet(opcode) && (pending.subject == peer || pending.packet.peer == peer)) ||
+            return (companion_packet(opcode) && ((!guarding && pending.subject == peer) || pending.packet.peer == peer)) ||
                    (pvp_receipt(opcode) && pending.subject == peer) ||
                    (pending.packet.peer == peer &&
                     (enemy_packet(opcode) || opcode == Kind::motion_batch || opcode == Kind::enemy_owner || opcode == Kind::map_event ||
@@ -5230,6 +5282,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
                      opcode == Kind::peer_heal || opcode == Kind::mod_channel ||
                      loot_packet(opcode) || projectile_packet(opcode)));
         }), outbox_.end());
+        if (next.map) end_guard(peer);
         guest.presence = next;
         guest.appearance = next.map ? advance(appearance_counter_) : 0;
         guest.enemy_revision = 0;
@@ -5253,6 +5306,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         }
         sample_guest_checkpoint(peer, guest);
         refresh_visibility(peer, prior_map, prior_appearance, next, guest.appearance);
+        for (const auto& [owner, party] : guards_) send_guard(peer, next, owner, party);
         for (const auto& record : bodies_) {
             if (next.map == record.body.map && next.campaign == record.body.campaign && now_ms_ < record.expires)
                 send_bird_body(peer, next.epoch, record.body, static_cast<std::uint32_t>(record.expires - now_ms_));
@@ -5273,10 +5327,11 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         guest.presence.pose = pose;
         guest.pose_at = now_ms_;
         guest.pose_confirmed = reliable;
-        if (guest.checkpoint_state == CheckpointState::awaiting_sample) {
+        if (guest.checkpoint_state == CheckpointState::awaiting_sample || !guest.checkpoint ||
+            guest.checkpoint->map != guest.presence.map || guest.checkpoint->campaign != guest.presence.campaign ||
+            guest.checkpoint->level != guest.presence.level) {
             sample_guest_checkpoint(peer, guest);
-        } else if (guest.checkpoint && guest.checkpoint->map == guest.presence.map &&
-            guest.checkpoint->level == guest.presence.level && guest.checkpoint->campaign == guest.presence.campaign) {
+        } else if (can_checkpoint() && guest.checkpoint_state == CheckpointState::writable && !guest.pending_restore_serial) {
             guest.checkpoint->pose = pose;
             guest.checkpoint->pose.velocity = {};
         }
@@ -5350,10 +5405,10 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         if (reader.empty()) {
             admitted_ = received_join_ = true;
             report_checkpoint_details_ = true;
+            // Zero HP must reach the host before the first map can seed a reconnect checkpoint.
+            if (local_health_ && local_health_->current <= 0) send_health(host_peer_, local_id_, local_health_);
             send_map();
-            if (local_health_) {
-                send_health(host_peer_, local_id_, local_health_);
-            }
+            if (local_health_ && local_health_->current > 0) send_health(host_peer_, local_id_, local_health_);
         } else if (const auto checkpoint = read_checkpoint(reader)) {
             restore_ = checkpoint;
             report_vitals_ = !checkpoint->vitals;
@@ -5589,8 +5644,11 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         return;
     }
     if (companion_packet(kind)) {
-        if (found == replicas_.end() || found->second.epoch != appearance) return;
-        auto& presence = found->second;
+        const auto guard = guards_.find(subject);
+        auto* current = guard != guards_.end() && guard->second.appearance == appearance ? &guard->second.actors :
+            found != replicas_.end() && found->second.epoch == appearance ? &found->second : nullptr;
+        if (!current) return;
+        auto& presence = *current;
         if (kind == Kind::companion_roster && reliable) {
             std::uint8_t slot{};
             if (read_companion_slot(reader, presence.companions, presence.companion_revisions, slot)) {
@@ -5720,14 +5778,15 @@ std::vector<RemotePlayer> Session::visible_remotes() const {
             players.push_back({peer, local_.map, guest.presence.pose, guest.appearance, guest.presence.sequence,
                                guest.presence.appearance_assets, guest.presence.held_item,
                                guest.presence.action_animation, guest.presence.effects, guest.presence.locomotion_animation,
-                               alive(peer), guest.presence.campaign == local_.campaign ? guest.presence.companions : CompanionRoster{}});
+                               alive(peer), !guards_.count(peer) && guest.presence.campaign == local_.campaign ? guest.presence.companions : CompanionRoster{},
+                               guest.presence.campaign == local_.campaign ? guest.presence.downed : 0});
         }
     }
     for (const auto& [peer, presence] : replicas_) {
         if (presence.map == local_.map) {
             players.push_back({peer, local_.map, presence.pose, presence.epoch, presence.sequence,
                                presence.appearance_assets, presence.held_item, presence.action_animation,
-                               presence.effects, presence.locomotion_animation, alive(peer), presence.companions});
+                               presence.effects, presence.locomotion_animation, alive(peer), guards_.count(peer) ? CompanionRoster{} : presence.companions, presence.downed});
         }
     }
     return players;

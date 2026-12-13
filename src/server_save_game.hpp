@@ -44,6 +44,46 @@ inline std::wstring server_save_slot(PeerId local, PeerId host, std::uint64_t se
 /// Commands submitted by the session pump and serviced on Unreal's game thread.
 enum class ServerSaveOperation { launch, persist, duplicate, return_title };
 
+/// Coalesce native saves within a single world visit. A successful stock SaveGame also satisfies a request.
+class ServerSaveSchedule {
+public:
+    enum class Reason { none, arrival, balloon };
+
+    void enter(std::uint64_t now) {
+        *this = {};
+        pending_ = Reason::arrival;
+        due_ = now + 1000; // Allow possession, admission and the stock arrival autosave to finish first.
+    }
+
+    void begin_balloon() { saved_during_use_ = false; }
+
+    void end_balloon(std::uint64_t now, bool cancelled) {
+        if (cancelled || saved_during_use_) return;
+        pending_ = Reason::balloon;
+        due_ = now + 250; // Queue outside the ability's callback, after stock input and HUD restoration.
+    }
+
+    void written(std::uint64_t now) {
+        pending_ = Reason::none;
+        saved_during_use_ = true;
+        quiet_until_ = now + 1000;
+    }
+
+    bool allow_periodic(std::uint64_t now) const { return pending_ == Reason::none && now >= quiet_until_; }
+
+    /// Keep a deferred request armed while a transition, other save or unavailable pawn prevents the write.
+    Reason poll(std::uint64_t now) {
+        if (pending_ == Reason::none || now < due_) return Reason::none;
+        due_ = now + 1000;
+        return pending_;
+    }
+
+private:
+    Reason pending_{};
+    std::uint64_t due_{}, quiet_until_{};
+    bool saved_during_use_{};
+};
+
 struct ServerSaveCommand {
     ServerSaveOperation operation{};
     std::wstring slot; ///< Dedicated source or launch slot.
@@ -53,7 +93,7 @@ struct ServerSaveCommand {
     std::uint64_t request{}; ///< Correlates the asynchronous result.
     std::wstring character_name{}; ///< Local suggestion for the first Deep character on this server.
 
-    /// Only periodic writes may be skipped. A switch must always receive its flush result.
+    /// Only automatic writes may be deferred. A switch must always receive its flush result.
     bool automatic() const noexcept { return operation == ServerSaveOperation::persist && !request; }
 };
 

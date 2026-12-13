@@ -1372,6 +1372,10 @@ inline constexpr bool large_player_checkpoint_packet(std::uint8_t opcode, bool f
     return from_host ? opcode == PlayerJoinOpcode || opcode == PlayerRestoreOpcode : opcode == PlayerDetailsOpcode;
 }
 
+inline constexpr std::uint64_t RescueWindowMs = 10000;
+inline constexpr float RescueHealth = 30.f;
+inline constexpr float RescueRadius = 180.f; ///< Unreal units, measured from pawn to pawn.
+
 /// Snapshot of the local controlled pawn.
 struct LocalPlayer {
     MapId map{}; ///< Current playable map.
@@ -1388,6 +1392,7 @@ struct LocalPlayer {
     CompanionRoster companions{}; ///< Stock supporters owned by this player's current map visit.
     std::shared_ptr<const PlayerStockCheckpoint> stock{}; ///< Latest native persistent player data.
     std::optional<PlayerLiveCheckpoint> live{}; ///< Live conditions and movement observations.
+    std::uint32_t downed{}; ///< Nonzero only for this specific knockdown on the controlled pawn.
 };
 
 /// Durable player location and optional native stats. Resuming clears velocity.
@@ -1415,6 +1420,7 @@ struct RemotePlayer {
     std::shared_ptr<const std::string> locomotion_animation{}; ///< Peer-selected stock BlendSpace key or directional clip.
     bool combat_alive{true}; ///< Derived from authenticated health already sent for this peer.
     CompanionRoster companions{}; ///< Stock supporters from this exact authenticated appearance.
+    std::uint32_t downed{}; ///< Current rescue window, bound to this visit.
 };
 
 } // namespace abyss

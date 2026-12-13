@@ -7153,8 +7153,318 @@ void mod_channel_isolation() {
             !host_mailbox.poll(reopened), "the reopened channel rejects traffic from its retired generation");
 }
 
+// Use a supported Deep map so the real checkpoint and enemy-ownership paths participate.
+LocalPlayer rescue_player(float x, std::uint32_t token = 0) {
+    auto player = sample(First, x);
+    player.campaign = Campaign::deep;
+    player.level = 1;
+    player.downed = token;
+    player.health = PlayerHealth{token ? RescueHealth : 85.f, 100.f};
+    player.vitals = PlayerVitals{player.health->current, 64.f, 77.f};
+    return player;
+}
+
+// A host, guest or second guest can help a nearby teammate. The owner still controls the original pawn.
+void rescues_teammate(PeerId victim, PeerId helper) {
+    Network net{A, B};
+    for (auto& [peer, session] : net.sessions) session.update(rescue_player(0), 0);
+    net.flush();
+    auto& down = net.sessions[victim];
+    auto& rescuer = net.sessions[helper];
+    const auto before = visible(rescuer, victim);
+    require(before && !before->downed, "rescuer sees a living teammate before the knockdown");
+    down.update(rescue_player(80, 17), 100);
+    net.flush();
+    for (auto& [peer, session] : net.sessions) {
+        if (peer == victim) continue;
+        const auto seen = visible(session, victim);
+        const auto hp = health_of(session, victim);
+        require(seen && seen->downed == 17 && hp && hp->current == 30,
+                "both remaining teammates see the same 30 HP rescue window");
+    }
+    bool found{};
+    for (const auto& [peer, saved] : net.sessions[Host].checkpoints()) {
+        if (peer != victim) continue;
+        found = true;
+        require(saved.pose.x == 0 && (!saved.vitals || saved.vitals->health == 85),
+                "downed pose and provisional HP cannot overwrite the last living checkpoint");
+    }
+    require(found, "last living player checkpoint is retained through a knockdown");
+    require(!down.request_rescue(victim, before->appearance, 17) &&
+            !rescuer.request_rescue(victim, before->appearance + 1, 17) &&
+            !rescuer.request_rescue(victim, before->appearance, 99),
+            "reject self, wrong appearance and stale knockdown requests");
+    require(rescuer.request_rescue(victim, before->appearance, 17), "request a nearby rescue");
+    net.flush();
+    require(down.take_rescue() == 17 && !down.take_rescue(), "only the victim receives one approval");
+    for (auto& [peer, session] : net.sessions) {
+        if (peer == victim) continue;
+        require(!session.take_rescue(), "a helper cannot receive the victim's rescue");
+        session.request_rescue(victim, before->appearance, 17);
+    }
+    net.flush();
+    require(!down.take_rescue(), "competing helpers cannot grant another rescue for the same knockdown");
+    down.update(rescue_player(80), 200);
+    net.flush();
+    const auto recovered = visible(rescuer, victim);
+    const auto hp = health_of(rescuer, victim);
+    require(recovered && !recovered->downed && recovered->appearance == before->appearance &&
+            hp && hp->current == 85, "reviving updates HP and ends the rescue window without changing visits");
+}
+
+// Delayed input must still match the host's current world, reach, appearance and deadline.
+void rejects_invalid_rescues() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& witness = net.sessions[B];
+    host.update(rescue_player(0), 0);
+    guest.update(rescue_player(0), 0);
+    witness.update(rescue_player(0), 0);
+    net.flush();
+    host.update(rescue_player(0, 17), 100);
+    net.flush();
+    const auto remote = visible(guest, Host);
+    require(remote && guest.request_rescue(Host, remote->appearance, 17), "queue guest rescue before a range change");
+    const auto request = take(guest);
+    require(request.reliable, "rescue intent travels reliably");
+    guest.update(rescue_player(RescueRadius + 20), 300);
+    net.flush();
+    require(!guest.request_rescue(Host, remote->appearance, 17), "far helper cannot start a rescue");
+    deliver(host, A, request);
+    require(!host.take_rescue(), "host checks current helper distance again before approval");
+    guest.update(rescue_player(0, 18), 500);
+    net.flush();
+    deliver(host, A, request);
+    require(!host.take_rescue() && !guest.request_rescue(Host, remote->appearance, 17),
+            "another injured player cannot act as a helper");
+    guest.update(rescue_player(0), 700);
+    net.flush();
+    deliver(host, B + 100, request);
+    require(!host.take_rescue(), "unknown connection cannot authorize a rescue");
+    host.update(rescue_player(0, 17), 100 + RescueWindowMs);
+    deliver(host, A, request);
+    require(!host.take_rescue(), "the rescue deadline is exclusive at exactly ten seconds");
+    host.update(rescue_player(0), 11000);
+    host.update(rescue_player(0, 19), 11200);
+    net.flush();
+    deliver(host, A, request);
+    require(!host.take_rescue(), "old request cannot rescue a second knockdown in the same visit");
+    require(guest.request_rescue(Host, remote->appearance, 19), "new knockdown is eligible");
+    const auto before_travel = take(guest);
+    guest.update(std::nullopt, 11300);
+    guest.update(rescue_player(0), 11400);
+    net.flush();
+    deliver(host, A, before_travel);
+    require(!host.take_rescue(), "a stale helper visit cannot act after returning to the same map");
+}
+
+std::optional<RemotePlayer> guarding(const Session& session, PeerId owner) {
+    for (const auto& party : session.orphaned_parties()) if (party.peer == owner) return party;
+    return {};
+}
+
+// The guest revalidates both its own deadline and the session's current visit on delivery.
+void validates_rescue_receipt() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(rescue_player(0), 0);
+    guest.update(rescue_player(0), 0);
+    net.flush();
+    const auto request = [&](std::uint32_t token, std::uint64_t now) {
+        guest.update(rescue_player(0, token), now);
+        net.flush();
+        const auto row = visible(host, A);
+        require(row && host.request_rescue(A, row->appearance, token), "host approves the current guest knockdown");
+        const auto receipt = take(host);
+        require(receipt.reliable && receipt.peer == A, "rescues are reliable and addressed to only the victim");
+        return receipt;
+    };
+    const auto first = request(17, 100);
+    deliver(guest, B, first);
+    require(!guest.take_rescue(), "guests may only accept approval from their own host");
+    deliver(guest, Host, first);
+    require(guest.take_rescue() == 17, "matching authoritative rescue accepted");
+    deliver(guest, Host, first);
+    require(!guest.take_rescue(), "a repeated approval cannot revive the same knockdown twice");
+    guest.update(rescue_player(0), 200);
+    net.flush();
+    const auto delayed = request(18, 300);
+    guest.update(rescue_player(0, 18), 300 + RescueWindowMs);
+    deliver(guest, Host, delayed);
+    require(!guest.take_rescue(), "receipt at the guest's own expiry cannot restore a dead player");
+    guest.update(std::nullopt, 10400, false, false, true);
+    guest.update(rescue_player(0), 10500);
+    net.flush();
+    const auto replacement = request(18, 10600);
+    deliver(guest, Host, delayed);
+    require(!guest.take_rescue(), "a new pawn cannot accept a delayed approval even when the token was reused");
+    deliver(guest, Host, replacement);
+    require(guest.take_rescue() == 18, "the new pawn can accept its own approval");
+}
+
+// Exercise both a lobby-host death and the death of a normal guest with two surviving players.
+void companions_guard_survivors(PeerId fallen) {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& victim = net.sessions[fallen];
+    auto& observer = net.sessions[B];
+    auto owner = rescue_player(5);
+    owner.companions[0] = companion(2, 9, 20);
+    owner.companions[2] = companion(1, 28, 40);
+    for (auto& [peer, session] : net.sessions) session.update(peer == fallen ? owner : rescue_player(0), 0);
+    net.flush();
+    const auto original = visible(observer, fallen);
+    require(original && original->companions[0].stock_id == 2, "party exists before its owner dies");
+    const bool owns = victim.local_enemy_owner();
+    victim.update(std::nullopt, 200, false, owns, true);
+    net.flush();
+    for (auto& [peer, session] : net.sessions) {
+        if (peer == fallen) continue;
+        const auto hp = health_of(session, fallen);
+        const auto party = guarding(session, fallen);
+        require(hp && hp->current == 0 && hp->maximum == 100 && !visible(session, fallen),
+                "final death zeros the owner's HUD before retiring the pawn");
+        require(party && !party->combat_alive && party->appearance == original->appearance &&
+                party->companions[0].instance == 9 && party->companions[2].instance == 28 &&
+                !party->companions[1].stock_id, "the same sparse guard roster remains with both survivors");
+    }
+    require(victim.orphaned_parties().empty(), "owner never receives a guard copy of its own party");
+    auto& simulator = fallen == Host ? net.sessions[A] : host;
+    require(simulator.local_enemy_owner(), "a living map owner simulates the remaining companions");
+    auto parties = simulator.orphaned_parties();
+    require(parties.size() == 1, "one guard party per dead owner");
+    auto& guard = parties.front().companions[0];
+    guard.pose.x = 130;
+    auto action = std::make_shared<ActionAnimation>();
+    action->asset = "/Game/MadeInAbyss/Characters/Test/Animations/A_Attack.A_Attack";
+    action->instance = 7;
+    action->clip_end = 1.f;
+    guard.action_animation = action;
+    simulator.update_guards(parties);
+    net.flush();
+    auto moving = guarding(observer, fallen);
+    require(moving && moving->companions[0].pose.x == 130 && moving->companions[0].action_animation &&
+            moving->companions[0].action_animation->instance == 7, "simulator motion and attack reach the other survivor");
+    auto elsewhere = rescue_player(0);
+    elsewhere.map = Second;
+    elsewhere.level = 2;
+    observer.update(elsewhere, 300);
+    net.flush();
+    require(observer.orphaned_parties().empty(), "different maps never see a stale guard party");
+    observer.update(rescue_player(0), 400);
+    net.flush();
+    const auto rejoined = guarding(observer, fallen);
+    require(rejoined && rejoined->companions[0].pose.x == 130 && rejoined->companions[2].instance == 28,
+            "a rejoining observer receives the current party baseline");
+    owner.health = PlayerHealth{100, 100};
+    victim.update(owner, 500);
+    net.flush();
+    const auto returned = visible(observer, fallen);
+    require(returned && returned->appearance != original->appearance && returned->companions[0].instance == 9 &&
+            health_of(observer, fallen) == owner.health && observer.orphaned_parties().empty() &&
+            simulator.orphaned_parties().empty(), "respawn returns companions to their owner without duplicates");
+    simulator.update_guards(parties);
+    net.flush();
+    require(observer.orphaned_parties().empty() && visible(observer, fallen)->companions[0].pose.x == 20,
+            "obsolete guard motion cannot replace the restored owner's party");
+    victim.update(std::nullopt, 600, false, victim.local_enemy_owner(), true);
+    net.flush();
+    require(guarding(observer, fallen).has_value(), "a second death creates a fresh guard lease");
+    if (fallen == Host) observer.on_peer_left(Host);
+    else host.on_peer_left(fallen);
+    net.flush();
+    require(observer.orphaned_parties().empty(), "disconnect releases guards even before the owner respawns");
+}
+
+// Withdraw a party's owner before an observer's queued companion baseline has drained.
+void guard_survives_pending_baseline(PeerId fallen, bool pending_at_sender = false) {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& victim = net.sessions[fallen];
+    auto& observer = net.sessions[B];
+    auto owner = rescue_player(10);
+    for (auto& [peer, session] : net.sessions) session.update(owner, 0);
+    net.flush();
+    owner.companions[1] = companion(2, 35, 40);
+    victim.update(owner, 100);
+    if (fallen != Host && !pending_at_sender) while (victim.next_packet()) deliver(host, fallen, take(victim));
+    const auto before = visible(observer, fallen);
+    require((pending_at_sender ? victim : host).next_packet() && before && !before->companions[1].stock_id,
+            "the changed companion has not reached the observer yet");
+    victim.update(std::nullopt, 200, false, victim.local_enemy_owner(), true);
+    if (fallen != Host) while (victim.next_packet()) deliver(host, fallen, take(victim));
+    net.flush();
+    const auto party = guarding(observer, fallen);
+    require(party && party->companions[1].instance == 35 && party->companions[1].assets &&
+            party->companions[1].pose.x == 40 && !visible(observer, fallen),
+            "retiring the owner cannot discard the queued guard baseline");
+}
+
+// A player may already be down when Steam admission completes or a new map becomes playable.
+void admission_respects_knockdown() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& observer = net.sessions[B];
+    const auto checkpoint = [&](PeerId who) -> std::optional<PlayerCheckpoint> {
+        for (const auto& [peer, point] : host.checkpoints()) if (peer == who) return point;
+        return {};
+    };
+    host.update(rescue_player(0, 16), 0);
+    guest.update(rescue_player(40, 17), 0);
+    observer.update(rescue_player(80), 0);
+    net.flush();
+    require(!checkpoint(Host) && !checkpoint(A) && checkpoint(B),
+            "the first observation of a downed host or guest is never a checkpoint");
+    const auto down_host = visible(observer, Host);
+    const auto down_guest = visible(observer, A);
+    require(down_host && down_host->downed == 16 && down_guest && down_guest->downed == 17,
+            "late admission preserves the rescue state on both host and guest");
+    guest.update(rescue_player(125, 17), 600);
+    while (guest.next_packet()) {
+        const auto movement = take(guest);
+        require(movement.reliable, "downed motion cannot race the life transition");
+        deliver(host, A, movement);
+    }
+    net.flush();
+    require(!checkpoint(A), "downed movement cannot seed a position or vitals during admission");
+    guest.update(rescue_player(125), 800);
+    host.update(rescue_player(0), 800);
+    net.flush();
+    const auto recovered = checkpoint(A);
+    require(checkpoint(Host) && recovered && recovered->pose.x == 125 && recovered->vitals &&
+            recovered->vitals->health == 85, "stationary living players resume checkpointing after recovery");
+    auto away = rescue_player(950, 23);
+    away.map = Second;
+    away.level = 2;
+    guest.update(away, 2000);
+    net.flush();
+    const auto retained = checkpoint(A);
+    require(retained && retained->map == First && retained->pose.x == 125 && retained->vitals &&
+            retained->vitals->health == 85, "a downed second-map entry preserves the previous living checkpoint");
+    guest.update(away, 2050, false, guest.local_enemy_owner(), true);
+    guest.update(away, 2080, false, false, true);
+    net.flush();
+    require(checkpoint(A) && checkpoint(A)->map == First && !visible(host, A) &&
+            health_of(host, A) && health_of(host, A)->current == 0,
+            "a stale positive pawn sample cannot republish a confirmed dead guest during retry");
+}
+
 // Runs the focused multiplayer protocol and routing checks.
 int main() {
+    guard_survives_pending_baseline(Host);
+    guard_survives_pending_baseline(A);
+    guard_survives_pending_baseline(A, true);
+    admission_respects_knockdown();
+    rescues_teammate(Host, A);
+    rescues_teammate(A, Host);
+    rescues_teammate(A, B);
+    rejects_invalid_rescues();
+    validates_rescue_receipt();
+    companions_guard_survivors(Host);
+    companions_guard_survivors(A);
     mod_channel_transport();
     mod_channel_mailbox_backpressure();
     mod_channel_isolation();

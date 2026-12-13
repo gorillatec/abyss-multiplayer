@@ -66,7 +66,12 @@ public:
 
     /// Samples the local player at a monotonic millisecond timestamp.
     void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false,
-                bool retain_owner_enemies = false);
+                bool retain_owner_enemies = false, bool dead = false);
+    /// Only a living, nearby teammate can ask the host to revive this specific visit.
+    bool request_rescue(PeerId target, std::uint32_t appearance, std::uint32_t token);
+    std::uint32_t take_rescue();
+    std::vector<RemotePlayer> orphaned_parties() const;
+    void update_guards(const std::vector<RemotePlayer>& parties);
 
     /// Advances each registered add-on's same-map handshake and lease.
     void set_mod_channels(const std::set<ModChannelKey>& channels);
@@ -233,6 +238,9 @@ private:
     struct Presence {
         MapId map{};
         std::uint32_t epoch{};
+        std::uint32_t downed{};
+        std::uint64_t downed_since{};
+        bool rescue_sent{};
         std::uint16_t sequence{};
         Pose pose{};
         std::uint32_t level{}; // Native map number, when travel is supported.
@@ -569,6 +577,21 @@ private:
     std::vector<PvpStrike> pvp_strikes_; // Host checks contacts live. Guests receive only their approved damage.
 
     /// One local presence, host-side guests, and rendered remote presences on guests.
+    struct GuardParty {
+        Presence actors;
+        std::uint32_t appearance{};
+        std::uint64_t sent_at{};
+    };
+    std::map<PeerId, GuardParty> guards_;
+    std::uint32_t approved_rescue_{};
+    void change_life(std::uint32_t token, bool dead);
+    void begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance);
+    void end_guard(PeerId peer);
+    void send_guard(PeerId viewer, const Presence& viewer_state, PeerId peer, const GuardParty& party);
+    void send_life(PeerId viewer, std::uint32_t visit, PeerId subject, std::uint32_t appearance, std::uint32_t token);
+    bool approve_rescue(PeerId sender, PeerId target, std::uint32_t appearance, std::uint32_t token);
+    void receive_party_event(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    void relay_guard(PeerId sender, PeerId peer, GuardParty& party, std::size_t slot, bool action);
     Presence local_{};
     std::map<PeerId, Guest> guests_;
     // Only the active delegated owner tracks per-viewer combat cooldowns and reliable loot delta bases.

@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.135");
+        ModVersion = STR("0.1.136");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -187,8 +187,8 @@ public:
                 }
             }
         }
-        if (role_ == SessionRole::guest && !game_.menu_open() && !menu) {
-            if (loot) game_.request_loot(false);
+        if (role_ != SessionRole::idle && !game_.menu_open() && !menu) {
+            if (loot && role_ == SessionRole::guest) game_.request_loot(false);
             if (interact) game_.request_loot(true);
         }
 
@@ -265,7 +265,8 @@ public:
         // Settle native awards before a death changes the map owner or invalidates a claim.
         if (retry.enemy_map || session_.host_loot_suspended()) send_loot_grants();
         for (const auto& body : game_.take_bird_bodies()) session_.report_bird_body(body);
-        session_.update(local, now, retry.host_loot, retry.enemy_map != 0);
+        session_.update(local, now, retry.host_loot, retry.enemy_map != 0, retry.dead);
+        game_.exchange_party(session_);
         for (const auto& event : game_.exchange_throws(session_.take_throws())) session_.publish_throw(event);
         if (session_.pvp_enabled()) {
             if (pvp_contact && session_.submit_pvp_contact(*pvp_contact)) game_.accept_pvp_contact(*pvp_contact);
@@ -331,7 +332,7 @@ public:
         if (role_ != SessionRole::idle && now >= next_native_save_) {
             next_native_save_ = now + NativeSaveIntervalMs;
             save_hosted_runtime(now);
-            if (local) persist_native_save();
+            if (local && !local->downed && !retry.dead) persist_native_save();
         }
         if (session_.overflowed()) {
             write_log("Leaving because the reliable session queue exhausted its capacity.");
@@ -555,6 +556,7 @@ private:
             }
             if (result->operation == ServerSaveOperation::persist && !result->request) {
                 if (!result->success) write_log("Could not write the current multiplayer world to its native save.");
+                else next_checkpoint_ = 0; // Commit the corresponding party positions on this pump.
                 continue;
             }
             if (!pending_server_save_ || result->request != pending_server_save_->request) continue;
@@ -607,7 +609,12 @@ private:
     /// Persists the currently loaded multiplayer slot without touching any numbered game save.
     bool persist_native_save() {
         if (!game_.server_save_active() || pending_server_save_ || restoring_ || returning_) return false;
-        if (game_.request_server_save({ServerSaveOperation::persist, {}, {}, Campaign::unknown, false, 0})) return true;
+        const auto local = transport_.local_id();
+        const auto owner = role_ == SessionRole::host ? local : guest_host_;
+        const auto server = hosted_ ? hosted_->id : transport_.lobby_server_id();
+        const auto slot = server_save_slot(local, owner, server);
+        if (slot.empty() || (role_ == SessionRole::guest && !guest_save_ready_)) return false;
+        if (game_.request_server_save({ServerSaveOperation::persist, slot, {}, Campaign::unknown, false, 0})) return true;
         write_log("Could not queue a native multiplayer save.");
         return false;
     }
@@ -989,7 +996,7 @@ private:
             protected_checkpoints_.clear();
             checkpoint_error_ = false;
             next_checkpoint_ = 0;
-            next_native_save_ = 0;
+            next_native_save_ = next_update_ + NativeSaveIntervalMs; // The game thread handles the settled map entry.
             role_ = role;
             hosted_.reset();
             hosted_since_ = 0;
@@ -1086,6 +1093,7 @@ private:
         if (map == 0) {
             write_log("Local map unavailable during travel or outside gameplay.");
         } else {
+            next_checkpoint_ = 0;
             char line[96];
             std::snprintf(line, sizeof(line), "Local map key: %llu",
                           static_cast<unsigned long long>(map));

@@ -209,6 +209,8 @@ bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
     return std::find(entries, entries + count, actor) != entries + count;
 }
 
+#include "bird_handoff.inc"
+
 /// Finds only the native world creature's owner, excluding stock story or sequence actors.
 AActor* silkfang_enemy_spawner(AActor* actor, UWorld* world) {
     if (!usable(actor) || actor->GetClassPrivate()->GetPathName() != SilkfangClass ||
@@ -288,7 +290,8 @@ bool specialized_resident(UObject* spawner, AActor* resident, UWorld* world) {
 /// Resident admission is deliberately separate from permission to execute the spawner.
 bool shared_resident_source(UObject* spawner, AActor* resident, UWorld* world) {
     return ordinary_spawner(spawner, world) ||
-        (resident->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass && forest_corpse_weeper_spawner(spawner, world)) ||
+        (resident->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass &&
+            (forest_handoff.owns(spawner) || forest_corpse_weeper_spawner(spawner, world))) ||
         specialized_resident(spawner, resident, world);
 }
 

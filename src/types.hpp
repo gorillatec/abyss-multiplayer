@@ -450,10 +450,18 @@ inline StockSpawnerPlacement stock_spawner_placement(std::wstring_view name) {
 }
 
 /// Custom spawners keep their own timers, selection and event callbacks. Only share an existing resident.
-enum class ResidentSpawner { none, simple, blueprint, kassho, reinforcement };
+enum class ResidentSpawner { none, simple, blueprint, kassho, reinforcement, qte };
 
-/// Stock patrol and sleep montages that can run indefinitely. Combat and QTE clips must finish first.
+/// The exit is already retiring. Suspending its local duplicate must not request another spawn.
+inline constexpr std::wstring_view CroakerExit =
+    L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Exit.AM_1190_Exit";
+inline constexpr std::wstring_view CroakerEnter =
+    L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Enter.AM_1190_Enter";
+
+/// Stock noncombat poses, including the entry and retreat of a roaming Croaker.
 inline bool passive_enemy_montage(std::wstring_view path) {
+    if (path == CroakerExit || path == CroakerEnter ||
+        path == L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Rotate.AM_1190_Rotate") return true;
     constexpr std::wstring_view root = L"/Game/MadeInAbyss/Enemies/";
     if (path.substr(0, root.size()) != root) return false;
     path.remove_prefix(root.size());
@@ -465,6 +473,12 @@ inline bool passive_enemy_montage(std::wstring_view path) {
     if (dot == name.npos || dot < 9 || name.substr(0, dot) != name.substr(dot + 1) ||
         name.substr(3, 4) != id || name[7] != L'_') return false;
     const auto clip = name.substr(8, dot - 8);
+    const auto family = path.substr(0, slash);
+    if (family == L"1090Ottobus")
+        return clip == L"Idle2" || clip == L"Turn_L_Lt" || clip == L"Turn_L_Rt" ||
+               clip == L"Turn_S_Lt" || clip == L"Turn_S_Rt";
+    if (family == L"1140Tamaugachi") return clip == L"Idle_Turn_Lt" || clip == L"Idle_Turn_Rt";
+    if (family == L"1260Morokutokage") return clip == L"Idle2_Start" || clip == L"Idle2_End";
     if (id == L"1300") return clip == L"Sleep" || clip == L"Sleep_Ac1" || clip == L"Sleep_Ac2" || clip == L"Sleep_Shake";
     if (clip == L"Sleep") return id == L"1020" || id == L"1220" || id == L"1280";
     if (clip == L"Idle_B") return id == L"1190" || id == L"1220" || id == L"1230" || id == L"1240";
@@ -485,7 +499,24 @@ inline ResidentSpawner stock_resident_spawner(std::wstring_view placement, std::
     if (stock_spawner_placement(placement) != StockSpawnerPlacement::ambient) return Kind::none;
     const auto map = placement.substr(0, 2);
     const auto name = placement.substr(placement.rfind(L'.') + 1);
+    // Stock finishers have authored cameras even during ordinary patrol. Never start these spawners.
+    if (!invoke && type == L"BP_SpawnMorokutokage" && name == L"Spawn_Morokutokage_A" &&
+        ((map == L"32" && enemy == L"1260Morokutokage/AI/BP_1260Morokutokage") ||
+         ((map == L"39" || map == L"40") && enemy == L"1260Morokutokage/AI/BP_1261Morokutokage")))
+        return Kind::qte;
     if (type == L"BP_SpawnSimple" && invoke && name.substr(0, 6) == L"Spawn_") {
+        if (map == L"18" && enemy == L"1090Ottobus/AI/BP_1090Ottobus" &&
+            (name == L"Spawn_Ottobus_A" || name == L"Spawn_Ottobus_B")) return Kind::qte;
+        if (map == L"38" && enemy == L"1140Tamaugachi/AI/BP_1140TamaugachiRock" &&
+            name == L"Spawn_Tamaugachi_A_0") return Kind::qte;
+        if (enemy == L"1140Tamaugachi/AI/BP_1140Tamaugachi") {
+            if (map == L"33" && (name == L"Spawn_Tamaugachi_A1" || name == L"Spawn_Tamaugachi_B1" ||
+                                name == L"Spawn_Tamaugachi_C1")) return Kind::qte;
+            constexpr std::wstring_view prefix = L"Spawn_Tamaugachi_";
+            if (map == L"30" && name.size() == prefix.size() + 1 && name.substr(0, prefix.size()) == prefix &&
+                name.back() >= L'A' && name.back() <= L'D' &&
+                placement.substr(0, placement.find(L'.')).back() == name.back()) return Kind::qte;
+        }
         constexpr std::wstring_view residents[] = {
             L"1020Zarigani/AI/BP_1020Zarigani", L"1020Zarigani/AI/BP_1021Zarigani", L"1020Zarigani/AI/BP_1022Zarigani",
             L"1080Inbyou/AI/BP_1080Inbyou", L"1100Nakikabane/AI/BP_1100Nakikabane", L"1220Suzumushi/AI/BP_1221Suzumushi",

@@ -3768,6 +3768,11 @@ class EnemyMirror {
         Pose last_origin{}; // Pawn origin at that census, separate from the displayed mesh transform.
         ULONGLONG last_living_at{};
         std::shared_ptr<const EnemySpawnAnchor> spawn_anchor; // Native origin and mesh basis sent once per stock placement.
+        bool native_finisher{}; // Stock patrols with a local QTE sequence.
+
+        bool in_finisher(AActor* actor) const {
+            return native_finisher && (!enemy_has_no_qte(actor) || enemy_flag(actor, L"bSpawnSequence").value_or(true));
+        }
     };
     /// One sound cue already considered for the current enemy sequence.
     struct SoundMark {
@@ -3963,6 +3968,10 @@ public:
                     }
                 }
                 source = std::prev(sources_.end());
+                const auto family = stock_enemy_animation_family(candidate.mesh);
+                source->native_finisher = family == "/Game/MadeInAbyss/Enemies/1090Ottobus" ||
+                    family == "/Game/MadeInAbyss/Enemies/1140Tamaugachi" ||
+                    family == "/Game/MadeInAbyss/Enemies/1260Morokutokage";
             }
             if (source->death_until > now) continue;
             source->death_until = 0;
@@ -4030,6 +4039,7 @@ public:
                 (source->death_until && (!falling || source->death_until <= now))) continue;
             auto* actor = static_cast<AActor*>(source->live.Get());
             if (!usable(actor) || actor->GetWorld() != world) continue;
+            if (source->in_finisher(actor)) continue;
             if (enemy.mesh == DeepOzenMesh && (!enemy_has_no_qte(actor) || enemy_flag(actor, L"bHidden").value_or(true))) continue;
             if (falling && sample_action) {
                 const auto prior = enemy.animation; // Check for the stock landing before sending another fall pose.
@@ -4582,6 +4592,10 @@ private:
         if (source.death_until && (!hammerbeak || source.death_until <= now)) return;
         auto* actor = static_cast<AActor*>(source.live.Get());
         if (!usable(actor) || actor->GetWorld() != world) return;
+        if (source.in_finisher(actor)) {
+            source.last_living_at = 0;
+            return;
+        }
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!health || *health > 0.0f) return;
         source.last_living_at = 0; // A missing death animation must not make the teardown cache look alive.

@@ -21,7 +21,7 @@ map_id,sub_id,map,root,scope,placed,ordinary,residents,encounters,local,fish,exp
 16,3,Ozen's Room,/Game/MadeInAbyss/Maps/16/Map16,shares parent world; see sub_id 0,0,0,0,0,0,0,0
 16,4,Giant Telescope,/Game/MadeInAbyss/Maps/16/Map16,shares parent world; see sub_id 0,0,0,0,0,0,0,0
 17,0,Terminal Pond,/Game/MadeInAbyss/Maps/17/Map17,root and sublevels,21,14,6,0,0,1,0
-18,0,Edge of the Abyss,/Game/MadeInAbyss/Maps/18/Map18,root and sublevels,23,17,0,0,5,1,0
+18,0,Edge of the Abyss,/Game/MadeInAbyss/Maps/18/Map18,root and sublevels,23,17,2,0,3,1,0
 19,0,Heaven's Waterfall,/Game/MadeInAbyss/Maps/19/Map19,root and sublevels,30,8,3,1,13,0,5
 20,0,Updraft Wasteland,/Game/MadeInAbyss/Maps/20/Map20,root and sublevels,16,13,3,0,0,0,0
 21,0,The Great Fault,/Game/MadeInAbyss/Maps/21/Map21,root and sublevels,20,9,11,0,0,0,0
@@ -33,18 +33,18 @@ map_id,sub_id,map,root,scope,placed,ordinary,residents,encounters,local,fish,exp
 27,0,Spiral Hole (Upper),,no assigned world,0,0,0,0,0,0,0
 28,0,Rock Slide Hall,/Game/MadeInAbyss/Maps/28/Map28,root and sublevels,18,10,8,0,0,0,0
 29,0,Freezing Hot Mines,/Game/MadeInAbyss/Maps/29/Map29,root and sublevels,28,8,11,0,6,3,0
-30,0,Goblets of Giants,/Game/MadeInAbyss/Maps/30/Map30,root and sublevels,38,26,2,0,9,1,0
+30,0,Goblets of Giants,/Game/MadeInAbyss/Maps/30/Map30,root and sublevels,38,26,6,0,5,1,0
 31,0,Nanachi's Hideout,/Game/MadeInAbyss/Maps/31/Map31,root and sublevels,7,3,0,0,0,4,0
 31,3,Back Garden,/Game/MadeInAbyss/Maps/31/Map31,shares parent world; see sub_id 0,0,0,0,0,0,0,0
-32,0,Hidden Hot Spring,/Game/MadeInAbyss/Maps/32/Map32,root and sublevels,7,6,0,0,1,0,0
-33,0,Giant Vine Bridge,/Game/MadeInAbyss/Maps/33/Map33,root and sublevels,26,18,2,0,4,2,0
+32,0,Hidden Hot Spring,/Game/MadeInAbyss/Maps/32/Map32,root and sublevels,7,6,1,0,0,0,0
+33,0,Giant Vine Bridge,/Game/MadeInAbyss/Maps/33/Map33,root and sublevels,26,18,5,0,1,2,0
 34,0,Floating Rocks,/Game/MadeInAbyss/Maps/34/Map34,root and sublevels,9,8,1,0,0,0,0
 35,0,Crystal Valley,/Game/MadeInAbyss/Maps/35/Map35,root and sublevels,12,11,1,0,0,0,0
 36,0,Spiral Hole (Lower),,no assigned world,0,0,0,0,0,0,0
 37,0,Eternal Fortunes,/Game/MadeInAbyss/Maps/37/Map37,root and sublevels,15,10,1,0,4,0,0
-38,0,Deep Tree Remains,/Game/MadeInAbyss/Maps/38/Map38,root and sublevels,30,27,1,0,2,0,0
-39,0,Sea of Corpses 1,/Game/MadeInAbyss/Maps/39/Map39,root and sublevels,22,13,8,0,1,0,0
-40,0,Sea of Corpses 2,/Game/MadeInAbyss/Maps/40/Map40,root and sublevels,53,17,10,0,5,19,2
+38,0,Deep Tree Remains,/Game/MadeInAbyss/Maps/38/Map38,root and sublevels,30,27,2,0,1,0,0
+39,0,Sea of Corpses 1,/Game/MadeInAbyss/Maps/39/Map39,root and sublevels,22,13,9,0,0,0,0
+40,0,Sea of Corpses 2,/Game/MadeInAbyss/Maps/40/Map40,root and sublevels,53,17,11,0,4,19,2
 41,0,Hail Jail,/Game/MadeInAbyss/Maps/41/Map41,root and sublevels,27,16,8,0,1,1,1
 42,0,Water Crystals 1,/Game/MadeInAbyss/Maps/42/Map42,root and sublevels,34,32,2,0,0,0,0
 43,0,Water Crystals 2,/Game/MadeInAbyss/Maps/43/Map43,root and sublevels,39,37,2,0,0,0,0

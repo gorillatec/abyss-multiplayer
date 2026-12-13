@@ -186,6 +186,7 @@ class EnemyGuestTargetLease {
     static constexpr ULONGLONG CensusInterval = 500; // Limits native scans for threat discovery and safe retirement.
     static constexpr ULONGLONG LeaseGrace = 1000; // Preserve the target through a short lunge or a second melee strike.
     static constexpr ULONGLONG RetryDelay = 1000; // Wait after verified cleanup before retrying initialization.
+    static constexpr ULONGLONG RecoveryDelay = 150; // Leave time for a pending guest strike to use the replacement.
     static constexpr ULONGLONG AwaitingCleanup = std::numeric_limits<ULONGLONG>::max();
     static constexpr float RetryClearance = 140.0f; // Clears two stock 60 cm capsule half-heights.
     static constexpr float NewPlacementDistance = 100.0f; // Reopen a blocked admission after the guest moves.
@@ -202,6 +203,8 @@ class EnemyGuestTargetLease {
         std::uint32_t appearance;
         ULONGLONG retry_at; // Zero refuses further attempts at the current location.
         std::optional<Pose> blocked_at; // A placement rejection can be retried at a different location.
+        ULONGLONG delay{RetryDelay};
+        bool construction_failed{}; // A replacement gets the same placement retry as a first admission.
 
         bool matches(PeerId player, MapId world_map, std::uint32_t visit) const {
             return peer == player && map == world_map && appearance == visit;
@@ -688,15 +691,23 @@ class EnemyGuestTargetLease {
         return ignores_target(capsule, target) == ignore;
     }
 
-    /// A failed admission gets one retry; an integrity failure of a live lease does not.
-    void refuse_presence(AdmissionFailures& failures, bool retry = false, std::optional<Pose> blocked_at = {}) {
+    /// An interrupted live target can recover after teardown. Repeated short leases back off.
+    void refuse_presence(AdmissionFailures& failures, ULONGLONG now, bool retry, std::optional<Pose> blocked_at = {}) {
         const auto prior = std::find_if(failures.begin(), failures.end(), [&](const auto& failure) {
             return failure.matches(guest_, map_, appearance_);
         });
+        const bool recover = retry && state_ == State::active;
+        const bool construction = retry && !recover;
         if (prior == failures.end()) {
-            failures.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0, blocked_at});
+            failures.push_back({guest_, map_, appearance_, retry ? AwaitingCleanup : 0, blocked_at,
+                                recover ? RecoveryDelay : RetryDelay, construction});
         } else {
-            prior->retry_at = 0;
+            // A second failed construction or a lost ownership check still closes admission.
+            if (recover) prior->delay = now - prior->retry_at >= 2 * LeaseGrace ?
+                RecoveryDelay : std::min(2 * prior->delay, 4 * RetryDelay);
+            else if (construction) prior->delay = RetryDelay;
+            prior->retry_at = recover || (construction && !prior->construction_failed) ? AwaitingCleanup : 0;
+            prior->construction_failed = construction;
             prior->blocked_at = blocked_at;
         }
     }
@@ -706,7 +717,7 @@ class EnemyGuestTargetLease {
         for (auto& failure : failures) {
             if (failure.retry_at == AwaitingCleanup && failure.matches(guest_, map_, appearance_)) {
                 /// Losing a weak handle alone does not prove that the failed pawn was destroyed.
-                failure.retry_at = state_ == State::destroying ? now + RetryDelay : 0;
+                failure.retry_at = state_ == State::destroying ? now + failure.delay : 0;
                 if (failure.retry_at && log_) log_("Host cleaned up the failed guest target and scheduled one retry.");
                 break;
             }
@@ -762,7 +773,7 @@ class EnemyGuestTargetLease {
         }
         if (state_ == State::destroying || now < next_census_) return;
         next_census_ = now + CensusInterval;
-        if (!usable(target) || !usable(mode) || target->GetWorld() != mode->GetWorld() ||
+        if (!usable(target) || !usable(mode) || object_field(target, L"Controller") || target->GetWorld() != mode->GetWorld() ||
             !independent_storage(target, host, true) || !hide_owned_items(target, host) ||
             object_field(target, L"RopeActor") != rope_.Get() ||
             object_field(target, L"RopeSwingHelper") != swing_.Get()) return;
@@ -770,7 +781,7 @@ class EnemyGuestTargetLease {
         hide_visuals(target);
         /// After unlease, keep any AI finishing its current action from landing another contact.
         target->SetActorEnableCollision(false);
-        if (target_referenced(target, target->GetWorld(), target)) return;
+        if (target_referenced(target, target->GetWorld(), target) || object_field(target, L"Controller")) return;
         state_ = State::destroying;
         target->K2_DestroyActor();
     }
@@ -829,7 +840,7 @@ class EnemyGuestTargetLease {
         }
         report_admission_block(admission_stage_);
         if (began_spawn_) {
-            refuse_presence(failures, true, state_ == State::destroying ? std::optional{peer.pose} : std::nullopt);
+            refuse_presence(failures, now, true, state_ == State::destroying ? std::optional{peer.pose} : std::nullopt);
         } else {
             const bool waiting_for_animation = admission_stage_ && std::string_view(admission_stage_) == "stock host animation";
             // Wait for the next stock animation update, or give a blocked spawn location longer to clear.
@@ -854,7 +865,7 @@ public:
         auto* host = static_cast<AActor*>(host_.Get());
         auto* mode = static_cast<AActor*>(mode_.Get());
         auto* slots = stock_party_slots(mode);
-        if (!usable(pawn) || !usable(host) || !slots || slot_ <= 0 || slot_ >= slots->Num() ||
+        if (!usable(pawn) || !usable(host) || !slots || slot_ <= 0 || slot_ >= slots->Num() || object_field(pawn, L"Controller") ||
             pawn->GetWorld() != host->GetWorld() || pawn->GetWorld() != mode->GetWorld()) return std::nullopt;
         const auto* entries = static_cast<UObject**>(slots->GetData());
         return entries[0] == host && entries[slot_] == pawn ? std::optional{EnemyGuestTarget{pawn, guest_, map_, appearance_}} :
@@ -886,15 +897,23 @@ public:
         if (peer == peers.end()) { clear(now, failures); return; }
         if (now < next_move_) return;
         next_move_ = now + MoveInterval;
+        const auto interrupt = [&](const char* reason, bool recover = true) {
+            if (log_) log_(reason);
+            refuse_presence(failures, now, recover);
+            clear(now, failures);
+        };
         const auto target = active_target();
-        if (!target) { clear(now, failures); return; }
-        const auto hp = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-        if (!hp || *hp < minimum_health_ || !living_party_member(target->pawn) ||
-            !target->pawn->GetActorEnableCollision() || object_field(target->pawn, L"Controller")) {
-            refuse_presence(failures);
+        if (!target) {
+            if (auto* pawn = pawn_.Get(); usable(pawn) && object_field(pawn, L"Controller"))
+                return interrupt("Guest combat target gained a controller. Admission blocked.", false);
             clear(now, failures);
             return;
         }
+        const auto hp = native_float(target->pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        if (!hp || *hp < minimum_health_ || !living_party_member(target->pawn))
+            return interrupt("Guest combat target failed its native health check.");
+        if (!target->pawn->GetActorEnableCollision())
+            return interrupt("Guest combat target lost collision.");
         // Existing proxies keep their seats while fighting. Quiet seats can serve a waiting guest.
         if (competing) {
             auto threat_nearby = nearby_threat(static_cast<AActor*>(threat_.Get()), world, peer->pose);
@@ -909,10 +928,9 @@ public:
         }
         // Equipment can finish loading after admission. A swap must not interrupt combat.
         hide_owned_items(target->pawn, host);
-        if (!hide_visuals(target->pawn) || !isolate_movement(target->pawn) || !set_pose(target->pawn, peer->pose)) {
-            refuse_presence(failures);
-            clear(now, failures);
-        }
+        if (!hide_visuals(target->pawn)) return interrupt("Guest combat target lost visual isolation.");
+        if (!isolate_movement(target->pawn)) return interrupt("Guest combat target lost movement isolation.");
+        if (!set_pose(target->pawn, peer->pose)) interrupt("Guest combat target could not follow its player.");
     }
 
     /// Unleases on leaving the map or session; subsequent ticks finish retirement.

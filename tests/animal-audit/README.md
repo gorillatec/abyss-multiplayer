@@ -1,6 +1,6 @@
 # Creature and map checks
 
-Results for v0.1.129. The mod sends IDs, positions and asset references. Each computer plays its own installed game assets.
+Results through v0.1.130. The mod sends IDs, positions and asset references. Each computer plays its own installed game assets.
 
 | File | What to look up |
 | --- | --- |
@@ -14,7 +14,7 @@ Results for v0.1.129. The mod sends IDs, positions and asset references. Each co
 
 ## Sharing rules
 
-The 716 ordinary placements use the normal multiplayer path. For 161 placements, the game chooses what to spawn and the map owner shares the living creature. Five encounters have dedicated rules. Those counts include neither the 89 fishing spawners nor the 10 Explorer event spawners. Of the 91 local placements, 63 are in excluded sublevels, 17 have quick-time event locations, one has its own event callback and 10 are templates.
+The 716 ordinary placements use the normal multiplayer path. For 174 placements, the game chooses what to spawn and the map owner shares the living creature. Five encounters have dedicated rules. Those counts exclude the 89 fishing spawners and 10 Explorer event spawners. Of the 78 local placements, 63 are in excluded sublevels, four have quick-time event locations, one has its own event callback and 10 are templates.
 
 Crimson Splitjaw uses three stock placements on Jumping Rock (08) and three in Updraft Wasteland (20). The owner can share these without forcing a spawn. The scripted versions on Maps 02 and 26 stay local. The map owner checks a guest's reach at the animated body, since the head and tail can be far from the center.
 
@@ -22,7 +22,17 @@ Crimson Splitjaw uses three stock placements on Jumping Rock (08) and three in U
 
 The tests used disposable copies of two saves. Each game ran an offline check with a simulated peer. The logs record which actors the engine actually created. A matching model or a replayed clip alone cannot establish that two Steam players can fight the same enemy.
 
-- [Field checks by class](field-coverage.csv) cover 45 Deep maps and 41 more visits from alternate entrances. Of the 58 classes with a supported placement, 49 reached a matching visual. A Rare Man-toyer also appeared from an indirect source. Nine still need field confirmation, including Silkfang, Stingerhead, three Valley Croaker classes, Strength-sucker, green and red Vine-blasters, and Ozen.
+The [original field checks](field-coverage.csv) cover 45 Deep maps and 41 visits from alternate entrances in v0.1.129. Follow-up checks brought the total to **56 of 63** classes with a matching replica at a supported placement. Silkfang, Stingerhead, the blue Valley Croaker, Strength-sucker, the green and red Vine-blasters, and Ozen still need field confirmation.
+
+### v0.1.130 follow-up
+
+- **Horncriers** on Maps 09, 11 and 38 took damage from 17 of 17 simulated guest strikes, up from 12 of 17. Each strike returned a receipt. Both profiles played one sensing ring and five sound cues per Observe clip for each variant.
+- **Valley Croakers** on Map 20 showed no duplicate in 151 samples of 11 Jumper and Extreme appearances. The first run showed duplicates in 99 of 162 samples. Both profiles replayed entry and exit on all three variants. No blue Croaker spawned naturally during these checks.
+- **Vine-stopper** on Map 08 hit the guest four times, lost the target on exit and hit the same guest three more times after reentry. No Horncrier appeared alongside it.
+- **Ottobas, Orb Piercer and Head-tail** now share existing roaming actors at 13 placements. Eight actors across Maps 18, 30, 32, 33, 38, 39 and 40 matched their replicas and resumed stock control afterward. One additional Map 38 visit produced no Rock Orb Piercer. Special attacks, finishers and active quick-time sequences were outside this check.
+
+### Earlier in-game checks
+
 - [First diagnostic pass](field-maps.csv) and [alternate visits](field-alternate.csv) record captures and visible replicas separately. Four native crabs were still active beside their replicas on the first pass. After checking the stock sleep states, repeat checks on Maps 41, 46 and 47 found no active duplicates. The repeat visit to Map 14 displayed all 29 enemies.
 - [Display checks](display-results.csv) cover 109 bodies on each profile. The local session receiver displayed 79 moving enemy bodies and 17 grounded fish fillets. Another 13 were inert models only. All 79 sampled animations advanced, including 73 attack clips. Native audio started for 77 selections and particle bursts for 58. Only count a cue when its selected clip actually contains it.
 - Splitjaw appeared in both map tests. In two separate Map 20 checks a simulated guest dealt 25 native damage, taking HP from 7,200 to 7,175. Both runs confirmed the hit and guest selection. One measured 100 damage back. A full fight between two Steam accounts still needs testing.

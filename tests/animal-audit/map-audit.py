@@ -339,6 +339,8 @@ def classify(row, source):
         return "local", "stock", "sublevel outside placement allowlist"
     if row["battle"]:
         return "local", "stock", "event battle"
+    if row["resident_kind"] == "qte" and parent == "MIASpawnSimple" and "ResidentSpawner::qte" in source:
+        return "resident", "Deep", "existing tracked resident only; QTE must be inactive"
     if row["qte"]:
         return "local", "stock", "QTE locations configured"
     if row["resident_kind"] != "none" and not (cls == "BP_SpawnBakuhaShokubutu_C" and level == "M08_Enemies"):

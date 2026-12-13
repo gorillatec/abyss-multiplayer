@@ -42,6 +42,17 @@ int main() {
     }
     using abyss::stock_spawner_event_flags;
     using abyss::passive_enemy_montage;
+    if (!passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1090Ottobus/Montages/AM_1090_Idle2.AM_1090_Idle2") ||
+        !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1140Tamaugachi/Montages/AM_1140_Idle_Turn_Lt.AM_1140_Idle_Turn_Lt") ||
+        !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1260Morokutokage/Montages/AM_1260_Idle2_Start.AM_1260_Idle2_Start") ||
+        passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1140Tamaugachi/Montages/AM_1140_Turn_Jump_Lt.AM_1140_Turn_Jump_Lt"))
+        return 1;
+    if (!passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Enter.AM_1190_Enter") ||
+        !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Exit.AM_1190_Exit") ||
+        !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Rotate.AM_1190_Rotate") ||
+        passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Enter.AM_1190_Exit") ||
+        passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Attack.AM_1190_Attack") ||
+        passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1190Other/Montages/AM_1190_Exit.AM_1190_Exit")) return 1;
     if (!passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1280Kame/Montages/AM_1280_Sleep.AM_1280_Sleep") ||
         !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1230Yamori/Montages/AM_1230_Idle_B.AM_1230_Idle_B") ||
         !passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1330Musasabi/Montages/AM_1330_Move_FwdRt.AM_1330_Move_FwdRt") ||
@@ -52,6 +63,21 @@ int main() {
         return 1;
     using Resident = abyss::ResidentSpawner;
     using abyss::stock_resident_spawner;
+    constexpr auto ottobas = L"1090Ottobus/AI/BP_1090Ottobus";
+    constexpr auto orb = L"1140Tamaugachi/AI/BP_1140Tamaugachi";
+    if (stock_resident_spawner(L"18/Enemies/M18_Enemies.M18_Enemies:PersistentLevel.Spawn_Ottobus_A",
+                               L"BP_SpawnSimple", ottobas, true) != Resident::qte ||
+        stock_resident_spawner(L"18/Enemies/M18_Enemies_C402310.M18_Enemies_C402310:PersistentLevel.Spawn_Ottobus_EV",
+                               L"BP_SpawnSimple", ottobas, true) != Resident::none ||
+        stock_resident_spawner(L"30/Enemies/M30_Enemies_A.M30_Enemies_A:PersistentLevel.Spawn_Tamaugachi_A",
+                               L"BP_SpawnSimple", orb, true) != Resident::qte ||
+        stock_resident_spawner(L"30/Enemies/M30_Enemies_A.M30_Enemies_A:PersistentLevel.Spawn_Tamaugachi_B",
+                               L"BP_SpawnSimple", orb, true) != Resident::none ||
+        stock_resident_spawner(L"38/Enemies/M38_Enemies.M38_Enemies:PersistentLevel.Spawn_Tamaugachi_A_0",
+                               L"BP_SpawnSimple", orb, true) != Resident::none ||
+        stock_resident_spawner(L"39/Enemies/M39_Enemies.M39_Enemies:PersistentLevel.Spawn_Morokutokage_A",
+                               L"BP_SpawnMorokutokage", L"1260Morokutokage/AI/BP_1261Morokutokage", false) != Resident::qte)
+        return 1;
     constexpr auto splitjaw = L"1110Benikuchinawa/AI/BP_1110Benikuchinawa";
     constexpr auto source = L"BP_SpawnBenikuchinawa";
     constexpr auto first = L"08/Enemies/M08_Enemies.M08_Enemies:PersistentLevel.Spawn_Benikuchinawa_A";

@@ -267,6 +267,10 @@ bool specialized_resident(UObject* spawner, AActor* resident, UWorld* world) {
     auto* native = find(L"/Script/MadeInAbyss.MIASpawnSimple");
     auto* base = type->GetSuperClass();
     if (!usable(native) || !usable(base)) return false;
+    if (kind == ResidentSpawner::qte) {
+        // The native finish sequence owns its actors. Only lend a live, tracked roaming resident.
+        return base == native && player_campaign(world) == Campaign::deep && spawner_tracks_enemy(spawner, resident);
+    }
     if (kind == ResidentSpawner::reinforcement) {
         if (base != find(L"/Script/MadeInAbyss.MIASpawnReinforce")) return false;
         const AnimRow config{type, spawner};
@@ -622,20 +626,19 @@ class GuestEnemyView {
     }
 
     /// Confirm every live notify on the specific passive montage before suspending its duplicate.
-    static bool safe_pose(const Api& api, const wchar_t* passive_montage, UObject* anim) {
-        if (!api.montage(anim).value_or(true)) {
-            return true;
-        }
-        if (!passive_montage || !usable(anim)) return false;
-        auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-        if (!active || active->GetPathName() != passive_montage) return false;
+    static bool safe_pose(const Api& api, std::wstring_view clip, UObject* anim, UObject* active, bool croaker) {
+        const auto playing = api.montage(anim);
+        if (!playing) return false;
+        if (!*playing) return true;
+        // UE keeps IsAnyMontagePlaying set during blend-out even after clearing the active montage.
+        if (active ? clip.empty() || active->GetPathName() != clip : !croaker) return false;
         /// A combat notify from a preceding blended-out montage must already have ended.
         auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
                                anim->GetClassPrivate()->GetPropertiesSize());
         if (!notifies) return false;
         if (!notifies->ContainerPtrToValuePtr<FScriptArray>(anim)->Num()) return true;
         // Some sleep loops keep a timed cosmetic emitter active for the full clip.
-        if (!passive_enemy_montage(passive_montage)) return false;
+        if (active && !passive_enemy_montage(clip)) return false;
         const auto states = animation_rows({anim->GetClassPrivate(), anim}, L"ActiveAnimNotifyState",
                                            L"/Script/Engine.AnimNotifyEvent", 16);
         if (states.count <= 0) return false;
@@ -643,13 +646,18 @@ class GuestEnemyView {
             auto* state = animation_field<UObject*>(states.row(i), L"NotifyStateClass", L"ObjectProperty").value_or(nullptr);
             if (!usable(state)) return false;
             const auto path = state->GetClassPrivate()->GetPathName();
-            // The sleeping crab carries only this passive protection. Leave the tag intact on its pawn.
-            if (path == L"/Script/MadeInAbyss.MIAANS_GameplayTags" &&
-                active->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/1300Takaashigani/Montages/AM_1300_Sleep")) {
+            // Only the native protection tag on these passive clips may survive the handoff.
+            if (path == L"/Script/MadeInAbyss.MIAANS_GameplayTags") {
                 auto* owner = state->GetOuterPrivate();
                 if (!usable(owner)) return false;
-                const auto name = owner->GetPathName();
-                if (!name.starts_with(L"/Game/MadeInAbyss/Enemies/1300Takaashigani/") || !passive_enemy_montage(name)) return false;
+                if (clip.starts_with(L"/Game/MadeInAbyss/Enemies/1300Takaashigani/Montages/AM_1300_Sleep")) {
+                    const auto name = owner->GetPathName();
+                    if (!name.starts_with(L"/Game/MadeInAbyss/Enemies/1300Takaashigani/") || !passive_enemy_montage(name)) return false;
+                } else {
+                    if (!croaker || (active && owner != active)) return false;
+                    const auto name = owner->GetPathName();
+                    if (name != CroakerEnter && name != CroakerExit) return false;
+                }
                 const auto tags = animation_tags({state->GetClassPrivate(), state});
                 static const FName protection(L"State.Invincible", FNAME_Find);
                 if (tags.count == 1 && protection != FName{} &&
@@ -678,37 +686,31 @@ class GuestEnemyView {
         auto* anim = animation_object(saved.components[0], L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
         const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto collision = api.collision(actor);
-        // A hovering Corpse-Weeper can remain in its idle montage between attacks.
-        const auto* passive = actor->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass ?
-            L"/Game/MadeInAbyss/Enemies/1100Nakikabane/Montages/AM_1100_Move_Idle.AM_1100_Move_Idle" : sleep;
+        const auto type = actor->GetClassPrivate()->GetPathName();
+        const bool croaker = type.starts_with(L"/Game/MadeInAbyss/Enemies/1190Frog/AI/");
+        if (croaker && !enemy_has_no_qte(actor)) return;
+        auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+        const auto patrol = active ? active->GetPathName() : std::wstring{};
+        std::wstring_view passive = sleep ? sleep : L"";
         // The Splitjaw can spend the whole encounter in nine-second patrol turns.
         // These stock clips contain only audio. Active notify states still veto suspension.
-        if (!ozen && usable(anim) && actor->GetClassPrivate()->GetPathName() == SplitjawClass) {
-            auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-            constexpr const wchar_t* patrol[] = {
+        if (!ozen && active && type == SplitjawClass) {
+            constexpr const wchar_t* turns[] = {
                 L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Lt.AM_1110_Wait_Turn_Lt",
                 L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Rt.AM_1110_Wait_Turn_Rt",
                 L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Watch.AM_1110_Watch"};
-            if (active) for (const auto* path : patrol) if (active->GetPathName() == path) passive = path;
+            for (const auto* path : turns) if (patrol == path) passive = path;
         }
-        std::wstring patrol;
-        if (!ozen && usable(anim)) {
-            auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
-            if (active) {
-                patrol = active->GetPathName();
-                if (passive_enemy_montage(patrol)) passive = patrol.c_str();
-            }
-        }
+        if (!ozen && passive_enemy_montage(patrol)) passive = patrol;
         if (ozen) {
             // Wait out an attack, grab or other active montage before transferring presentation.
-            auto* active = animation_object(anim, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
             constexpr const wchar_t* idle[] = {
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle1.AM_1650_Idle1",
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle2.AM_1650_Idle2",
                 L"/Game/MadeInAbyss/Enemies/1650Ozen/Montages/AM_1650_Idle3.AM_1650_Idle3"};
-            if (active) for (const auto* path : idle) if (active->GetPathName() == path) passive = path;
+            for (const auto* path : idle) if (patrol == path) passive = path;
         }
-        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, passive, anim) ||
+        if (!health || *health <= 0.0f || !collision || !api.set_tick.field || !safe_pose(api, passive, anim, active, croaker) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         const auto running = api.running(saved.brain);
@@ -792,7 +794,7 @@ class GuestEnemyView {
         if (ozen) {
             ozen_ = saved_.back();
             saved_.pop_back(); // This event spawner must never send a normal spawn request.
-        } else notice_existing_guest_spawn(actor);
+        } else if (patrol != CroakerExit) notice_existing_guest_spawn(actor);
     }
 
     /// Releases the tick lease for a live spawner without changing its spawn stack or timers.

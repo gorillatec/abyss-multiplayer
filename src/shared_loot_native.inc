@@ -753,10 +753,12 @@ public:
         return true;
     }
 
+    bool tracking(UWorld* world, MapId map) const { return host_world_ == world && map_ == map; }
+
     std::optional<LootView> capture(AActor* player, UWorld* world, MapId map,
                                     const std::vector<RemotePlayer>& peers, const EnemyMirror& enemies, ULONGLONG now) {
         if (!usable(world) || !map) return std::nullopt;
-        if (host_world_ != world || map_ != map) {
+        if (!tracking(world, map)) {
             sources_.clear();
             spent_mines_.clear();
             spent_gathers_.clear();

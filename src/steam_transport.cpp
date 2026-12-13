@@ -16,6 +16,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -870,14 +871,15 @@ struct SteamTransport::Impl {
         if (role_ != TransportRole::host) {
             return;
         }
-        const int member_count = matchmaking_->GetNumLobbyMembers(lobby_);
+        std::optional<int> member_count;
         for (auto entry = connections_.begin(); entry != connections_.end();) {
             const auto current = entry++;
             auto& connection = current->second;
             if (connection.phase != ConnectionPhase::awaiting_membership) {
                 continue;
             }
-            const bool authorized = lobby_has_member(CSteamID(connection.peer), member_count);
+            if (!member_count) member_count = matchmaking_->GetNumLobbyMembers(lobby_);
+            const bool authorized = lobby_has_member(CSteamID(connection.peer), *member_count);
             if (authorized && sockets_->AcceptConnection(current->first) == k_EResultOK) {
                 connection.phase = ConnectionPhase::connecting;
             } else if (authorized || Clock::now() >= connection.admission_deadline) {

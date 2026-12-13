@@ -34,9 +34,9 @@ public:
     }
 
     /// Keep the same visual until the stock pawn is available, even across a second owner change.
-    bool show_pending_retry(UWorld* world, MapId map, ULONGLONG now, GameBridge::Log log) {
+    bool show_pending_retry(UWorld* world, MapId map, ULONGLONG now, GameBridge::Log log, ReplicaBudget& budget) {
         if (pending_retry_.map != map || pending_retry_.enemies.empty()) return false;
-        show(world, map, pending_retry_, nullptr, now, true, log, 0, true);
+        show(world, map, pending_retry_, nullptr, now, true, log, budget, 0, true);
         return true;
     }
 

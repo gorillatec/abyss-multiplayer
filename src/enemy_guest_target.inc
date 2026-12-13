@@ -1060,7 +1060,7 @@ public:
 
     /// Advances existing leases and admits at most one native pawn per census.
     void update(AActor* host, UWorld* world, MapId map, const std::vector<RemotePlayer>& peers,
-                ULONGLONG now, GameBridge::Log log, std::span<const PeerId> melee_peers = {}) {
+                ULONGLONG now, GameBridge::Log log, ReplicaBudget& budget, std::span<const PeerId> melee_peers = {}) {
         std::erase_if(failures_, [&](const auto& failure) {
             const auto peer = std::find_if(peers.begin(), peers.end(), [&](const auto& row) {
                 return failure.matches(row.peer, row.map, row.appearance);
@@ -1144,6 +1144,8 @@ public:
         next_strike_admit_ = now + StrikeAdmissionInterval;
         next_peer_ = (static_cast<std::size_t>(chosen->peer - peers.data()) + 1) % peers.size();
         vacant->threat_ = chosen->threat ? enemy_identity(chosen->threat) : FWeakObjectPtr{};
+        // Combat gets first use of the frame. Keep the separate cosmetic body off this tick.
+        budget.take(ReplicaBudget::character);
         vacant->admit(host, world, *chosen->peer, chosen->retry, *floor, now, failures_);
     }
 

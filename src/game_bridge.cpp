@@ -7,6 +7,7 @@
 #include "player_checkpoint_codec.hpp"
 #include "action_timing.hpp"
 #include "pose_buffer.hpp"
+#include "replica_budget.hpp"
 #include "pvp_threats.hpp"
 
 #include <Windows.h>
@@ -4197,7 +4198,7 @@ public:
 
     /// Draws inert stock meshes for the enemy view supplied by the remote owner.
     void show(UWorld* world, MapId map, const EnemyView& view, const LootView* loot,
-              ULONGLONG now, bool delegated, GameBridge::Log log, std::uint32_t bound_ozen = 0, bool pending = false) {
+              ULONGLONG now, bool delegated, GameBridge::Log log, ReplicaBudget& budget, std::uint32_t bound_ozen = 0, bool pending = false) {
         const auto& desired = view.enemies;
         const auto visible = [map, &view, bound_ozen](const EnemyVisual& enemy) {
             return map == view.map && finite(enemy.pose) && (enemy.mesh != DeepOzenMesh ||
@@ -4258,8 +4259,7 @@ public:
             auto found = replicas_.find(enemy.id);
             if (found == replicas_.end()) {
                 const auto retry = spawn_retries_.find(enemy.id);
-                if (now >= next_spawn_ && (retry == spawn_retries_.end() || now >= retry->second)) {
-                    next_spawn_ = now + 75; // Stagger cold loads without taking five seconds to fill a busy map.
+                if ((retry == spawn_retries_.end() || now >= retry->second) && budget.take(ReplicaBudget::enemy)) {
                     if (spawn(world, enemy, log)) {
                         if (pending) set_pending_collision(replicas_.at(enemy.id), true);
                         spawn_retries_.erase(enemy.id);
@@ -4402,7 +4402,7 @@ public:
         captured_ = {};
         next_animation_sample_ = 0;
         last_pose_slot_ = 0;
-        next_spawn_ = shown_at_ = next_renew_ = 0;
+        shown_at_ = next_renew_ = 0;
         reported_ = false;
         reported_animation_ = reported_action_ = false;
         reported_collision_ = false;
@@ -4995,7 +4995,6 @@ private:
     std::uint32_t next_id_{}; // Avoids reusing previous world identities.
     ULONGLONG next_animation_sample_{}; // Rate limit short active-stock-montage checks.
     ULONGLONG last_pose_slot_{}; // Coalesces several rendered frames in one network tick.
-    ULONGLONG next_spawn_{}; // Limits synchronous stock asset loading.
     ULONGLONG next_renew_{}; // Keeps only currently visible proxies alive.
     ULONGLONG shown_at_{}; // Last visual frame for interpolation.
     bool reported_animation_{}; // One successful authoritative visual binding per map.
@@ -6694,7 +6693,7 @@ struct GameBridge::Impl {
 
     /// Interpolates the last received transform and expires invisible peers.
     void present(AActor* player, UWorld* world, Pose pose, const std::vector<RemotePlayer>& players,
-                 ULONGLONG now, bool contact) {
+                 ULONGLONG now, bool contact, ReplicaBudget& budget) {
         const auto permitted = [this](const RemotePlayer& peer) {
             return peer.peer != 0 && peer.map == map && peer.combat_alive && finite(peer.pose);
         };
@@ -6727,13 +6726,12 @@ struct GameBridge::Impl {
             }
             auto existing = proxies.find(peer.peer);
             if (existing == proxies.end()) {
-                if (now >= next_spawn) {
-                    /// Pace actor creation so a full lobby doesn't stall one game frame.
-                    next_spawn = now + 150;
+                if (now >= next_spawn && budget.take(ReplicaBudget::character)) {
                     if (!look) {
                         look = appearance(player, pose);
                     }
                     spawn(player, world, peer, peer.appearance_assets ? peer_appearance(*look, *peer.appearance_assets) : *look, now);
+                    if (!proxies.contains(peer.peer)) next_spawn = now + 150;
                 }
                 continue;
             }
@@ -7612,19 +7610,21 @@ struct GameBridge::Impl {
         LocalPlayer current{map, pose, level, campaign};
         current.health = health;
         current.vitals = sampled_vitals;
-        if (shared_menu_world) {
+        // Opening sequences and departing pawns never publish appearance or checkpoints.
+        const bool publish = !scripted && !native_server_save.loading();
+        if (shared_menu_world) current.action_animation = local_action_animation(actor, now);
+        if (shared_menu_world && publish) {
             current.appearance_assets = local_appearance(actor, pose, now);
             current.held_item = local_held_item(actor, now);
-            current.action_animation = local_action_animation(actor, now);
             current.effects = local_effects(actor, now);
             current.locomotion_animation = local_locomotion_animation(actor, current.pose, now);
             // A room choice can remain open after the initial sequence stops owning the pawn.
             if (stock_menu_flag(controller, L"bIsChgMapBusy")) settle_locomotion(current);
-            current.companions = companion_capture.sample(actor, now);
         }
+        if (shared_menu_world) current.companions = companion_capture.sample(actor, now);
         const auto attack = current.action_animation ? current.action_animation->instance : 0;
         check_party_lives(actor, current.companions, now);
-        if (shared_menu_world && !scripted && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
+        if (shared_menu_world && publish && health && health->current > 0.0f) sample_checkpoint_details(actor, now);
         current.stock = sampled_stock;
         current.live = sampled_live;
         const bool refresh_health_hud = !party_hud_hidden && now >= next_health_hud;
@@ -7694,7 +7694,8 @@ struct GameBridge::Impl {
             guest_spawn_authority.clear();
         }
         const bool hosting = authority.capture && enemy_capture.load();
-        update_guest_combat(actor, world, remotes, now, hosting);
+        ReplicaBudget budget;
+        update_guest_combat(actor, world, remotes, now, hosting, budget);
         if (hosting) {
             const auto record = [&](const auto& event) {
                 if (stock_projectiles.size() < MaxStockProjectiles * 2) stock_projectiles.push_back({map, event});
@@ -7724,7 +7725,7 @@ struct GameBridge::Impl {
                 return;
             }
             // Do not publish the departing pawn as the character in the new server.
-            if (!scripted && !native_server_save.loading()) {
+            if (publish && !native_server_save.loading()) {
                 local = std::move(current);
                 local_at = now;
                 if (death) {
@@ -7766,15 +7767,15 @@ struct GameBridge::Impl {
         }
         const bool party_contact = shared_menu_world && !remotes.empty() && now >= contact_after &&
                                    actor->GetActorEnableCollision() && !stock_menu_flag(actor, L"bIsDisabled");
-        present(actor, world, pose, remotes, now, party_contact);
+        present(actor, world, pose, remotes, now, party_contact, budget);
         if (!party_hud_hidden) update_player_map(actor, pose, remotes, now);
-        companion_display.show(actor, world, map, pose, remotes, now, log, party_contact);
+        companion_display.show(actor, world, map, pose, remotes, now, log, party_contact, budget);
         update_pvp(actor, world, remotes, attack, now);
         player_reflections.update(actor, world, proxies, companion_display, now);
         auto bound_ozen = guest_enemy_view.bind_ozen(actor, world,
             host && !delegated && level == 19 && campaign == Campaign::deep && enemies.map == map ? enemies : empty_enemies, now, log);
-        if (!authority.capture || !enemy_mirror.show_pending_retry(world, map, now, log)) {
-            enemy_mirror.show(world, map, enemies, corpse_view.get(), now, delegated, log, bound_ozen);
+        if (!authority.capture || !enemy_mirror.show_pending_retry(world, map, now, log, budget)) {
+            enemy_mirror.show(world, map, enemies, corpse_view.get(), now, delegated, log, budget, bound_ozen);
             if (bound_ozen && !enemy_mirror.visual_enemy(bound_ozen, world)) {
                 guest_enemy_view.ozen_display_unavailable(now);
                 bound_ozen = 0;
@@ -7794,7 +7795,7 @@ struct GameBridge::Impl {
         }
         projectile_display.update(actor, map, shared_world ? host : 0, shared_world ? host_player->appearance : 0,
                                   remote_projectiles, now, log);
-        update_shared_loot(actor, world, pose, remotes, now, hosting);
+        update_shared_loot(actor, world, pose, remotes, now, hosting, budget);
         if (shared_world) {
             const auto presentation = [&](std::uint32_t id) -> const EnemyPresentation* {
                 const auto row = std::ranges::find(enemies.enemies, id, &EnemyVisual::id);
@@ -7893,7 +7894,7 @@ struct GameBridge::Impl {
 
     /// Stocks and claims live on the host game thread. The guest's duplicate actors are suspended.
     void update_shared_loot(AActor* player, UWorld* world, Pose pose, const std::vector<RemotePlayer>& remotes,
-                            ULONGLONG now, bool hosting) {
+                            ULONGLONG now, bool hosting, ReplicaBudget& budget) {
         std::shared_ptr<const LootView> view;
         std::vector<GuestLootClaim> claims;
         std::vector<GuestMiningCompletion> excavations;
@@ -7950,6 +7951,9 @@ struct GameBridge::Impl {
                     grants.push_back({claim.peer, claim.map, claim.id, {}}); // Release the request for a later retry.
                 }
             }
+            // Keep the first full gimmick census off the admission and outfit frames.
+            // Claims, mining results and subsequent authoritative updates never wait for visuals.
+            if (budget.used() && claims.empty() && excavations.empty() && !loot_native.tracking(world, map)) return;
             auto stock = loot_native.capture(player, world, map, remotes, enemy_mirror, now);
             if (stock && log && !reported_loot_ && has_pickups(*stock)) {
                 reported_loot_ = true;
@@ -7983,8 +7987,8 @@ struct GameBridge::Impl {
                 reported_loot_ = true;
                 log("Guest received claimable stock pickups from the host.");
             }
-            loot_display.show_harvested(world, pose, view->harvested_plants, loot_native, now);
-            loot_display.show(world, map, pose, *view, enemy_mirror, loot_native, now, log);
+            loot_display.show_harvested(world, pose, view->harvested_plants, loot_native, now, budget);
+            loot_display.show(world, map, pose, *view, enemy_mirror, loot_native, now, log, budget);
             if (std::none_of(remotes.begin(), remotes.end(), [&](const auto& peer) {
                 return loot_host && peer.peer == loot_host && peer.map == map;
             })) {
@@ -8081,7 +8085,7 @@ struct GameBridge::Impl {
 
     /// Prefers the native combat pawn and allows audited normal Man-toyer damage while admission is blocked.
     void update_guest_combat(AActor* host, UWorld* world, const std::vector<RemotePlayer>& remotes,
-                             ULONGLONG now, bool hosting) {
+                             ULONGLONG now, bool hosting, ReplicaBudget& budget) {
         if (!hosting || !proxy_death_guard) {
             pending_proxy_hits.clear();
             if (silkfang_trap.host_bound()) {
@@ -8089,7 +8093,7 @@ struct GameBridge::Impl {
                     send_silkfang_trap(release);
                 }
             }
-            guest_targets.update(host, world, map, {}, now, log);
+            guest_targets.update(host, world, map, {}, now, log, budget);
             player_zero_targets.clear();
             return;
         }
@@ -8123,7 +8127,7 @@ struct GameBridge::Impl {
                 melee_peers[melee_count++] = strike.hit.peer;
             }
         }
-        guest_targets.update(host, world, map, remotes, now, log, std::span(melee_peers).first(melee_count));
+        guest_targets.update(host, world, map, remotes, now, log, budget, std::span(melee_peers).first(melee_count));
         const bool web_bound = silkfang_trap.host_bound();
         const bool scan_targets = player_zero_targets.needs_scan(now);
         if (web_bound || scan_targets) {

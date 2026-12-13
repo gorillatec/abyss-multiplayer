@@ -6,6 +6,7 @@ Use matching builds, separate online Steam accounts, and copied test profiles. F
 | --- | --- |
 | Invite | The guest accepts the host's Steam invite while the game is open. Both clients connect under App ID `1324340`. |
 | Same map | Both logs show the same local map key. Both players see a replica of the other player. |
+| Joining a busy map | On Maps 01 and 14, keep the host moving while a guest joins, first with a new profile and then with a saved one. Check the initial loading time separately from frame gaps after possession. Existing players and attacks should keep moving as the visitor, enemies and nearby pickups appear. Pick up an item or leave the map during that first second and check that no stale model appears. |
 | Movement | Move and turn from both sides. The other game updates the replica's position and facing. |
 | Party map icons | Place a stock stamp beside a teammate on both minimaps and compare their sizes. Check north-locked and rotating settings. Open the detail map, pan and zoom, and verify the portrait stays at least stamp size. Change the teammate's hat or head design and verify the portrait updates. Check that the icon clears on travel, death, and leaving the party. |
 | Minimap motion | In Netherworld Gate, have a teammate run a circle, then stop and rotate your camera. Watch for stepping or drift in both compass modes. Try glasses and a headlamp, check the portrait stays stable during movement, and confirm the icon disappears on departure. |

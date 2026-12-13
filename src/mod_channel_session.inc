@@ -73,7 +73,7 @@ ModChannelStatus Session::mod_channel_status(const ModChannelKey& key) const {
 }
 
 void Session::remove_mod_channel_packets(const ModChannelKey& key, PeerId peer) {
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [&](const Pending& pending) {
+    erase_matching(outbox_, [&](const Pending& pending) {
         const auto& bytes = pending.packet.bytes;
         if ((peer && pending.packet.peer != peer) || bytes.size() < ModChannelHeaderSize ||
             bytes.front() != static_cast<std::uint8_t>(Kind::mod_channel)) return false;
@@ -84,7 +84,7 @@ void Session::remove_mod_channel_packets(const ModChannelKey& key, PeerId peer) 
         return header.read(version) && version == key.version && header.read(length) &&
                length == key.name.size() && header.remaining() >= length &&
                std::string_view(reinterpret_cast<const char*>(header.current()), length) == key.name;
-    }), outbox_.end());
+    });
 }
 
 void Session::leave_mod_channel(const ModChannelKey& key, ModChannel& channel, PeerId peer) {
@@ -93,15 +93,14 @@ void Session::leave_mod_channel(const ModChannelKey& key, ModChannel& channel, P
     const auto appearance = found->second.appearance;
     channel.peers.erase(found);
     remove_mod_channel_packets(key, peer);
-    channel.events.erase(std::remove_if(channel.events.begin(), channel.events.end(),
-        [peer](const auto& event) { return event.peer == peer; }), channel.events.end());
+    erase_matching(channel.events, [peer](const auto& event) { return event.peer == peer; });
     append_mod_channel_lifecycle(channel.events, {ModChannelEventKind::left, peer, appearance, {}, {}});
 }
 
 void Session::clear_mod_channel_scope() {
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+    erase_matching(outbox_, [](const Pending& pending) {
         return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::mod_channel);
-    }), outbox_.end());
+    });
     for (auto& [key, channel] : mod_channels_) {
         channel.events.clear();
         for (const auto& [peer, remote] : channel.peers)

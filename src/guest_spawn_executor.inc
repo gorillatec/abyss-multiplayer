@@ -344,7 +344,7 @@ std::uint64_t placement_key(std::wstring_view path) {
 
 /// Queues the placement, never its actor pointer, class, or location.
 void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
-    if (!cooked_spawn_placement(spawner)) return;
+    if (!cooked_spawn_placement(spawner) || native_butterfly_population(spawner)) return;
     auto* world = placement_world(spawner);
     if (!usable(world)) return;
     const auto path = spawner->GetPathName();
@@ -426,6 +426,8 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
                 if (package.starts_with(MapDirectory) && travel_level(package) && ordinary_spawner(spawner, world)) {
+                    // Let the map owner run its own table timers. Viewers still suppress duplicate AI.
+                    if (role == HostRole && native_butterfly_population(spawner)) return original(spawner, restore);
                     if (role == GuestRole && !restore) record_spawn_notice(spawner, /*require_native_ready=*/true);
                     return false;
                 }

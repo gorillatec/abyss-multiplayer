@@ -36,6 +36,9 @@ inline void retain_pending_enemies(EnemyView& view, EnemyView& pending,
     for (const auto& row : survivors) {
         if (view.enemies.size() + reserved >= MaxSharedEnemies) break;
         if (row.original_present || !row.enemy.id || !(row.enemy.health.current > 0)) continue;
+        // Preserve the saved ID and HP for rebinding, but never publish a motionless,
+        // untargetable butterfly while its native population is absent.
+        if (row.enemy.mesh == StockMothMesh) continue;
         view.enemies.push_back(row.enemy);
         pending.enemies.push_back(row.enemy);
     }

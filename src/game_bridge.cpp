@@ -3780,6 +3780,14 @@ bool stock_silkfang_mesh(std::string_view mesh) {
     return mesh.starts_with("/Game/MadeInAbyss/Enemies/1070Gokouge/");
 }
 
+/// The stock disappearance timeline runs while HP and collision can still look alive.
+/// Never export a retiring body as a fresh target on the other machines.
+bool enemy_leaving_play(AActor* actor) {
+    auto* timeline = object_field(actor, L"TimeLineAppearedFadeOut");
+    return timeline && timeline->GetOuterPrivate() == actor &&
+        native_bool(timeline, L"/Script/Engine.TimelineComponent:IsPlaying");
+}
+
 /// Reads the native moth class because its skeletal mesh is shared by all three variants.
 MothVariant capture_moth_variant(AActor* actor, std::string_view mesh) {
     if (mesh != StockMothMesh) return MothVariant::stock_1200;
@@ -4037,7 +4045,7 @@ public:
             auto* asset = object_field(body, L"SkeletalMesh");
             auto mesh = asset ? item_name(asset->GetPathName()) : std::string{};
             if ((ozen ? mesh != DeepOzenMesh : !stock_enemy_mesh(mesh)) ||
-                enemy_flag(actor, L"bHidden").value_or(false) || !visible_part(body)) {
+                enemy_flag(actor, L"bHidden").value_or(false) || !visible_part(body) || enemy_leaving_play(actor)) {
                 return;
             }
             const auto health = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");

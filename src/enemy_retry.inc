@@ -61,7 +61,7 @@ public:
                 if (!usable(world) || actor->GetWorld() != world) continue;
                 auto* spawner = authoritative_spawn_source(actor, world);
                 const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-                if (!spawner || !hp || *hp <= 0) continue;
+                if (!spawner || !hp || *hp <= 0 || enemy_leaving_play(actor)) continue;
                 position = actor_pose(actor);
                 placement = forest_handoff.placement(spawner);
                 row.health.current = std::min(*hp, row.health.maximum);
@@ -223,6 +223,7 @@ private:
             if (!usable(source) || source->GetPathName() != saved.placement) continue;
             if (!ordinary_spawner(source, world)) continue;
             auto* spawner = static_cast<AActor*>(source);
+            if (native_butterfly_population(spawner)) continue; // Rebind when its stock table admits a real resident.
             const bool resume = imported_retry_ || !spawns_only(source, saved.enemy_class);
             if (resume) {
                 if (!guest_spawn_native::natural_spawn_ready(spawner)) continue;

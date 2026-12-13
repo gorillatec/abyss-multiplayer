@@ -48,6 +48,21 @@ bool map08_vine_stopper_spawner(UObject* spawner) {
         std::wstring_view(L"ABDEFG").find(path.back()) != std::wstring_view::npos && spawns_only(spawner, Enemy);
 }
 
+/// The two shipped butterfly schedules retire their residents when the native player leaves.
+/// A guest's presence alone cannot keep a manually dequeued pawn in combat.
+bool butterfly_schedule(std::wstring_view table) {
+    return table == L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawn.DT_ChouSpawn" ||
+           table == L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawnForMap33.DT_ChouSpawnForMap33";
+}
+
+/// Only called on verified stock placements. Keep their actual residents eligible for sharing.
+bool native_butterfly_population(AActor* spawner) {
+    static const FName from_table(L"BP_SpawnFromTable_C", FNAME_Add);
+    if (spawner->GetClassPrivate()->GetNamePrivate() != from_table) return false;
+    auto* table = object_field(spawner, L"DataTable");
+    return table && butterfly_schedule(table->GetPathName());
+}
+
 /// The stock table Blueprint has an unconditional eligibility event. Its story subclasses do not.
 bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view path) {
     constexpr auto Blueprint = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnFromTable.BP_SpawnFromTable_C";
@@ -61,8 +76,7 @@ bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view p
     auto* table_class = static_cast<UClass*>(find(L"/Script/Engine.DataTable"));
     if (!usable(source) || !usable(table_class) || !source->IsA(table_class)) return false;
     const auto table = source->GetPathName();
-    if (table != L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawn.DT_ChouSpawn" &&
-        table != L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawnForMap33.DT_ChouSpawnForMap33" &&
+    if (!butterfly_schedule(table) &&
         table != L"/Game/MadeInAbyss/Core/AI/Spawner/DT_FrogSpawn3.DT_FrogSpawn3") return false;
     auto* rows = static_cast<UDataTable*>(source)->GetRowStruct().Get();
     return usable(rows) && rows == find(L"/Script/MadeInAbyss.SpawnTableData");

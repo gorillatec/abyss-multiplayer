@@ -404,7 +404,7 @@ AActor* placed_ordinary_spawner(AActor* candidate, UWorld* world) {
                 auto [found, added] = index.owners.try_emplace(residents[row], identity);
                 if (!added && found->second.Get() != spawner) found->second = FWeakObjectPtr{};
             }
-        })) index.owners.clear();
+        }, placement_world)) index.owners.clear();
     }
     const auto found = index.owners.find(candidate);
     auto* spawner = found == index.owners.end() ? nullptr : static_cast<AActor*>(found->second.Get());
@@ -874,7 +874,7 @@ class GuestEnemyView {
                 spawners_.push_back({identity, actor->IsActorTickEnabled()});
                 actor->SetActorTickEnabled(false);
             }
-        });
+        }, placement_world);
     }
 
 public:

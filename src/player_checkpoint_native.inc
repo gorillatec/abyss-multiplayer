@@ -144,7 +144,7 @@ std::int32_t selected_item(AActor* actor, UObject* status) {
 /// Refuses custom or unknown IDs before catalog-backed gameplay code can consume them.
 bool known_item(std::set<std::int32_t>& known, std::int32_t id) {
     if (known.contains(id)) return true;
-    if (id <= 0 || !read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
+    if (id <= 0 || !read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
         L"/Script/MadeInAbyss.MIAItemInfomation", id, [](AnimRow) { return true; })) return false;
     known.insert(id);
     return true;
@@ -263,7 +263,7 @@ bool set_companions(UObject* instance, FScriptArray* roster, const std::vector<s
     auto* id = stock_int(args, L"SupporterID");
     if (!index || !id) return false;
     for (std::size_t i = 0; i < saved.size(); ++i) {
-        if (saved[i] > 0 && !read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
+        if (saved[i] > 0 && !read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
             L"/Script/MadeInAbyss.MIASupporterInfo", saved[i], [](AnimRow) { return true; })) return false;
     }
     for (std::size_t i = 0; i < saved.size(); ++i) {
@@ -330,7 +330,7 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
         }
     }
     if (saved.backpack_id > 0 && saved.backpack_id != *backpack_id &&
-        !read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
+        !read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
             L"/Script/MadeInAbyss.MIAItemInfomation", saved.backpack_id, [](AnimRow row) {
                 auto kind = animation_field<std::uint8_t>(row, L"Kind", L"EnumProperty");
                 if (!kind) kind = animation_field<std::uint8_t>(row, L"Kind", L"ByteProperty");

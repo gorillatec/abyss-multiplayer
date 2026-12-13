@@ -198,7 +198,7 @@ private:
     }
 
     /// Consume at most one stock queue per census. Back off when no placement can supply a resident.
-    void retry_stock_spawn(UWorld* world, ULONGLONG now) {
+    void retry_stock_spawn(UWorld* world, ULONGLONG now, const Pose& origin, const std::vector<RemotePlayer>& peers) {
         if (survivors_.empty() || now < next_retry_spawn_) return;
         next_retry_spawn_ = now + 1000;
         for (std::size_t n = 0; n < survivors_.size(); ++n) {
@@ -212,20 +212,29 @@ private:
                 if (activate_guest_spawn(ready, false, saved.enemy_class)) next_retry_spawn_ = now;
                 break;
             }
-            if (!ordinary_spawner(source, world) || !spawns_only(source, saved.enemy_class)) continue;
+            if (!ordinary_spawner(source, world)) continue;
             auto* spawner = static_cast<AActor*>(source);
+            const bool resume = imported_retry_ || !spawns_only(source, saved.enemy_class);
+            if (resume) {
+                if (!guest_spawn_native::natural_spawn_ready(spawner)) continue;
+                // Outside its native territory the game immediately retires the new pawn.
+                const StockSpawnTerritory territory;
+                if (!territory.contains(spawner, origin) && !std::ranges::any_of(peers, [&](const auto& peer) {
+                    return peer.map == retry_map_ && territory.contains(spawner, peer.pose);
+                })) continue;
+            } else if (!has_queued_guest_spawn(spawner)) continue;
             const auto* residents = stock_spawned_enemies(source);
-            if (!residents || !has_queued_guest_spawn(spawner)) continue;
-            if (imported_retry_ && !guest_spawn_native::natural_spawn_ready(spawner)) continue;
+            if (!residents) continue;
             const auto* actors = static_cast<AActor* const*>(residents->GetData());
             bool unclaimed{};
             for (int i = 0; i < residents->Num(); ++i) {
-                if (usable(actors[i]) && !live_enemy_id(actors[i])) { unclaimed = true; break; }
+                if (usable(actors[i]) && !live_enemy_id(actors[i]) &&
+                    actors[i]->GetClassPrivate()->GetPathName() == saved.enemy_class) { unclaimed = true; break; }
             }
             if (unclaimed) continue;
-            // The native queue retains its exact configured class and, for handoffs, its own readiness.
-            if (activate_guest_spawn(spawner, false, imported_retry_ ? std::wstring_view(saved.enemy_class) : std::wstring_view{}) &&
-                imported_retry_) next_retry_spawn_ = now;
+            // A handoff can resume a different roll only through this same placement's own stock table.
+            if (activate_guest_spawn(spawner, false, resume ? std::wstring_view(saved.enemy_class) : std::wstring_view{}) &&
+                resume) next_retry_spawn_ = now;
             break;
         }
     }

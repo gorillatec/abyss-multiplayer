@@ -45,8 +45,7 @@ public:
             for_each_enemy(player, world, [&](AActor* enemy) {
                 remember(authoritative_spawn_source(enemy, world));
             });
-            if (!sites_.contains(key)) for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", remember,
-                [](AActor* site) { return static_cast<UObject*>(site)->GetWorld(); });
+            if (!sites_.contains(key)) for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", remember, placement_world);
             site = resolve();
         }
         return site && StockSpawnTerritory{}.contains(site, pose);

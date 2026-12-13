@@ -795,6 +795,29 @@ struct StockProjectileEvent {
     std::variant<StockProjectileSpawn, StockProjectileStop> event;
 };
 
+/// One native throw. Only its launch carries the observed mesh and motion. Bounces carry only a corrected pose.
+struct PlayerThrowEvent {
+    MapId map{};
+    PeerId peer{}; // Supplied by the host from the authenticated connection.
+    std::uint32_t appearance{};
+    std::uint32_t id{}; // Per thrower, monotonically increasing within this visit.
+    std::string mesh;
+    bool skeletal{};
+    Pose pose;
+    float gravity{}; // Signed vertical acceleration in cm/s².
+    float scale{1};
+    float pitch{}, roll{};
+    std::array<float, 3> spin{}; // Native RotatingMovement pitch, yaw and roll per second.
+    std::uint8_t bounce{}; // An empty mesh with no bounce means the flight has stopped.
+    std::uint32_t item{}; // Native item identity, or zero for an unverified cosmetic flight.
+    bool landed{}; // True only when the original projectile created its registered stock item.
+    float remaining{}; // Seconds on a live native device at landing. Zero never starts a new timer.
+};
+inline constexpr std::uint8_t MaxThrowBounces = 12; // Bound repeated contacts on slopes.
+inline constexpr std::size_t MaxPlayerThrows = 4; // Per player, including overlapping flights.
+inline constexpr std::uint64_t ThrowLifetimeMs = 8000; // Safety expiry for a missing terminal event.
+inline constexpr std::size_t MaxThrowEvents = MaxPlayers * MaxPlayerThrows * 2;
+
 /// A reliable guest detection event, authenticated before reaching the host game thread.
 struct GuestSpawnRequest {
     PeerId peer{};

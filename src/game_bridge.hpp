@@ -114,6 +114,8 @@ public:
     };
     /// Drains stock hit visuals observed on the authoritative game thread.
     std::vector<WitnessedHit> take_witnessed_hits();
+    /// Swaps remote flight events for throws observed on the locally controlled pawn.
+    std::vector<PlayerThrowEvent> exchange_throws(std::vector<PlayerThrowEvent> incoming);
     /// Drains real stock projectile launches and stops observed on the host.
     std::vector<StockProjectileEvent> take_host_projectiles();
     /// Queues confirmed stock impact effects for local presentation.

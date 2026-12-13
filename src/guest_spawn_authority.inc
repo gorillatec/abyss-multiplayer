@@ -87,7 +87,7 @@ public:
             if (!occupied) return;
             const auto identity = enemy_identity(spawner); // Engine-owned weak reference to the exact placement.
             if (identity.Get() == spawner) allowed_.push_back(identity);
-        });
+        }, placement_world);
         if (auto* spawner = static_cast<AActor*>(preferred.Get()); usable(spawner)) {
             const bool spawned = activate_guest_spawn(spawner, known_silkfang);
             if (spawned) std::erase_if(pending_, [placement](const Pending& row) {

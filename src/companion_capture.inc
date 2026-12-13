@@ -1,26 +1,3 @@
-/// Reads one stock database row with its exact native reflected lifetime.
-template <class Read>
-auto read_companion_row(const wchar_t* name, const wchar_t* type_path, std::int32_t id, Read read) -> decltype(read(AnimRow{})) {
-    auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
-    auto* query = function(name, 2, 512, true);
-    if (!usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) return {};
-    const auto size = query->GetParmsSize();
-    auto* key = scalar(query, L"ID", L"IntProperty", sizeof(id), size);
-    auto* result = query->GetPropertyByNameInChain(L"ReturnValue");
-    auto* type = result && result->GetClass().GetFName().ToString() == L"StructProperty" ?
-        static_cast<FStructProperty*>(result)->GetStruct().Get() : nullptr;
-    if (!key || !usable(type) || type->GetPathName() != type_path || type->GetStructureSize() <= 0 ||
-        scalar(query, L"ReturnValue", L"StructProperty", type->GetStructureSize(), size) != result) return {};
-    alignas(16) std::array<std::byte, 512> frame{};
-    *key->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = id;
-    result->InitializeValue_InContainer(frame.data());
-    const auto destroy = [result](void* params) { result->DestroyValue_InContainer(params); };
-    const std::unique_ptr<void, decltype(destroy)> cleanup{frame.data(), destroy};
-    library->ProcessEvent(query, frame.data());
-    const AnimRow row{type, result->ContainerPtrToValuePtr<void>(frame.data())};
-    return animation_field<std::int32_t>(row, L"ID", L"IntProperty") == id ? read(row) : decltype(read(row)){};
-}
-
 /// Resolves the stock table key to the actual character. Only witnessed rows enter the cache.
 std::optional<std::int32_t> database_supporter_character(std::uint16_t id) {
     if (!stock_companion_id(id) || id == 150 || id == 490 || id == 530) return std::nullopt;
@@ -28,7 +5,7 @@ std::optional<std::int32_t> database_supporter_character(std::uint16_t id) {
     static std::size_t next{};
     const auto cached = std::ranges::find_if(rows, [id](const auto& row) { return row.first == id; });
     if (cached != rows.end()) return cached->second;
-    const auto character = read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
+    const auto character = read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIASupporterInfo",
         L"/Script/MadeInAbyss.MIASupporterInfo", id, [](AnimRow row) {
             return animation_field<std::int32_t>(row, L"CharaID", L"IntProperty");
         });
@@ -82,7 +59,7 @@ std::string database_companion_blend(std::int32_t character) {
     static std::size_t next{};
     const auto cached = std::ranges::find_if(rows, [character](const auto& row) { return row.first == character; });
     if (cached != rows.end()) return cached->second;
-    auto path = read_companion_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAModularCharaInfo",
+    auto path = read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAModularCharaInfo",
         L"/Script/MadeInAbyss.MIAModularCharaInfo", character, [](AnimRow row) { return companion_soft_path(row, L"IdleBlendSpace"); });
     if (!companion_blend_path(path)) return {};
     rows[next++ % rows.size()] = {character, path};

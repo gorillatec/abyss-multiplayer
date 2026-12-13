@@ -145,6 +145,11 @@ public:
     /// Drains verified web events for the local stock pawn.
     std::vector<SilkfangTrap> take_silkfang_traps();
 
+    /// Relays a locally observed throw without echoing it to its owner.
+    bool publish_throw(const PlayerThrowEvent& event);
+    /// Drains authenticated launches and stops for this map visit.
+    std::vector<PlayerThrowEvent> take_throws();
+
     /// Publishes one native projectile visual to authenticated viewers of this encounter.
     bool publish_projectile_spawn(MapId map, const StockProjectileSpawn& spawn);
     /// Ends a launched visual for the same appearances that received it.
@@ -240,6 +245,18 @@ private:
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
         CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
+        struct Flights {
+            std::uint32_t latest{};
+            std::uint64_t next_launch{};
+            struct Flight {
+                std::uint32_t id{};
+                std::uint64_t expires{};
+                std::uint8_t bounce{};
+                std::uint32_t item{};
+                std::array<float, 3> origin{};
+            };
+            std::array<Flight, MaxPlayerThrows> active{};
+        } flights{};
     };
 
     /// Keeps a small sliding window of unique detection requests per peer.
@@ -497,6 +514,9 @@ private:
 
     /// Resolves one host-only visual packet against the current reliable world scope.
     void receive_projectile(const std::uint8_t* bytes, std::size_t size);
+    void receive_throw(PeerId sender, const std::uint8_t* bytes, std::size_t size);
+    bool relay_throw(Presence& source, const PlayerThrowEvent& event);
+    void clear_throws(PeerId peer);
     /// Releases active visuals and undelivered events for the outgoing encounter.
     void clear_projectiles();
     /// Keeps projectile traffic below the reliable session's general queue budget.
@@ -623,6 +643,7 @@ private:
     std::uint32_t received_shared_hit_serial_{}; // Last verified cosmetic impact from this host.
     std::vector<SharedHitEffect> shared_hit_effects_; // Bounded guest inbox awaiting the game thread.
 
+    std::vector<PlayerThrowEvent> throw_events_; // Reliable arrival order, independent of enemy ownership.
     /// Remembers a launch long enough to match its stop without a continuous feed.
     struct ProjectileLife {
         std::uint64_t expires{}; ///< Local monotonic deadline including brief stop grace.

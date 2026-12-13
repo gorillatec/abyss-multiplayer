@@ -305,33 +305,7 @@ class EnemyGuestTargetLease {
     }
 
     /// Resolves the exact shipped sequence pawn without loading any peer-supplied asset.
-    static UClass* sequence_type() {
-        auto* type = find(SequenceClass);
-        if (!usable(type)) {
-            auto* call = function(L"/Script/Engine.KismetSystemLibrary:LoadClassAsset_Blocking", 2, 96, true);
-            auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
-            if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
-            auto* input = call->GetPropertyByNameInChain(L"AssetClass");
-            auto* output = scalar(call, L"ReturnValue", L"ClassProperty", sizeof(UClass*), call->GetParmsSize());
-            if (!input || input->GetElementSize() <= 0 || !output ||
-                scalar(call, L"AssetClass", L"SoftClassProperty", input->GetElementSize(), call->GetParmsSize()) != input ||
-                !FProperty::VTableLayoutMap.contains(L"InitializeValueInternal") ||
-                !FProperty::VTableLayoutMap.contains(L"ImportText_Internal") ||
-                !FProperty::VTableLayoutMap.contains(L"DestroyValueInternal")) return nullptr;
-            const auto literal = std::wstring(L"Class'") + SequenceClass + L"'"; // No session-supplied asset path.
-            alignas(16) std::array<std::byte, 96> frame{};
-            auto* data = input->ContainerPtrToValuePtr<void>(frame.data());
-            input->InitializeValue(data);
-            const auto* remainder = input->ImportText(literal.c_str(), data, 0, library, nullptr);
-            if (remainder == literal.c_str() + literal.size()) {
-                library->ProcessEvent(call, frame.data());
-                type = *output->ContainerPtrToValuePtr<UObject*>(frame.data());
-            }
-            input->DestroyValue(data);
-        }
-        return usable(type) && type->IsA<UClass>() && type->GetPathName() == SequenceClass ?
-            static_cast<UClass*>(type) : nullptr;
-    }
+    static UClass* sequence_type() { return load_stock_class(SequenceClass); }
 
     /// Returns only the stock character mesh belonging to this pawn.
     static UObject* stock_player_mesh(AActor* target) {

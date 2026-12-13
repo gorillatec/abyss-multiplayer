@@ -345,7 +345,7 @@ std::uint64_t placement_key(std::wstring_view path) {
 /// Queues the placement, never its actor pointer, class, or location.
 void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
     if (!cooked_spawn_placement(spawner)) return;
-    auto* world = spawner->GetWorld();
+    auto* world = placement_world(spawner);
     if (!usable(world)) return;
     const auto path = spawner->GetPathName();
     const auto level = cooked_spawn_level(path);
@@ -463,13 +463,15 @@ struct State {
     UWorld* world{};
     FScriptArray* queue{};
     FScriptArray* spawned{};
+    FScriptArray* classes{};
+    int size_count{};
 };
 
 State state(AActor* spawner, bool require_begun = true) {
     if (!usable(spawner)) return {};
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(spawner);
     if (require_begun && (bytes[ActorPlayOffset] & ActorPlayMask) != ActorPlayStarted) return {};
-    auto* world = spawner->GetWorld();
+    auto* world = placement_world(spawner);
     auto* level = spawner->GetLevel();
     auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
     if (!usable(world) || !usable(level) || level->GetWorld() != world || !usable(base) ||
@@ -488,7 +490,23 @@ State state(AActor* spawner, bool require_begun = true) {
     auto* selected = static_cast<UObject**>(enemies->GetData())[index];
     auto* enemy_base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
     auto* cdo = usable(selected) && selected->IsA<UClass>() ? static_cast<UClass*>(selected)->GetClassDefaultObject().Get() : nullptr;
-    return usable(cdo) && usable(enemy_base) && cdo->IsA(enemy_base) ? State{world, queue, spawned} : State{};
+    return usable(cdo) && usable(enemy_base) && cdo->IsA(enemy_base) ? State{world, queue, spawned, enemies, sizes->Num()} : State{};
+}
+
+/// Resolve an imported survivor against this placement's own class and size arrays.
+std::optional<std::uint8_t> survivor_index(AActor* site, const State& state, std::wstring_view requested) {
+    if (!state.classes || !state.classes->GetData()) return {};
+    auto* const* classes = static_cast<UClass* const*>(state.classes->GetData());
+    const auto rolled = *static_cast<const std::uint8_t*>(state.queue->GetData());
+    auto* owner = site->GetClassPrivate();
+    const bool table = state.classes->Num() > 1 && ambient_table_spawner(site, owner->GetSuperClass(), owner->GetPathName());
+    return retry_spawn_index(state.classes->Num(), state.size_count, rolled, table, [&](int index) {
+        auto* type = classes[index];
+        if (!usable(type) || !type->IsA<UClass>() || type->GetPathName() != requested) return false;
+        auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyBase"));
+        auto* cdo = type->GetClassDefaultObject().Get();
+        return usable(base) && usable(cdo) && cdo->IsA(base);
+    });
 }
 
 /// The retail executor exits before attempting a spawn when its queue or readiness is empty.
@@ -595,7 +613,7 @@ std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices(const Pose& pose) {
         auto& entry = notices[notice_cursor++ % notice_count];
         if (entry.latched || now < entry.next_territory) continue;
         auto* source = static_cast<AActor*>(entry.source.Get());
-        if (!usable(source) || source->GetWorld() != notice_world) continue;
+        if (!usable(source) || placement_world(source) != notice_world) continue;
         ++checked;
         entry.next_territory = now + 200;
         if (!territory) territory.emplace();
@@ -659,7 +677,11 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
         !guest_spawn_executor_ready()) return false;
     const auto before = state(spawner);
     if (!before.queue || !before.queue->Num() || before.spawned->Num() >= QueueLimit) return false;
-    if (!retry_class.empty() && !spawns_only(spawner, retry_class)) return false;
+    std::optional<std::uint8_t> selected;
+    if (!retry_class.empty()) {
+        selected = survivor_index(spawner, before, retry_class);
+        if (!selected) return false;
+    }
     if (silkfang) {
         if (before.spawned->Num() != 0 || !shared_silkfang_spawner(spawner, before.world) ||
             silkfang_qte_in_progress(spawner)) return false;
@@ -675,7 +697,7 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
     auto* item = spawner->GetObjectItem();
     auto* readiness = reinterpret_cast<std::uint8_t*>(spawner) + ReadyOffset;
     MEMORY_BASIC_INFORMATION field_page{};
-    if (identity.Get() != spawner || !item || spawner->GetWorld() != before.world ||
+    if (identity.Get() != spawner || !item || placement_world(spawner) != before.world ||
         VirtualQuery(readiness, &field_page, sizeof(field_page)) != sizeof(field_page) ||
         field_page.State != MEM_COMMIT || (field_page.Protect & PAGE_GUARD) ||
         (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1 ||
@@ -689,9 +711,17 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
         allow_one_spawn = true;
         if (!stock_ready) *readiness = 1; // Handoffs and Silkfang keep the authored readiness checks.
         const auto execute = reinterpret_cast<Execute>(executor.entry);
-        if (!execute(spawner, false)) return false;
+        // Only the rolled class can differ across machines. Keep the stock placement,
+        // timers and population limit. Never create a queue record or change the class table.
+        auto* head = static_cast<std::uint8_t*>(before.queue->GetData());
+        const auto original = *head;
+        if (selected && original != *selected) *head = *selected;
+        const bool executed = execute(spawner, false);
+        if (selected && original != *selected && identity.Get() == spawner &&
+            before.queue->Num() == queued && before.queue->GetData() == head && *head == *selected) *head = original;
+        if (!executed) return false;
     }
-    if (identity.Get() != spawner || !usable(spawner) || spawner->GetWorld() != before.world ||
+    if (identity.Get() != spawner || !usable(spawner) || placement_world(spawner) != before.world ||
         before.queue->Num() != queued - 1 || before.spawned->Num() != live + 1 || !before.spawned->GetData()) return false;
     auto* actor = static_cast<AActor**>(before.spawned->GetData())[live];
     return usable(actor) && actor->GetWorld() == before.world && authoritative_spawn_source(actor, before.world) == spawner &&

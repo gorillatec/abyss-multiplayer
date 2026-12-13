@@ -6302,6 +6302,187 @@ void reports_stock_excavation() {
             "the reliable snapshot covers every mineral index in the audited 130-point map");
 }
 
+// Queue a whole party's throws without changing the enemy owner or granting items.
+void replicates_player_throws() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& sender = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto& other = net.sessions[C];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    here.level = 20;
+    auto away = here;
+    away.map = Second;
+    auto different = here;
+    different.campaign = Campaign::hello;
+    for (auto& [id, endpoint] : net.sessions) endpoint.update(id == C ? different : here, 0);
+    net.flush();
+
+    PlayerThrowEvent flight{};
+    flight.id = 1;
+    flight.map = First;
+    flight.mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
+    flight.pose = {12, 31, 50, -45, {340, 100, 230}};
+    flight.gravity = -980;
+    flight.spin[1] = 180;
+    flight.item = 3915;
+    auto stop = flight;
+    stop.mesh.clear();
+    auto bad = flight;
+    bad.mesh = "/Game/MadeInAbyss/Maps/Title/Title.Title";
+    require(!host.publish_throw(bad) && !host.publish_throw(stop), "reject non-item assets and orphan removal");
+    bad = flight;
+    bad.scale = std::nanf("");
+    require(!sender.publish_throw(bad), "reject invalid throw scales");
+    require(sender.publish_throw(flight) && !sender.publish_throw(flight) && sender.publish_throw(stop),
+            "one guest launch and landing");
+    const auto launch = take(sender), end = take(sender);
+    require(launch.reliable && end.reliable && end.bytes.size() == 17 && launch.peer == Host && !sender.next_packet(),
+            "guest sends only a reliable launch and ID stop to the host");
+    deliver(host, A, end);
+    deliver(host, 99, launch);
+    deliver(viewer, A, launch);
+    auto broken = launch;
+    broken.reliable = false;
+    deliver(host, A, broken);
+    broken = launch;
+    broken.bytes.push_back(2);
+    deliver(host, A, broken);
+    broken = launch;
+    broken.bytes.pop_back();
+    deliver(host, A, broken);
+    broken = launch;
+    broken.bytes[1] ^= 1;
+    deliver(host, A, broken);
+    broken = launch;
+    broken.bytes[5] ^= 1;
+    deliver(host, A, broken);
+    require(host.take_throws().empty() && viewer.take_throws().empty() && !host.next_packet(),
+            "reject unauthenticated, truncated, stale and malformed item events");
+    deliver(host, A, launch);
+    deliver(host, A, launch);
+    deliver(host, A, end);
+    deliver(host, A, end);
+    auto relayed = take(host);
+    require(relayed.peer == B && relayed.reliable && relayed.bytes.size() == launch.bytes.size() + 12,
+            "host stamps the sender and appearance, excluding sender and other campaign");
+    deliver(viewer, Host, relayed);
+    net.flush();
+    for (auto* endpoint : {&host, &viewer}) {
+        const auto events = endpoint->take_throws();
+        require(events.size() == 2 && events[0].peer == A && events[0].appearance && events[0].mesh == flight.mesh &&
+                events[0].pose == flight.pose && events[0].spin == flight.spin && events[1].mesh.empty() &&
+                events[0].id == events[1].id && endpoint->take_loot_grants().empty(),
+                "authenticated guest throw reaches host and other guest exactly once without a loot award");
+    }
+    require(sender.take_throws().empty() && other.take_throws().empty(), "no local echo or cross-campaign delivery");
+    auto landing = stop;
+    landing.landed = true;
+    landing.pose.x += 340;
+    landing.pitch = 66;
+    landing.roll = -45;
+    sender.update(here, 150);
+    host.update(here, 150);
+    landing.id = flight.id = 2;
+    require(sender.publish_throw(flight), "guest launches a registered native item");
+    auto invalid = landing;
+    invalid.item = 3902;
+    require(!sender.publish_throw(invalid), "landing cannot substitute a different item");
+    invalid = landing;
+    invalid.pose.y += 70000.f;
+    require(!sender.publish_throw(invalid) && sender.publish_throw(landing) && !sender.publish_throw(landing),
+            "one matching landing with bounded displacement");
+    net.flush();
+    for (auto* endpoint : {&host, &viewer}) {
+        const auto arrivals = endpoint->take_throws();
+        require(arrivals.size() == 2 && arrivals[0].item == 3915 && arrivals[1].item == arrivals[0].item &&
+                arrivals[1].landed && arrivals[1].mesh.empty() && arrivals[1].pose.x == landing.pose.x &&
+                arrivals[1].pitch == landing.pitch && arrivals[1].roll == landing.roll,
+                "item, authored position and orientation survive the relay");
+    }
+    require(sender.take_throws().empty(), "the throwing guest receives no duplicate native landing");
+    flight.id = 1;
+    flight.item = 3901;
+    flight.mesh = "/Game/MadeInAbyss/Items/3901Apple/SK_3901Apple.SK_3901Apple";
+    flight.skeletal = true;
+    require(host.publish_throw(flight) && host.publish_throw(stop), "host skeletal item flight");
+    net.flush();
+    require(viewer.take_throws().size() == 2 && sender.take_throws().at(0).skeletal && host.take_throws().empty(),
+            "host item reaches both guests only");
+    flight.id = stop.id = 2;
+    auto bounce = stop;
+    bounce.bounce = 1;
+    bounce.pose.velocity.z = 35;
+    require(!host.publish_throw(bounce) && host.publish_throw(flight) && host.publish_throw(bounce) &&
+            !host.publish_throw(bounce), "bounce needs a matching active flight and cannot repeat");
+    bounce.bounce = MaxThrowBounces + 1;
+    require(!host.publish_throw(bounce) && host.publish_throw(stop), "stock bounce count is bounded");
+    net.flush();
+    auto bounced = viewer.take_throws();
+    require(bounced.size() == 3 && bounced[1].bounce == 1 && bounced[1].pose.velocity.z == 35 &&
+            bounced[1].mesh.empty() && !bounced.back().bounce, "one compact velocity correction then retirement");
+    sender.take_throws();
+    host.update(away, 260);
+    net.flush();
+    flight.id = stop.id = 3;
+    require(sender.publish_throw(flight) && sender.publish_throw(stop), "throws still work when host travels");
+    net.flush();
+    require(host.take_throws().empty() && viewer.take_throws().size() == 2, "host relays between matching guests only");
+    sender.update(away, 300);
+    net.flush();
+    sender.update(here, 400);
+    net.flush();
+    deliver(host, A, launch);
+    deliver(viewer, Host, relayed);
+    require(host.take_throws().empty() && viewer.take_throws().empty(), "old guest visit cannot be replayed after travel");
+
+    require(same_stock_name("S_3908fishmeat", "S_3908Fishmeat") &&
+            !same_stock_name("S_3908fishmeat", "S_3908Fishmeat2"), "stock mesh identity follows UE4 case rules");
+    flight.mesh = "/Game/MadeInAbyss/Items/4364Torch/S_4364Torch.S_4364Torch";
+    flight.id = stop.id = 4;
+    flight.item = 4364;
+    flight.skeletal = false;
+    landing.item = flight.item;
+    landing.id = flight.id;
+    require(sender.publish_throw(flight), "timed stock launch");
+    for (const float invalid_seconds : {-1.f, 751.f, std::nanf("")}) {
+        landing.remaining = invalid_seconds;
+        require(!sender.publish_throw(landing), "invalid device time is rejected without consuming the landing");
+    }
+    landing.remaining = 23.25f;
+    require(sender.publish_throw(landing), "active timer accompanies its matching drop");
+    net.flush();
+    auto timed = viewer.take_throws();
+    require(timed.size() == 2 && timed[1].remaining == landing.remaining && timed[1].item == 4364,
+            "remaining native device time survives the full guest relay");
+
+    Network full{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    for (auto& pair : full.sessions) pair.second.update(here, 0);
+    full.flush();
+    auto& relay = full.sessions.at(Host);
+    for (auto& [peer, client] : full.sessions) {
+        require(client.publish_throw(flight), "all 16 players can launch concurrently");
+        if (peer != Host) deliver(relay, peer, take(client));
+    }
+    for (auto& [peer, client] : full.sessions) {
+        require(client.publish_throw(stop), "all 16 players can stop under load");
+        if (peer != Host) deliver(relay, peer, take(client));
+    }
+    ++flight.id;
+    ++stop.id;
+    require(!relay.publish_throw(flight), "unflushed party burst reserves space for other reliable traffic");
+    full.flush();
+    for (auto& [peer, client] : full.sessions) {
+        const auto events = client.take_throws();
+        require(events.size() == MaxGuests * 2, "full party has one launch and one stop from each other player");
+        for (const auto& event : events) require(event.peer != peer, "no local echo in party burst");
+    }
+    require(relay.publish_throw(flight) && relay.publish_throw(stop), "pressure refusal does not consume launch ID");
+    full.flush();
+    require(full.sessions.at(A).take_throws().size() == 2, "retried flight retires normally");
+}
+
 // Projectile visuals use small reliable events and stay within one authenticated world appearance.
 void replicates_stock_projectiles() {
     Network net{A, B, C};
@@ -7091,6 +7272,7 @@ int main() {
     retains_shared_loot_during_host_death();
     continues_interactions_after_death(false);
     continues_interactions_after_death(true);
+    replicates_player_throws();
     replicates_stock_projectiles();
     requests_stock_spawns();
     std::puts("PASS: session protocol, routing, ordering, settlement and backpressure.");

@@ -13,6 +13,20 @@ struct EnemyRetryRecord {
     bool original_present{}; ///< A surviving native pawn keeps its claim even while hidden.
 };
 
+/// Only an exact, locally available class with a corresponding size row can replace a survivor.
+/// The retail queue selector is one byte. Prefer the original roll when it already matches.
+template<class Matches>
+std::optional<std::uint8_t> retry_spawn_index(int classes, int sizes, std::uint8_t rolled,
+                                               bool table, Matches matches) {
+    if (classes < 1 || sizes < 1 || classes > 256 || sizes > 256 ||
+        rolled >= classes || rolled >= sizes || (classes > 1 && !table)) return {};
+    if (matches(rolled)) return rolled;
+    for (int i = 0; i < std::min(classes, sizes); ++i) {
+        if (i != rolled && matches(i)) return static_cast<std::uint8_t>(i);
+    }
+    return {};
+}
+
 /// Publish the same unmatched residents that the temporary owner draws. Only a live binding,
 /// a confirmed death or leaving the map ends the hold, regardless of how long streaming takes.
 inline void retain_pending_enemies(EnemyView& view, EnemyView& pending,

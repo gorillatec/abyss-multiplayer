@@ -28,6 +28,17 @@ void require(bool ok, const char* description) {
 
 /// Reconciles two identical species without binding the wrong placement, variant, or dead resident.
 int main() {
+    const auto yellow = [](int i) { return i == 2; };
+    require(retry_spawn_index(3, 3, 1, true, yellow) == 2, "a streamed table can restore a different stock roll");
+    require(!retry_spawn_index(3, 2, 1, true, yellow), "a class without its native size cannot spawn");
+    require(!retry_spawn_index(3, 3, 1, false, yellow), "scripted and unknown multi-class queues stay untouched");
+    require(!retry_spawn_index(3, 3, 3, true, yellow), "reject an invalid queue head");
+    require(!retry_spawn_index(257, 257, 1, true, yellow), "do not truncate a class index");
+    require(!retry_spawn_index(2, 2, 1, true, yellow), "no fallback to an unrelated animal");
+    require(retry_spawn_index(1, 1, 0, false, [](int i){ return i == 0; }) == 0,
+            "stock single-species spawners keep index zero");
+    require(retry_spawn_index(3, 3, 2, true, [](int){ return true; }) == 2,
+            "an already correct roll keeps its authored slot");
     const Pose original_mesh{100, 200, 30, 0};
     const Pose original_pawn{120, 210, 170, 90};
     const auto turned = enemy_retry_origin(original_pawn, original_mesh, {400, 500, 80, 90});

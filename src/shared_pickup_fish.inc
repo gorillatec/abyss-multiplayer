@@ -9,13 +9,59 @@
         std::int32_t fish{}; // Live stock FishNo used by the Blueprint's GetItems roll.
     };
 
+    /// Copy the single TArray<int32> return value. The engine allocator frees it on scope exit.
+    static std::vector<std::int32_t> fish_catalog() {
+        auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
+        auto* call = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetFishList", 1, sizeof(FScriptArray), true);
+        if (!usable(library) || !call || call->GetOuterPrivate() != library->GetClassPrivate()) return {};
+        auto* out = scalar(call, L"ReturnValue", L"ArrayProperty", sizeof(FScriptArray), call->GetParmsSize());
+        if (!out || !out->HasAnyPropertyFlags(CPF_ReturnParm)) return {};
+        auto* inner = static_cast<FArrayProperty*>(out)->GetInner();
+        if (!inner || inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(std::int32_t) ||
+            inner->GetClass().GetFName().ToString() != L"IntProperty") return {};
+
+        FScriptArray result{};
+        library->ProcessEvent(call, &result);
+        const auto count = result.NumUnchecked();
+        const auto* first = static_cast<const std::int32_t*>(result.GetData());
+        if (!first || count <= 0 || count > result.Max() || count > 4096) return {};
+        std::vector<std::int32_t> ids;
+        ids.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            if (first[i] > 0) ids.push_back(first[i]);
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        return ids;
+    }
+
+    /// Game thread only. Retry while the database loads and discard the copy on world travel.
+    static bool known_fish(UWorld* world, std::int32_t id) {
+        static FWeakObjectPtr catalog_world;
+        static std::vector<std::int32_t> ids;
+        static ULONGLONG retry_at{};
+        if (!world || id <= 0) return false;
+        if (catalog_world.Get() != world) {
+            catalog_world = world;
+            ids.clear();
+            retry_at = 0;
+        }
+        if (ids.empty()) {
+            const auto now = game_time_ms();
+            if (now < retry_at) return false;
+            retry_at = now + 1000;
+            ids = fish_catalog();
+        }
+        return std::binary_search(ids.begin(), ids.end(), id);
+    }
+
     /// Restricts the stock reward path to a real, unstarted fishing result in this world.
     static std::optional<FilletPickup> fish_on_ground(AActor* actor, bool require_available = true) {
         if (!usable(actor) || !usable(actor->GetWorld()) || actor->HasAnyFlags(RF_WasLoaded) ||
             actor->GetClassPrivate()->GetPathName() != FilletClass || stock_number(actor, L"InteractionPhase") != 0 ||
             object_field(actor, L"InteractingCharacter")) return std::nullopt;
         const auto fish = stock_number(actor, L"FishNo");
-        if (!fish || *fish < 2010 || *fish > 2170 || *fish % 10) return std::nullopt; // Retail DT_FishInfomation rows.
+        if (!fish || !known_fish(actor->GetWorld(), *fish)) return std::nullopt;
 
         auto* body = object_field(actor, L"SkeletalMesh");
         auto* body_type = static_cast<UClass*>(find(MeshComponentClass));

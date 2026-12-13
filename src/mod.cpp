@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.134");
+        ModVersion = STR("0.1.135");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -266,6 +266,7 @@ public:
         if (retry.enemy_map || session_.host_loot_suspended()) send_loot_grants();
         for (const auto& body : game_.take_bird_bodies()) session_.report_bird_body(body);
         session_.update(local, now, retry.host_loot, retry.enemy_map != 0);
+        for (const auto& event : game_.exchange_throws(session_.take_throws())) session_.publish_throw(event);
         if (session_.pvp_enabled()) {
             if (pvp_contact && session_.submit_pvp_contact(*pvp_contact)) game_.accept_pvp_contact(*pvp_contact);
             for (const auto& strike : game_.take_approved_pvp_strikes()) session_.send_pvp_damage(strike);

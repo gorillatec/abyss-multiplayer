@@ -24,10 +24,15 @@ enum class Kind : std::uint8_t {
     player_details = PlayerDetailsOpcode, enemy_owner, owned_enemy, bird_shot, bird_body, bird_body_rule,
     enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
-    map_event = MapEventOpcode, map_member,
+    map_event = MapEventOpcode, map_member, throw_launch, throw_stop, throw_bounce, throw_landed,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
     enemy_health = 0xD2, party_roles, party_command, pvp_party_contact, pvp_party_damage
 };
+
+constexpr bool throw_packet(Kind kind) {
+    return kind == Kind::throw_launch || kind == Kind::throw_stop ||
+           kind == Kind::throw_bounce || kind == Kind::throw_landed;
+}
 
 /// A separate opcode prevents a truncated companion hit from becoming a player hit.
 constexpr bool pvp_intent(Kind kind) {
@@ -208,7 +213,7 @@ bool valid_loot_visual(const LootVisual& item) {
            (mesh.substr(0, Items.size()) == Items || mesh.substr(0, Placeables.size()) == Placeables ||
             (gathering && mesh.substr(0, Gimmicks.size()) == Gimmicks)) &&
            mesh.find("//") == std::string_view::npos && dot > slash + 1 &&
-           mesh.substr(slash + 1, dot - slash - 1) == mesh.substr(dot + 1);
+           same_stock_name(mesh.substr(slash + 1, dot - slash - 1), mesh.substr(dot + 1));
 }
 
 /// A source's asset, link and reach need no repetition when only its pose changes.
@@ -1252,6 +1257,7 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 }
 
 void Session::on_peer_left(PeerId peer) {
+    clear_throws(peer);
     blocked_since_.erase(peer);
     overloaded_.erase(peer);
     for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
@@ -1312,6 +1318,8 @@ void Session::on_peer_left(PeerId peer) {
         pvp_strikes_.clear();
         clear_spawn_requests();
         replicas_.clear();
+        throw_events_.clear();
+        local_.flights = {};
         clear_enemies();
         assigned_enemy_owner_ = assigned_enemy_generation_ = 0;
         last_projectile_spawn_ = 0;
@@ -1607,6 +1615,10 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
     if (size > (host_loot ? MaxHostLootPayload : details ? MaxPlayerCheckpointPacket : MaxPacket)) {
         return;
     }
+    if (throw_packet(static_cast<Kind>(bytes[0]))) {
+        if (reliable) receive_throw(peer, bytes, size);
+        return;
+    }
     if (bytes[0] == static_cast<std::uint8_t>(Kind::mod_channel)) {
         receive_mod_channel(peer, bytes, size, reliable);
         return;
@@ -1779,6 +1791,9 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot,
                          bool retain_owner_enemies) {
     const MapId prior_map = local_.map;
+    clear_throws(local_id_);
+    local_.flights = {};
+    throw_events_.clear();
     clear_mod_channel_scope();
     const bool holding = !map && prior_map && retain_owner_enemies && local_enemy_owner();
     const bool returning = retry_enemy_map_ && *retry_enemy_map_ == EnemyMapKey{campaign, map};
@@ -4274,6 +4289,8 @@ std::vector<SilkfangTrap> Session::take_silkfang_traps() {
     return std::exchange(silkfang_traps_, {});
 }
 
+#include "player_throw_session.inc"
+
 bool Session::can_queue_projectiles(std::size_t viewers, bool spawning) const {
     const auto queued = std::count_if(outbox_.begin(), outbox_.end(), [](const Pending& message) {
         return queued_event(message.packet, Kind::projectile_spawn) || queued_event(message.packet, Kind::projectile_stop);
@@ -5186,6 +5203,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             }
         }
         next.campaign = static_cast<Campaign>(campaign);
+        clear_throws(peer);
         const MapId prior_map = guest.presence.map;
         const auto prior_appearance = guest.appearance;
         for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
@@ -5556,6 +5574,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
                     return opcode == Kind::loot_claim || opcode == Kind::mining_complete;
                 }), outbox_.end());
             }
+            clear_throws(subject);
             map_viewers_.erase(subject);
             replicas_.erase(found);
         }
@@ -5616,6 +5635,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
                 last_projectile_spawn_ = 0;
                 loot_requests_.clear(); // Earlier reliable awards precede the new host appearance.
             }
+            if (found != replicas_.end()) clear_throws(subject);
             replicas_.insert_or_assign(subject, next);
         }
     } else if (found != replicas_.end() && found->second.epoch == appearance &&
@@ -5630,7 +5650,7 @@ bool Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
         return false;
     }
     const auto kind = queued_kind(bytes);
-    if (subject || enemy_packet(kind)) {
+    if ((subject && !throw_packet(kind)) || enemy_packet(kind)) {
         const bool state = replaceable_state_packet(bytes); // Enemy batches use subject zero to keep motion independent.
         const auto matching = std::find_if(outbox_.begin(), outbox_.end(), [=](const Pending& pending) {
             if (pending.packet.peer != peer || pending.subject != subject) return false;

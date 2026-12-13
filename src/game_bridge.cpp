@@ -1553,11 +1553,41 @@ Pose aligned(Pose pose, Pose offset) {
             pose.z + offset.z, pose.yaw + offset.yaw};
 }
 
+/// Resolve only classes selected from local game data. Never accept a class path from a packet.
+UClass* load_stock_class(const wchar_t* path) {
+    auto* type = find(path);
+    if (!usable(type)) {
+        auto* call = function(L"/Script/Engine.KismetSystemLibrary:LoadClassAsset_Blocking", 2, 96, true);
+        auto* library = find(L"/Script/Engine.Default__KismetSystemLibrary");
+        if (!call || !usable(library) || call->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
+        auto* input = call->GetPropertyByNameInChain(L"AssetClass");
+        auto* output = scalar(call, L"ReturnValue", L"ClassProperty", sizeof(UClass*), call->GetParmsSize());
+        if (!input || input->GetElementSize() <= 0 || !output ||
+            scalar(call, L"AssetClass", L"SoftClassProperty", input->GetElementSize(), call->GetParmsSize()) != input ||
+            !FProperty::VTableLayoutMap.contains(L"InitializeValueInternal") ||
+            !FProperty::VTableLayoutMap.contains(L"ImportText_Internal") ||
+            !FProperty::VTableLayoutMap.contains(L"DestroyValueInternal")) return nullptr;
+        const auto literal = std::wstring(L"Class'") + path + L"'"; // No session-supplied asset path.
+        alignas(16) std::array<std::byte, 96> frame{};
+        auto* data = input->ContainerPtrToValuePtr<void>(frame.data());
+        input->InitializeValue(data);
+        const auto* remainder = input->ImportText(literal.c_str(), data, 0, library, nullptr);
+        if (remainder == literal.c_str() + literal.size()) {
+            library->ProcessEvent(call, frame.data());
+            type = *output->ContainerPtrToValuePtr<UObject*>(frame.data());
+        }
+        input->DestroyValue(data);
+    }
+    return usable(type) && type->IsA<UClass>() && type->GetPathName() == path ?
+        static_cast<UClass*>(type) : nullptr;
+}
+
 /// Uses UE4.25's reflected transform envelope for deferred stock-actor spawning.
-AActor* spawn_actor(UWorld* world, UClass* type, Pose pose, bool start_noncolliding = false) {
+AActor* spawn_actor(UWorld* world, UClass* type, Pose pose, bool start_noncolliding = false,
+                    const FTransform::FTransform_AsPre500* native = nullptr) {
     using Transform = FTransform::FTransform_AsPre500;
     const float half_yaw = pose.yaw * DegreesToRadians * 0.5f;
-    const Transform transform{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
+    const Transform transform = native ? *native : Transform{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
                               {pose.x, pose.y, pose.z}, {1, 1, 1}};
     auto* begin = function(L"/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass", 6, 96, true);
     auto* finish = function(L"/Script/Engine.GameplayStatics:FinishSpawningActor", 3, 80, true);
@@ -1584,13 +1614,13 @@ AActor* spawn_actor(UWorld* world, UClass* type, Pose pose, bool start_noncollid
     *actor_class->ContainerPtrToValuePtr<UClass*>(opening.data()) = type;
     std::memcpy(initial->ContainerPtrToValuePtr<void>(opening.data()), &transform, sizeof(transform));
     *collision->ContainerPtrToValuePtr<std::uint8_t>(opening.data()) =
-        static_cast<std::uint8_t>(ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+        native ? 0 : static_cast<std::uint8_t>(ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
     library->ProcessEvent(begin, opening.data());
     auto* actor = *output->ContainerPtrToValuePtr<AActor*>(opening.data());
     if (!usable(actor)) {
         return nullptr;
     }
-    actor->SetFlags(RF_Transient);
+    if (!native) actor->SetFlags(RF_Transient);
     if (start_noncolliding) actor->SetActorEnableCollision(false); // Configure new movement shapes before overlap registration.
     alignas(16) std::array<std::byte, 80> closing{};
     *input->ContainerPtrToValuePtr<AActor*>(closing.data()) = actor;
@@ -1613,7 +1643,8 @@ bool stock_item_mesh(std::string_view path) {
     return path.starts_with("/Game/MadeInAbyss/Items/") && path.size() <= 192 &&
            path.find("//") == std::string_view::npos && path.find("..") == std::string_view::npos &&
            path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.") == std::string_view::npos &&
-           dot != std::string_view::npos && dot > slash + 1 && path.substr(slash + 1, dot - slash - 1) == path.substr(dot + 1);
+           dot != std::string_view::npos && dot > slash + 1 &&
+           same_stock_name(path.substr(slash + 1, dot - slash - 1), path.substr(dot + 1));
 }
 
 /// The replica uses only ordinary bone and socket names, with bounded offsets.
@@ -3449,6 +3480,7 @@ bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, Player
     saved.stamina = std::min(saved.stamina, 100.0f);
     if (!recover_life(status, saved.health - current.health)) return false;
     const auto apply_gauge = [&](SubGauge kind, float change) {
+        if (change == 0.0f) return;
         alignas(16) std::array<std::byte, 16> frame{};
         *selector->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = static_cast<std::uint8_t>(kind);
         *delta->ContainerPtrToValuePtr<float>(frame.data()) = change;
@@ -3468,6 +3500,11 @@ bool restore_vitals(AActor* actor, UObject* status, PlayerVitals current, Player
 /// Stock AActor::GetWorld uses the level's OwningWorld, including for streamed pickup actors.
 UWorld* pickup_world(AActor* actor) {
     return static_cast<UWorld*>(object_field(actor ? actor->GetLevel() : nullptr, L"OwningWorld"));
+}
+
+/// Streamed placements live in a sublevel package. Resolve their gameplay world through UObject.
+UWorld* placement_world(AActor* site) {
+    return static_cast<UObject*>(site)->GetWorld();
 }
 
 /// Visits actors of a stock class in the current world and releases the engine's output array.
@@ -3527,6 +3564,61 @@ void notice_existing_guest_spawn(AActor* actor);
 #include "guest_spawn_authority.inc"
 #include "enemy_projectile_capture.inc"
 #include "enemy_projectile_display.inc"
+/// Reads one stock database row with its exact native reflected lifetime.
+template <class Read>
+auto read_stock_row(const wchar_t* name, const wchar_t* type_path, std::int32_t id, Read read) -> decltype(read(AnimRow{})) {
+    auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
+    auto* query = function(name, 2, 512, true);
+    if (!usable(library) || !query || query->GetOuterPrivate() != library->GetClassPrivate()) return {};
+    const auto size = query->GetParmsSize();
+    auto* key = scalar(query, L"ID", L"IntProperty", sizeof(id), size);
+    auto* result = query->GetPropertyByNameInChain(L"ReturnValue");
+    auto* type = result && result->GetClass().GetFName().ToString() == L"StructProperty" ?
+        static_cast<FStructProperty*>(result)->GetStruct().Get() : nullptr;
+    if (!key || !usable(type) || type->GetPathName() != type_path || type->GetStructureSize() <= 0 ||
+        scalar(query, L"ReturnValue", L"StructProperty", type->GetStructureSize(), size) != result) return {};
+    alignas(16) std::array<std::byte, 512> frame{};
+    *key->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = id;
+    result->InitializeValue_InContainer(frame.data());
+    const auto destroy = [result](void* params) { result->DestroyValue_InContainer(params); };
+    const std::unique_ptr<void, decltype(destroy)> cleanup{frame.data(), destroy};
+    library->ProcessEvent(query, frame.data());
+    const AnimRow row{type, result->ContainerPtrToValuePtr<void>(frame.data())};
+    return animation_field<std::int32_t>(row, L"ID", L"IntProperty") == id ? read(row) : decltype(read(row)){};
+}
+
+/// Resolve timed pickups and throw endpoints from one cached stock item-to-gimmick table.
+std::wstring_view registered_device_class(std::int32_t item) {
+    static std::unordered_map<std::int32_t, std::wstring> classes; // Copy class paths from the immutable stock table.
+    static ULONGLONG next_lookup{};
+    if (classes.empty()) {
+        const auto now = game_time_ms();
+        if (now < next_lookup) return {};
+        next_lookup = now + 1000; // Retry a missing asset sparingly while the stock database starts.
+        auto* object = find(L"/Game/MadeInAbyss/Core/Database/DT_GimmickItemBPInfo.DT_GimmickItemBPInfo");
+        if (!usable(object) || object->GetClassPrivate()->GetPathName() != L"/Script/Engine.DataTable") return {};
+        const auto* table = static_cast<UDataTable*>(object);
+        auto* row_type = table->GetRowStruct().Get();
+        if (!usable(row_type) || row_type->GetPathName() != L"/Script/MadeInAbyss.MIAGimmickItemBPInfo") return {};
+        const auto width = row_type->GetStructureSize();
+        auto* id = scalar(row_type, L"Id", L"IntProperty", sizeof(item), width);
+        auto* blueprint = scalar(row_type, L"BP", L"SoftClassProperty", FSoftObjectPtr::StaticSize(), width);
+        const auto& rows = table->GetRowMap();
+        if (!id || !blueprint || rows.Num() <= 0 || rows.Num() > 256) return {};
+        for (const auto& row : rows) {
+            if (!row.Value) continue;
+            const auto key = *id->ContainerPtrToValuePtr<std::int32_t>(row.Value);
+            const auto& asset = blueprint->ContainerPtrToValuePtr<FSoftObjectPtr>(row.Value)->ToSoftObjectPath();
+            if (key > 0 && row.Key.ToString() == L"ItemGimmickBP_" + std::to_wstring(key) && asset.IsAsset()) {
+                classes.try_emplace(key, asset.GetAssetPathName().ToString());
+            }
+        }
+    }
+    const auto registered = classes.find(item);
+    return registered != classes.end() ? std::wstring_view(registered->second) : std::wstring_view{};
+}
+
+#include "player_throw.inc"
 #include "silkfang_trap.inc"
 
 /// Computes a sphere-to-body test from the world's current stock component bounds.
@@ -3958,7 +4050,7 @@ public:
         retain_pending_enemies(view, pending_retry_, survivors_, restored);
         if (nearest.size() > MaxSharedEnemies - view.enemies.size()) nearest.resize(MaxSharedEnemies - view.enemies.size());
         if (!enumerated) return captured_ = view;
-        retry_stock_spawn(world, now);
+        retry_stock_spawn(world, now, origin, observers);
         for (auto& candidate : nearest) {
             const auto moth = capture_moth_variant(candidate.actor, candidate.mesh);
             auto source = std::find_if(sources_.begin(), sources_.end(),
@@ -5181,6 +5273,7 @@ struct GameBridge::Impl {
     GuestSpawnAuthority guest_spawn_authority; // Current same-map permissions for real stock host spawners.
     EnemyProjectileCapture projectile_capture; // Observes real host projectiles on the game thread.
     EnemyProjectileDisplay projectile_display; // Guest-only visual effects without stock projectile actors.
+    PlayerThrows player_throws;
     std::vector<StockProjectileEvent> outgoing_projectiles;
     std::vector<StockProjectileEvent> incoming_projectiles;
     std::uint32_t incoming_projectile_appearance{}; // Matches the host appearance in the same party snapshot.
@@ -5374,6 +5467,7 @@ struct GameBridge::Impl {
     SettingsMultiplayerTab settings_tab; // Adds a page to the current live Settings layout.
     TitleMultiplayerMenu title_multiplayer; // Adds the entry to the live title menu.
     PauseMultiplayerMenu pause_multiplayer; // Owns the extra row on the live system menu.
+    StockLoadFilter stock_load;
     bool pause_overlay{}; // Keep the stock pause screen mounted while its server panel is open.
     std::atomic<bool> title_multiplayer_ready{false};
     FWeakObjectPtr settings_owner; // Local player controller while the Settings page is active.
@@ -6127,6 +6221,7 @@ struct GameBridge::Impl {
 
     /// A new session needs a fresh appearance even when it reuses the same pawn.
     void clear_local_presentation() {
+        player_throws.clear();
         companion_capture.clear();
         outfit.reset();
         next_outfit_sample = 0;
@@ -7394,6 +7489,7 @@ struct GameBridge::Impl {
 
     /// Pumps the title overlay without waiting for a gameplay pawn and restores stock focus on close.
     void tick_title_menu() {
+        stock_load.update(session_running.load()); // Game Over can outlive the player's pawn.
         title_multiplayer.animate();
         pause_multiplayer.animate();
         if (pause_overlay) {
@@ -7579,6 +7675,7 @@ struct GameBridge::Impl {
     void tick(AActor* actor, DWORD thread, DWORD bound_thread) {
         if (!active.load()) {
             if (bound_thread == thread) {
+                stock_load.update(false);
                 discard_guest_spawn_notices();
                 if (pawn_hint) {
                     sync_stock_menu_pause(static_cast<AActor*>(pawn_identity.Get()));
@@ -7679,7 +7776,8 @@ struct GameBridge::Impl {
         }
         if (retry_pawn && !death->health_restored && death->campaign == campaign &&
             shared_menu_world && PeerHealthHud::living(actor)) {
-            restore_respawn_health(actor, *death);
+            // Hold publication briefly if the replacement's native status component is still initializing.
+            if (!restore_respawn_health(actor, *death, now - possessed_at < 1000)) return;
         }
         const auto health = local_health(actor, now); // Session health changes travel reliably.
         // Some scripted deaths skip the player's Blueprint notifications. Require both
@@ -7772,16 +7870,18 @@ struct GameBridge::Impl {
             next_enemy_capture = 0;
             if (log) log("Restoring the previous map owner's enemies from their stock placements.");
         }
-        if (guest_triggers_host_spawns.load()) {
+        // Give the imported roster first claim on queued stock enemies before ordinary proximity requests.
+        if (guest_triggers_host_spawns.load() && !restore_seed) {
             if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests, log)) {
                 next_enemy_capture = 0;
                 if (log) log("Guest activity triggered a real queued host spawn.");
             }
-        } else {
+        } else if (!restore_seed) {
             guest_spawn_authority.clear();
         }
         const bool hosting = authority.capture && enemy_capture.load();
         ReplicaBudget budget;
+        if (shared_menu_world) player_throws.update(actor, map, remotes, now, log, budget, hosting);
         update_guest_combat(actor, world, remotes, now, hosting, budget);
         if (hosting) {
             const auto record = [&](const auto& event) {
@@ -8481,25 +8581,28 @@ struct GameBridge::Impl {
         }
     }
 
-    /// Restore only the new pawn's life after the stock retry has finished loading its save.
-    void restore_respawn_health(AActor* player, const PlayerDeath& death) {
+    /// Fill life and satiety once on the replacement pawn. Leave its stock stamina and inventory intact.
+    bool restore_respawn_health(AActor* player, const PlayerDeath& death, bool wait_for_gauges = true) {
         const auto current = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         const auto maximum = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
         auto* status = status_manager(player);
         if (!status || !current || !maximum || !std::isfinite(*current) || !std::isfinite(*maximum) ||
-            *current < 0 || *maximum <= 0) return;
+            *current < 0 || *maximum <= 0) return !wait_for_gauges;
+        const auto vitals = read_vitals(status, *current);
+        if (!vitals && wait_for_gauges) return false;
         {
             const std::lock_guard lock(mailbox);
             if (!player_death || player_death->observed_at != death.observed_at ||
-                player_death->health_restored || restore_request || spawn_role == SpawnRole::idle) return;
+                player_death->health_restored || restore_request || spawn_role == SpawnRole::idle) return true;
             player_death->health_restored = true;
         }
-        if (*current < *maximum) recover_life(status, *maximum - *current);
+        const bool restored = vitals && restore_vitals(player, status, *vitals,
+            PlayerVitals{*maximum, 100.f, vitals->stamina}, *maximum);
+        if (!vitals && *current < *maximum) recover_life(status, *maximum - *current);
         next_health_sample = next_live_sample = 0;
-        const auto applied = native_float(player, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-        if (applied) refresh_player_health_gauge(player, *applied);
-        if (log) log(applied && std::abs(*applied - *maximum) < 0.05f ?
-                     "Verified full HP on the respawned player." : "Could not verify HP after respawn.");
+        if (log) log(restored ? "Verified full HP and satiety on the respawned player." :
+                               "Could not verify both HP and satiety after respawn.");
+        return true;
     }
 
     /// Clears the local rows at death and cancels the same event on the owned combat proxy.
@@ -8634,6 +8737,7 @@ struct GameBridge::Impl {
         }
         try {
             if (enemy_capture.load()) projectile_capture.observe(actor);
+            if (session_running.load()) player_throws.observe(actor);
             guest_enemy_view.actor_started(actor);
             loot_native.actor_started(actor);
         } catch (...) {
@@ -8858,6 +8962,7 @@ void GameBridge::start() {
                 return;
             }
             if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
+                if (shared->session_running.load()) shared->player_throws.before_stop(receiver, notify);
                 try { shared->observe_ozen_victory(receiver, notify, frame); } catch (...) { /* Preserve the stock event. */ }
                 shared->loot_prompt.stock_event(receiver, notify);
                 if (const auto source = shared->loot_prompt.activation(receiver, notify)) {
@@ -8880,6 +8985,8 @@ void GameBridge::start() {
                 const auto thread = shared->game_thread.load();
                 if (shared->active.load() && (!thread || thread == GetCurrentThreadId())) {
                     try {
+                        shared->stock_load.after_event(receiver, notify, shared->session_running.load());
+                        if (shared->session_running.load()) shared->player_throws.threw(receiver, notify, frame);
                         if (shared->pause_multiplayer.after_event(receiver, notify, frame, shared->log))
                             shared->open_pause_multiplayer();
                     } catch (...) { shared->report("Could not update the pause Multiplayer row."); }
@@ -8940,6 +9047,7 @@ void GameBridge::stop() {
         impl_->pvp_supporters.clear();
         impl_->multiplayer_menu.close();
         impl_->pause_multiplayer.clear();
+        impl_->stock_load.update(false);
         impl_->title_multiplayer.clear();
         impl_->title_multiplayer_ready.store(false);
         impl_->settings_tab.clear();
@@ -9401,6 +9509,10 @@ std::vector<HostEnemyHitConfirmation> GameBridge::take_host_hit_confirmations() 
 std::vector<GameBridge::WitnessedHit> GameBridge::take_witnessed_hits() {
     const std::lock_guard<std::mutex> lock(impl_->mailbox);
     return std::exchange(impl_->witnessed_hits, {});
+}
+
+std::vector<PlayerThrowEvent> GameBridge::exchange_throws(std::vector<PlayerThrowEvent> incoming) {
+    return impl_->player_throws.exchange(std::move(incoming));
 }
 
 std::vector<StockProjectileEvent> GameBridge::take_host_projectiles() {

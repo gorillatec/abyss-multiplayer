@@ -1,5 +1,6 @@
 #pragma once
 
+#include "public_lobby.hpp"
 #include "types.hpp"
 
 #include <cstddef>
@@ -30,18 +31,6 @@ struct BannedPlayer {
     PeerId peer{};
     std::wstring display_name;
 };
-
-/// One compatible, joinable lobby returned by Steam matchmaking.
-struct PublicLobby {
-    std::uint64_t id{};
-    std::wstring name;
-    unsigned players{};
-    unsigned capacity{};
-    bool pvp{};
-};
-
-/// State of the last explicitly requested public lobby search.
-enum class PublicLobbySearch { idle, searching, ready, failed };
 
 /// Owns the Steam lobby and its star of peer connections.
 /// The caller uses this object on one thread. Steam callbacks only post to an inbox.

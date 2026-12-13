@@ -1421,27 +1421,23 @@ std::optional<PlayerCheckpoint> Session::party_destination(PeerId player) const 
     return destination;
 }
 
-std::size_t Session::bring_guests(PeerId issuer, std::optional<PeerId> target) {
-    if (role_ != SessionRole::host) return 0;
+bool Session::bring_guests(PeerId issuer, std::optional<PeerId> target) {
+    if (role_ != SessionRole::host) return false;
     const auto destination = party_destination(issuer);
-    if (!destination) return 0;
-    std::size_t sent{}; // Skip guests in other campaigns or loading a saved checkpoint.
+    if (!destination) return false;
+    bool sent{}; // Skip guests in other campaigns or loading a saved checkpoint.
     for (const auto& member : guests_) {
         const auto peer = member.first;
         if ((!target || *target == peer) && permitted(issuer, PartyAction::bring, peer) &&
-            queue_peer_restore(peer, *destination, true)) ++sent;
+            queue_peer_restore(peer, *destination, true)) sent = true;
     }
     return sent;
 }
 
-std::size_t Session::teleport_to_host(std::optional<PeerId> target) {
-    return bring_guests(local_id_, target);
-}
-
 bool Session::execute_party_action(PeerId issuer, PartyAction action, PeerId target) {
     switch (action) {
-    case PartyAction::bring: return bring_guests(issuer, target) != 0;
-    case PartyAction::bring_all: return bring_guests(issuer, std::nullopt) != 0;
+    case PartyAction::bring: return bring_guests(issuer, target);
+    case PartyAction::bring_all: return bring_guests(issuer, std::nullopt);
     case PartyAction::visit: {
         const auto destination = party_destination(target);
         if (!destination) return false;

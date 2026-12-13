@@ -392,7 +392,6 @@ private:
         const bool playable = local && local->campaign != Campaign::unknown;
         view.can_create = steam_ready_ && !transport_.lobby_pending() && role_ != SessionRole::guest &&
                           (playable || game_.title_menu_ready()) && !view.busy;
-        view.can_start_server = view.can_create;
         view.server_name = hosted_ ? wide_name(hosted_->name) : transport_.lobby_name();
         if (view.server_name.empty() && positions_) view.server_name = wide_name(positions_->server_name());
         if (view.server_name.empty()) view.server_name = view.connected ? L"Steam lobby" : L"No active lobby";
@@ -423,15 +422,8 @@ private:
         view.joining_public = joining_public_;
         view.public_join_failed = public_join_failed_;
         if (view.can_browse_public && game_.public_browser_visible()) {
-            switch (transport_.public_lobby_search()) {
-            case PublicLobbySearch::idle: break;
-            case PublicLobbySearch::searching: view.public_search = MenuLobbySearch::searching; break;
-            case PublicLobbySearch::ready: view.public_search = MenuLobbySearch::ready; break;
-            case PublicLobbySearch::failed: view.public_search = MenuLobbySearch::failed; break;
-            }
-            for (const auto& lobby : transport_.public_lobbies()) {
-                view.public_lobbies.push_back({lobby.id, lobby.name, lobby.players, lobby.capacity, lobby.pvp});
-            }
+            view.public_search = transport_.public_lobby_search();
+            view.public_lobbies = transport_.public_lobbies();
         }
         view.can_manage_bans = steam_ready_ && role_ != SessionRole::guest;
         if (view.can_manage_bans) {
@@ -460,7 +452,7 @@ private:
         if (!server_store_) return;
         auto catalog = std::make_shared<std::vector<MenuServerSave>>();
         for (const auto& server : server_store_->list()) {
-            catalog->push_back({server.id, wide_name(server.name), server.last_hosted,
+            catalog->push_back({server.id, wide_name(server.name),
                                 server.runtime_seconds, server.pvp, server.public_lobby});
         }
         hosted_servers_ = std::move(catalog);
@@ -951,8 +943,8 @@ private:
                 (role_ == SessionRole::host || guest_save_ready_ || pending_server_save_))
                 request_title_return();
             cancel_server_launch();
-            /// Record the lobby role before the current map's simulation assignment is known.
-            game_.set_spawn_role(role == SessionRole::host, false);
+            // A guest stays idle until the host connection is authenticated.
+            game_.set_spawn_role(role == SessionRole::host ? role : SessionRole::idle);
             save_hosted_runtime(next_update_);
             save_locations();
             game_.cancel_restore();
@@ -1006,7 +998,7 @@ private:
                     session_.on_peer_joined(event.peer);
                     if (role_ == SessionRole::guest && session_.host_id() == event.peer) {
                         guest_host_ = event.peer;
-                        game_.set_spawn_role(false, true);
+                        game_.set_spawn_role(SessionRole::guest);
                     }
                 }
                 break;
@@ -1017,7 +1009,7 @@ private:
                     persist_native_save();
                     guest_host_ = 0;
                     guest_save_ready_ = false;
-                    game_.set_spawn_role(false, false);
+                    game_.set_spawn_role(SessionRole::idle);
                     game_.cancel_restore();
                     restoring_ = false;
                 }
@@ -1027,7 +1019,7 @@ private:
                 session_.on_message(event.peer, event.bytes.data(), event.bytes.size(), event.reliable);
                 break;
             case TransportEventKind::session_ended:
-                game_.set_spawn_role(role_ == SessionRole::host, false);
+                game_.set_spawn_role(role_ == SessionRole::host ? role_ : SessionRole::idle);
                 save_locations();
                 game_.cancel_restore();
                 restoring_ = false;

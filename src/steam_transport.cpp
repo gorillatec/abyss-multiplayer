@@ -57,9 +57,6 @@ constexpr auto InviteLifetime = std::chrono::minutes(15);
 constexpr std::size_t MaxInvites = 8;
 using Clock = std::chrono::steady_clock;
 
-/// A lobby creation or join stays pending until its call result arrives.
-enum class Request { none, create, join };
-
 /// Compact data copied from Steam before leaving the callback.
 enum class SignalKind { created, joined, join_requested, invite, lobby_data, socket, membership, lobby_list };
 struct Signal {
@@ -322,7 +319,7 @@ struct SteamTransport::Impl {
         if (role_ == TransportRole::host) {
             return !show_invites || show_invite_dialog();
         }
-        if (role_ != TransportRole::idle || request_ != Request::none) {
+        if (role_ != TransportRole::idle || lobby_pending_) {
             log("Leave the current Steam lobby before hosting.");
             return false;
         }
@@ -345,7 +342,7 @@ struct SteamTransport::Impl {
         campaign_on_create_ = campaign == Campaign::hello ? Campaign::hello : Campaign::deep;
         name_on_create_ = name.size() <= MaxLobbyNameBytes && name.find('\0') == std::string_view::npos ? name : std::string_view{};
         discard_public_search();
-        request_ = Request::create;
+        lobby_pending_ = true;
         create_result_.Set(call, this, &Impl::on_created);
         return true;
     }
@@ -362,7 +359,7 @@ struct SteamTransport::Impl {
 
     /// Commits a newly created room, then publishes its immutable host identity.
     void finish_create(const Signal& signal) {
-        request_ = Request::none;
+        lobby_pending_ = false;
         if (!signal.success || cancelled_) {
             if (signal.success) {
                 matchmaking_->LeaveLobby(CSteamID(signal.id));
@@ -436,7 +433,7 @@ struct SteamTransport::Impl {
             public_search_ = PublicLobbySearch::failed;
             return false;
         }
-        if (request_ != Request::none) return false;
+        if (lobby_pending_) return false;
         if (search_in_flight_) {
             public_search_ = PublicLobbySearch::searching;
             return true; // Reopening the browser may reuse one pending request.
@@ -589,7 +586,7 @@ struct SteamTransport::Impl {
     /// Uses the same lobby admission as an accepted Steam overlay invitation.
     bool join_pending_invite(PeerId expected) {
         const auto lobby = pending_invite_lobby();
-        if (!lobby || lobby != expected || role_ != TransportRole::idle || request_ != Request::none) return false;
+        if (!lobby || lobby != expected || role_ != TransportRole::idle || lobby_pending_) return false;
         if (!join_lobby(lobby)) return false;
         forget_invite(lobby);
         return true;
@@ -597,7 +594,7 @@ struct SteamTransport::Impl {
 
     /// Starts joining only while idle so a late invite cannot disrupt a game.
     bool join_lobby(PeerId id, bool require_public = false) {
-        if (role_ != TransportRole::idle || request_ != Request::none) {
+        if (role_ != TransportRole::idle || lobby_pending_) {
             if (!require_public) log("Invite ignored while a Steam lobby is active or being joined.");
             return false;
         }
@@ -608,7 +605,7 @@ struct SteamTransport::Impl {
             log("Could not request entry to the Steam lobby.");
             return false;
         }
-        request_ = Request::join;
+        lobby_pending_ = true;
         joining_public_ = require_public;
         if (!require_public) discard_public_search();
         join_result_.Set(call, this, &Impl::on_joined);
@@ -628,7 +625,7 @@ struct SteamTransport::Impl {
 
     /// Checks both the mod marker and unchanged host before dialing Steam.
     void finish_join(const Signal& signal) {
-        request_ = Request::none;
+        lobby_pending_ = false;
         const bool require_public = std::exchange(joining_public_, false);
         if (!signal.success || cancelled_) {
             if (signal.success) {
@@ -1031,7 +1028,7 @@ struct SteamTransport::Impl {
 
     /// Marks asynchronous joins or creates for cleanup on eventual completion.
     void leave() {
-        cancelled_ = request_ != Request::none;
+        cancelled_ = lobby_pending_;
         discard_public_search();
         close_session();
     }
@@ -1068,7 +1065,7 @@ struct SteamTransport::Impl {
     CSteamID lobby_;
     HSteamListenSocket listener_{};
     TransportRole role_{TransportRole::idle};
-    Request request_{Request::none};
+    bool lobby_pending_{}; // A lobby creation or join is awaiting its Steam call result.
     bool cancelled_{};
     bool invite_on_create_{}; // New Server can create a lobby without opening the overlay.
     bool public_on_create_{};
@@ -1133,7 +1130,7 @@ void SteamTransport::set_lobby_pvp(bool enabled) { impl_->set_lobby_pvp(enabled)
 
 std::vector<PeerId> SteamTransport::lobby_members() const { return impl_->lobby_members(); }
 bool SteamTransport::lobby_full() const { return impl_->lobby_full(); }
-bool SteamTransport::lobby_pending() const { return impl_->request_ != Request::none; }
+bool SteamTransport::lobby_pending() const { return impl_->lobby_pending_; }
 
 std::wstring SteamTransport::lobby_name() const { return impl_->lobby_name(); }
 std::uint64_t SteamTransport::lobby_server_id() const { return impl_->lobby_server_id_; }

@@ -284,20 +284,7 @@ class CompanionCapture {
         UObject* mesh{};
         auto current = usable(body) ? capture_held_item(actor, &mesh, body) : std::nullopt;
         slot.held_mesh = mesh;
-        if (!current) {
-            row.held_item.reset();
-            slot.pending_grip.reset();
-        } else if (!row.held_item || !same_held_binding(*row.held_item, *current)) {
-            row.held_item = std::make_shared<const HeldItemAppearance>(std::move(*current));
-            slot.pending_grip.reset();
-        } else if (same_held_visual(*row.held_item, *current)) {
-            slot.pending_grip.reset();
-        } else if (slot.pending_grip && same_held_visual(*slot.pending_grip, *current)) {
-            row.held_item = std::make_shared<const HeldItemAppearance>(std::move(*current));
-            slot.pending_grip.reset();
-        } else {
-            slot.pending_grip = std::move(current);
-        }
+        update_held_grip(row.held_item, slot.pending_grip, std::move(current));
         sample_attachment(mesh, row);
     }
 
@@ -369,14 +356,7 @@ class CompanionCapture {
         collect_effects(pawn_root && pawn_root->GetOuterPrivate() == actor ? pawn_root : body, anchor, root,
                         EffectAnchor::body, slot.observed, current);
         if (tool) collect_effects(root, tool, nullptr, EffectAnchor::held_item, slot.observed, current);
-        std::sort(current.active.begin(), current.active.begin() + current.count, [](const auto& a, const auto& b) {
-            return a.details->instance < b.details->instance;
-        });
-        const bool same = current.count == slot.observed.count &&
-            std::equal(current.active.begin(), current.active.begin() + current.count, slot.observed.active.begin(),
-                [](const auto& a, const auto& b) { return a.details == b.details; });
-        slot.observed = std::move(current);
-        if (same) return;
+        if (!slot.observed.replace(std::move(current))) return;
         row.effects.reset();
         if (slot.observed.count) {
             auto effects = std::make_shared<CharacterEffects>();

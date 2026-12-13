@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -826,9 +827,10 @@ void routes_party_teleports_and_slot_restores() {
     net.sessions[different_campaign].update(incompatible, 30);
     net.flush();
 
-    require(!first.teleport_to_host(A) && !host.teleport_to_host(Host) && !host.teleport_to_host(different_campaign),
+    require(!first.request_party_action(PartyAction::bring, B) && !host.request_party_action(PartyAction::bring, Host) &&
+            !host.request_party_action(PartyAction::bring, different_campaign),
             "guest, self and cross-campaign party teleports are rejected");
-    require(host.teleport_to_host(A) == 1, "host can teleport one same-map guest");
+    require(host.request_party_action(PartyAction::bring, A), "host can teleport one same-map guest");
     const auto target = take(host);
     require(target.peer == A && target.reliable && !host.next_packet(), "selected teleport is a single reliable event");
     deliver(first, B, target);
@@ -845,7 +847,14 @@ void routes_party_teleports_and_slot_restores() {
     deliver(first, Host, target);
     require(!first.take_peer_restore(), "replaying an accepted teleport has no effect");
 
-    require(host.teleport_to_host() == 3, "teleport everyone addresses each same-campaign guest once");
+    require(host.request_party_action(PartyAction::bring_all), "host can teleport the party");
+    std::set<PeerId> recipients{A, B, C};
+    while (!recipients.empty()) {
+        const auto command = take(host);
+        require(command.reliable && recipients.erase(command.peer) == 1, "each eligible guest receives one reliable teleport");
+        deliver(net.sessions.at(command.peer), Host, command);
+    }
+    require(!host.next_packet(), "party teleport produces exactly three commands");
     net.flush();
     const auto cross_map = other_map.take_peer_restore();
     require(first.take_peer_restore() && second.take_peer_restore() && cross_map && !cross_map->same_map_only &&
@@ -916,7 +925,7 @@ void routes_party_teleports_and_slot_restores() {
     require(interrupted.size() == 1 && interrupted[0].peer == A && interrupted[0].interrupted &&
             !interrupted[0].restored && checkpoint_for(A) && checkpoint_for(A)->map == Second,
             "the new visit releases the old restore and resumes saving on a fresh playable sample");
-    require(host.heal_peer(A) && host.teleport_to_host(A) == 1 && !checkpoint_for(B),
+    require(host.heal_peer(A) && host.request_party_action(PartyAction::bring, A) && !checkpoint_for(B),
             "an interrupted guest can receive host actions without unlocking a failed native restore");
 }
 
@@ -976,7 +985,7 @@ void recover_interrupted_restores() {
     there.pose.x = 130;
     guest.update(there, 80000);
     net.flush();
-    require(saved() && saved()->pose.x == 130 && host.heal_peer(A) && host.teleport_to_host(A) == 1,
+    require(saved() && saved()->pose.x == 130 && host.heal_peer(A) && host.request_party_action(PartyAction::bring, A),
             "a fresh movement sample recovers a guest who never received the expired command");
     const auto recovered = host.take_peer_restore_results();
     require(recovered.size() == 1 && recovered.front().interrupted,

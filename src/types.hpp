@@ -25,6 +25,9 @@ inline constexpr std::size_t MaxGuests = MaxPlayers - 1; ///< Maximum remote pee
 /// Stable identity of a loaded map. Zero denotes travel or a non-playable world.
 using MapId = std::uint64_t;
 
+/// The transport, session and game thread each track their own stage of admission.
+enum class SessionRole { idle, host, guest };
+
 /// The game's two campaigns use separate host checkpoint files.
 enum class Campaign : std::uint8_t { unknown, hello, deep };
 

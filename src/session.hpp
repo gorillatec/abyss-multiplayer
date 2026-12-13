@@ -184,8 +184,6 @@ public:
     bool request_party_action(PartyAction action, PeerId target = 0);
     /// Consume a still-authorized kick or ban on the host pump.
     std::optional<Moderation> take_moderation();
-    /// Queues a positional teleport for one guest, or all guests sharing the host's campaign.
-    std::size_t teleport_to_host(std::optional<PeerId> target = std::nullopt);
     /// Sends one connected guest their checkpoint from a slot selected by the host.
     bool restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint);
     /// Requests full native health for one authenticated guest's current map visit.
@@ -340,7 +338,7 @@ private:
     /// Resolve an active pawn without importing another player's inventory or gauges.
     std::optional<PlayerCheckpoint> party_destination(PeerId player) const;
     /// Move eligible guests to the named host or admin.
-    std::size_t bring_guests(PeerId issuer, std::optional<PeerId> target);
+    bool bring_guests(PeerId issuer, std::optional<PeerId> target);
     /// Accepts only a newly validated playable map or post-timeout movement as the next checkpoint.
     void sample_guest_checkpoint(PeerId peer, Guest& guest);
 

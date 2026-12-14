@@ -1574,23 +1574,6 @@ void settle_locomotion(LocalPlayer& player) {
     if (grounded_step_cycle(path)) player.locomotion_animation.reset();
 }
 
-/// Recognizes the stock upright loops without treating climb or jump poses as grounded.
-bool upright_player_loop(const RemotePlayer& peer, const Pose& presented) {
-    if (peer.action_animation || !peer.locomotion_animation || std::abs(peer.pose.velocity.z) > 10.0f ||
-        std::abs(presented.velocity.z) > 10.0f) return false;
-    constexpr std::string_view prefix = "/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_";
-    const std::string_view path = *peer.locomotion_animation;
-    if (player_blend_key(path)) return true;
-    if (!path.starts_with(prefix)) return false;
-    const auto suffix = path.substr(prefix.size());
-    const auto dot = suffix.find('.');
-    if (dot < 3 || dot == std::string_view::npos || suffix[1] != '_' ||
-        std::string_view("CFM").find(suffix[0]) == std::string_view::npos) return false;
-    auto gait = suffix.substr(2, dot - 2);
-    if (gait.ends_with("_Bkpk")) gait.remove_suffix(5);
-    return gait == "Idle" || gait == "Walk" || gait == "Jog" || gait == "Run" || gait == "Dash";
-}
-
 /// Entering a tunnel from a low walk can retain that capsule even when the crawl clip is active.
 bool retained_crawl_height(AActor* player, const std::shared_ptr<const std::string>& loop) {
     if (!loop || !stock_crawl_loop(*loop)) return false;
@@ -1606,8 +1589,7 @@ bool retained_crawl_height(AActor* player, const std::shared_ptr<const std::stri
 struct PlayerMeshHeights {
     std::optional<float> standing, middle_waist, crawl;
 
-    float offset(const RemotePlayer& peer, const Pose& pose, float fallback) const {
-        if (standing && upright_player_loop(peer, pose)) return *standing;
+    float offset(const RemotePlayer& peer, float fallback) const {
         if (!peer.locomotion_animation) return fallback;
         const std::string_view path = *peer.locomotion_animation;
         if (peer.crawl_at_middle_waist && middle_waist && stock_crawl_loop(path)) return *middle_waist;
@@ -1619,7 +1601,7 @@ struct PlayerMeshHeights {
     /// A stance arrives before the buffered capsule finishes moving. Keep the mesh root level
     /// through that height change without compensating for independent jumps or terrain motion.
     float buffered_offset(const RemotePlayer& peer, const Pose& pose, float fallback, float previous) const {
-        const float target = offset(peer, pose, fallback);
+        const float target = offset(peer, fallback);
         if (target == previous || std::abs(peer.pose.velocity.z) > 10.0f || std::abs(pose.velocity.z) > 10.0f)
             return target;
         return std::clamp(target + (peer.pose.z - pose.z), std::min(previous, target), std::max(previous, target));
@@ -7295,8 +7277,10 @@ struct GameBridge::Impl {
             return;
         }
         const auto heights = stock_mesh_heights(player);
+        // A peer arriving while the viewer crawls must not inherit the viewer's lowered mesh.
+        look.offset.z = heights.standing.value_or(look.offset.z);
         auto display_offset = look.offset;
-        display_offset.z = heights.offset(peer, peer.pose, display_offset.z);
+        display_offset.z = heights.offset(peer, display_offset.z);
         auto* actor = spawn_actor(world, type, aligned(peer.pose, display_offset));
         if (!usable(actor)) {
             report("Unreal could not spawn the remote body.");
@@ -9607,6 +9591,10 @@ void GameBridge::start() {
                 return;
             }
             if (shared->active.load() && shared->game_thread.load() == GetCurrentThreadId()) {
+                if (shared->guest_targets.owns_crawl_overlap(notify, frame)) {
+                    hook.PreventOriginalFunctionCall();
+                    return;
+                }
                 try { shared->before_server_save_event(receiver, notify, frame); }
                 catch (...) { shared->report("The stock save event could not be handled safely."); }
                 if (shared->session_running.load()) {

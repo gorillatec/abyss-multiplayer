@@ -1029,9 +1029,25 @@ public:
         return std::nullopt;
     }
 
-    /// Includes partially initialized and retiring pawns for the proxy-only death guard.
+    /// Includes callbacks during deferred spawning and retirement, outside the active Party slot.
     bool owns_pawn(UObject* pawn) const {
         return std::any_of(leases_.begin(), leases_.end(), [pawn](const Lease& lease) { return lease.owns_pawn(pawn); });
+    }
+
+    /// A guest's hidden combat pawn can cross the same tunnel volumes as the local player.
+    /// Ignore both edges for that pawn only. Enemy hit volumes still need its normal overlaps.
+    bool owns_crawl_overlap(UFunction* event, void* frame) const {
+        if (!event || !frame) return false;
+        static const FName enter(L"OnComponentBeginOverlap_Inner", FNAME_Add);
+        static const FName leave(L"OnComponentEndOverlap_Outer", FNAME_Add);
+        const auto name = event->GetNamePrivate();
+        if (name != enter && name != leave) return false;
+        const auto* expected = name == enter
+            ? function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentBeginOverlap_Inner", 6, 256)
+            : function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentEndOverlap_Outer", 4, 32);
+        if (event != expected) return false;
+        auto* other = scalar(event, L"OtherActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
+        return other && owns_pawn(*other->ContainerPtrToValuePtr<UObject*>(frame));
     }
 
     /// Records the native result for this pawn only.

@@ -188,9 +188,10 @@ public:
             if (!pin.peer || count == drawn.size()) continue;
             const float x = pin.pose.x - origin.x, y = pin.pose.y - origin.y;
             const float dx = x * east_[0] + y * north_[0], dy = x * east_[1] + y * north_[1];
-            Point center{dx * cosine - dy * sine, dx * sine + dy * cosine};
-            if (!pin.fit_minimap(center, range_)) continue;
-            if (markers_[pin.peer].place(canvas, tree, center, PlayerMapStampSize, pin, pin.bearing(center)))
+            const Point center{dx * cosine - dy * sine, dx * sine + dy * cosine};
+            const float squared = center[0] * center[0] + center[1] * center[1];
+            if (!std::isfinite(squared) || !(range_ > 0.f) || squared > range_ * range_) continue;
+            if (markers_[pin.peer].place(canvas, tree, center, PlayerMapStampSize, pin.texture))
                 drawn[count++] = pin.peer;
         }
         const auto end = drawn.begin() + count;

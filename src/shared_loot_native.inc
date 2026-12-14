@@ -32,6 +32,7 @@ class SharedLootNative {
         EffectIdentity sparkle_component{}, sparkle_asset{}; // Keep the authored transform stable until activation changes.
         ULONGLONG next_sparkle_attempt{}; // Let a newly loaded component finish its stock initialization.
         ULONGLONG settle_at{}; ///< Recheck a dying mesh once after the stock death animation settles.
+        bool range_checked{};
     };
 
     /// Saved visibility and collision state for a carcass source mesh.
@@ -107,6 +108,7 @@ class SharedLootNative {
     struct SpentGather {
         std::uint64_t placement{};
         std::optional<HarvestedPlant> appearance;
+        FWeakObjectPtr live{}; // A pre-harvested plant may stream back without an available pickup.
     };
     std::unordered_map<std::int32_t, SpentGather> spent_gathers_; // Retains state through a sublevel unload.
     std::unordered_map<std::uint16_t, FWeakObjectPtr> host_mines_; // Verified live host mining placements.
@@ -115,6 +117,8 @@ class SharedLootNative {
     std::vector<std::uint64_t> guest_harvested_keys_; // Settled host visuals may enter range without a new harvest.
     std::set<std::uint64_t> animated_gathers_; // Native fades temporarily stand in for the host's settled visuals.
     std::vector<MiningCompletion> completed_mines_; // Newly finished stock excavations for the network pump.
+    SharedViewDistance range_{LootKeepRangeCm};
+    bool host_ranges_{}; // Remember the census even when every mesh was already unlimited.
     SharedGlassRocks glass_rocks_; // Tracks only audited stock breakable barriers.
     std::vector<VisibilityLease> hidden_;
     // A streamed actor can begin play after a retry has collected the old world, before a new pawn tick.
@@ -750,6 +754,7 @@ public:
             if (++next_id_ == 0) ++next_id_;
             auto& row = sources_.emplace(enemy, Source{identity, identity, SourceKind::corpse, 0, 0,
                 {next_id_, LootKind::corpse, enemy_id, std::move(path), pose}, true, std::nullopt, 0, true}).first->second;
+            row.visual.corpse_skin = stock_material_id(enemy, row.visual.mesh);
             start_corpse_fade(row, enemy, now, remaining);
         }
         next_host_sample_ = 0; // Let the current game-thread tick publish the reliable phase.
@@ -762,6 +767,7 @@ public:
                                     const std::vector<RemotePlayer>& peers, const EnemyMirror& enemies, ULONGLONG now) {
         if (!usable(world) || !map) return std::nullopt;
         if (!tracking(world, map)) {
+            range_.restore();
             sources_.clear();
             spent_mines_.clear();
             spent_gathers_.clear();
@@ -772,6 +778,7 @@ public:
         }
         if (now < next_host_sample_) return std::nullopt;
         next_host_sample_ = now + SampleInterval;
+        host_ranges_ = true;
         glass_rocks_.capture(world, spent_mines_);
         for (auto& entry : sources_) {
             auto& source = entry.second;
@@ -962,6 +969,10 @@ public:
             }
             auto& state = found->second;
             if (state.placement != observed.placement) state = SpentGather{observed.placement};
+            if (state.live.Get() != observed.actor) {
+                state.live = enemy_identity(observed.actor);
+                range_.pickup(observed.actor);
+            }
             if (!state.appearance) {
                 const auto source = sources_.find(observed.actor);
                 const auto* prior = source != sources_.end() && source->second.actor.Get() == observed.actor &&
@@ -997,6 +1008,7 @@ public:
             if (source == sources_.end() || !same_source(source->second, entry)) {
                 auto visual = capture_loot_visual(entry);
                 if (!visual) continue;
+                if (entry.kind == SourceKind::corpse) visual->corpse_skin = stock_material_id(entry.corpse, visual->mesh);
                 visual->reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, entry.pose).value_or(LootReach{});
                 const auto identity = enemy_identity(entry.actor);
                 const auto corpse = entry.corpse ? enemy_identity(entry.corpse) : FWeakObjectPtr{};
@@ -1010,6 +1022,10 @@ public:
             }
             auto& cached = source->second;
             if (cached.consumed) continue;
+            if (!cached.range_checked && entry.kind != SourceKind::corpse) {
+                range_.pickup(entry.actor);
+                cached.range_checked = true;
+            }
             if (entry.kind == SourceKind::gather && cached.visual.kind != LootKind::gather_marker) {
                 refresh_gather_sparkle(entry.actor, cached, now);
             }
@@ -1270,10 +1286,21 @@ public:
         }
     }
 
+    /// Drop visual overrides when yielding a map, without dropping claims, IDs or saved harvests.
+    void release_range() {
+        if (!std::exchange(host_ranges_, false)) return;
+        range_.restore();
+        for (auto& [actor, source] : sources_) source.range_checked = false;
+        for (auto& [slot, state] : spent_gathers_) state.live = FWeakObjectPtr{};
+        next_host_sample_ = 0;
+    }
+
     /// Restores all temporarily hidden stock loot and clears retained host state.
     void clear() {
         clear_impacts();
         clear_guest();
+        range_.restore();
+        host_ranges_ = false;
         sources_.clear();
         spent_mines_.clear();
         spent_gathers_.clear();

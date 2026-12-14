@@ -226,6 +226,41 @@ class PlayerZeroEnemyTargets {
     }
 
 public:
+    /// The rear task caches the shared PlayerActor, even when FindMultiRange selected a guest.
+    /// Match the two frontal tasks by using that same enemy's TargetActor for this execution.
+    template<class Targets>
+    static void aim_rock_walker(UObject* task, UFunction* event, void* frame, AActor* host,
+                                UWorld* world, MapId map, const Targets& guests) {
+        if (!usable(task)) return;
+        auto* type = task->GetClassPrivate();
+        // Retail uses full-width c and k in the task's package.
+        if (!usable(type) || event->GetOuterPrivate() != type ||
+            type->GetPathName() != L"/Game/MadeInAbyss/Enemies/1240Kuwagata/AI/BTTask_KuwagataBa\uff43\uff4bAttack.BTTask_KuwagataBa\uff43\uff4bAttack_C" ||
+            task->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) ||
+            !usable(host) || !usable(world) || host->GetWorld() != world || !map || event->GetNumParms() != 2) return;
+        const auto bytes = event->GetParmsSize();
+        auto* pawn = scalar(event, L"ControlledPawn", L"ObjectProperty", sizeof(AActor*), bytes);
+        auto* owner = scalar(event, L"OwnerController", L"ObjectProperty", sizeof(UObject*), bytes);
+        if (!pawn || !owner) return;
+        auto* enemy = *pawn->ContainerPtrToValuePtr<AActor*>(frame);
+        auto* controller = *owner->ContainerPtrToValuePtr<UObject*>(frame);
+        if (!usable(enemy) || !usable(controller) || object_field(task, L"RefEnemyBase") != enemy ||
+            object_field(enemy, L"Controller") != controller || object_field(controller, L"Pawn") != enemy ||
+            enemy->GetClassPrivate()->GetPathName() != L"/Game/MadeInAbyss/Enemies/1240Kuwagata/AI/BP_1240Kuwagata2.BP_1240Kuwagata2_C" ||
+            !ordinary_enemy(enemy, world) || !enemy_has_no_qte(enemy)) return;
+        auto* outer = task->GetOuterPrivate();
+        if (!usable(outer) || (outer != controller && outer != object_field(controller, L"BehaviorTreeComponent") &&
+                               outer != object_field(controller, L"BrainComponent"))) return;
+        auto* field = scalar(task, L"RefTargetActor", L"ObjectProperty", sizeof(AActor*), type->GetPropertiesSize());
+        if (!field || field->GetOwnerVariant().ToUObject() != type) return;
+        auto& cached = *field->ContainerPtrToValuePtr<AActor*>(task);
+        if (cached != host) return;
+        const auto chosen = blackboard_target(controller);
+        const auto guest = guests.target_for(chosen.value_or(nullptr));
+        if (guest && guest->map == map && guest->pawn->GetWorld() == world && cached == host)
+            cached = guest->pawn; // Only the live task instance. Leave both blackboard keys untouched.
+    }
+
     /// Finish a long passive patrol turn after a confirmed guest hit. PlayerActor is shared by
     /// unrelated blackboards. The native Party service and the per-enemy TargetActor own combat.
     static void alert_splitjaw(AActor* enemy, AActor* guest, UWorld* world) {

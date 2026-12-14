@@ -1,4 +1,5 @@
 #include "types.hpp"
+#include <string>
 #include "enemy_materials.hpp"
 
 #include <cstdio>
@@ -43,12 +44,45 @@ int main() {
     using abyss::stock_spawner_event_flags;
     using abyss::passive_enemy_montage;
     using abyss::pausable_enemy_attack;
+    // Horncrier family variants share 1040 montages. Only the stock task phases are resumable.
+    constexpr std::wstring_view oryx = L"/Game/MadeInAbyss/Enemies/1040Oryx/Montages/";
+    const auto oryx_clip = [&](std::wstring_view suffix) {
+        const auto name = L"AM_1040_" + std::wstring(suffix);
+        return std::wstring(oryx) + name + L"." + name;
+    };
+    for (const auto* action : {L"Attack1_Start", L"Attack1_Loop", L"Attack1_Attack",
+                               L"Attack5", L"Attack6", L"Attack7", L"Attack8"}) {
+        if (!pausable_enemy_attack(oryx_clip(action)) || passive_enemy_montage(oryx_clip(action))) return 1;
+    }
+    for (const auto* pose : {L"Observe", L"Idle2_Start", L"Idle2_End", L"Sit", L"Turn", L"Idle_To_Sit", L"Sit_To_Idle"}) {
+        if (!passive_enemy_montage(oryx_clip(pose)) || pausable_enemy_attack(oryx_clip(pose))) return 1;
+    }
+    for (const auto* unsafe : {L"Die", L"Trap", L"Bind", L"Paralyze", L"Attack9", L"Attack1_Loop_Seq"}) {
+        if (pausable_enemy_attack(oryx_clip(unsafe)) || passive_enemy_montage(oryx_clip(unsafe))) return 1;
+    }
+    if (pausable_enemy_attack(std::wstring(oryx) + L"AM_1040_Attack1_Loop.AM_1040_Attack1_Start") ||
+        pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1040Oryx/Montages/Event/AM_1040_Attack7.AM_1040_Attack7") ||
+        passive_enemy_montage(L"/Game/MadeInAbyss/Enemies/1040Other/Montages/AM_1040_Observe.AM_1040_Observe")) return 1;
     if (!pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1280Kame/Montages/AM_1280_Attack5_Start.AM_1280_Attack5_Start") ||
         !pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Montages/AM_1180_Attack.AM_1180_Attack") ||
         pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Montages/AM_1180_Attack.AM_1180_Die") ||
         pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Montages/Event/AM_1180_Attack.AM_1180_Attack") ||
         !abyss::splitjaw_patrol(L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Wait_Turn_Rt.AM_1110_Wait_Turn_Rt") ||
         abyss::splitjaw_patrol(L"/Game/MadeInAbyss/Enemies/1110Benikuchinawa/Montages/AM_1110_Attack8.AM_1110_Attack8"))
+        return 1;
+    // The three Kame variants share one behavior tree and use their own attack names.
+    for (const auto* variant : {L"1280", L"1281", L"1282"}) {
+        for (const auto* phase : {L"Start", L"Loop", L"End"}) {
+            const auto object = L"AM_" + std::wstring(variant) + L"_Attack5_" + phase;
+            const auto path = L"/Game/MadeInAbyss/Enemies/1280Kame/Montages/" + object + L"." + object;
+            if (!pausable_enemy_attack(path) || passive_enemy_montage(path) ||
+                abyss::stock_handoff_clip(path).tree != L"/Game/MadeInAbyss/Enemies/1280Kame/AI/BT_1280Kame.BT_1280Kame")
+                return 1;
+        }
+    }
+    if (pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1280Kame/Montages/AM_1283_Attack5_End.AM_1283_Attack5_End") ||
+        pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1280Kame/Montages/AM_1281_Attack5_End.AM_1280_Attack5_End") ||
+        pausable_enemy_attack(L"/Game/MadeInAbyss/Enemies/1280Kame/Montages/AM_1282_Attack5_Exit.AM_1282_Attack5_Exit"))
         return 1;
     using abyss::pausable_croaker_action;
     if (!pausable_croaker_action(L"/Game/MadeInAbyss/Enemies/1190Frog/Montages/AM_1190_Shot.AM_1190_Shot") ||

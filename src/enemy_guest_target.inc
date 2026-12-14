@@ -60,13 +60,13 @@ bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
 }
 
 /// Finds the stock target key selected by a Party-aware native service.
-bool party_target_key(UObject* service, UClass* type) {
-    auto* field = service->GetPropertyByNameInChain(L"Observed");
+bool party_target_key(UObject* service, UClass* type, const wchar_t* selector_name) {
+    auto* field = service->GetPropertyByNameInChain(selector_name);
     if (!field || field->GetOwnerVariant().ToUObject() != type ||
         field->GetClass().GetFName().ToString() != L"StructProperty") return false;
     auto* selector = static_cast<FStructProperty*>(field)->GetStruct().Get();
     if (!usable(selector) || selector->GetPathName() != L"/Script/AIModule.BlackboardKeySelector" ||
-        scalar(service, L"Observed", L"StructProperty", selector->GetStructureSize(), type->GetPropertiesSize()) != field) return false;
+        scalar(service, selector_name, L"StructProperty", selector->GetStructureSize(), type->GetPropertiesSize()) != field) return false;
     const auto key = animation_field<FName>({selector, field->ContainerPtrToValuePtr<void>(service)},
                                            L"SelectedKeyName", L"NameProperty");
     static const FName target_actor(L"TargetActor", FNAME_Add);
@@ -76,9 +76,10 @@ bool party_target_key(UObject* service, UClass* type) {
 /// Reads the stock tree without evaluating it or altering any AI state.
 bool reads_party_target(UObject* tree) {
     auto* composite = static_cast<UClass*>(find(L"/Script/AIModule.BTCompositeNode"));
-    auto* service_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindTerritoryTarget"));
+    auto* territory = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindTerritoryTarget"));
+    auto* multi_range = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindMultiRange"));
     auto* root = object_field(tree, L"RootNode");
-    if (!usable(composite) || !usable(service_type) || !root) return false;
+    if (!usable(composite) || (!usable(territory) && !usable(multi_range)) || !root) return false;
     std::array<UObject*, 128> pending{root}; // Caps the walk before examining any authored tree links.
     std::size_t count = 1;
     bool party_target{};
@@ -95,8 +96,15 @@ bool reads_party_target(UObject* tree) {
         if (services->Num() < 0 || services->Num() > 32 || (services->Num() && !entries)) return false;
         for (int i = 0; i < services->Num(); ++i) {
             auto* service = entries[i];
-            if (!usable(service) || service->GetClassPrivate() != service_type || service->GetOuterPrivate() != tree ||
-                !party_target_key(service, service_type)) continue;
+            if (!usable(service) || service->GetOuterPrivate() != tree) continue;
+            auto* service_type = service->GetClassPrivate();
+            // Rock-walkers publish their matched actor separately from the observed range index.
+            if (service_type == territory && usable(territory)) {
+                if (!party_target_key(service, territory, L"Observed")) continue;
+            } else if (service_type == multi_range && usable(multi_range)) {
+                if (!enemy_flag(service, L"bUseTarget").value_or(false) ||
+                    !party_target_key(service, multi_range, L"MatchTarget")) continue;
+            } else continue;
             if (enemy_flag(service, L"bPlayerOnly").value_or(true)) return false;
             party_target = true;
         }

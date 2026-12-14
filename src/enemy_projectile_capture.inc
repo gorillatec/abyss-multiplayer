@@ -1,12 +1,45 @@
+/// Capture and playback share a local table. Only the numeric kind goes on the wire.
+struct StockProjectileVisual {
+    StockProjectileKind kind;
+    const wchar_t* actor;
+    std::string_view flight, impact, vanish;
+};
+
+constexpr StockProjectileVisual StockProjectileVisuals[] = {
+    {StockProjectileKind::vine_seed,
+     L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/Blueprints/BP_Ene1370_Bullet.BP_Ene1370_Bullet_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Seed.PS_Ene1370_Seed",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Landing.PS_Ene1370_Landing",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Unexploded.PS_Ene1370_Unexploded"},
+    {StockProjectileKind::akatsutsuso_seed,
+     L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/Blueprints/BP_Ene1380_Bullet.BP_Ene1380_Bullet_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1380_Seed.PS_Ene1380_Seed",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1380_Landing.PS_Ene1380_Landing",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1380_Unexploded.PS_Ene1380_Unexploded"},
+    {StockProjectileKind::aotsutsuso_seed,
+     L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/Blueprints/BP_Ene1390_Bullet.BP_Ene1390_Bullet_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1390_Seed.PS_Ene1390_Seed",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1390_Landing.PS_Ene1390_Landing",
+     "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1390_Unexploded.PS_Ene1390_Unexploded"},
+    {StockProjectileKind::croaker_bubble,
+     L"/Game/MadeInAbyss/Enemies/1190Frog/Blueprints/BP_Ene1190_Sputum.BP_Ene1190_Sputum_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumLoop.PS_Ene1190_SputumLoop",
+     "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumHit.PS_Ene1190_SputumHit",
+     "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1090_Sputum.PS_Ene1090_Sputum"},
+    {StockProjectileKind::silkfang_strand,
+     L"/Game/MadeInAbyss/Enemies/1070Gokouge/Blueprints/BP_Ene1070_String.BP_Ene1070_String_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1070/PS_Ene1070_String.PS_Ene1070_String",
+     {}, {}}
+};
+
+constexpr const StockProjectileVisual* projectile_visual(StockProjectileKind kind) {
+    for (const auto& visual : StockProjectileVisuals) if (visual.kind == kind) return &visual;
+    return nullptr;
+}
+
 /// Observe stock flights and beams on the map owner. Collision and damage stay native.
 class EnemyProjectileCapture {
-    static constexpr auto Bubble = L"/Game/MadeInAbyss/Enemies/1190Frog/Blueprints/BP_Ene1190_Sputum.BP_Ene1190_Sputum_C";
-    static constexpr auto BubbleEffect = L"/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumLoop.PS_Ene1190_SputumLoop";
-    static constexpr auto Seed = L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/Blueprints/BP_Ene1370_Bullet.BP_Ene1370_Bullet_C";
-    static constexpr auto Strand = L"/Game/MadeInAbyss/Enemies/1070Gokouge/Blueprints/BP_Ene1070_String.BP_Ene1070_String_C";
     static constexpr auto BulletBase = L"/Game/MadeInAbyss/Core/Projectiles/BP_BulletBase.BP_BulletBase_C";
-    static constexpr auto SeedEffect = L"/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Seed.PS_Ene1370_Seed";
-    static constexpr auto StrandEffect = L"/Game/MadeInAbyss/Effects/Enemy/1070/PS_Ene1070_String.PS_Ene1070_String";
     static constexpr ULONGLONG InitWindow = 150; // Deferred spawn callers may finish initialization after BeginPlay.
     static constexpr ULONGLONG StopGrace = 500; // Retain the native identity through any end-of-flight callback.
     static constexpr std::size_t MaxStrands = 12; // Stock Silkfang maximum; leaves space for short seed flights.
@@ -39,17 +72,24 @@ class EnemyProjectileCapture {
         if (kind == StockProjectileKind::silkfang_strand) {
             return type == SilkfangClass && view_only_silkfang(static_cast<AActor*>(owner), world);
         }
-        return (type == L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C" ||
-                type == L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1371Houdai.BP_1371Houdai_C") &&
+        // The two base plants share one seed. The red and blue subclasses override
+        // BulletActor. Check the live stock class instead of guessing from the mesh.
+        auto* plant = static_cast<UClass*>(find(
+            L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C"));
+        if (!usable(plant) || !owner->IsA(plant)) return false;
+        auto* bullet = scalar(owner, L"BulletActor", L"ClassProperty", sizeof(UClass*),
+                              owner->GetClassPrivate()->GetPropertiesSize());
+        return bullet && *bullet->ContainerPtrToValuePtr<UClass*>(owner) == actor->GetClassPrivate() &&
                ordinary_enemy(static_cast<AActor*>(owner), world);
     }
 
     /// Identifies the exact native effect component before borrowing its world transform.
-    static UObject* effect_component(UObject* actor, const wchar_t* expected) {
+    static UObject* effect_component(UObject* actor, std::string_view expected) {
         auto* component = object_field(actor, L"ParticleSystem");
         auto* type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystemComponent"));
         auto* asset = object_field(component, L"Template");
-        return usable(type) && component && component->IsA(type) && asset && asset->GetPathName() == expected ? component : nullptr;
+        if (!usable(type) || !component || !component->IsA(type) || !asset) return nullptr;
+        return std::ranges::equal(asset->GetPathName(), expected) ? component : nullptr;
     }
 
     /// Uses the sphere position that stock HitBullet and VanishBullet use for their bursts.
@@ -80,7 +120,8 @@ class EnemyProjectileCapture {
         const auto elapsed = bubble ? std::optional{0.f} : animation_field<float>(flight, L"StartTime", L"FloatProperty");
         const auto range = animation_field<float>(flight, bubble ? L"MaxRange" : L"LifeRange", L"FloatProperty");
         const auto origin = animation_field<std::array<float, 3>>(flight, L"StartLocation", L"StructProperty");
-        auto* emitter = effect_component(actor, bubble ? BubbleEffect : SeedEffect);
+        const auto* visual = projectile_visual(kind);
+        auto* emitter = visual ? effect_component(actor, visual->flight) : nullptr;
         std::array<float, 3> point{};
         if (!duration || !elapsed || !range || !origin || !emitter ||
             !components(emitter, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
@@ -100,7 +141,7 @@ class EnemyProjectileCapture {
     static std::optional<StockProjectileSpawn> capture(AActor* actor, StockProjectileKind kind) {
         if (!stock_owner(actor, kind)) return std::nullopt;
         if (kind != StockProjectileKind::silkfang_strand) return capture_flight(actor, kind);
-        auto* emitter = effect_component(actor, StrandEffect);
+        auto* emitter = effect_component(actor, projectile_visual(StockProjectileKind::silkfang_strand)->flight);
         std::array<float, 3> point{}, rotation{};
         const auto remaining = animation_field<float>({actor->GetClassPrivate(), actor}, L"TimeRemaining", L"FloatProperty");
         if (!emitter || !remaining || !std::isfinite(*remaining) || *remaining <= 0.0f ||
@@ -117,10 +158,10 @@ public:
     void observe(AActor* actor) {
         if (records_.size() >= MaxStockProjectiles || !usable(actor)) return;
         const auto type = actor->GetClassPrivate()->GetPathName();
-        if ((type != Seed && type != Strand && type != Bubble) ||
+        const auto* visual = std::ranges::find(StockProjectileVisuals, type, &StockProjectileVisual::actor);
+        if (visual == std::end(StockProjectileVisuals) ||
             std::any_of(records_.begin(), records_.end(), [actor](const Record& row) { return row.actor.Get() == actor; })) return;
-        const auto kind = type == Bubble ? StockProjectileKind::croaker_bubble :
-                          type == Seed ? StockProjectileKind::vine_seed : StockProjectileKind::silkfang_strand;
+        const auto kind = visual->kind;
         if (kind == StockProjectileKind::silkfang_strand &&
             std::count_if(records_.begin(), records_.end(), [](const Record& row) {
                 return row.kind == StockProjectileKind::silkfang_strand;
@@ -145,7 +186,8 @@ public:
         });
         if (row == records_.end() || row->end || !usable(object)) return;
         if (event->GetNamePrivate() == hit_event) {
-            if (!frame || row->kind != StockProjectileKind::croaker_bubble || event->GetOuterPrivate() != find(Bubble) ||
+            if (!frame || row->kind != StockProjectileKind::croaker_bubble ||
+                event->GetOuterPrivate() != find(projectile_visual(StockProjectileKind::croaker_bubble)->actor) ||
                 static_cast<AActor*>(object)->GetActorEnableCollision()) return;
             auto* point = scalar(event, L"HitLocation", L"StructProperty", sizeof(row->position), event->GetParmsSize());
             if (point) row->position = *point->ContainerPtrToValuePtr<std::array<float, 3>>(frame);
@@ -154,7 +196,9 @@ public:
         }
         if (event->GetNamePrivate() != destroyed || event->GetNumParms() != 0) return;
         if (row->kind == StockProjectileKind::silkfang_strand) {
-            if (event->GetOuterPrivate() == find(Strand)) row->end = StockProjectileStop{0, StockProjectileEnd::remove, row->position};
+            if (event->GetOuterPrivate() == find(projectile_visual(StockProjectileKind::silkfang_strand)->actor)) {
+                row->end = StockProjectileStop{0, StockProjectileEnd::remove, row->position};
+            }
             return;
         }
         if (event->GetOuterPrivate() != find(BulletBase)) return;

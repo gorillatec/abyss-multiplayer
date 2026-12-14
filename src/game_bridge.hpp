@@ -38,7 +38,7 @@ public:
         MapId enemy_map{}; ///< A confirmed death of the local enemy simulator on this map.
         bool dead{}; ///< Confirmed local death including a guest who did not own the map.
     };
-    /// Exchange teammate rescue actions and temporarily unaccompanied supporters.
+    /// Exchange scene cues and temporarily unaccompanied supporters.
     void exchange_party(Session& session);
     /// Reads the pawn and its retry hold from the same game-thread snapshot.
     std::optional<LocalPlayer> local_player(RetryHold* retry = nullptr) const;

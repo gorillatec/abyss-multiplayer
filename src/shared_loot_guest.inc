@@ -1,7 +1,7 @@
 /// Displays stock host loot without running a second copy of the pickup Blueprint.
 class SharedLootDisplay {
     static constexpr float SpawnRange = LootViewRangeCm;
-    static constexpr float KeepRange = SpawnRange + 600.f; ///< Retain nearby actors across small changes in distance.
+    static constexpr float KeepRange = LootKeepRangeCm;
 
     /// One local stock pickup, with a material clock only used for carcasses.
     struct Display {
@@ -9,6 +9,7 @@ class SharedLootDisplay {
         EnemyDeathAppearance death;
         LootBodyTransform placement; // Last successfully applied stock visual transform.
         LootKind kind; // Keeps a stock fading mesh alive only through its authored tail.
+        std::uint16_t corpse_skin{};
         RemoteEffectSlot sparkle; // The looping stock marker belongs to the available pickup replica.
         std::optional<GatherSparkle> gather_sparkle{}; // Last authenticated marker setup for a mesh-backed plant.
         ULONGLONG sparkle_attempt{}; // Retry sparingly if the stock Blueprint class has not streamed in yet.
@@ -233,6 +234,7 @@ public:
             const auto* item = find_item(entry->first);
             auto& death = entry->second.death;
             const bool visible = item && distance_from(*item, player) <= KeepRange * KeepRange && !mirrored(*item) &&
+                item->corpse_skin == entry->second.corpse_skin &&
                 ((item->kind == LootKind::fruit) == (entry->second.kind == LootKind::fruit));
             const bool retained = death.fade_started() ? death.fading(now) || (visible && item->kind == LootKind::corpse) : visible;
             if (retained && usable(actor) && actor->GetWorld() == world) {
@@ -320,7 +322,7 @@ public:
         if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
-                Display visual{identity, {}, visual_pose(*nearest_source), nearest_source->kind};
+                Display visual{identity, {}, visual_pose(*nearest_source), nearest_source->kind, nearest_source->corpse_skin};
                 if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
                 show_pickup_sparkle(actor, visual, *nearest_source, now);
                 display_.emplace(nearest_source->id, std::move(visual));
@@ -551,7 +553,7 @@ private:
             RemoteEffectSlot marker_slot;
             ready = spawn_remote_effect(marker_slot, actor, effect);
         } else if (ready && item.kind == LootKind::corpse) {
-            ready = corpse_pose(component, mesh, item.mesh);
+            ready = apply_enemy_materials(component, item.mesh, item.corpse_skin) && corpse_pose(component, mesh, item);
             if (ready) EnemyMirror::bind_carcass(actor, component, mesh);
         } else if (ready && item.kind == LootKind::ore) {
             ready = set_visual_scale(component, 0.5f);
@@ -562,8 +564,8 @@ private:
     }
 
     /// The normal stock death clips have a pose at their last frame.
-    static bool corpse_pose(UObject* component, UObject* mesh, std::string_view path) {
-        auto* sequence = stock_corpse_sequence(mesh, path);
+    static bool corpse_pose(UObject* component, UObject* mesh, const LootVisual& item) {
+        auto* sequence = stock_corpse_sequence(mesh, item.mesh, item.corpse_skin);
         const auto duration = action_length(sequence);
         if (!duration) return false;
         auto playback = prepare_action(component, sequence, *duration, 0);

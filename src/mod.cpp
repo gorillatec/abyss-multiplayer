@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.141");
+        ModVersion = STR("0.1.142");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -332,7 +332,7 @@ public:
         if (role_ != SessionRole::idle && now >= next_native_save_) {
             next_native_save_ = now + NativeSaveIntervalMs;
             save_hosted_runtime(now);
-            if (local && !local->downed && !retry.dead) persist_native_save();
+            if (local && !retry.dead) persist_native_save();
         }
         if (session_.overflowed()) {
             write_log("Leaving because the reliable session queue exhausted its capacity.");

@@ -1,5 +1,24 @@
 std::optional<float> native_float(UObject* object, const wchar_t* path);
 
+/// Mod-owned mesh actors and trigger capsules aren't pawns. Reject both stepping up
+/// and landing on them, while keeping the stock side and hit responses intact.
+bool prevent_character_base(UObject* component) {
+    auto* set = function(L"/Script/Engine.PrimitiveComponent:SetWalkableSlopeOverride", 1, 32);
+    if (!set || !usable(component) || !component->IsA(static_cast<UClass*>(set->GetOuterPrivate()))) return false;
+    auto* step = scalar(component, L"CanCharacterStepUpOn", L"ByteProperty", 1, component->GetClassPrivate()->GetPropertiesSize());
+    auto* value = scalar(set, L"NewOverride", L"StructProperty", set->GetParmsSize(), set->GetParmsSize());
+    auto* type = value ? static_cast<FStructProperty*>(value)->GetStruct().Get() : nullptr;
+    if (!step || !usable(type) || type != find(L"/Script/Engine.WalkableSlopeOverride")) return false;
+    auto* behavior = scalar(type, L"WalkableSlopeBehavior", L"ByteProperty", 1, value->GetElementSize());
+    if (!behavior) return false;
+    alignas(16) std::array<std::byte, 32> frame{};
+    auto* slope = value->ContainerPtrToValuePtr<std::byte>(frame.data());
+    *behavior->ContainerPtrToValuePtr<std::uint8_t>(slope) = 3; // UE4.25 WalkableSlope_Unwalkable
+    *step->ContainerPtrToValuePtr<std::uint8_t>(component) = 0; // ECB_No
+    component->ProcessEvent(set, frame.data());
+    return true;
+}
+
 /// Keeps one query-only player capsule at the remote pawn's raw network position.
 struct RemotePlayerCollision {
     friend class BirdRagdoll; // The cosmetic corpse uses the same checked native collision setters.
@@ -91,8 +110,7 @@ private:
         auto* height = scalar(resize, L"InHalfHeight", L"FloatProperty", sizeof(float), resize->GetParmsSize());
         auto* overlaps = static_cast<FBoolProperty*>(scalar(resize, L"bUpdateOverlaps", L"BoolProperty", 1, resize->GetParmsSize()));
         auto* generate = static_cast<FBoolProperty*>(scalar(overlap, L"bInGenerateOverlapEvents", L"BoolProperty", 1, overlap->GetParmsSize()));
-        auto* step = enum_field(component, L"CanCharacterStepUpOn", component->GetClassPrivate()->GetPropertiesSize());
-        if (!radius || !height || !overlaps || !generate || !step) return false;
+        if (!radius || !height || !overlaps || !generate || !prevent_character_base(component)) return false;
         alignas(16) std::array<std::byte, 16> frame{};
         *radius->ContainerPtrToValuePtr<float>(frame.data()) = size.radius;
         *height->ContainerPtrToValuePtr<float>(frame.data()) = size.half_height;
@@ -101,7 +119,6 @@ private:
         frame.fill(std::byte{});
         generate->SetPropertyValueInContainer(frame.data(), false);
         component->ProcessEvent(overlap, frame.data());
-        *step->ContainerPtrToValuePtr<std::uint8_t>(component) = 0; // ECB_No. A peer is not a step or climbing ledge.
         if (!set_enum(component, L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels", L"NewResponse", Ignore) ||
             !set_enum(component, L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", PawnPlayer) ||
             player_response(component, Block) != Block || player_response(component) != Block ||

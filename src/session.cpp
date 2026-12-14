@@ -548,11 +548,16 @@ bool valid_projectile_spawn(const StockProjectileSpawn& spawn) {
     const auto& pose = spawn.pose;
     if (!spawn.id || !spawn.lifetime_ms || !valid_scalar(pose.x, CoordinateLimit) || !valid_scalar(pose.y, CoordinateLimit) ||
         !valid_scalar(pose.z, CoordinateLimit) || !valid_scalar(pose.yaw, YawLimit)) return false;
+    if (spawn.kind != StockProjectileKind::inbyo_throw && spawn.gravity_z != 0.f) return false;
     if (spawn.kind == StockProjectileKind::silkfang_strand) {
         return spawn.lifetime_ms <= MaxStockStrandLifetimeMs && valid_scalar(spawn.strand_pitch, 90.0f) &&
                pose.velocity.x == 0.0f && pose.velocity.y == 0.0f && pose.velocity.z == 0.0f;
     }
     const auto speed = std::hypot(pose.velocity.x, pose.velocity.y, pose.velocity.z);
+    if (spawn.kind == StockProjectileKind::inbyo_throw) {
+        return spawn.lifetime_ms <= MaxStockProjectileLifetimeMs && spawn.gravity_z < 0.f &&
+               valid_scalar(spawn.gravity_z, 10000.f) && speed > 0.f && speed <= InbyoMaxSpeed + 0.01f;
+    }
     if (spawn.kind == StockProjectileKind::croaker_bubble)
         return spawn.lifetime_ms <= 1000 && speed > 0 && speed <= 1000.f;
     const bool seed = spawn.kind == StockProjectileKind::vine_seed ||
@@ -4447,7 +4452,10 @@ bool Session::publish_projectile_spawn(MapId map, const StockProjectileSpawn& sp
             for (const float value : {spawn.pose.x, spawn.pose.y, spawn.pose.z, spawn.pose.yaw, spawn.strand_pitch}) {
                 append_scalar(bytes, value);
             }
-        } else append_pose(bytes, spawn.pose);
+        } else {
+            append_pose(bytes, spawn.pose);
+            if (spawn.kind == StockProjectileKind::inbyo_throw) append_scalar(bytes, spawn.gravity_z);
+        }
         send_map_event(viewer.first, std::move(bytes));
     }
     last_projectile_spawn_ = spawn.id;
@@ -4502,7 +4510,10 @@ void Session::receive_projectile(const std::uint8_t* bytes, std::size_t size) {
             if (!reader.scalar(pose.x, CoordinateLimit) || !reader.scalar(pose.y, CoordinateLimit) ||
                 !reader.scalar(pose.z, CoordinateLimit) || !reader.scalar(pose.yaw, YawLimit) ||
                 !reader.scalar(spawn.strand_pitch, 90.0f)) return;
-        } else if (!reader.pose(pose)) return;
+        } else {
+            if (!reader.pose(pose)) return;
+            if (spawn.kind == StockProjectileKind::inbyo_throw && !reader.scalar(spawn.gravity_z, 10000.f)) return;
+        }
         if (!reader.empty() || !valid_projectile_spawn(spawn) || projectiles_.size() >= MaxStockProjectiles ||
             projectile_events_.size() + projectiles_.size() + 2 > MaxPendingProjectileEvents) return;
         last_projectile_spawn_ = id;

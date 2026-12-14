@@ -7799,6 +7799,7 @@ struct GameBridge::Impl {
         auto* schedule = native_server_save.active() && !native_server_save.loading() && session_running.load() &&
             !exit_deadline && world && world == world_hint && map && supported_level(level) ?
             &native_server_save.schedule(world) : nullptr;
+        const bool entrance = schedule && native_server_save.entry_due(world, map, now);
         auto reason = ServerSaveSchedule::Reason::none;
         if (!multiplayer_menu.visible() && !menu_toggle_until.load()) native_server_save.finish_name_edit();
         if (exit_deadline) {
@@ -7816,7 +7817,8 @@ struct GameBridge::Impl {
             if (completed) server_save_results.push_back(*completed);
             if (exit_deadline || server_save_results.size() >= 8) return;
             if (server_save_commands.empty()) {
-                if (!schedule || (reason = schedule->poll(now)) == ServerSaveSchedule::Reason::none) return;
+                if (entrance) reason = ServerSaveSchedule::Reason::arrival;
+                else if (!schedule || (reason = schedule->poll(now)) == ServerSaveSchedule::Reason::none) return;
                 command.emplace(ServerSaveCommand{ServerSaveOperation::persist});
             } else {
                 if (!usable(world) && server_save_commands.front().operation == ServerSaveOperation::launch) return;
@@ -7849,7 +7851,8 @@ struct GameBridge::Impl {
                 break;
             }
             case ServerSaveOperation::persist:
-                result = !downed() && !retry_snapshot() && native_server_save.persist(world, log, command->slot);
+                result = !downed() && !retry_snapshot() && native_server_save.persist(world, log, command->slot,
+                    entrance && reason == ServerSaveSchedule::Reason::arrival ? static_cast<AActor*>(pawn_identity.Get()) : nullptr);
                 if (*result && log && reason != ServerSaveSchedule::Reason::none)
                     log(reason == ServerSaveSchedule::Reason::arrival ? "Saved the multiplayer character after map entry." :
                                                                        "Saved the multiplayer character after Mail Balloon use.");
@@ -8010,11 +8013,8 @@ struct GameBridge::Impl {
             guest_enemy_view.clear();
             return;
         }
-        if (shared_menu_world && !scripted && !downed() && native_server_save.active() &&
-            (same_retry || (now >= contact_after && native_server_save.needs_entry(world, map, now) &&
-                            server_snapshot_ready(world, now, false)))) {
-            native_server_save.observe_entry(actor, map, level, campaign, same_retry, now, log);
-        }
+        if (shared_menu_world && !scripted && !downed())
+            native_server_save.observe_entry(world, map, level, campaign, same_retry);
         if (retry_pawn && !death->health_restored && death->campaign == campaign &&
             shared_menu_world && PeerHealthHud::living(actor)) {
             // Hold publication briefly if the replacement's native status component is still initializing.

@@ -2968,6 +2968,44 @@ struct EffectIdentity {
     bool serial_backed{};
 };
 
+/// Each pawn tracks its own montage identity, including replays of the same sequence.
+struct ActionCapture {
+    EffectIdentity montage{}, sequence{};
+    float segment{}, elapsed{};
+    std::uint32_t instance{};
+
+    /// A looping section can wrap without starting a new action. Only a restart needs fresh notifies.
+    bool update(const ActionSample& sample, std::shared_ptr<const ActionAnimation>& published, bool section_loop = false) {
+        const bool looping = sample.looping || section_loop;
+        const bool restarted = !published || !montage.matches(sample.montage) || !sequence.matches(sample.sequence) ||
+            segment != sample.segment_start || (!section_loop && elapsed - sample.segment_elapsed > 0.04f) ||
+            published->clip_start != sample.clip_start || published->clip_end != sample.clip_end;
+        segment = sample.segment_start;
+        elapsed = sample.segment_elapsed;
+        if (!restarted && std::abs(published->play_rate - sample.rate) <= 0.05f && published->looping == looping) return false;
+
+        auto path = action_path(sample.sequence);
+        if (path.empty()) {
+            published.reset();
+            return false;
+        }
+        if (restarted && ++instance == 0) ++instance;
+        montage = EffectIdentity(sample.montage);
+        sequence = EffectIdentity(sample.sequence);
+        auto action = std::make_shared<ActionAnimation>();
+        action->asset = std::move(path);
+        action->instance = instance;
+        action->position = sample.position;
+        action->play_rate = sample.rate;
+        action->clip_start = sample.clip_start;
+        action->clip_end = sample.clip_end;
+        action->blend_out = montage_blend_out(sample.montage);
+        action->looping = looping;
+        published = std::move(action);
+        return restarted;
+    }
+};
+
 #include "multiplayer_menu_widgets.inc"
 #include "settings_tab_input.inc"
 #include "multiplayer_menu.inc"
@@ -5714,6 +5752,12 @@ struct GameBridge::Impl {
     bool spawn_gate_ready{}; // Checked native hook, guarded by the mailbox.
     bool spawn_gate_attempted{}; // The game thread attempts installation once.
     std::shared_ptr<const EnemyView> local_enemy_view; // Published only when game-thread capture changes.
+    /// One natural stock spawn observed on the guest's current map.
+    struct SpawnNotice {
+        MapId map{};
+        std::uint64_t placement{}; // Identity of a cooked stock spawner.
+    };
+
     std::vector<SpawnNotice> local_spawn_notices; // Native guest requests waiting for the session pump.
     std::vector<GuestSpawnRequest> pending_spawn_requests; // Authenticated requests waiting for the game thread.
     EnemyAuthority desired_enemy_authority; // Authenticated assignment, guarded by the mailbox.
@@ -5800,7 +5844,12 @@ struct GameBridge::Impl {
     std::vector<SilkfangTrap> incoming_silkfang_traps; // Guest's authenticated same-map binds and releases.
     std::vector<HostEnemyHitConfirmation> host_hit_confirmations; // Approved local guest impact cues.
     std::vector<EnemyHitConfirmation> incoming_hit_confirmations; // Guest impact cues awaiting the game thread.
-    std::vector<GameBridge::WitnessedHit> witnessed_hits; // Host effects pending same-map delivery.
+    /// A stock hit and the player who already sees it through local combat.
+    struct WitnessedHit {
+        SharedHitEffect effect;
+        PeerId exclude{};
+    };
+    std::vector<WitnessedHit> witnessed_hits; // Host effects pending same-map delivery.
     std::vector<SharedHitEffect> observed_hits; // Authenticated cosmetic feedback awaiting the guest tick.
     MapId incoming_hit_confirmation_map{};
     MapId incoming_damage_map{}; // Each batch belongs to the world observed by the session.
@@ -5868,6 +5917,56 @@ struct GameBridge::Impl {
 
     /// Snapshot data shared with the network update thread.
     mutable std::mutex mailbox;
+
+    /// World teardown and shutdown share these queues. Keep retry and pending awards separate.
+    void clear_encounter_mailbox_locked() {
+        local_enemy_view = {};
+        local_spawn_notices.clear();
+        pending_spawn_requests.clear();
+        outgoing_projectiles.clear();
+        incoming_projectiles.clear();
+        incoming_projectile_appearance = 0;
+        local_hits.clear();
+        accepted_hits.clear();
+        host_enemy_damage.clear();
+        incoming_enemy_damage.clear();
+        host_hit_confirmations.clear();
+        incoming_hit_confirmations.clear();
+        witnessed_hits.clear();
+        observed_hits.clear();
+        incoming_hit_confirmation_map = 0;
+        incoming_damage_map = 0;
+        host_loot.reset();
+    }
+
+    template<class T>
+    T take(T& pending) {
+        const std::lock_guard lock(mailbox);
+        return std::exchange(pending, T{});
+    }
+
+    template<class T>
+    void enqueue_limited(std::vector<T>& queue, const std::vector<T>& incoming, std::size_t limit) {
+        if (incoming.empty()) return;
+        const std::lock_guard lock(mailbox);
+        for (const auto& row : incoming) {
+            if (queue.size() >= limit) break;
+            queue.push_back(row);
+        }
+    }
+
+    template<class T>
+    void queue_impacts(MapId map_id, MapId& pending_map, std::vector<T>& pending, const std::vector<T>& incoming) {
+        if (!map_id || incoming.empty()) return;
+        const std::lock_guard lock(mailbox);
+        if (pending_map != map_id) pending.clear();
+        pending_map = map_id;
+        for (const auto& impact : incoming) {
+            if (pending.size() >= MaxPendingEnemyHits) break;
+            pending.push_back(impact);
+        }
+    }
+
     std::optional<LocalPlayer> local;
     std::atomic<MapId> heal_map_{}; // One host-authorized heal latched for the playable local pawn.
     std::vector<RemotePlayer> desired;
@@ -5937,12 +6036,8 @@ struct GameBridge::Impl {
     ULONGLONG next_locomotion_sample{}; // Bounds reflected locomotion lookups.
     Stride sampled_stride{}; ///< Latest inputs sampled from the active animation graph.
     std::shared_ptr<const ActionAnimation> captured_action; // Reused until an action transition.
-    EffectIdentity capture_montage; // Distinguishes montages that share a stock sequence.
-    EffectIdentity capture_sequence; // Keeps one action instance even when a stock asset has no weak serial.
-    float last_action_segment{}; // Start of the last observed montage segment.
-    float last_action_elapsed{}; // Detects seeks and replays before folding time into a looping clip.
+    ActionCapture action_capture;
     ULONGLONG next_action_sample{}; // Bounds montage inspection to about 30 Hz.
-    std::uint32_t action_instance{}; // Nonzero identity of the current action.
     bool logged_action{}; // Confirms the first remote stock action without per-action logging.
     std::uint32_t logged_action_sounds{}; // Reports successful native audio by cue kind once per run.
     unsigned logged_action_particles{}; // Reports the first few stock cues to identify their actual templates.
@@ -6064,37 +6159,7 @@ struct GameBridge::Impl {
             captured_action.reset();
             return {};
         }
-        const bool restarted = !captured_action || !capture_montage.matches(current->montage) ||
-            !capture_sequence.matches(current->sequence) ||
-            last_action_segment != current->segment_start ||
-            last_action_elapsed - current->segment_elapsed > 0.04f ||
-            captured_action->clip_start != current->clip_start || captured_action->clip_end != current->clip_end;
-        const bool changed = restarted || std::abs(captured_action->play_rate - current->rate) > 0.05f ||
-            captured_action->looping != current->looping;
-        last_action_segment = current->segment_start;
-        last_action_elapsed = current->segment_elapsed;
-        if (changed) {
-            auto path = action_path(current->sequence);
-            if (path.empty()) {
-                captured_action.reset();
-                return {};
-            }
-            if (restarted && ++action_instance == 0) {
-                ++action_instance;
-            }
-            capture_montage = EffectIdentity(current->montage);
-            capture_sequence = EffectIdentity(current->sequence);
-            auto action = std::make_shared<ActionAnimation>();
-            action->asset = std::move(path);
-            action->instance = action_instance;
-            action->position = current->position;
-            action->play_rate = current->rate;
-            action->clip_start = current->clip_start;
-            action->clip_end = current->clip_end;
-            action->blend_out = montage_blend_out(current->montage);
-            action->looping = current->looping;
-            captured_action = std::move(action);
-        }
+        action_capture.update(*current, captured_action);
         return captured_action;
     }
 
@@ -6702,8 +6767,8 @@ struct GameBridge::Impl {
         next_locomotion_sample = 0;
         sampled_stride = {};
         captured_action.reset();
-        capture_montage = {};
-        capture_sequence = {};
+        action_capture.montage = {};
+        action_capture.sequence = {};
         next_action_sample = 0;
         held_item.reset();
         pending_grip.reset();
@@ -6809,30 +6874,14 @@ struct GameBridge::Impl {
         apply_spawn_role_locked();
         local.reset();
         heal_map_.store(0);
-        local_enemy_view = {};
-        local_spawn_notices.clear();
-        pending_spawn_requests.clear();
-        outgoing_projectiles.clear();
-        incoming_projectiles.clear();
+        clear_encounter_mailbox_locked();
         incoming_cues.clear();
         outgoing_cues.clear();
         incoming_silkfang_traps.clear();
         outgoing_silkfang_traps.clear();
-        incoming_projectile_appearance = 0;
-        local_hits.clear();
         pvp_contact.reset();
         pvp_incoming.clear();
         pvp_approved.clear();
-        accepted_hits.clear();
-        host_enemy_damage.clear();
-        incoming_enemy_damage.clear();
-        host_hit_confirmations.clear();
-        incoming_hit_confirmations.clear();
-        witnessed_hits.clear();
-        observed_hits.clear();
-        incoming_hit_confirmation_map = 0;
-        incoming_damage_map = 0;
-        host_loot.reset();
         if (!retry) player_death.reset();
         accepted_loot_claims.clear();
         accepted_mining.clear();
@@ -9682,23 +9731,7 @@ void GameBridge::stop() {
     impl_->desired_enemies = {};
     impl_->pending_enemy_restore.reset();
     impl_->accepted_enemy_restore = false;
-    impl_->local_enemy_view = {};
-    impl_->local_spawn_notices.clear();
-    impl_->pending_spawn_requests.clear();
-    impl_->outgoing_projectiles.clear();
-    impl_->incoming_projectiles.clear();
-    impl_->incoming_projectile_appearance = 0;
-    impl_->local_hits.clear();
-    impl_->accepted_hits.clear();
-    impl_->host_enemy_damage.clear();
-    impl_->incoming_enemy_damage.clear();
-    impl_->host_hit_confirmations.clear();
-    impl_->incoming_hit_confirmations.clear();
-    impl_->witnessed_hits.clear();
-    impl_->observed_hits.clear();
-    impl_->incoming_hit_confirmation_map = 0;
-    impl_->incoming_damage_map = 0;
-    impl_->host_loot.reset();
+    impl_->clear_encounter_mailbox_locked();
     impl_->desired_loot.reset();
     impl_->accepted_loot_claims.clear();
     impl_->host_loot_grants.clear();
@@ -9792,8 +9825,7 @@ bool GameBridge::title_menu_ready() const {
 }
 
 std::vector<MenuCommand> GameBridge::take_menu_commands() {
-    const std::lock_guard lock(impl_->mailbox);
-    return std::exchange(impl_->menu_commands, {});
+    return impl_->take(impl_->menu_commands);
 }
 
 bool GameBridge::request_server_save(ServerSaveCommand command) {
@@ -10028,14 +10060,8 @@ void GameBridge::publish_enemies(bool connected, EnemyAuthority authority, PeerI
     }
 }
 
-std::vector<GameBridge::SpawnNotice> GameBridge::take_spawn_notices() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->local_spawn_notices, {});
-}
-
 std::vector<BirdBody> GameBridge::take_bird_bodies() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->reported_bodies, {});
+    return impl_->take(impl_->reported_bodies);
 }
 
 void GameBridge::publish_bird_bodies(bool enabled, std::vector<BirdBody> bodies) {
@@ -10053,18 +10079,23 @@ std::optional<BirdShot> GameBridge::exchange_bird_shots(MapId map, std::uint32_t
     return std::exchange(impl_->outgoing_bird_shot, std::nullopt);
 }
 
-void GameBridge::queue_spawn_requests(std::vector<GuestSpawnRequest> requests) {
-    if (requests.empty()) return;
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    for (const auto& request : requests) {
-        if (impl_->pending_spawn_requests.size() >= MaxPendingSpawnRequests) break;
-        impl_->pending_spawn_requests.push_back(request);
+void GameBridge::exchange_encounters(Session& session, MapId map) {
+    for (const auto& row : impl_->take(impl_->outgoing_projectiles)) {
+        if (const auto* launch = std::get_if<StockProjectileSpawn>(&row.event)) {
+            session.publish_projectile_spawn(row.map, *launch);
+        } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
+            session.publish_projectile_stop(row.map, *stop);
+        }
     }
+    for (const auto& notice : impl_->take(impl_->local_spawn_notices)) {
+        if (map && notice.map == map && session.submit_spawn_request(notice.placement) && impl_->log)
+            impl_->log("Guest requested a stock encounter spawn on the host.");
+    }
+    impl_->enqueue_limited(impl_->pending_spawn_requests, session.take_spawn_requests(), MaxPendingSpawnRequests);
 }
 
 std::vector<EnemyHit> GameBridge::take_local_enemy_hits() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->local_hits, {});
+    return impl_->take(impl_->local_hits);
 }
 
 void GameBridge::publish_pvp(std::uint32_t rule, PeerId local_id, bool hosting, std::vector<PvpStrike> strikes) {
@@ -10112,76 +10143,31 @@ std::vector<PvpStrike> GameBridge::take_approved_pvp_strikes() {
     return strikes;
 }
 
-void GameBridge::queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits) {
-    if (hits.empty()) {
-        return;
-    }
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    const auto expires = game_time_ms() + GuestStrikeLifetime;
-    for (const auto& hit : hits) {
-        if (impl_->accepted_hits.size() >= MaxPendingPartyHits) {
-            break;
+void GameBridge::exchange_combat(Session& session) {
+    if (auto hits = session.take_enemy_hits(); !hits.empty()) {
+        if (impl_->log) impl_->log("Host accepted a guest melee contact.");
+        const std::lock_guard lock(impl_->mailbox);
+        const auto expires = game_time_ms() + GuestStrikeLifetime;
+        for (const auto& hit : hits) {
+            if (impl_->accepted_hits.size() >= MaxPendingPartyHits) break;
+            impl_->accepted_hits.push_back({hit, expires});
         }
-        impl_->accepted_hits.push_back({hit, expires});
     }
-}
-
-std::vector<HostEnemyDamage> GameBridge::take_host_enemy_damage() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->host_enemy_damage, {});
-}
-
-std::vector<HostSilkfangTrap> GameBridge::take_host_silkfang_traps() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->outgoing_silkfang_traps, {});
-}
-
-std::vector<HostEnemyHitConfirmation> GameBridge::take_host_hit_confirmations() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->host_hit_confirmations, {});
-}
-
-std::vector<GameBridge::WitnessedHit> GameBridge::take_witnessed_hits() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->witnessed_hits, {});
+    for (const auto& impact : impl_->take(impl_->host_hit_confirmations)) session.confirm_enemy_hit(impact);
+    for (const auto& hit : impl_->take(impl_->witnessed_hits)) session.send_shared_hit_effect(hit.effect, hit.exclude);
+    impl_->queue_impacts(session.enemy_authority_map(), impl_->incoming_hit_confirmation_map,
+                         impl_->incoming_hit_confirmations, session.take_confirmed_enemy_hits());
+    for (const auto& hit : impl_->take(impl_->host_enemy_damage)) {
+        if (session.send_enemy_damage(hit) && impl_->log)
+            impl_->log("Host sent confirmed native enemy damage to the guest.");
+    }
+    impl_->queue_impacts(session.enemy_authority_map(), impl_->incoming_damage_map,
+                         impl_->incoming_enemy_damage, session.take_enemy_damage());
+    for (const auto& trap : impl_->take(impl_->outgoing_silkfang_traps)) session.send_silkfang_trap(trap);
 }
 
 std::vector<PlayerThrowEvent> GameBridge::exchange_throws(std::vector<PlayerThrowEvent> incoming) {
     return impl_->player_throws.exchange(std::move(incoming));
-}
-
-std::vector<StockProjectileEvent> GameBridge::take_host_projectiles() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->outgoing_projectiles, {});
-}
-
-void GameBridge::queue_enemy_hit_confirmations(MapId map, std::vector<EnemyHitConfirmation> impacts) {
-    if (!map || impacts.empty()) return;
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (impl_->incoming_hit_confirmation_map != map) impl_->incoming_hit_confirmations.clear();
-    impl_->incoming_hit_confirmation_map = map;
-    for (const auto& impact : impacts) {
-        if (impl_->incoming_hit_confirmations.size() >= MaxPendingEnemyHits) break;
-        impl_->incoming_hit_confirmations.push_back(impact);
-    }
-}
-
-void GameBridge::queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage) {
-    if (!map || damage.empty()) return;
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    if (impl_->incoming_damage_map != map) {
-        impl_->incoming_enemy_damage.clear();
-        impl_->incoming_damage_map = map;
-    }
-    for (const auto& hit : damage) {
-        if (impl_->incoming_enemy_damage.size() >= MaxPendingEnemyHits) break;
-        impl_->incoming_enemy_damage.push_back(hit);
-    }
-}
-
-std::optional<LootView> GameBridge::take_local_loot() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->host_loot, std::nullopt);
 }
 
 void GameBridge::publish_loot(const LootView& view) {
@@ -10207,43 +10193,35 @@ void GameBridge::request_loot(bool interaction_key) {
     impl_->loot_button.fetch_or(interaction_key ? 2u : 1u);
 }
 
-std::uint32_t GameBridge::take_local_loot_request() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->local_loot_request, 0);
-}
-
-void GameBridge::queue_loot_claims(std::vector<GuestLootClaim> claims) {
-    if (claims.empty()) return;
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    for (const auto& claim : claims) {
-        if (impl_->accepted_loot_claims.size() < MaxPendingLootPerPeer * MaxGuests) impl_->accepted_loot_claims.push_back(claim);
-        else impl_->host_loot_grants.push_back({claim.peer, claim.map, claim.id, {}}); // Release a rejected pending request.
+void GameBridge::send_loot_grants(Session& session) {
+    for (const auto& grant : impl_->take(impl_->host_loot_grants)) {
+        if (session.send_loot_grant(grant) && !grant.items.empty() && impl_->log)
+            impl_->log("Host sent shared loot to its claimant.");
     }
 }
 
-void GameBridge::queue_mining_completions(std::vector<GuestMiningCompletion> completions) {
-    if (completions.empty()) return;
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    for (const auto& node : completions) {
-        if (impl_->accepted_mining.size() >= MaxPendingMining) break;
-        impl_->accepted_mining.push_back(node);
+void GameBridge::exchange_loot(Session& session) {
+    if (const auto stock = impl_->take(impl_->host_loot)) session.update_loot(*stock);
+    if (const auto claim = impl_->take(impl_->local_loot_request)) {
+        const bool submitted = session.submit_loot_claim(claim);
+        if (impl_->log) impl_->log(submitted ? "Guest asked the host to pick up shared loot." :
+                                               "Guest shared pickup is already pending or no longer available.");
     }
-}
-
-std::vector<MiningCompletion> GameBridge::take_mining_completions() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->local_mining, {});
-}
-
-std::vector<LootGrant> GameBridge::take_host_loot_grants() {
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    return std::exchange(impl_->host_loot_grants, {});
-}
-
-void GameBridge::queue_loot_grants(std::vector<LootGrant> grants) {
-    if (grants.empty()) return;
-    const std::lock_guard<std::mutex> lock(impl_->mailbox);
-    for (auto& grant : grants) impl_->incoming_loot_grants.push_back(std::move(grant));
+    if (auto claims = session.take_loot_claims(); !claims.empty()) {
+        const std::lock_guard lock(impl_->mailbox);
+        for (const auto& claim : claims) {
+            if (impl_->accepted_loot_claims.size() < MaxPendingLootPerPeer * MaxGuests)
+                impl_->accepted_loot_claims.push_back(claim);
+            else impl_->host_loot_grants.push_back({claim.peer, claim.map, claim.id, {}}); // Release rejected claims.
+        }
+    }
+    for (const auto& mine : impl_->take(impl_->local_mining)) session.submit_mining_completion(mine);
+    impl_->enqueue_limited(impl_->accepted_mining, session.take_mining_completions(), MaxPendingMining);
+    send_loot_grants(session);
+    if (auto grants = session.take_loot_grants(); !grants.empty()) {
+        const std::lock_guard lock(impl_->mailbox);
+        for (auto& grant : grants) impl_->incoming_loot_grants.push_back(std::move(grant));
+    }
 }
 
 } // namespace abyss

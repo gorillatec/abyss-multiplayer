@@ -513,8 +513,8 @@ private:
     void receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
     /// Accepts only a reliable request from a current guest with a fresh validated position.
     void receive_spawn_request(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
-    /// Removes detections attributed to one peer before its presence changes.
-    void clear_peer_spawns(PeerId peer);
+    /// Drops pending actions and detections for one peer before its presence changes.
+    void clear_peer_actions(PeerId peer);
     /// Releases current-world detections and any unsent requests on travel.
     void clear_spawn_requests();
 

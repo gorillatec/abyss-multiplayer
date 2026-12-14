@@ -128,9 +128,8 @@ std::optional<std::int32_t> held_item_id(AActor* actor) {
     return std::max(*id->ContainerPtrToValuePtr<std::int32_t>(frame.data()), 0);
 }
 
-/// Reads the native weapon selection when the player has no item out in hand.
-std::int32_t selected_item(AActor* actor, UObject* status) {
-    if (const auto item = held_item_id(actor); item && *item > 0) return *item;
+/// Read the ring weapon independently of a consumable temporarily held in the other slot.
+std::int32_t selected_weapon(UObject* status) {
     auto* get = function(L"/Script/MadeInAbyss.MIACharacterStatus:GetSelectWeapon", 2, 64);
     if (!status || !get || !status->IsA(static_cast<UClass*>(get->GetOuterPrivate()))) return 0;
     alignas(16) std::array<std::byte, 64> frame{};
@@ -139,6 +138,12 @@ std::int32_t selected_item(AActor* actor, UObject* status) {
     if (!id) return 0;
     status->ProcessEvent(get, frame.data());
     return std::max(*id, 0);
+}
+
+/// Prefer the object actually in hand when recording an equipped item.
+std::int32_t selected_item(AActor* actor, UObject* status) {
+    if (const auto item = held_item_id(actor); item && *item > 0) return *item;
+    return selected_weapon(status);
 }
 
 /// Refuses custom or unknown IDs before catalog-backed gameplay code can consume them.

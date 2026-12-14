@@ -55,6 +55,27 @@ public:
         return recovery_store().latest(map, level, campaign);
     }
 
+    /// Relabel the four original plates only inside the local balloon screen. The stock
+    /// Auto Save label is a non-variable TextBlock in its own widget tree.
+    static bool label_balloon_rows(UObject* panel) {
+        auto* first = object_field(panel, L"WBP_SaveSlot_Auto");
+        auto* tree = object_field(first, L"WidgetTree");
+        auto* text = menu_ui::class_at(L"/Script/UMG.TextBlock");
+        if (!tree || !text) return false;
+        std::array<UObject*, 4> labels{};
+        labels[0] = UObjectGlobals::StaticFindObject(text, tree, L"TextBlock_964", false);
+        if (!usable(labels[0]) || labels[0]->GetOuterPrivate() != tree) return false;
+        const wchar_t* plates[] = {L"WBP_SaveSlot_00", L"WBP_SaveSlot_01", L"WBP_SaveSlot_02"};
+        for (std::size_t i = 1; i < labels.size(); ++i) {
+            auto* row = object_field(panel, plates[i - 1]);
+            labels[i] = object_field(row, L"TextBlock_SlotNo");
+            if (!labels[i] || !labels[i]->IsA(text)) return false;
+        }
+        for (std::size_t i = 0; i < labels.size(); ++i)
+            if (!menu_ui::set_text(labels[i], L"/Script/UMG.TextBlock:SetText", L"InText", std::to_wstring(i + 1))) return false;
+        return true;
+    }
+
     /// WBP_SaveLayout stores four rows per campaign. Its save cursor normally masks off
     /// the first row. Only a locally owned balloon gets all four selectable rows.
     void after_balloon_list(UObject* layout, UFunction* event, GameBridge::Log log) {
@@ -83,9 +104,12 @@ public:
         auto* number = scalar(type, L"SlotNo", L"ByteProperty", 1, type->GetStructureSize());
         auto* hello = scalar(select, L"bHello", L"BoolProperty", 1, select->GetParmsSize());
         auto* index = scalar(select, L"InSlot", L"IntProperty", 4, select->GetParmsSize());
-        if (!state || !number || !hello || !index || rows->Num() != 8 || rows->Max() < 8 || !rows->GetData() ||
-            !scalar(focus, L"Index", L"IntProperty", 4, focus->GetParmsSize()) ||
+        auto* focus_index = scalar(focus, L"Index", L"IntProperty", 4, focus->GetParmsSize());
+        if (!state || !number || !hello || !index || !focus_index || rows->Num() != 8 || rows->Max() < 8 || !rows->GetData() ||
             !scalar(enable, L"bFlag", L"BoolProperty", 1, enable->GetParmsSize())) return;
+        // Start at the top on a new screen. A list refresh after Save keeps its current selection.
+        const auto selected = balloon_screen_.matches(layout) ?
+            std::clamp(menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex"), 0, 3) : 0;
         const auto history = recovery_store().history();
         // The widget owns this copy. Leave the game's single-player SlotInfos untouched.
         for (int i = 0; i < rows->Num(); ++i) {
@@ -108,18 +132,21 @@ public:
             auto* param = scalar(init, key, L"IntProperty", 4, init->GetParmsSize());
             if (!param) return;
             const std::wstring_view k(key);
-            *param->ContainerPtrToValuePtr<int>(args.data()) = k == L"InSelectBit" ? 15 : k == L"InListIndex" ? 0 : 4;
+            *param->ContainerPtrToValuePtr<int>(args.data()) = k == L"InSelectBit" ? 15 : k == L"InListIndex" ? selected : 4;
         }
         cursor->ProcessEvent(init, args.data());
         args.fill(std::byte{});
         panel->ProcessEvent(enable, args.data());
         static_cast<FBoolProperty*>(hello)->SetPropertyValueInContainer(args.data(), campaign_ == Campaign::hello);
-        *index->ContainerPtrToValuePtr<int>(args.data()) = 0;
+        *index->ContainerPtrToValuePtr<int>(args.data()) = selected;
         layout->ProcessEvent(select, args.data());
         args.fill(std::byte{});
+        *focus_index->ContainerPtrToValuePtr<int>(args.data()) = selected;
         layout->ProcessEvent(focus, args.data());
+        const bool numbered = label_balloon_rows(panel);
         menu_ui::set_text(object_field(layout, L"TextBlock_HelpMessage"), L"/Script/UMG.TextBlock:SetText",
-                          L"InText", L"Choose a balloon save. The top row is separate from map entry.");
+                          L"InText", numbered ? L"Choose a balloon save slot." :
+                                                L"Choose a balloon save. The top row is separate from map entry.");
         balloon_screen_ = EffectIdentity(layout);
         if (log) log("Opened four private multiplayer balloon slots.");
     }

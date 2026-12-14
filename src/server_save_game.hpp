@@ -41,6 +41,21 @@ inline std::wstring server_save_slot(PeerId local, PeerId host, std::uint64_t se
     return L"AbyssMP_" + std::to_wstring(local) + L"_" + std::to_wstring(host) + L"_" + std::to_wstring(server);
 }
 
+/// Only carry a selection backed by an item on the saved character. The town stash
+/// cannot supply a consumed item. Fall back to the stock weapon if it is still carried.
+inline std::int32_t recovery_selection(const PlayerStockCheckpoint& saved, std::int32_t weapon) {
+    const auto carried = [&](std::int32_t id) {
+        const auto matches = [id](const PlayerSavedItem& item) { return item.id == id && item.count > 0; };
+        const auto& backpack = saved.bags[0];
+        const auto& important = saved.bags[2];
+        return id > 0 && (std::any_of(backpack.begin(), backpack.end(), matches) ||
+                          std::any_of(important.begin(), important.end(), matches));
+    };
+    if (saved.selected_item <= 0) return 0;
+    if (carried(saved.selected_item)) return saved.selected_item;
+    return carried(weapon) ? weapon : 0;
+}
+
 /// Only a confirmed SaveGame call from an active balloon may select one of the four rows.
 /// Entry (0) is independent of the selectable rows (1..4) and ordinary reconnect writes.
 class RecoveryVisit {

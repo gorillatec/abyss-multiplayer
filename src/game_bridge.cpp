@@ -5283,6 +5283,16 @@ std::optional<bool> checkpoint_player_tag(AActor* actor, const wchar_t* name);
 #include "player_colors.inc"
 #include "player_checkpoint_live.inc"
 
+/// A balloon is consumed before the menu opens. Its ID can still be in the hand manager
+/// until the menu closes. Check the saved bags here and when loading older checkpoints.
+std::shared_ptr<const PlayerStockCheckpoint> recovery_stock(
+    AActor* actor, std::shared_ptr<const PlayerStockCheckpoint> stock) {
+    if (!stock || stock->selected_item == recovery_selection(*stock, 0)) return stock;
+    auto corrected = std::make_shared<PlayerStockCheckpoint>(*stock);
+    corrected->selected_item = recovery_selection(*stock, checkpoint_native::selected_weapon(status_manager(actor)));
+    return corrected;
+}
+
 /// Sample the possessed pawn at the save event, independently of the lower-rate network caches.
 std::optional<PlayerCheckpoint> capture_recovery(AActor* actor, MapId map, std::uint32_t level, Campaign campaign) {
     if (!usable(actor) || !map || !supported_level(level)) return std::nullopt;
@@ -5291,7 +5301,7 @@ std::optional<PlayerCheckpoint> capture_recovery(AActor* actor, MapId map, std::
     PlayerCheckpoint point{map, level, campaign, actor_pose(actor)};
     point.pose.velocity = {};
     point.vitals = read_vitals(status_manager(actor), *health);
-    point.stock = capture_player_stock(actor);
+    point.stock = recovery_stock(actor, capture_player_stock(actor));
     point.live = capture_player_live(actor);
     if (!finite(point.pose) || !point.stock || !point.live || !point.vitals ||
         !valid_player_vitals(*point.vitals) || !valid_player_details(point)) return std::nullopt;
@@ -5309,15 +5319,21 @@ bool restore_recovery(AActor* actor, const PlayerCheckpoint& point) {
         menu_ui::set(actor, L"/Script/MadeInAbyss.MIAPlayerBase:ASResetLocationInfo", L"Location",
                      L"StructProperty", std::array<float, 3>{landed.x, landed.y, landed.z});
     }
-    if (!same_stock_checkpoint(capture_player_stock(actor), point.stock) &&
-        !restore_player_stock(actor, *point.stock)) return false;
+    const auto saved = recovery_stock(actor, point.stock);
+    bool inventory = same_stock_checkpoint(capture_player_stock(actor), saved) ||
+                     restore_player_stock(actor, *saved);
+    // ChangeSelectItemById sets the ring selection, but the replacement pawn can still
+    // display the weapon it spawned with. Change the hand once without consuming a stack.
+    if (inventory && saved->selected_item > 0 && checkpoint_native::held_item_id(actor) != saved->selected_item)
+        inventory = checkpoint_native::change_hand(actor, saved->selected_item);
     const bool conditions = restore_player_live(actor, *point.live);
     auto* status = status_manager(actor);
     const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
     const auto maximum = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth");
     if (!status || !hp || !maximum || !(*maximum > 0)) return false;
     const auto current = read_vitals(status, *hp);
-    return current && restore_vitals(actor, status, *current, *point.vitals, *maximum) && conditions;
+    return current && restore_vitals(actor, status, *current, *point.vitals, *maximum) &&
+           conditions && inventory && same_stock_checkpoint(capture_player_stock(actor), saved);
 }
 #include "player_status_particles.inc"
 

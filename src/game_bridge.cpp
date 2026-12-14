@@ -3726,8 +3726,8 @@ bool verified_event_resident(AActor* enemy, UObject* spawner);
 void notice_existing_guest_spawn(AActor* actor);
 
 #include "guest_enemy_view.inc"
-#include "enemy_player_target.inc"
 #include "guest_spawn_executor.inc"
+#include "enemy_player_target.inc"
 #include "enemy_player_death.inc"
 #include "enemy_guest_target.inc"
 #include "guest_spawn_authority.inc"
@@ -8324,6 +8324,7 @@ struct GameBridge::Impl {
         if (!map || restore_player(actor, world, now, scripted)) {
             if (carrying_bird || !bird_pursuits.empty()) { clear_bird_pursuits(); next_enemy_capture = 0; }
             cancel_loot_action();
+            guest_spawn_authority.clear();
             guest_enemy_view.clear();
             return;
         }
@@ -8338,6 +8339,7 @@ struct GameBridge::Impl {
         }
         if (!finite(pose)) {
             cancel_loot_action();
+            guest_spawn_authority.clear();
             guest_enemy_view.clear();
             return;
         }
@@ -8420,6 +8422,8 @@ struct GameBridge::Impl {
         const bool delegated = authority.generation != 0;
         if (authority != applied_enemy_authority) {
             clear_bird_pursuits();
+            // Return the owner's spawner ticks before a viewer records their original state.
+            if (applied_enemy_authority.capture) guest_spawn_authority.clear();
             // Changing from one remote owner to another must not wake local duplicate spawners.
             if (!authority.remote || !applied_enemy_authority.remote || applied_enemy_authority.map != map)
                 guest_enemy_view.clear();
@@ -8445,7 +8449,7 @@ struct GameBridge::Impl {
             if (log) log("Restoring the previous map owner's enemies from their stock placements.");
         }
         // Give the imported roster first claim on queued stock enemies before ordinary proximity requests.
-        if (guest_triggers_host_spawns.load() && !restore_seed) {
+        if (authority.capture && guest_triggers_host_spawns.load() && !restore_seed) {
             if (guest_spawn_authority.update(actor, world, map, remotes, now, spawn_requests, log)) {
                 next_enemy_capture = 0;
                 if (log) log("Guest activity triggered a real queued host spawn.");
@@ -9114,8 +9118,10 @@ struct GameBridge::Impl {
         static const FName send_damage(L"EventSendDamage", FNAME_Add);
         static const FName pawn_response(L"BP_OnPostTakeDamage", FNAME_Add);
         static const FName execute_ai(L"ReceiveExecuteAI", FNAME_Add);
-        if (finished && event->GetNamePrivate() == execute_ai) {
-            PlayerZeroEnemyTargets::aim_rock_walker(receiver, event, frame, pawn_hint, world_hint, map, guest_targets);
+        static const FName tick_ai(L"ReceiveTickAI", FNAME_Add);
+        const bool moving = !finished && event->GetNamePrivate() == tick_ai;
+        if (moving || event->GetNamePrivate() == execute_ai) {
+            player_zero_targets.aim_rock_walker(receiver, event, frame, pawn_hint, world_hint, map, guest_targets, finished, moving);
             return;
         }
         static const FName trap_bind(L"OnBindByTrap", FNAME_Add);
@@ -9699,6 +9705,7 @@ void GameBridge::stop() {
         impl_->fallen_allies.clear();
         impl_->player_reflections.clear();
         impl_->encounter_effects.clear();
+        impl_->guest_spawn_authority.clear();
         impl_->enemy_mirror.release_range();
         impl_->loot_native.release_range();
         impl_->companion_guards.clear();

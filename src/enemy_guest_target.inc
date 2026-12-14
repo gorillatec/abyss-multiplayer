@@ -242,6 +242,7 @@ class EnemyGuestTargetLease {
     ULONGLONG next_move_{};
     ULONGLONG next_census_{};
     ULONGLONG lease_until_{}; // Last valid nearby threat or authenticated melee request, plus grace.
+    ULONGLONG aim_until_{}; // A running task can retain the pawn after TargetActor changes.
     GameBridge::Log log_{};
 
     /// GetParty calls this stock virtual status check before considering any target.
@@ -719,6 +720,7 @@ class EnemyGuestTargetLease {
         slot_ = -1;
         movement_ignored_ = false;
         lease_until_ = 0;
+        aim_until_ = 0;
         state_ = State::empty;
     }
 
@@ -763,7 +765,7 @@ class EnemyGuestTargetLease {
         hide_visuals(target);
         /// After unlease, keep any AI finishing its current action from landing another contact.
         target->SetActorEnableCollision(false);
-        if (target_referenced(target, target->GetWorld(), target) || object_field(target, L"Controller")) return;
+        if (now < aim_until_ || target_referenced(target, target->GetWorld(), target) || object_field(target, L"Controller")) return;
         state_ = State::destroying;
         target->K2_DestroyActor();
     }
@@ -912,7 +914,17 @@ public:
         hide_owned_items(target->pawn, host);
         if (!hide_visuals(target->pawn)) return interrupt("Guest combat target lost visual isolation.");
         if (!isolate_movement(target->pawn)) return interrupt("Guest combat target lost movement isolation.");
-        if (!set_pose(target->pawn, peer->pose)) interrupt("Guest combat target could not follow its player.");
+        if (!set_pose(target->pawn, peer->pose)) {
+            // UE may discard a sub-tolerance transform and return false. Only keep a
+            // still-owned pawn whose actual position and yaw already match the guest.
+            auto* pawn = static_cast<AActor*>(pawn_.Get());
+            if (pawn == target->pawn && usable(pawn) && pawn->GetWorld() == world) {
+                const auto actual = actor_pose(pawn);
+                if (finite(actual) && threat_distance_squared(actual, peer->pose) <= 0.01f * 0.01f &&
+                    std::abs(std::remainder(actual.yaw - peer->pose.yaw, 360.f)) <= 0.01f) return;
+            }
+            interrupt("Guest combat target could not follow its player.");
+        }
     }
 
     /// Unleases on leaving the map or session; subsequent ticks finish retirement.
@@ -1048,6 +1060,12 @@ public:
         if (event != expected) return false;
         auto* other = scalar(event, L"OtherActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
         return other && owns_pawn(*other->ContainerPtrToValuePtr<UObject*>(frame));
+    }
+
+    /// Both stock Kuwagata aim tasks time out after two seconds. Defer destruction
+    /// through that window, but still release Party membership and collision at once.
+    void retain_aim_target(AActor* pawn, ULONGLONG now) {
+        for (auto& lease : leases_) if (lease.owns_pawn(pawn)) lease.aim_until_ = now + 2000 + Lease::MoveInterval;
     }
 
     /// Records the native result for this pawn only.

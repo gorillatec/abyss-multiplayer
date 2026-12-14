@@ -257,13 +257,8 @@ public:
             local = game_.local_player(&retry);
         }
         observe_map(local ? local->map : 0);
-        const auto send_loot_grants = [&] {
-            for (const auto& grant : game_.take_host_loot_grants()) {
-                if (session_.send_loot_grant(grant) && !grant.items.empty()) write_log("Host sent shared loot to its claimant.");
-            }
-        };
         // Settle native awards before a death changes the map owner or invalidates a claim.
-        if (retry.enemy_map || session_.host_loot_suspended()) send_loot_grants();
+        if (retry.enemy_map || session_.host_loot_suspended()) game_.send_loot_grants(session_);
         for (const auto& body : game_.take_bird_bodies()) session_.report_bird_body(body);
         session_.update(local, now, retry.host_loot, retry.enemy_map != 0, retry.dead);
         game_.exchange_party(session_);
@@ -282,49 +277,14 @@ public:
             if (shot->attack) session_.report_bird_shot(shot->enemy, shot->carry, shot->attack);
             else session_.abort_bird_carry(shot->enemy, shot->carry);
         }
-        for (const auto& row : game_.take_host_projectiles()) {
-            if (const auto* launch = std::get_if<StockProjectileSpawn>(&row.event)) {
-                session_.publish_projectile_spawn(row.map, *launch);
-            } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
-                session_.publish_projectile_stop(row.map, *stop);
-            }
-        }
-        for (const auto& notice : game_.take_spawn_notices()) {
-            if (local && notice.map == local->map && session_.submit_spawn_request(notice.placement)) {
-                write_log("Guest requested a stock encounter spawn on the host.");
-            }
-        }
-        game_.queue_spawn_requests(session_.take_spawn_requests());
+        game_.exchange_encounters(session_, local ? local->map : 0);
         for (const auto hit : guest_contacts) {
             if (session_.submit_enemy_hit(hit)) {
                 write_log("Guest melee contact sent to host.");
             }
         }
-        auto enemy_hits = session_.take_enemy_hits();
-        if (!enemy_hits.empty()) {
-            write_log("Host accepted a guest melee contact.");
-            game_.queue_guest_enemy_hits(std::move(enemy_hits));
-        }
-        for (const auto& impact : game_.take_host_hit_confirmations()) session_.confirm_enemy_hit(impact);
-        for (const auto& hit : game_.take_witnessed_hits()) session_.send_shared_hit_effect(hit.effect, hit.exclude);
-        game_.queue_enemy_hit_confirmations(session_.enemy_authority_map(), session_.take_confirmed_enemy_hits());
-        for (const auto& hit : game_.take_host_enemy_damage()) {
-            if (session_.send_enemy_damage(hit)) {
-                write_log("Host sent confirmed native enemy damage to the guest.");
-            }
-        }
-        game_.queue_enemy_damage(session_.enemy_authority_map(), session_.take_enemy_damage());
-        for (const auto& trap : game_.take_host_silkfang_traps()) session_.send_silkfang_trap(trap);
-        if (const auto stock = game_.take_local_loot()) session_.update_loot(*stock);
-        if (const auto claim = game_.take_local_loot_request()) {
-            write_log(session_.submit_loot_claim(claim) ? "Guest asked the host to pick up shared loot." :
-                                                         "Guest shared pickup is already pending or no longer available.");
-        }
-        game_.queue_loot_claims(session_.take_loot_claims());
-        for (const auto& mine : game_.take_mining_completions()) session_.submit_mining_completion(mine);
-        game_.queue_mining_completions(session_.take_mining_completions());
-        send_loot_grants();
-        game_.queue_loot_grants(session_.take_loot_grants());
+        game_.exchange_combat(session_);
+        game_.exchange_loot(session_);
         if (positions_ && now >= next_checkpoint_) {
             next_checkpoint_ = now + CheckpointIntervalMs;
             save_locations();

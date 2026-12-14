@@ -1,81 +1,3 @@
-/// Rescue messages are authenticated by their current visit, appearance and one knockdown token.
-/// A final death is distinct from a pause or a pawn temporarily missing during map travel.
-void Session::send_life(PeerId viewer, std::uint32_t visit, PeerId subject, std::uint32_t appearance, std::uint32_t token) {
-    auto bytes = packet(Kind::party_life);
-    append(bytes, visit);
-    append(bytes, subject);
-    append(bytes, appearance);
-    append(bytes, token);
-    enqueue(viewer, true, std::move(bytes));
-}
-
-void Session::change_life(std::uint32_t token, bool dead) {
-    approved_rescue_ = 0;
-    local_.downed = token;
-    local_.downed_since = now_ms_;
-    local_.rescue_sent = false;
-    if (role_ == SessionRole::guest) {
-        if (!admitted_ || !host_peer_) return;
-        auto bytes = packet(Kind::party_life);
-        append(bytes, local_.epoch);
-        append(bytes, token);
-        append(bytes, static_cast<std::uint8_t>(dead));
-        enqueue(host_peer_, true, std::move(bytes));
-    } else if (dead) {
-        begin_guard(local_id_, local_, local_appearance_);
-    } else {
-        for (const auto& [peer, guest] : guests_) {
-            if (guest.presence.map == local_.map && guest.presence.campaign == local_.campaign)
-                send_life(peer, guest.presence.epoch, local_id_, local_appearance_, token);
-        }
-    }
-}
-
-/// Only the lobby host can authorize a rescue. Validate both live positions and consume the claim once.
-bool Session::approve_rescue(PeerId sender, PeerId target, std::uint32_t appearance, std::uint32_t token) {
-    if (role_ != SessionRole::host || !token || !appearance || sender == target) return false;
-    const auto participant = [&](PeerId peer) -> Presence* {
-        if (peer == local_id_) return local_health_ && local_health_->current > 0 ? &local_ : nullptr;
-        const auto g = guests_.find(peer);
-        const auto hp = peer_health_.find(peer);
-        if (g == guests_.end() || g->second.pending_restore_serial || hp == peer_health_.end() || hp->second.current <= 0) return nullptr;
-        return &g->second.presence;
-    };
-    auto* helper = participant(sender);
-    auto* victim = participant(target);
-    if (!helper || !victim || !helper->map || helper->downed || helper->map != victim->map ||
-        helper->campaign != victim->campaign || helper->level != victim->level || victim->downed != token ||
-        victim->rescue_sent || now_ms_ - victim->downed_since >= RescueWindowMs ||
-        (target == local_id_ ? local_appearance_ : guests_.at(target).appearance) != appearance ||
-        loot_distance_squared(helper->pose, victim->pose) > RescueRadius * RescueRadius) return false;
-    if (target == local_id_) approved_rescue_ = token;
-    else {
-        auto bytes = packet(Kind::rescue);
-        append(bytes, victim->epoch);
-        append(bytes, token);
-        if (!enqueue(target, true, std::move(bytes))) return false;
-    }
-    victim->rescue_sent = true;
-    return true;
-}
-
-bool Session::request_rescue(PeerId target, std::uint32_t appearance, std::uint32_t token) {
-    if (!local_.map || local_.downed || !token || !target || !appearance || !latest_local_pose_) return false;
-    if (role_ == SessionRole::host) return approve_rescue(local_id_, target, appearance, token);
-    const auto peer = replicas_.find(target);
-    if (!admitted_ || role_ != SessionRole::guest || peer == replicas_.end() || peer->second.epoch != appearance ||
-        peer->second.downed != token || loot_distance_squared(*latest_local_pose_, peer->second.pose) > RescueRadius * RescueRadius)
-        return false;
-    auto bytes = packet(Kind::rescue);
-    append(bytes, local_.epoch);
-    append(bytes, token);
-    append(bytes, target);
-    append(bytes, appearance);
-    return enqueue(host_peer_, true, std::move(bytes));
-}
-
-std::uint32_t Session::take_rescue() { return std::exchange(approved_rescue_, 0u); }
-
 /// Preserve only the last living stock party. The owner never changes, even while a map is delegated.
 void Session::begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance) {
     if (!source.map || !appearance || guards_.count(peer) || !companion_mask(source.companions)) return;
@@ -201,40 +123,28 @@ void Session::update_guards(const std::vector<RemotePlayer>& parties) {
     }
 }
 
-void Session::receive_party_event(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable) {
+void Session::receive_guard(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable) {
     const auto kind = static_cast<Kind>(*bytes);
     if (!reliable && kind != Kind::guard_pose) return;
     Reader reader(bytes + 1, size - 1);
-    std::uint32_t epoch{}, token{}, appearance{};
+    std::uint32_t epoch{}, appearance{};
     PeerId subject{};
     if (!reader.read(epoch) || !epoch) return;
     if (role_ == SessionRole::host) {
         const auto peer = guests_.find(sender);
         if (peer == guests_.end() || peer->second.pending_restore_serial || !peer->second.presence.map ||
-            peer->second.presence.epoch != epoch || !reader.read(token)) return;
-        auto& from = peer->second.presence;
-        if (kind == Kind::rescue) {
-            if (reader.read(subject) && reader.read(appearance) && reader.empty()) approve_rescue(sender, subject, appearance, token);
-        } else if (kind == Kind::party_life) {
-            std::uint8_t dead{};
-            if (!reader.read(dead) || dead > 1 || !reader.empty() || (dead && token)) return;
+            peer->second.presence.epoch != epoch) return;
+        const auto& from = peer->second.presence;
+        if (kind == Kind::guard_start) {
+            // A guest can leave only its own current party, following reliable zero HP.
             const auto health = peer_health_.find(sender);
-            if (dead) {
-                if (health != peer_health_.end() && health->second.current == 0)
-                    begin_guard(sender, from, peer->second.appearance);
-                return;
-            }
-            if (token == from.downed || (token && (from.downed || health == peer_health_.end() || health->second.current <= 0))) return;
-            from.downed = token;
-            from.downed_since = now_ms_;
-            from.rescue_sent = false;
-            for (const auto& [viewer, guest] : guests_) {
-                if (viewer != sender && guest.presence.map == from.map && guest.presence.campaign == from.campaign)
-                    send_life(viewer, guest.presence.epoch, sender, peer->second.appearance, token);
-            }
+            if (reader.empty() && health != peer_health_.end() && health->second.current == 0)
+                begin_guard(sender, from, peer->second.appearance);
         } else if (kind == Kind::guard_action || kind == Kind::guard_pose) {
+            std::uint32_t generation{};
             const auto lease = enemy_maps_.find({from.campaign, from.map});
-            if (lease == enemy_maps_.end() || lease->second.owner != sender || lease->second.generation != token ||
+            if (lease == enemy_maps_.end() || lease->second.owner != sender || !reader.read(generation) ||
+                lease->second.generation != generation ||
                 lease->second.retrying || !reader.read(subject) || !reader.read(appearance)) return;
             const auto found = guards_.find(subject);
             if (found == guards_.end() || found->second.appearance != appearance ||
@@ -261,20 +171,9 @@ void Session::receive_party_event(PeerId sender, const std::uint8_t* bytes, std:
         return;
     }
     if (role_ != SessionRole::guest || !admitted_ || sender != host_peer_ || epoch != local_.epoch || !local_.map) return;
-    if (kind == Kind::rescue) {
-        if (reader.read(token) && reader.empty() && token && token == local_.downed &&
-            !local_.rescue_sent && now_ms_ - local_.downed_since < RescueWindowMs) {
-            approved_rescue_ = token;
-            local_.rescue_sent = true;
-        }
-        return;
-    }
     if (!reader.read(subject) || !subject || subject == local_id_ || !reader.read(appearance) || !appearance) return;
     auto peer = replicas_.find(subject);
-    if (kind == Kind::party_life) {
-        if (peer != replicas_.end() && peer->second.epoch == appearance && reader.read(token) && reader.empty())
-            peer->second.downed = token;
-    } else if (kind == Kind::guard_start) {
+    if (kind == Kind::guard_start) {
         Pose anchor{};
         if (!reader.pose(anchor) || !reader.empty() || guards_.size() >= MaxGuests ||
             (peer != replicas_.end() && peer->second.epoch != appearance)) return;

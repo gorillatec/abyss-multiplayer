@@ -67,9 +67,8 @@ public:
     /// Samples the local player at a monotonic millisecond timestamp.
     void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false,
                 bool retain_owner_enemies = false, bool dead = false);
-    /// Only a living, nearby teammate can ask the host to revive this specific visit.
-    bool request_rescue(PeerId target, std::uint32_t appearance, std::uint32_t token);
-    std::uint32_t take_rescue();
+
+    /// Supporters left in the current world while their owner is at the stock defeat screen.
     std::vector<RemotePlayer> orphaned_parties() const;
     void update_guards(const std::vector<RemotePlayer>& parties);
 
@@ -237,9 +236,6 @@ private:
     struct Presence {
         MapId map{};
         std::uint32_t epoch{};
-        std::uint32_t downed{};
-        std::uint64_t downed_since{};
-        bool rescue_sent{};
         std::uint16_t sequence{};
         Pose pose{};
         std::uint32_t level{}; // Native map number, when travel is supported.
@@ -249,6 +245,7 @@ private:
         std::shared_ptr<const ActionAnimation> action_animation{};
         std::shared_ptr<const CharacterEffects> effects{}; // Active cosmetic components for this map presence.
         std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
+        bool crawl_at_middle_waist{}; // Optional stance on the reliable loop detail.
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
         CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
@@ -462,7 +459,7 @@ private:
                            std::uint32_t rows, std::uint32_t generation);
     /// Sends one enemy's animation, with an absent action clearing the previous one.
     void send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch, const EnemyVisual& enemy,
-                           std::uint32_t generation = 0);
+                           std::uint32_t generation = 0, std::uint16_t relay_sequence = 0);
     /// Sends one enemy's SDK-authored cosmetic assets independently of its motion and animation.
     void send_enemy_presentation(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
                                  const EnemyVisual& enemy, std::uint32_t generation = 0);
@@ -587,14 +584,10 @@ private:
         std::uint64_t sent_at{};
     };
     std::map<PeerId, GuardParty> guards_;
-    std::uint32_t approved_rescue_{};
-    void change_life(std::uint32_t token, bool dead);
     void begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance);
     void end_guard(PeerId peer);
     void send_guard(PeerId viewer, const Presence& viewer_state, PeerId peer, const GuardParty& party);
-    void send_life(PeerId viewer, std::uint32_t visit, PeerId subject, std::uint32_t appearance, std::uint32_t token);
-    bool approve_rescue(PeerId sender, PeerId target, std::uint32_t appearance, std::uint32_t token);
-    void receive_party_event(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    void receive_guard(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
     void relay_guard(PeerId sender, PeerId peer, GuardParty& party, std::size_t slot, bool action);
     Presence local_{};
     std::map<PeerId, Guest> guests_;

@@ -751,6 +751,104 @@ void replicates_player_stride() {
     }
 }
 
+// Tunnel clips can keep the native low-walk capsule. Only the reliable loop may select this offset.
+void replicates_retained_crawl_height() {
+    const auto loop = [](const std::string& name) {
+        return std::make_shared<const std::string>("/Game/MadeInAbyss/Characters/Seeker/Animations/Default/" + name + "." + name);
+    };
+    for (const auto* suffix : {"Idle", "Fwd_Crawl", "Bwd_Crawl", "Fwd_Crawl_TurnLt", "Fwd_Crawl_TurnRt",
+                               "Bwd_Crawl_TurnLt", "Bwd_Crawl_TurnRt"}) {
+        require(stock_crawl_loop(*loop(std::string("A_Seeker_C_Crouch_") + suffix)), "stock crawl sample accepted");
+    }
+    Network net{A, B};
+    auto& owner = net.sessions.at(A);
+    auto& host = net.sessions.at(Host);
+    auto& viewer = net.sessions.at(B);
+    auto player = sample(First);
+    for (auto& entry : net.sessions) entry.second.update(player, 0);
+    net.flush();
+    player.locomotion_animation = loop("A_Seeker_C_Crouch_Idle");
+    owner.update(player, 1);
+    const auto plain = take(owner);
+    deliver(host, A, plain);
+    const auto relay = take(host);
+    deliver(viewer, Host, relay);
+    require(plain.reliable && !visible(viewer, A)->crawl_at_middle_waist, "ordinary crawl uses the short legacy detail");
+
+    player.crawl_at_middle_waist = true;
+    owner.update(player, 2);
+    const auto retained = take(owner);
+    auto expected = plain.bytes;
+    expected.push_back(1);
+    require(retained.reliable && retained.bytes == expected && !owner.next_packet(), "stance alone sends one reliable marker");
+    for (const auto* name : {"A_Seeker_C_Crouch_To_Idle", "A_Seeker_C_Crouch_Light_On_Off", "A_Seeker_C_Crouch_Idle_X",
+                             "A_Seeker_C_Pickel_MidWaist_Idle", "A_Seeker_C_Idle"}) {
+        auto invalid = retained;
+        const auto path = loop(name);
+        invalid.bytes.resize(plain.bytes.size() - player.locomotion_animation->size() - 1);
+        invalid.bytes.push_back(static_cast<std::uint8_t>(path->size()));
+        invalid.bytes.insert(invalid.bytes.end(), path->begin(), path->end());
+        invalid.bytes.push_back(1);
+        deliver(host, A, invalid);
+        require(!stock_crawl_loop(*path) && !host.next_packet(), "marker rejected outside the stock crawl BlendSpace");
+    }
+    for (const auto marker : {0, 2, 255}) {
+        auto bad = retained;
+        bad.bytes.back() = static_cast<std::uint8_t>(marker);
+        deliver(host, A, bad);
+        auto bad_relay = relay;
+        bad_relay.bytes.push_back(static_cast<std::uint8_t>(marker));
+        deliver(viewer, Host, bad_relay);
+    }
+    auto trailing = retained;
+    trailing.bytes.push_back(1);
+    deliver(host, A, trailing);
+    require(!host.next_packet() && !visible(host, A)->crawl_at_middle_waist && !visible(viewer, A)->crawl_at_middle_waist &&
+            *visible(host, A)->locomotion_animation == *player.locomotion_animation, "bad markers cannot partially change a loop");
+    deliver(host, A, retained);
+    net.flush();
+    require(visible(host, A)->crawl_at_middle_waist && visible(viewer, A)->crawl_at_middle_waist,
+            "same clip keeps the native low capsule on both receivers");
+    owner.update(player, 3);
+    require(!owner.next_packet(), "the retained stance is not repeated");
+    viewer.update(sample(Second), 4);
+    net.flush();
+    viewer.update(sample(First), 5);
+    net.flush();
+    require(visible(viewer, A)->crawl_at_middle_waist, "late appearance includes the retained stance");
+    player.pose.velocity.x = 100;
+    player.pose.x += 8;
+    owner.update(player, 17);
+    const auto motion = take(owner);
+    require(!motion.reliable && motion.bytes.size() == 35 && !owner.next_packet(), "crawl stance adds no movement bytes");
+    deliver(host, A, motion);
+    const auto forwarded = take(host);
+    require(!forwarded.reliable && forwarded.bytes.size() == 39 && !host.next_packet(), "relay movement size unchanged");
+    deliver(viewer, Host, forwarded);
+    require(visible(viewer, A)->crawl_at_middle_waist && peer_pose(viewer, A) == player.pose, "visual stance leaves the pawn pose intact");
+    player.crawl_at_middle_waist = false;
+    owner.update(player, 18);
+    const auto reverted = take(owner);
+    require(reverted.reliable && reverted.bytes == plain.bytes, "same clip reverts with the original detail");
+    deliver(host, A, reverted);
+    net.flush();
+    require(!visible(host, A)->crawl_at_middle_waist && !visible(viewer, A)->crawl_at_middle_waist,
+            "same clip reverts the retained height");
+    player.crawl_at_middle_waist = true;
+    owner.update(player, 19);
+    net.flush();
+    player.locomotion_animation.reset();
+    owner.update(player, 20);
+    net.flush();
+    require(!visible(viewer, A)->crawl_at_middle_waist && !visible(viewer, A)->locomotion_animation,
+            "an explicit clear also clears the stance");
+    player.locomotion_animation = loop("A_Seeker_C_Idle");
+    host.update(player, 21);
+    net.flush();
+    require(!visible(viewer, Host)->crawl_at_middle_waist && visible(viewer, Host)->locomotion_animation,
+            "a stale local flag is suppressed for upright loops");
+}
+
 // A full second of available motion uses 60 slots without accumulating rounding drift.
 void sends_sixty_movement_updates_per_second() {
     Network net{A};
@@ -4713,7 +4811,7 @@ void replicates_enemy_death() {
     require(guest.visible_enemies().enemies.empty(), "reliable roster removal retires the corpse");
 }
 
-// Only a Hammerbeak airborne death can continue moving after a zero-HP roster.
+// Inherited Hammerbeak falls stay mobile while an unrelated corpse remains stationary.
 void replicates_airborne_enemy_death() {
     Network net{A};
     auto& host = net.sessions[Host];
@@ -4766,6 +4864,93 @@ void replicates_airborne_enemy_death() {
     require(guest.visible_enemies().enemies[0].pose.z == -110 &&
             guest.visible_enemies().enemies[0].animation->asset == ending->asset,
             "stock touchdown and delayed airborne packets do not move the settled corpse");
+}
+
+// A Stinger's landing animation can start before physical contact with the ground.
+void stinger_landing_orders_motion_and_actions() {
+    for (bool reliable_first : {false, true}) {
+        Network net{A};
+        auto& host = net.sessions[Host];
+        auto& guest = net.sessions[A];
+        host.update(sample(First), 0);
+        guest.update(sample(First), 0);
+        net.flush();
+        auto loop = std::make_shared<ActionAnimation>();
+        loop->asset = "/Game/MadeInAbyss/Enemies/1210Hachidori/Animations/A_1210_Die_Loop.A_1210_Die_Loop";
+        loop->instance = 1;
+        loop->clip_end = 1;
+        loop->looping = true;
+        EnemyView view{First, {{1, "/Game/MadeInAbyss/Enemies/1210Hachidori/Meshes/SK_1210_Body.SK_1210_Body",
+                                {10, 0, 500, 0}, {0, 90}, loop}}};
+        auto& bird = view.enemies.front();
+        host.update_enemies(view, 0);
+        net.flush();
+        bird.pose.z = 400;
+        host.update_enemies(view, 50);
+        const auto older = take(host);
+        auto end = std::make_shared<ActionAnimation>(*loop);
+        end->asset = "/Game/MadeInAbyss/Enemies/1210Hachidori/Animations/A_1210_Die_End.A_1210_Die_End";
+        end->instance = 2;
+        end->looping = false;
+        bird.animation = end;
+        bird.pose.z = 300;
+        bird.settling = true;
+        host.update_enemies(view, 100);
+        auto phase = take(host);
+        auto motion = take(host);
+        if (!phase.reliable) std::swap(phase, motion);
+        require(phase.reliable && !motion.reliable, "landing enters on a reliable action with ordinary motion");
+        const auto height = [&] { return guest.visible_enemies().enemies.at(0).pose.z; };
+        if (reliable_first) {
+            deliver(guest, Host, phase); // Same-frame motion is lost.
+            deliver(guest, Host, older);
+            require(height() == 300, "late descent cannot rewind a settling Stinger");
+        }
+        bird.pose.z = 200;
+        host.update_enemies(view, 150);
+        const auto later = take(host);
+        deliver(guest, Host, later);
+        if (!reliable_first) deliver(guest, Host, phase);
+        require(height() == 200, "a delayed action cannot overwrite newer motion");
+        bird.pose.z = 75;
+        bird.settling = false;
+        bird.landed = true;
+        host.update_enemies(view, 200);
+        require(host.next_packet() && host.next_packet()->reliable, "the last transform survives unreliable loss");
+        net.flush();
+        deliver(guest, Host, motion);
+        deliver(guest, Host, phase);
+        require(height() == 75 && guest.visible_enemies().enemies.at(0).landed, "touchdown is final");
+    }
+}
+
+// A guest who missed the death still gets the correct skin on a shared body.
+void late_carcass_keeps_stock_variant() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    LootVisual corpse{2, LootKind::corpse, 9,
+        "/Game/MadeInAbyss/Enemies/1190Frog/Meshes/SK_1190_Body.SK_1190_Body", sample(First).pose};
+    corpse.corpse_skin = 1192;
+    host.update_loot({First, {corpse}});
+    net.flush();
+    const auto skin = [&] { return guest.visible_loot().items.at(0).corpse_skin; };
+    require(skin() == 1192, "Yellow Frog skin survives late arrival");
+    corpse.pose.z += 40;
+    host.update_loot({First, {corpse}});
+    net.flush();
+    require(skin() == 1192, "motion-only update keeps the original variant");
+    corpse.corpse_skin = 1191;
+    host.update_loot({First, {corpse}});
+    net.flush();
+    require(skin() == 1191, "same body can carry a new validated skin");
+    corpse.corpse_skin = 1212;
+    host.update_loot({First, {corpse}});
+    net.flush();
+    require(guest.visible_loot().items.empty(), "a Stinger skin cannot be attached to a Croaker");
 }
 
 // Captures the game-side receipt identity from the host's current visible guest.
@@ -6668,6 +6853,22 @@ void replicates_stock_projectiles() {
             std::get<StockProjectileSpawn>(flight.front().event).kind == StockProjectileKind::croaker_bubble &&
             std::get<StockProjectileStop>(flight.back().event).kind == StockProjectileEnd::impact,
             "Croaker bubble keeps its kind and terminal effect in order");
+
+    std::uint32_t seed_id = 4;
+    for (const auto kind : {StockProjectileKind::akatsutsuso_seed, StockProjectileKind::aotsutsuso_seed}) {
+        StockProjectileSpawn seed{seed_id, kind, sample(First, 20, {600, 0, 0}).pose, 2667};
+        const auto outcome = seed_id == 4 ? StockProjectileEnd::impact : StockProjectileEnd::vanish;
+        require(host.publish_projectile_spawn(First, seed) &&
+                host.publish_projectile_stop(First, {seed_id, outcome, {15, 24, 32}}),
+                "the owner can forward the stock plant's seed and terminal phase");
+        net.flush();
+        const auto seed_events = viewer.take_projectile_events();
+        require(seed_events.size() == 2 && std::get<StockProjectileSpawn>(seed_events.front().event).kind == kind &&
+                std::get<StockProjectileStop>(seed_events.back().event).id == seed_id &&
+                std::get<StockProjectileStop>(seed_events.back().event).kind == outcome,
+                "the guest uses the correct variant for both flight and impact or expiry");
+        ++seed_id;
+    }
 }
 
 // A natural guest detection is a bounded same-world request carrying only a placement key.
@@ -7172,109 +7373,13 @@ void mod_channel_isolation() {
 }
 
 // Use a supported Deep map so the real checkpoint and enemy-ownership paths participate.
-LocalPlayer rescue_player(float x, std::uint32_t token = 0) {
+LocalPlayer guard_player(float x) {
     auto player = sample(First, x);
     player.campaign = Campaign::deep;
     player.level = 1;
-    player.downed = token;
-    player.health = PlayerHealth{token ? RescueHealth : 85.f, 100.f};
+    player.health = PlayerHealth{85.f, 100.f};
     player.vitals = PlayerVitals{player.health->current, 64.f, 77.f};
     return player;
-}
-
-// A host, guest or second guest can help a nearby teammate. The owner still controls the original pawn.
-void rescues_teammate(PeerId victim, PeerId helper) {
-    Network net{A, B};
-    for (auto& [peer, session] : net.sessions) session.update(rescue_player(0), 0);
-    net.flush();
-    auto& down = net.sessions[victim];
-    auto& rescuer = net.sessions[helper];
-    const auto before = visible(rescuer, victim);
-    require(before && !before->downed, "rescuer sees a living teammate before the knockdown");
-    down.update(rescue_player(80, 17), 100);
-    net.flush();
-    for (auto& [peer, session] : net.sessions) {
-        if (peer == victim) continue;
-        const auto seen = visible(session, victim);
-        const auto hp = health_of(session, victim);
-        require(seen && seen->downed == 17 && hp && hp->current == 30,
-                "both remaining teammates see the same 30 HP rescue window");
-    }
-    bool found{};
-    for (const auto& [peer, saved] : net.sessions[Host].checkpoints()) {
-        if (peer != victim) continue;
-        found = true;
-        require(saved.pose.x == 0 && (!saved.vitals || saved.vitals->health == 85),
-                "downed pose and provisional HP cannot overwrite the last living checkpoint");
-    }
-    require(found, "last living player checkpoint is retained through a knockdown");
-    require(!down.request_rescue(victim, before->appearance, 17) &&
-            !rescuer.request_rescue(victim, before->appearance + 1, 17) &&
-            !rescuer.request_rescue(victim, before->appearance, 99),
-            "reject self, wrong appearance and stale knockdown requests");
-    require(rescuer.request_rescue(victim, before->appearance, 17), "request a nearby rescue");
-    net.flush();
-    require(down.take_rescue() == 17 && !down.take_rescue(), "only the victim receives one approval");
-    for (auto& [peer, session] : net.sessions) {
-        if (peer == victim) continue;
-        require(!session.take_rescue(), "a helper cannot receive the victim's rescue");
-        session.request_rescue(victim, before->appearance, 17);
-    }
-    net.flush();
-    require(!down.take_rescue(), "competing helpers cannot grant another rescue for the same knockdown");
-    down.update(rescue_player(80), 200);
-    net.flush();
-    const auto recovered = visible(rescuer, victim);
-    const auto hp = health_of(rescuer, victim);
-    require(recovered && !recovered->downed && recovered->appearance == before->appearance &&
-            hp && hp->current == 85, "reviving updates HP and ends the rescue window without changing visits");
-}
-
-// Delayed input must still match the host's current world, reach, appearance and deadline.
-void rejects_invalid_rescues() {
-    Network net{A, B};
-    auto& host = net.sessions[Host];
-    auto& guest = net.sessions[A];
-    auto& witness = net.sessions[B];
-    host.update(rescue_player(0), 0);
-    guest.update(rescue_player(0), 0);
-    witness.update(rescue_player(0), 0);
-    net.flush();
-    host.update(rescue_player(0, 17), 100);
-    net.flush();
-    const auto remote = visible(guest, Host);
-    require(remote && guest.request_rescue(Host, remote->appearance, 17), "queue guest rescue before a range change");
-    const auto request = take(guest);
-    require(request.reliable, "rescue intent travels reliably");
-    guest.update(rescue_player(RescueRadius + 20), 300);
-    net.flush();
-    require(!guest.request_rescue(Host, remote->appearance, 17), "far helper cannot start a rescue");
-    deliver(host, A, request);
-    require(!host.take_rescue(), "host checks current helper distance again before approval");
-    guest.update(rescue_player(0, 18), 500);
-    net.flush();
-    deliver(host, A, request);
-    require(!host.take_rescue() && !guest.request_rescue(Host, remote->appearance, 17),
-            "another injured player cannot act as a helper");
-    guest.update(rescue_player(0), 700);
-    net.flush();
-    deliver(host, B + 100, request);
-    require(!host.take_rescue(), "unknown connection cannot authorize a rescue");
-    host.update(rescue_player(0, 17), 100 + RescueWindowMs);
-    deliver(host, A, request);
-    require(!host.take_rescue(), "the rescue deadline is exclusive at exactly ten seconds");
-    host.update(rescue_player(0), 11000);
-    host.update(rescue_player(0, 19), 11200);
-    net.flush();
-    deliver(host, A, request);
-    require(!host.take_rescue(), "old request cannot rescue a second knockdown in the same visit");
-    require(guest.request_rescue(Host, remote->appearance, 19), "new knockdown is eligible");
-    const auto before_travel = take(guest);
-    guest.update(std::nullopt, 11300);
-    guest.update(rescue_player(0), 11400);
-    net.flush();
-    deliver(host, A, before_travel);
-    require(!host.take_rescue(), "a stale helper visit cannot act after returning to the same map");
 }
 
 std::optional<RemotePlayer> guarding(const Session& session, PeerId owner) {
@@ -7282,44 +7387,41 @@ std::optional<RemotePlayer> guarding(const Session& session, PeerId owner) {
     return {};
 }
 
-// The guest revalidates both its own deadline and the session's current visit on delivery.
-void validates_rescue_receipt() {
-    Network net{A};
-    auto& host = net.sessions[Host];
-    auto& guest = net.sessions[A];
-    host.update(rescue_player(0), 0);
-    guest.update(rescue_player(0), 0);
-    net.flush();
-    const auto request = [&](std::uint32_t token, std::uint64_t now) {
-        guest.update(rescue_player(0, token), now);
+// The parent can survive a transfer. Its temporary copies never own a placement.
+void pending_wolf_details_before_retry() {
+    for (const auto delivered : {1, 2, 3}) {
+        Network net{A, B};
+        auto& host = net.sessions[Host];
+        auto& owner = net.sessions[A];
+        auto& survivor = net.sessions[B];
+        auto away = guard_player(0);
+        away.map = Second;
+        auto here = guard_player(0);
+        host.update(away, 0);
+        owner.update(here, 0);
         net.flush();
-        const auto row = visible(host, A);
-        require(row && host.request_rescue(A, row->appearance, token), "host approves the current guest knockdown");
-        const auto receipt = take(host);
-        require(receipt.reliable && receipt.peer == A, "rescues are reliable and addressed to only the victim");
-        return receipt;
-    };
-    const auto first = request(17, 100);
-    deliver(guest, B, first);
-    require(!guest.take_rescue(), "guests may only accept approval from their own host");
-    deliver(guest, Host, first);
-    require(guest.take_rescue() == 17, "matching authoritative rescue accepted");
-    deliver(guest, Host, first);
-    require(!guest.take_rescue(), "a repeated approval cannot revive the same knockdown twice");
-    guest.update(rescue_player(0), 200);
-    net.flush();
-    const auto delayed = request(18, 300);
-    guest.update(rescue_player(0, 18), 300 + RescueWindowMs);
-    deliver(guest, Host, delayed);
-    require(!guest.take_rescue(), "receipt at the guest's own expiry cannot restore a dead player");
-    guest.update(std::nullopt, 10400, false, false, true);
-    guest.update(rescue_player(0), 10500);
-    net.flush();
-    const auto replacement = request(18, 10600);
-    deliver(guest, Host, delayed);
-    require(!guest.take_rescue(), "a new pawn cannot accept a delayed approval even when the token was reused");
-    deliver(guest, Host, replacement);
-    require(guest.take_rescue() == 18, "the new pawn can accept its own approval");
+        survivor.update(here, 10);
+        net.flush();
+        require(owner.local_enemy_owner(), "first guest simulates the separate map");
+
+        const std::string mesh = "/Game/MadeInAbyss/Enemies/1270Wolf/Meshes/SK_1270_Body.SK_1270_Body";
+        EnemyView view{First, {{1, mesh, here.pose, {99, 100}}, {2, mesh, here.pose, {100, 100}}}};
+        view.enemies.front().spawn_anchor = std::make_shared<EnemySpawnAnchor>(EnemySpawnAnchor{
+            "/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Wolf_B",
+            "/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1270Wolf.BP_1270Wolf_C", here.pose, here.pose});
+        auto skin = std::make_shared<EnemyPresentation>();
+        skin->material_id = 1272;
+        view.enemies.back().presentation = skin;
+        owner.update_enemies(view, 50);
+        // Withdraw after the roster, after its parent anchor, or after both details.
+        for (int i = 0; i < delivered; ++i) deliver(host, A, take(owner));
+        owner.update(std::nullopt, 85, false, true, true);
+        net.flush();
+        const auto& seed = survivor.enemy_restore_seed().enemies;
+        require(survivor.local_enemy_owner() && seed.size() == 1 && seed[0].id == 1 &&
+                seed[0].spawn_anchor && seed[0].health.current == 99,
+                "a pending description must never turn a wolf copy into a second survivor");
+    }
 }
 
 // Exercise both a lobby-host death and the death of a normal guest with two surviving players.
@@ -7328,10 +7430,10 @@ void companions_guard_survivors(PeerId fallen) {
     auto& host = net.sessions[Host];
     auto& victim = net.sessions[fallen];
     auto& observer = net.sessions[B];
-    auto owner = rescue_player(5);
+    auto owner = guard_player(5);
     owner.companions[0] = companion(2, 9, 20);
     owner.companions[2] = companion(1, 28, 40);
-    for (auto& [peer, session] : net.sessions) session.update(peer == fallen ? owner : rescue_player(0), 0);
+    for (auto& [peer, session] : net.sessions) session.update(peer == fallen ? owner : guard_player(0), 0);
     net.flush();
     const auto original = visible(observer, fallen);
     require(original && original->companions[0].stock_id == 2, "party exists before its owner dies");
@@ -7365,13 +7467,13 @@ void companions_guard_survivors(PeerId fallen) {
     auto moving = guarding(observer, fallen);
     require(moving && moving->companions[0].pose.x == 130 && moving->companions[0].action_animation &&
             moving->companions[0].action_animation->instance == 7, "simulator motion and attack reach the other survivor");
-    auto elsewhere = rescue_player(0);
+    auto elsewhere = guard_player(0);
     elsewhere.map = Second;
     elsewhere.level = 2;
     observer.update(elsewhere, 300);
     net.flush();
     require(observer.orphaned_parties().empty(), "different maps never see a stale guard party");
-    observer.update(rescue_player(0), 400);
+    observer.update(guard_player(0), 400);
     net.flush();
     const auto rejoined = guarding(observer, fallen);
     require(rejoined && rejoined->companions[0].pose.x == 130 && rejoined->companions[2].instance == 28,
@@ -7402,7 +7504,7 @@ void guard_survives_pending_baseline(PeerId fallen, bool pending_at_sender = fal
     auto& host = net.sessions[Host];
     auto& victim = net.sessions[fallen];
     auto& observer = net.sessions[B];
-    auto owner = rescue_player(10);
+    auto owner = guard_player(10);
     for (auto& [peer, session] : net.sessions) session.update(owner, 0);
     net.flush();
     owner.companions[1] = companion(2, 35, 40);
@@ -7420,8 +7522,8 @@ void guard_survives_pending_baseline(PeerId fallen, bool pending_at_sender = fal
             "retiring the owner cannot discard the queued guard baseline");
 }
 
-// A player may already be down when Steam admission completes or a new map becomes playable.
-void admission_respects_knockdown() {
+// Admission can finish while a host or guest is already at the stock defeat screen.
+void admission_respects_death() {
     Network net{A, B};
     auto& host = net.sessions[Host];
     auto& guest = net.sessions[A];
@@ -7430,38 +7532,36 @@ void admission_respects_knockdown() {
         for (const auto& [peer, point] : host.checkpoints()) if (peer == who) return point;
         return {};
     };
-    host.update(rescue_player(0, 16), 0);
-    guest.update(rescue_player(40, 17), 0);
-    observer.update(rescue_player(80), 0);
+    host.update(guard_player(0), 0, false, false, true);
+    guest.update(guard_player(40), 0, false, false, true);
+    observer.update(guard_player(80), 0);
     net.flush();
     require(!checkpoint(Host) && !checkpoint(A) && checkpoint(B),
-            "the first observation of a downed host or guest is never a checkpoint");
-    const auto down_host = visible(observer, Host);
-    const auto down_guest = visible(observer, A);
-    require(down_host && down_host->downed == 16 && down_guest && down_guest->downed == 17,
-            "late admission preserves the rescue state on both host and guest");
-    guest.update(rescue_player(125, 17), 600);
-    while (guest.next_packet()) {
-        const auto movement = take(guest);
-        require(movement.reliable, "downed motion cannot race the life transition");
-        deliver(host, A, movement);
-    }
+            "a dead host or guest cannot seed a checkpoint during admission");
+    require(!visible(observer, Host) && !visible(observer, A) &&
+            health_of(observer, Host) && health_of(observer, Host)->current == 0 &&
+            health_of(observer, A) && health_of(observer, A)->current == 0,
+            "late admission reports zero HP without publishing a dead pawn");
+    guest.update(guard_player(125), 600, false, false, true);
+    require(!guest.next_packet(), "a stale pawn cannot send movement during the stock death sequence");
     net.flush();
-    require(!checkpoint(A), "downed movement cannot seed a position or vitals during admission");
-    guest.update(rescue_player(125), 800);
-    host.update(rescue_player(0), 800);
+    require(!checkpoint(A), "a stale pawn cannot seed a position or vitals during admission");
+    guest.update(guard_player(125), 800);
+    host.update(guard_player(0), 800);
     net.flush();
     const auto recovered = checkpoint(A);
     require(checkpoint(Host) && recovered && recovered->pose.x == 125 && recovered->vitals &&
             recovered->vitals->health == 85, "stationary living players resume checkpointing after recovery");
-    auto away = rescue_player(950, 23);
+    auto away = guard_player(950);
+    away.health->current = 0;
     away.map = Second;
     away.level = 2;
     guest.update(away, 2000);
     net.flush();
     const auto retained = checkpoint(A);
     require(retained && retained->map == First && retained->pose.x == 125 && retained->vitals &&
-            retained->vitals->health == 85, "a downed second-map entry preserves the previous living checkpoint");
+            retained->vitals->health == 85, "a zero-HP second-map entry preserves the previous living checkpoint");
+    away.health->current = 85;
     guest.update(away, 2050, false, guest.local_enemy_owner(), true);
     guest.update(away, 2080, false, false, true);
     net.flush();
@@ -7475,12 +7575,8 @@ int main() {
     guard_survives_pending_baseline(Host);
     guard_survives_pending_baseline(A);
     guard_survives_pending_baseline(A, true);
-    admission_respects_knockdown();
-    rescues_teammate(Host, A);
-    rescues_teammate(A, Host);
-    rescues_teammate(A, B);
-    rejects_invalid_rescues();
-    validates_rescue_receipt();
+    admission_respects_death();
+    pending_wolf_details_before_retry();
     companions_guard_survivors(Host);
     companions_guard_survivors(A);
     mod_channel_transport();
@@ -7495,6 +7591,7 @@ int main() {
     shares_stock_companion_capsules();
     sends_a_prompt_stop();
     replicates_player_stride();
+    replicates_retained_crawl_height();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();
     routes_party_teleports_and_slot_restores();
@@ -7574,6 +7671,8 @@ int main() {
     replicates_enemy_poison(A);
     replicates_enemy_death();
     replicates_airborne_enemy_death();
+    stinger_landing_orders_motion_and_actions();
+    late_carcass_keeps_stock_variant();
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
     full_party_combat();

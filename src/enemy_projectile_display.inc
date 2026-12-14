@@ -10,6 +10,19 @@ class EnemyProjectileDisplay {
         Pose launch;
         ULONGLONG started{};
         ULONGLONG expires{};
+        float gravity_z{};
+
+        std::array<float, 3> point_at(ULONGLONG now) {
+            const float elapsed = now > started ? static_cast<float>(now - started) * 0.001f : 0.f;
+            if (kind == StockProjectileKind::inbyo_throw) {
+                // Advance only the unsimulated time. Linear shots keep a fixed launch origin.
+                advance_inbyo_throw(launch, gravity_z, elapsed);
+                started = now;
+                return {launch.x, launch.y, launch.z};
+            }
+            return {launch.x + elapsed * launch.velocity.x, launch.y + elapsed * launch.velocity.y,
+                    launch.z + elapsed * launch.velocity.z};
+        }
     };
 
     /// Binds the native world-location setter once for the active visual batch.
@@ -77,6 +90,7 @@ class EnemyProjectileDisplay {
     bool reported_seed_{}; // One successful stock launch diagnostic per kind and appearance.
     bool reported_strand_{};
     bool reported_bubble_{};
+    bool reported_throw_{};
 
 public:
     /// Removes the module's detached effects on map change or loss of host authority.
@@ -87,7 +101,7 @@ public:
         map_ = 0;
         appearance_ = 0;
         next_tangent_ = 0;
-        reported_seed_ = reported_strand_ = reported_bubble_ = false;
+        reported_seed_ = reported_strand_ = reported_bubble_ = reported_throw_ = false;
     }
 
     /// Presents new launches and moves their stock emitters until a verified stop or expiry.
@@ -121,13 +135,15 @@ public:
                     retire(emitter);
                     continue;
                 }
-                shots_.push_back({launch->id, launch->kind, identity, pose, now, now + launch->lifetime_ms});
+                shots_.push_back({launch->id, launch->kind, identity, pose, now, now + launch->lifetime_ms, launch->gravity_z});
                 if (strand) bend_strand(emitter, 0);
-                auto& reported = strand ? reported_strand_ : bubble ? reported_bubble_ : reported_seed_;
+                const bool arc = launch->kind == StockProjectileKind::inbyo_throw;
+                auto& reported = strand ? reported_strand_ : bubble ? reported_bubble_ : arc ? reported_throw_ : reported_seed_;
                 if (log && !reported) {
                     reported = true;
                     log(strand ? "Guest displayed an authoritative Silkfang strand." :
                         bubble ? "Guest displayed a Valley Croaker bubble." :
+                        arc ? "Guest displayed an Inbyo throw." :
                                  "Guest displayed an authoritative Vine-stopper projectile.");
                 }
             } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
@@ -151,15 +167,9 @@ public:
                     shot->emitter = FWeakObjectPtr{};
                 } else if (shot->kind == StockProjectileKind::silkfang_strand) {
                     if (update_tangents) bend_strand(emitter, now - shot->started);
-                } else {
-                    const auto elapsed = static_cast<float>(now - shot->started) * 0.001f;
-                    const auto& pose = shot->launch;
-                    const std::array point{pose.x + elapsed * pose.velocity.x, pose.y + elapsed * pose.velocity.y,
-                                           pose.z + elapsed * pose.velocity.z};
-                    if (!move.to(emitter, point)) {
-                        retire(emitter);
-                        shot->emitter = FWeakObjectPtr{};
-                    }
+                } else if (!move.to(emitter, shot->point_at(now))) {
+                    retire(emitter);
+                    shot->emitter = FWeakObjectPtr{};
                 }
             }
             if (now >= shot->expires + StopGrace) shot = shots_.erase(shot);

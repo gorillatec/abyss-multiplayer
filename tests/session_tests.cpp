@@ -6869,6 +6869,25 @@ void replicates_stock_projectiles() {
                 "the guest uses the correct variant for both flight and impact or expiry");
         ++seed_id;
     }
+
+    StockProjectileSpawn arc{seed_id, StockProjectileKind::inbyo_throw, sample(First, 20, {400, 0, 250}).pose, 2700};
+    require(!host.publish_projectile_spawn(First, arc), "Inbyo requires stock gravity");
+    arc.gravity_z = -980.f;
+    require(host.publish_projectile_spawn(First, arc), "Inbyo can throw along a measured ballistic arc");
+    const auto arc_packet = take(host);
+    require(arc_packet.reliable && arc_packet.bytes.size() == 56, "only curved launches need a gravity field");
+    auto truncated = arc_packet;
+    truncated.bytes.resize(52);
+    deliver(viewer, Host, truncated);
+    require(viewer.take_projectile_events().empty(), "a truncated throw cannot consume a valid sequence number");
+    deliver(viewer, Host, arc_packet);
+    const auto arc_events = viewer.take_projectile_events();
+    require(arc_events.size() == 1, "the complete throw reaches its viewer once");
+    const auto& arrived = std::get<StockProjectileSpawn>(arc_events.front().event);
+    auto point = arrived.pose;
+    advance_inbyo_throw(point, arrived.gravity_z, 0.5f);
+    require(arrived.kind == arc.kind && std::abs(point.x - arc.pose.x - 200.f) < 0.01f &&
+            std::abs(point.z - arc.pose.z - 2.5f) < 0.01f, "stock gravity bends the flight before the native stop");
 }
 
 // A natural guest detection is a bounded same-world request carrying only a placement key.

@@ -823,7 +823,7 @@ inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Sil
 
 /// Identifies an approved stock visual without a network-provided asset or class path.
 enum class StockProjectileKind : std::uint8_t {
-    vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3, akatsutsuso_seed = 4, aotsutsuso_seed = 5
+    vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3, akatsutsuso_seed = 4, aotsutsuso_seed = 5, inbyo_throw = 6
 };
 enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
 
@@ -834,7 +834,31 @@ struct StockProjectileSpawn {
     Pose pose; ///< World-space launch point, heading and velocity.
     std::uint16_t lifetime_ms{}; ///< Bounded remaining display lifetime.
     float strand_pitch{}; ///< Stock strand slant in degrees, sent only for the strand kind.
+    float gravity_z{}; ///< Signed acceleration from the map owner's projectile movement component for an arc.
 };
+
+inline constexpr float InbyoMaxSpeed = 1000.f; // Inherited from BP_ProjectileBase.
+
+/// Match UE4.25 projectile movement without creating a second damage actor.
+/// Gravity changes velocity before the speed cap. Displacement uses the mean velocity.
+inline void advance_inbyo_throw(Pose& pose, float gravity_z, float seconds) {
+    if (!(seconds > 0.f && seconds <= MaxStockProjectileLifetimeMs * 0.001f)) return;
+    const int steps = static_cast<int>(std::ceil(seconds / 0.05f));
+    const float dt = seconds / steps;
+    for (int i = 0; i < steps; ++i) {
+        auto next = pose.velocity;
+        next.z += gravity_z * dt;
+        const auto speed = std::hypot(next.x, next.y, next.z);
+        if (speed > InbyoMaxSpeed) {
+            const float scale = InbyoMaxSpeed / speed;
+            next = {next.x * scale, next.y * scale, next.z * scale};
+        }
+        pose.x += (pose.velocity.x + next.x) * 0.5f * dt;
+        pose.y += (pose.velocity.y + next.y) * 0.5f * dt;
+        pose.z += (pose.velocity.z + next.z) * 0.5f * dt;
+        pose.velocity = next;
+    }
+}
 
 /// Ends an earlier launch at the host's last known world point.
 struct StockProjectileStop {

@@ -6,6 +6,9 @@ struct StockProjectileVisual {
 };
 
 constexpr StockProjectileVisual StockProjectileVisuals[] = {
+    {StockProjectileKind::inbyo_throw,
+     L"/Game/MadeInAbyss/Enemies/1080Inbyou/AI/BP_1080_Bullet.BP_1080_Bullet_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1080/PS_Ene1080_Throw.PS_Ene1080_Throw", {}, {}},
     {StockProjectileKind::vine_seed,
      L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/Blueprints/BP_Ene1370_Bullet.BP_Ene1370_Bullet_C",
      "/Game/MadeInAbyss/Effects/Enemy/1370/PS_Ene1370_Seed.PS_Ene1370_Seed",
@@ -72,12 +75,18 @@ class EnemyProjectileCapture {
         if (kind == StockProjectileKind::silkfang_strand) {
             return type == SilkfangClass && view_only_silkfang(static_cast<AActor*>(owner), world);
         }
-        // The two base plants share one seed. The red and blue subclasses override
-        // BulletActor. Check the live stock class instead of guessing from the mesh.
-        auto* plant = static_cast<UClass*>(find(
-            L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C"));
-        if (!usable(plant) || !owner->IsA(plant)) return false;
-        auto* bullet = scalar(owner, L"BulletActor", L"ClassProperty", sizeof(UClass*),
+        // Read the class supplied to the native SpawnProjectile call. The red and
+        // blue plants override this property while sharing their parent's behavior.
+        const bool arc = kind == StockProjectileKind::inbyo_throw;
+        if (arc) {
+            if (type != L"/Game/MadeInAbyss/Enemies/1080Inbyou/AI/BP_1080Inbyou.BP_1080Inbyou_C" ||
+                owner != instigator || !enemy_has_no_qte(static_cast<AActor*>(owner))) return false;
+        } else {
+            auto* plant = static_cast<UClass*>(find(
+                L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C"));
+            if (!usable(plant) || !owner->IsA(plant)) return false;
+        }
+        auto* bullet = scalar(owner, arc ? L"BulletActorClass" : L"BulletActor", L"ClassProperty", sizeof(UClass*),
                               owner->GetClassPrivate()->GetPropertiesSize());
         return bullet && *bullet->ContainerPtrToValuePtr<UClass*>(owner) == actor->GetClassPrivate() &&
                ordinary_enemy(static_cast<AActor*>(owner), world);
@@ -110,7 +119,8 @@ class EnemyProjectileCapture {
         const auto motion = AnimRow{movement->GetClassPrivate(), movement};
         const auto gravity = animation_field<float>(motion, L"ProjectileGravityScale", L"FloatProperty");
         const auto velocity = animation_field<std::array<float, 3>>(motion, L"Velocity", L"StructProperty");
-        if (!gravity || *gravity != 0.0f || !velocity) return std::nullopt;
+        const bool arc = kind == StockProjectileKind::inbyo_throw;
+        if (!gravity || *gravity != (arc ? 1.0f : 0.0f) || !velocity) return std::nullopt;
         const auto speed = std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]);
         if (!std::isfinite(speed) || speed <= 0.0f) return std::nullopt;
 
@@ -129,12 +139,28 @@ class EnemyProjectileCapture {
             !std::isfinite(*elapsed) || !std::isfinite(*range) || *elapsed < 0.0f || *range <= 0.0f) return std::nullopt;
         const auto location = actor_pose(actor);
         const auto traveled = std::hypot(location.x - (*origin)[0], location.y - (*origin)[1], location.z - (*origin)[2]);
-        const auto remaining = 1000.0f * std::min(*duration - *elapsed, (*range - traveled) / speed);
+        if (!std::isfinite(traveled) || traveled >= *range) return std::nullopt;
+        float gravity_z = 0.f;
+        float seconds = *duration - *elapsed;
+        if (arc) {
+            // Inbyo assigns its throw velocity after BeginPlay. The first movement
+            // update may be a vertical drop, even if the spawn vector was horizontal.
+            if (*elapsed <= 0.f || speed > InbyoMaxSpeed + 0.01f ||
+                animation_field<float>(motion, L"MaxSpeed", L"FloatProperty") != InbyoMaxSpeed ||
+                enemy_flag(movement, L"bIsHomingProjectile") != false) return std::nullopt;
+            gravity_z = native_float(movement, L"/Script/Engine.MovementComponent:GetGravityZ").value_or(0.f);
+            if (!(gravity_z < 0.f && gravity_z >= -10000.f)) return std::nullopt;
+            // Range along an arc is nonlinear. The native stop owns the endpoint.
+        } else {
+            seconds = std::min(seconds, (*range - traveled) / speed);
+        }
+        const auto remaining = 1000.f * seconds;
         Pose pose{point[0], point[1], point[2], location.yaw,
                   {(*velocity)[0], (*velocity)[1], (*velocity)[2]}};
-        if (!finite(pose) || !std::isfinite(traveled) || !std::isfinite(remaining) || remaining <= 0.0f) return std::nullopt;
-        return StockProjectileSpawn{0, kind, pose,
-            static_cast<std::uint16_t>(std::clamp(std::ceil(remaining), 1.0f, bubble ? 1000.f : float(MaxStockProjectileLifetimeMs)))};
+        if (!finite(pose) || !std::isfinite(remaining) || remaining <= 0.0f) return std::nullopt;
+        const float limit = bubble ? 1000.f : float(MaxStockProjectileLifetimeMs);
+        const auto ms = static_cast<std::uint16_t>(std::clamp(std::ceil(remaining), 1.f, limit));
+        return StockProjectileSpawn{0, kind, pose, ms, 0.f, gravity_z};
     }
 
     /// Reads the Silkfang trap's static beam transform and remaining stock lifetime.

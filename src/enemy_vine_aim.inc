@@ -39,12 +39,13 @@ class VineAimDisplay {
 public:
     /// Gives an inert stock-compatible mesh the plant graph and its authored base and additive blend spaces.
     bool bind(UObject* body, UObject* mesh, const std::array<std::int8_t, 2>& aim) {
-        auto* graph = find(VinePlantGraph);
+        // A guest can receive the plant before the local spawner loads its graph.
+        auto* graph = load_stock_class(VinePlantGraph);
         auto* native = find(L"/Script/MadeInAbyss.MIAAnimAIBase");
         auto* skeleton = object_field(mesh, L"Skeleton");
         auto* setter = function(L"/Script/Engine.SkeletalMeshComponent:SetAnimClass", 1, 8);
-        if (!usable(body) || !skeleton || !usable(graph) || !graph->IsA<UClass>() || !usable(native) || !setter ||
-            static_cast<UClass*>(graph)->GetSuperStruct() != native ||
+        if (!usable(body) || !skeleton || !graph || !usable(native) || !setter ||
+            graph->GetSuperStruct() != native ||
             !body->IsA(static_cast<UClass*>(setter->GetOuterPrivate()))) return false;
         auto* input = scalar(setter, L"NewClass", L"ClassProperty", sizeof(UClass*), setter->GetParmsSize());
         auto* idle = load_typed_asset(VineIdleAsset, L"/Script/Engine.BlendSpace1D", L"BlendSpace1D");
@@ -53,7 +54,7 @@ public:
             object_field(offset, L"Skeleton") != skeleton) return false;
 
         alignas(8) std::array<std::byte, 8> frame{};
-        *input->ContainerPtrToValuePtr<UClass*>(frame.data()) = static_cast<UClass*>(graph);
+        *input->ContainerPtrToValuePtr<UClass*>(frame.data()) = graph;
         body->ProcessEvent(setter, frame.data());
         auto* anim = vine_plant_anim(body);
         if (!anim || object_field(anim, L"CurrentSkeleton") != skeleton || object_field(anim, L"OwningCharacter")) return false;

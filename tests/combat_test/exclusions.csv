@@ -1,0 +1,192 @@
+role,stock_id,name,variant,class_path,scope,reason
+enemy,1020,Tachikanata,BP_1020ZariganiGameOver,/Game/MadeInAbyss/Enemies/1020Zarigani/AI/BP_1020ZariganiGameOver.BP_1020ZariganiGameOver_C,sequence,Game-over or cinematic variant.
+wildlife,1030,Amakagame,outside body with entrance,/Game/MadeInAbyss/Maps/Gimmicks/064/BP_GM_Amakagame.BP_GM_Amakagame_C,scripted,Second component of the same Amakagame actor.
+wildlife,1030,Amakagame,outside body asset,,proxy,"Body asset only, with no established actor instance."
+enemy,1040,Horncrier,BP_1040OryxGameOver,/Game/MadeInAbyss/Enemies/1040Oryx/AI/BP_1040OryxGameOver.BP_1040OryxGameOver_C,sequence,Game-over or cinematic variant.
+enemy,1071,Silkfang,Mons_1071,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1091,Ottobas,Mons_1091,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1260,Head-tail,BP_1260MorokutokageGameOver,/Game/MadeInAbyss/Enemies/1260Morokutokage/AI/BP_1260MorokutokageGameOver.BP_1260MorokutokageGameOver_C,sequence,Game-over or cinematic variant.
+enemy,1274,Kudara,Mons_1274,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1351,Spikewalker,Mons_1351,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1650,Ozen,BP_1650OzenSeq,/Game/MadeInAbyss/Enemies/1650Ozen/AI/BP_1650OzenSeq.BP_1650OzenSeq_C,sequence,Game-over or cinematic variant.
+enemy,1691,Foreign Cave Raider,Mons_1691,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1693,Foreign Cave Raider,Mons_1693,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1701,Foreign Cave Raider,Mons_1701,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1703,Foreign Cave Raider,Mons_1703,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1713,Foreign Cave Raider,Mons_1713,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1723,Foreign Cave Raider,Mons_1723,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,1733,Foreign Cave Raider,Mons_1733,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9910,First Layer Primeval Creature,Mons_9910,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9911,Primeval Creature (1st Layer and Below),Mons_9911,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9920,Second Layer Primeval Creature,Mons_9920,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9921,Primeval Creature (2nd Layer and Below),Mons_9921,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9930,Third Layer Primeval Creature,Mons_9930,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9931,Primeval Creature (3rd Layer and Below),Mons_9931,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9940,Fourth Layer Primeval Creature,Mons_9940,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9941,Primeval Creature (4th Layer and Below),Mons_9941,,unmapped,Table identity lacks a confirmed distinct actor class.
+enemy,9950,Fifth Layer Primeval Creature,Mons_9950,,unmapped,Table identity lacks a confirmed distinct actor class.
+wildlife,,Swamp insects (Map 17),PS_Map17Swamp_Insect,,ambient,Decorative audio or particle effect without independent AI.
+wildlife,,Swamp insects (Map 18),PS_Swamp_Insect,,ambient,Decorative audio or particle effect without independent AI.
+wildlife,,Ambient bird calls,BP_AmbientBird,/Game/MadeInAbyss/Sounds/AmbientActor/BP_AmbientBird.BP_AmbientBird_C,ambient,Decorative audio or particle effect without independent AI.
+wildlife,,Ambient insect calls,BP_AmbientJInsect_A4,/Game/MadeInAbyss/Sounds/AmbientActor/BP_AmbientJInsect_A4.BP_AmbientJInsect_A4_C,ambient,Decorative audio or particle effect without independent AI.
+supporter,,BP_0001SupportTest,BP_0001SupportTest,/Game/MadeInAbyss/Characters/0001SupportTest/AI/BP_0001SupportTest.BP_0001SupportTest_C,dummy,Packaged supporter test class.
+npc,,BP_0002SeqManEv,BP_0002SeqManEv,/Game/MadeInAbyss/Characters/0002SeqMan/AI/BP_0002SeqManEv.BP_0002SeqManEv_C,sequence,Sequence character variant.
+npc,10,Riko,BP_0010RikoSeq,/Game/MadeInAbyss/Characters/0010Riko/AI/BP_0010RikoSeq.BP_0010RikoSeq_C,sequence,Sequence character variant.
+npc,11,Riko,BP_0011RikoSeq,/Game/MadeInAbyss/Characters/0011Riko/AI/BP_0011RikoSeq.BP_0011RikoSeq_C,sequence,Sequence character variant.
+npc,20,Reg,BP_0020RegSeq,/Game/MadeInAbyss/Characters/0020Reg/AI/BP_0020RegSeq.BP_0020RegSeq_C,sequence,Sequence character variant.
+npc,22,Reg,BP_0022RegSeq,/Game/MadeInAbyss/Characters/0022Reg/AI/BP_0022RegSeq.BP_0022RegSeq_C,sequence,Sequence character variant.
+npc,,BP_0023RegSeq,BP_0023RegSeq,/Game/MadeInAbyss/Characters/0023Reg/AI/BP_0023RegSeq.BP_0023RegSeq_C,sequence,Sequence character variant.
+npc,,BP_0024RegSeq,BP_0024RegSeq,/Game/MadeInAbyss/Characters/0024Reg/AI/BP_0024RegSeq.BP_0024RegSeq_C,sequence,Sequence character variant.
+npc,40,Ozen,BP_0040OzenSeq,/Game/MadeInAbyss/Characters/0040Ozen/AI/BP_0040OzenSeq.BP_0040OzenSeq_C,sequence,Sequence character variant.
+npc,41,Ozen,BP_0041OzenSeq,/Game/MadeInAbyss/Characters/0041Ozen/AI/BP_0041OzenSeq.BP_0041OzenSeq_C,sequence,Sequence character variant.
+npc,51,Bondrewd,BP_0051BondrewdSeq,/Game/MadeInAbyss/Characters/0051Bondrewd/AI/BP_0051BondrewdSeq.BP_0051BondrewdSeq_C,sequence,Sequence character variant.
+npc,80,Nanachi,BP_0080NanachiSeq,/Game/MadeInAbyss/Characters/0080Nanachi/AI/BP_0080NanachiSeq.BP_0080NanachiSeq_C,sequence,Sequence character variant.
+npc,81,Nanachi,BP_0081NanachiSeq,/Game/MadeInAbyss/Characters/0081Nanachi/AI/BP_0081NanachiSeq.BP_0081NanachiSeq_C,sequence,Sequence character variant.
+npc,90,Mitty,BP_0090MittySeq,/Game/MadeInAbyss/Characters/0090Mitty/AI/BP_0090MittySeq.BP_0090MittySeq_C,sequence,Sequence character variant.
+npc,130,Belchero,BP_0130BelcheroSEQ,/Game/MadeInAbyss/Characters/0130Belchero/AI/BP_0130BelcheroSEQ.BP_0130BelcheroSEQ_C,sequence,Sequence character variant.
+npc,140,Jiruo,BP_0140JiruoSeq,/Game/MadeInAbyss/Characters/0140Jiruo/AI/BP_0140JiruoSeq.BP_0140JiruoSeq_C,sequence,Sequence character variant.
+npc,151,Shiggy,BP_0151ShiggySeq,/Game/MadeInAbyss/Characters/0151Shiggy/AI/BP_0151ShiggySeq.BP_0151ShiggySeq_C,sequence,Sequence character variant.
+npc,160,Nat,BP_0160NatSeq,/Game/MadeInAbyss/Characters/0160Nat/AI/BP_0160NatSeq.BP_0160NatSeq_C,sequence,Sequence character variant.
+npc,161,Nat,BP_0161NatSeq,/Game/MadeInAbyss/Characters/0161Nat/AI/BP_0161NatSeq.BP_0161NatSeq_C,sequence,Sequence character variant.
+npc,170,Kiyui,BP_0170KiyuiSeq,/Game/MadeInAbyss/Characters/0170Kiyui/AI/BP_0170KiyuiSeq.BP_0170KiyuiSeq_C,sequence,Sequence character variant.
+npc,180,Marulk,BP_0180MarulkSeq,/Game/MadeInAbyss/Characters/0180Marulk/AI/BP_0180MarulkSeq.BP_0180MarulkSeq_C,sequence,Sequence character variant.
+npc,181,Marulk,BP_0181MarulkSeq,/Game/MadeInAbyss/Characters/0181Marulk/AI/BP_0181MarulkSeq.BP_0181MarulkSeq_C,sequence,Sequence character variant.
+npc,,BP_0182MarulkSeq,BP_0182MarulkSeq,/Game/MadeInAbyss/Characters/0182Marulk/AI/BP_0182MarulkSeq.BP_0182MarulkSeq_C,sequence,Sequence character variant.
+npc,190,Simred,BP_0190SimredSeq,/Game/MadeInAbyss/Characters/0190Simred/AI/BP_0190SimredSeq.BP_0190SimredSeq_C,sequence,Sequence character variant.
+npc,200,Old Man Zapo,BP_0200ZapoSeq,/Game/MadeInAbyss/Characters/0200Zapo/AI/BP_0200ZapoSeq.BP_0200ZapoSeq_C,sequence,Sequence character variant.
+npc,210,Yelme,BP_0210YelmeSeq,/Game/MadeInAbyss/Characters/0210Yelme/AI/BP_0210YelmeSeq.BP_0210YelmeSeq_C,sequence,Sequence character variant.
+npc,371,Detchuanga,BP_0371DechuangaSeq,/Game/MadeInAbyss/Characters/0371Dechuanga/AI/BP_0371DechuangaSeq.BP_0371DechuangaSeq_C,sequence,Sequence character variant.
+npc,380,Tiare,BP_0380TiareSEQ,/Game/MadeInAbyss/Characters/0380Tiare/AI/BP_0380TiareSEQ.BP_0380TiareSEQ_C,sequence,Sequence character variant.
+npc,381,Tiare,BP_0381TiareSeq,/Game/MadeInAbyss/Characters/0381Tiare/AI/BP_0381TiareSeq.BP_0381TiareSeq_C,sequence,Sequence character variant.
+npc,382,Tiare,BP_0382TiareSeq,/Game/MadeInAbyss/Characters/0382Tiare/AI/BP_0382TiareSeq.BP_0382TiareSeq_C,sequence,Sequence character variant.
+npc,383,Tiare,BP_0383TiareSeq,/Game/MadeInAbyss/Characters/0383Tiare/AI/BP_0383TiareSeq.BP_0383TiareSeq_C,sequence,Sequence character variant.
+npc,390,Dorothea,BP_0390DorotheaSEQ,/Game/MadeInAbyss/Characters/0390Dorothea/AI/BP_0390DorotheaSEQ.BP_0390DorotheaSEQ_C,sequence,Sequence character variant.
+npc,391,Dorothea,BP_0391DorotheaSeq,/Game/MadeInAbyss/Characters/0391Dorothea/AI/BP_0391DorotheaSeq.BP_0391DorotheaSeq_C,sequence,Sequence character variant.
+npc,400,Raul,BP_0400RaoulSEQ,/Game/MadeInAbyss/Characters/0400Raoul/AI/BP_0400RaoulSEQ.BP_0400RaoulSEQ_C,sequence,Sequence character variant.
+npc,401,Raul,BP_0401RaoulSeq,/Game/MadeInAbyss/Characters/0401Raoul/AI/BP_0401RaoulSeq.BP_0401RaoulSeq_C,sequence,Sequence character variant.
+npc,530,Octavio,BP_0530SolitaryCaveRaiderSeq,/Game/MadeInAbyss/Characters/0530SolitaryCaveRaider/AI/BP_0530SolitaryCaveRaiderSeq.BP_0530SolitaryCaveRaiderSeq_C,sequence,Sequence character variant.
+npc,,BP_PhantomCoreLogic,BP_PhantomCoreLogic,/Game/MadeInAbyss/Characters/Phantom/BP_PhantomCoreLogic.BP_PhantomCoreLogic_C,base,Common character logic or event parent.
+controller,,BP_PhantomManager,BP_PhantomManager,/Game/MadeInAbyss/Characters/Phantom/BP_PhantomManager.BP_PhantomManager_C,excluded,Phantom orchestrator without its own character body.
+npc,,BP_EventCharaBase,BP_EventCharaBase,/Game/MadeInAbyss/Characters/Supporter/AI/BP_EventCharaBase.BP_EventCharaBase_C,base,Common character logic or event parent.
+supporter,,BP_SupporterCoreLogic,BP_SupporterCoreLogic,/Game/MadeInAbyss/Characters/Supporter/AI/BP_SupporterCoreLogic.BP_SupporterCoreLogic_C,base,Common character logic or event parent.
+controller,,BP_SpawnExplorer,BP_SpawnExplorer,/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnExplorer.BP_SpawnExplorer_C,excluded,Event spawner. Its event numbers do not identify a spawned pawn.
+controller,,AIC_EnemyBase,AIC_EnemyBase,/Game/MadeInAbyss/Core/Characters/Enemy/AIC_EnemyBase.AIC_EnemyBase_C,excluded,"Controller of a pawn, with no independent body."
+enemy,,BP_EnemyCoreLogic,BP_EnemyCoreLogic,/Game/MadeInAbyss/Core/Characters/Enemy/BP_EnemyCoreLogic.BP_EnemyCoreLogic_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,,BP_HumanEnemyCoreLogic,BP_HumanEnemyCoreLogic,/Game/MadeInAbyss/Core/Characters/Enemy/BP_HumanEnemyCoreLogic.BP_HumanEnemyCoreLogic_C,base,Shared parent or configuration class. No separate spawn established.
+pawn,,BP_MovingBlockCapsuleCollison,BP_MovingBlockCapsuleCollison,/Game/MadeInAbyss/Core/Characters/Enemy/BP_MovingBlockCapsuleCollison.BP_MovingBlockCapsuleCollison_C,excluded,Moving-block collision helper with no character identity.
+pawn,,BP_MovingBlockSphereCollison,BP_MovingBlockSphereCollison,/Game/MadeInAbyss/Core/Characters/Enemy/BP_MovingBlockSphereCollison.BP_MovingBlockSphereCollison_C,excluded,Moving-block collision helper with no character identity.
+player,,BP_PlayerCoreLogic,BP_PlayerCoreLogic,/Game/MadeInAbyss/Core/Characters/Player/BP_PlayerCoreLogic.BP_PlayerCoreLogic_C,base,Inherited player logic.
+player,,BP_PlayerLogic,BP_PlayerLogic,/Game/MadeInAbyss/Core/Characters/Player/BP_PlayerLogic.BP_PlayerLogic_C,base,Inherited player logic.
+controller,,BP_AbyssPlayerController,BP_AbyssPlayerController,/Game/MadeInAbyss/Core/GameModes/BP_AbyssPlayerController.BP_AbyssPlayerController_C,excluded,"Controller of a pawn, with no independent body."
+controller,,BP_CommonPlayerController,BP_CommonPlayerController,/Game/MadeInAbyss/Core/GameModes/BP_CommonPlayerController.BP_CommonPlayerController_C,excluded,"Controller of a pawn, with no independent body."
+controller,,BP_OrthPlayerController,BP_OrthPlayerController,/Game/MadeInAbyss/Core/GameModes/BP_OrthPlayerController.BP_OrthPlayerController_C,excluded,"Controller of a pawn, with no independent body."
+controller,,BP_PlayerController,BP_PlayerController,/Game/MadeInAbyss/Core/GameModes/BP_PlayerController.BP_PlayerController_C,excluded,"Controller of a pawn, with no independent body."
+fish,,BP_FishingHookedFish,BP_FishingHookedFish,/Game/MadeInAbyss/Core/Items/Holding/BP_FishingHookedFish.BP_FishingHookedFish_C,proxy,Fishing interaction or presentation body.
+enemy,1010,Neritantan,BP_1010NeritantanSetting,/Game/MadeInAbyss/Enemies/1010Neritantan/AI/BP_1010NeritantanSetting.BP_1010NeritantanSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1020,Tachikanata,BP_1020ZariganiSetting,/Game/MadeInAbyss/Enemies/1020Zarigani/AI/BP_1020ZariganiSetting.BP_1020ZariganiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1040,Horncrier,BP_1040OryxSetting,/Game/MadeInAbyss/Enemies/1040Oryx/AI/BP_1040OryxSetting.BP_1040OryxSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1070,Silkfang,BP_1070GokougeSetting,/Game/MadeInAbyss/Enemies/1070Gokouge/AI/BP_1070GokougeSetting.BP_1070GokougeSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1080,Inbyo,BP_1080InbyouSetting,/Game/MadeInAbyss/Enemies/1080Inbyou/AI/BP_1080InbyouSetting.BP_1080InbyouSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1090,Ottobas,BP_1090OttobusSetting,/Game/MadeInAbyss/Enemies/1090Ottobus/AI/BP_1090OttobusSetting.BP_1090OttobusSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1100,Corpse-weeper,BP_1100NakikabaneSetting,/Game/MadeInAbyss/Enemies/1100Nakikabane/AI/BP_1100NakikabaneSetting.BP_1100NakikabaneSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1110,Crimson Splitjaw,BP_1110BenikuchinawaSetting,/Game/MadeInAbyss/Enemies/1110Benikuchinawa/AI/BP_1110BenikuchinawaSetting.BP_1110BenikuchinawaSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1120,Madokajack,BP_1120MadokajakuSetting,/Game/MadeInAbyss/Enemies/1120Madokajaku/AI/BP_1120MadokajakuSetting.BP_1120MadokajakuSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1130,Amaranthine-deceptor,BP_1130KuongatariSetting,/Game/MadeInAbyss/Enemies/1130Kuongatari/AI/BP_1130KuongatariSetting.BP_1130KuongatariSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1140,Orb Piercer,BP_1140TamaugachiSetting,/Game/MadeInAbyss/Enemies/1140Tamaugachi/AI/BP_1140TamaugachiSetting.BP_1140TamaugachiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1150,Stingerhead,BP_1150KasshoSetting,/Game/MadeInAbyss/Enemies/1150KasshoGashira/AI/BP_1150KasshoSetting.BP_1150KasshoSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1160,Giant-hammerbeak,BP_1160OnituchibashiSetting,/Game/MadeInAbyss/Enemies/1160Onituchibashi/AI/BP_1160OnituchibashiSetting.BP_1160OnituchibashiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1170,Sakawatari,BP_1170BlueBirdSetting,/Game/MadeInAbyss/Enemies/1170BlueBird/AI/BP_1170BlueBirdSetting.BP_1170BlueBirdSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1180,Man-toyer,BP_1180FuchiitachiSetting,/Game/MadeInAbyss/Enemies/1180Fuchiitachi/AI/BP_1180FuchiitachiSetting.BP_1180FuchiitachiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1190,Valley Croaker,BP_1190FrogSetting,/Game/MadeInAbyss/Enemies/1190Frog/AI/BP_1190FrogSetting.BP_1190FrogSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1200,Pupa-carrier,BP_1200ChouSetting,/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1200ChouSetting.BP_1200ChouSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1210,Stinger,BP_1210HachidoriSetting,/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1210HachidoriSetting.BP_1210HachidoriSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1220,Yomotsubi,BP_1220SuzumushiSetting,/Game/MadeInAbyss/Enemies/1220Suzumushi/AI/BP_1220SuzumushiSetting.BP_1220SuzumushiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1230,Rock-licker,BP_1230YamoriSetting,/Game/MadeInAbyss/Enemies/1230Yamori/AI/BP_1230YamoriSetting.BP_1230YamoriSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1240,Rock-walker,BP_1240KuwagataSetting,/Game/MadeInAbyss/Enemies/1240Kuwagata/AI/BP_1240KuwagataSetting.BP_1240KuwagataSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1240,Rock-walker,BP_1240KuwagataSetting2,/Game/MadeInAbyss/Enemies/1240Kuwagata/AI/BP_1240KuwagataSetting2.BP_1240KuwagataSetting2_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1260,Head-tail,BP_1260MorokutokageSetting,/Game/MadeInAbyss/Enemies/1260Morokutokage/AI/BP_1260MorokutokageSetting.BP_1260MorokutokageSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1270,Kudara,BP_1270WolfSetting,/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1270WolfSetting.BP_1270WolfSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1280,Mountain-spinner,BP_1280KameSetting,/Game/MadeInAbyss/Enemies/1280Kame/AI/BP_1280KameSetting.BP_1280KameSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1290,Light-eater,BP_1290KujakuSetting,/Game/MadeInAbyss/Enemies/1290Kujaku/AI/BP_1290KujakuSetting.BP_1290KujakuSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1300,Footing-slicer,BP_1300TakaashiganiSetting,/Game/MadeInAbyss/Enemies/1300Takaashigani/AI/BP_1300TakaashiganiSetting.BP_1300TakaashiganiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1310,Tidal-freezer,BP_1310LeafySeadragonSetting,/Game/MadeInAbyss/Enemies/1310LeafySeadragon/AI/BP_1310LeafySeadragonSetting.BP_1310LeafySeadragonSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1320,Ink Flower,BP_1320RyugunotsukaiSetting,/Game/MadeInAbyss/Enemies/1320Ryugunotsukai/AI/BP_1320RyugunotsukaiSetting.BP_1320RyugunotsukaiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1330,End-jumper,BP_1330MusasabiSetting,/Game/MadeInAbyss/Enemies/1330Musasabi/AI/BP_1330MusasabiSetting.BP_1330MusasabiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1340,Octoliar,BP_1340TakoSetting,/Game/MadeInAbyss/Enemies/1340Tako/AI/BP_1340TakoSetting.BP_1340TakoSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1350,Spikewalker,BP_1350HarinezumiSetting,/Game/MadeInAbyss/Enemies/1350Harinezumi/AI/BP_1350HarinezumiSetting.BP_1350HarinezumiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1370,Vine-stopper,BP_1370HoudaiSetting,/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370HoudaiSetting.BP_1370HoudaiSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1400,Vine-binder,BP_1400TsurufurisouSetting,/Game/MadeInAbyss/Enemies/1400Tsurufurisou/AI/BP_1400TsurufurisouSetting.BP_1400TsurufurisouSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1420,Vine-blaster (Green),BP_1420BakuhaShokubutuSetting,/Game/MadeInAbyss/Enemies/1420BakuhaShokubutu/AI/BP_1420BakuhaShokubutuSetting.BP_1420BakuhaShokubutuSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1450,Swarm-shocker (Orange),BP_1450KurageSetting,/Game/MadeInAbyss/Enemies/1450Kurage/AI/BP_1450KurageSetting.BP_1450KurageSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1530,Shroombear,BP_1530TakegumaSetting,/Game/MadeInAbyss/Enemies/1530Takeguma/AI/BP_1530TakegumaSetting.BP_1530TakegumaSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1600,Inter. Device,BP_1600Interferer1Setting,/Game/MadeInAbyss/Enemies/1600Interferer1/AI/BP_1600Interferer1Setting.BP_1600Interferer1Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1610,Inter. Device,BP_1610Interferer2Setting,/Game/MadeInAbyss/Enemies/1610Interferer2/AI/BP_1610Interferer2Setting.BP_1610Interferer2Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1620,Inter. Device,BP_1620Interferer3Setting,/Game/MadeInAbyss/Enemies/1620Interferer3/AI/BP_1620Interferer3Setting.BP_1620Interferer3Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1630,Inter. Device,BP_1630Interferer4Setting,/Game/MadeInAbyss/Enemies/1630Interferer4/AI/BP_1630Interferer4Setting.BP_1630Interferer4Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1640,Inter. Device,BP_1640Interferer5Setting,/Game/MadeInAbyss/Enemies/1640Interferer5/AI/BP_1640Interferer5Setting.BP_1640Interferer5Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1650,Ozen,BP_1650OzenSetting,/Game/MadeInAbyss/Enemies/1650Ozen/AI/BP_1650OzenSetting.BP_1650OzenSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1651,Ozen,BP_1651OzenSetting,/Game/MadeInAbyss/Enemies/1651Ozen/AI/BP_1651OzenSetting.BP_1651OzenSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1660,Bondrewd,BP_1660BondrewdSetting,/Game/MadeInAbyss/Enemies/1660Bondrewd/AI/BP_1660BondrewdSetting.BP_1660BondrewdSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1670,Detchuanga,BP_1670DechuangaSetting,/Game/MadeInAbyss/Enemies/1670Dechuanga/AI/BP_1670DechuangaSetting.BP_1670DechuangaSetting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1690,Foreign Cave Raider,BP_1690Explorer1Setting,/Game/MadeInAbyss/Enemies/1690Explorer1/AI/BP_1690Explorer1Setting.BP_1690Explorer1Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1700,Foreign Cave Raider,BP_1700Explorer2Setting,/Game/MadeInAbyss/Enemies/1700Explorer2/AI/BP_1700Explorer2Setting.BP_1700Explorer2Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1710,Foreign Cave Raider,BP_1710Explorer3Setting,/Game/MadeInAbyss/Enemies/1710Explorer3/AI/BP_1710Explorer3Setting.BP_1710Explorer3Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1720,Foreign Cave Raider,BP_1720Explorer4Setting,/Game/MadeInAbyss/Enemies/1720Explorer4/AI/BP_1720Explorer4Setting.BP_1720Explorer4Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,1730,Foreign Cave Raider,BP_1730Explorer5Setting,/Game/MadeInAbyss/Enemies/1730Explorer5/AI/BP_1730Explorer5Setting.BP_1730Explorer5Setting_C,base,Shared parent or configuration class. No separate spawn established.
+enemy,,SoundTestActor,SoundTestActor,/Game/MadeInAbyss/Enemies/Template/SoundTestActor.SoundTestActor_C,dummy,Sound test actor derived from enemy base.
+fish,,BP_FishBase,BP_FishBase,/Game/MadeInAbyss/Fishes/AI/BP_FishBase.BP_FishBase_C,base,Shared fish behavior parent.
+wildlife,,BP_AmakagameLogic,BP_AmakagameLogic,/Game/MadeInAbyss/Maps/Gimmicks/064/BP_AmakagameLogic.BP_AmakagameLogic_C,base,Parent of the Amakagame gimmick.
+enemy,1110,Crimson Splitjaw,BP_1110Benikuchinawa_MIA_1_002_30,/Game/MadeInAbyss/Maps/Sequence/02/Event/MIA_1_002_30/BP_1110Benikuchinawa_MIA_1_002_30.BP_1110Benikuchinawa_MIA_1_002_30_C,sequence,Cinematic enemy variant in sequence package.
+enemy,1110,Crimson Splitjaw,BP_1110Benikuchinawa_MIA_1_002_40,/Game/MadeInAbyss/Maps/Sequence/02/Event/MIA_1_002_40/BP_1110Benikuchinawa_MIA_1_002_40.BP_1110Benikuchinawa_MIA_1_002_40_C,sequence,Cinematic enemy variant in sequence package.
+enemy,1110,Crimson Splitjaw,BP_1110BenikuchinawaMIA_3_015_20,/Game/MadeInAbyss/Maps/Sequence/26/Event/MIA_3_015_20/BP_1110BenikuchinawaMIA_3_015_20.BP_1110BenikuchinawaMIA_3_015_20_C,sequence,Cinematic enemy variant in sequence package.
+bot,,Guest target,BP_Player_Seq (guest target),/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C,dummy,Leased invisible guest combat target. No autonomous player AI inferred.
+player,,BP_Player_Seq,BP_Player_Seq,/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C,sequence,Cinematic player variant with separate multiplayer hit-target use.
+npc,,BP_VoiceOnlyActor,BP_VoiceOnlyActor,/Game/MadeInAbyss/Maps/Sequence/Common/BP_VoiceOnlyActor.BP_VoiceOnlyActor_C,proxy,Portrait capture or audio playback actor.
+enemy,1190,Valley Croaker,BP_1190_Seq,/Game/MadeInAbyss/Maps/Sequence/Common/GameOver/1190Frog/BP_1190_Seq.BP_1190_Seq_C,sequence,Cinematic enemy variant in sequence package.
+fish,2110,Hagamizukin,BP_2110PiranhaSeq,/Game/MadeInAbyss/Maps/Sequence/Fishing/Piranha/BP_2110PiranhaSeq.BP_2110PiranhaSeq_C,sequence,Cinematic skeletal fish actor.
+enemy,,BP_GM_DeadEnemy,BP_GM_DeadEnemy,/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_DeadEnemy.BP_GM_DeadEnemy_C,proxy,Dead-enemy interaction object.
+fish,,BP_GM_FishOnGround,BP_GM_FishOnGround,/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_FishOnGround.BP_GM_FishOnGround_C,proxy,Fishing interaction or presentation body.
+npc,,BP_VoicePlayActor,BP_VoicePlayActor,/Game/MadeInAbyss/UI/Common/BP_VoicePlayActor.BP_VoicePlayActor_C,proxy,Portrait capture or audio playback actor.
+npc,,BP_UICapturePlayer,BP_UICapturePlayer,/Game/MadeInAbyss/UI/UICharacterImage/BP_UICapturePlayer.BP_UICapturePlayer_C,proxy,Portrait capture or audio playback actor.
+npc,21,Reg,Chara_021,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,560,???,Chara_560,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,570,Information,Chara_570,,excluded,Text or voice label. No physical character mapping established.
+npc,580,Narration,Chara_580,,excluded,Text or voice label. No physical character mapping established.
+npc,590,Letter Left Behind,Chara_590,,excluded,Text or voice label. No physical character mapping established.
+npc,600,Letter,Chara_600,,excluded,Text or voice label. No physical character mapping established.
+npc,610,Notice Board,Chara_610,,excluded,Text or voice label. No physical character mapping established.
+npc,620,Sealed Letter,Chara_620,,excluded,Text or voice label. No physical character mapping established.
+npc,630,All,Chara_630,,excluded,Text or voice label. No physical character mapping established.
+npc,640,Orb Piercer ,Chara_640,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,650,Corpse-Weeper,Chara_650,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,660,Crimson Splitjaw,Chara_660,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,670,Interference Device,Chara_670,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,680,Cry,Chara_680,,excluded,Text or voice label. No physical character mapping established.
+npc,690,Cave Raider Girl,Chara_690,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,700,Caped Boy,Chara_700,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,710,Robot Boy,Chara_710,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,720,Subterranean Bandits,Chara_720,,unmapped,Speaker or character identity without a verified corresponding pawn. No alias assumed.
+npc,740,Tutorial,Chara_740,,excluded,Text or voice label. No physical character mapping established.
+controller,,MIAAIBlackboard,MIAAIBlackboard,/Script/MadeInAbyss.MIAAIBlackboard,excluded,Controller type without its own pawn body.
+pawn,,MIAAICharacterBase,MIAAICharacterBase,/Script/MadeInAbyss.MIAAICharacterBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+controller,,MIAAIControllerBase,MIAAIControllerBase,/Script/MadeInAbyss.MIAAIControllerBase,excluded,Controller type without its own pawn body.
+pawn,,MIAAISupporterBase,MIAAISupporterBase,/Script/MadeInAbyss.MIAAISupporterBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+pawn,,MIACaptureCharacter,MIACaptureCharacter,/Script/MadeInAbyss.MIACaptureCharacter,proxy,"Capture, voice or extended-arm presentation helper."
+pawn,,MIACharacterBase,MIACharacterBase,/Script/MadeInAbyss.MIACharacterBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+controller,,MIAEnemyAIController,MIAEnemyAIController,/Script/MadeInAbyss.MIAEnemyAIController,excluded,Controller type without its own pawn body.
+pawn,,MIAEnemyBase,MIAEnemyBase,/Script/MadeInAbyss.MIAEnemyBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+pawn,,MIAFishBase,MIAFishBase,/Script/MadeInAbyss.MIAFishBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+controller,,MIAFishControllerBase,MIAFishControllerBase,/Script/MadeInAbyss.MIAFishControllerBase,excluded,Controller type without its own pawn body.
+pawn,,MIANPCBase,MIANPCBase,/Script/MadeInAbyss.MIANPCBase,candidate,Native pawn without a confirmed retail Blueprint child or map placement.
+pawn,,MIAPawn,MIAPawn,/Script/MadeInAbyss.MIAPawn,candidate,Native pawn without a confirmed retail Blueprint child or map placement.
+pawn,,MIAPhantomActor,MIAPhantomActor,/Script/MadeInAbyss.MIAPhantomActor,base,SDK declaration explicitly marks this character class Abstract.
+pawn,,MIAPlayerBase,MIAPlayerBase,/Script/MadeInAbyss.MIAPlayerBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+controller,,MIAPlayerController,MIAPlayerController,/Script/MadeInAbyss.MIAPlayerController,excluded,Controller type without its own pawn body.
+pawn,,MIARegRope,MIARegRope,/Script/MadeInAbyss.MIARegRope,proxy,"Capture, voice or extended-arm presentation helper."
+pawn,,MIASeekerBase,MIASeekerBase,/Script/MadeInAbyss.MIASeekerBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+pawn,,MIASeekerNPCBase,MIASeekerNPCBase,/Script/MadeInAbyss.MIASeekerNPCBase,base,Native pawn ancestor. Direct use as a separate character unverified.
+pawn,,MIASupporterBase,MIASupporterBase,/Script/MadeInAbyss.MIASupporterBase,candidate,Native pawn without a confirmed retail Blueprint child or map placement.
+pawn,,MIATestModularCharacter,MIATestModularCharacter,/Script/MadeInAbyss.MIATestModularCharacter,dummy,Native modular character test class.
+pawn,,MIAVoicePlayActor,MIAVoicePlayActor,/Script/MadeInAbyss.MIAVoicePlayActor,proxy,"Capture, voice or extended-arm presentation helper."
+bot,,Supporter target,MIACharacterBase (PvP marker),/Script/MadeInAbyss.MIACharacterBase,dummy,Hidden PvP focus marker with tick and collision disabled.
+pawn,,Remote display,SkeletalMeshActor,/Script/Engine.SkeletalMeshActor,proxy,Remote display mesh without its own independent AI.

@@ -3282,6 +3282,37 @@ void routes_large_body_contacts() {
     require(!relayed(std::string(StockCorpseWeeperMesh), 1040), "ordinary enemies retain the original limit");
 }
 
+void validates_melee_sample() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(melee_player(1, true), 0);
+    net.flush();
+    host.update_enemies({First, {{7, "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body",
+                                  sample(First, 100).pose, {80, 100}}}}, 0);
+    net.flush();
+    EnemyHit request{7, 1};
+    request.sample = std::array<std::int16_t, 3>{276, 0, 0};
+    require(!guest.submit_enemy_hit(request), "reject an excessive contact offset before sending");
+    request.sample = std::array<std::int16_t, 3>{95, -44, 10};
+    require(guest.submit_enemy_hit(request), "an active swing can offer an offset for the native sweep");
+    const auto packet = take(guest);
+    require(packet.bytes.size() == 23, "the optional sample costs six bytes per strike");
+    auto truncated = packet, excessive = packet;
+    truncated.bytes.pop_back();
+    excessive.bytes.back() = 127;
+    deliver(host, A, truncated);
+    deliver(host, A, excessive);
+    require(host.take_enemy_hits().empty(), "malformed offsets cannot consume the action");
+    deliver(host, A, packet);
+    deliver(host, A, packet);
+    auto contacts = host.take_enemy_hits();
+    require(contacts.size() == 1 && contacts.front().hit.sample == request.sample &&
+            contacts.front().item == 4396 && contacts.front().damage == 30,
+            "one admitted contact keeps the signed offset, with item and base power derived by the host");
+}
+
 void validates_enemy_hit_intents() {
     Network net{A};
     auto& host = net.sessions[Host];
@@ -7671,6 +7702,7 @@ int main() {
     keeps_reg_flight_moving(A);
     shares_companion_carry(Host);
     shares_companion_carry(A);
+    validates_melee_sample();
     validates_enemy_hit_intents();
     routes_large_body_contacts();
     deep_ozen_challenge();

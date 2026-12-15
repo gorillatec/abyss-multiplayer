@@ -4263,6 +4263,12 @@ bool Session::submit_enemy_hit(EnemyHit hit) {
     append(bytes, enemy_feed_.revision);
     append(bytes, hit.enemy);
     append(bytes, hit.attack);
+    if (hit.sample) {
+        for (auto value : *hit.sample) {
+            if (std::abs(int(value)) > 275) return false;
+            append(bytes, static_cast<std::uint16_t>(value));
+        }
+    }
     if (!send_map_event(host_peer_, std::move(bytes))) return false;
     submitted_enemy_attack_ = hit.attack;
     if (unconfirmed_hits_.size() == MaxPendingEnemyDamage) unconfirmed_hits_.pop_front();
@@ -4283,10 +4289,16 @@ void Session::receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* b
     if (!reader.read(epoch) || epoch != guest.presence.epoch || !reader.read(revision) || !revision ||
         (revision != guest.first_enemy_revision && !newer_epoch(revision, guest.first_enemy_revision)) ||
         (revision != guest.enemy_revision && !newer_epoch(guest.enemy_revision, revision)) ||
-        !reader.read(hit.enemy) || !hit.enemy || !reader.read(hit.attack) || !reader.empty() ||
+        !reader.read(hit.enemy) || !hit.enemy || !reader.read(hit.attack) ||
         !newer_epoch(hit.attack, guest.last_enemy_attack) || hit.attack != guest.latest_action ||
         !guest.presence.action_animation || guest.presence.action_animation->instance != hit.attack) {
         return;
+    }
+    if (!reader.empty()) {
+        for (auto& value : hit.sample.emplace()) {
+            if (!reader.read(value) || std::abs(int(value)) > 275) return;
+        }
+        if (!reader.empty()) return;
     }
     const auto damage = stock_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get());
     const auto enemy = std::find_if(enemy_feed_.view.enemies.begin(), enemy_feed_.view.enemies.end(),
@@ -4297,7 +4309,9 @@ void Session::receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* b
         if (loot_distance_squared(guest.presence.pose, enemy->pose) > limit * limit) return;
     } else if (!in_melee_reach(guest.presence.pose, enemy->pose, 375.0f)) return;
     const bool machete = guest.presence.action_animation->asset.find("/Machete/") != std::string::npos;
-    enemy_hits_.push_back({peer, local_.map, hit, guest.presence.pose, damage, guest.appearance, machete});
+    const auto item = stock_melee_item_id(guest.presence.held_item.get());
+    enemy_hits_.push_back({peer, local_.map, hit, guest.presence.pose, damage, guest.appearance, machete,
+                           static_cast<std::uint16_t>(item)});
     guest.last_enemy_attack = hit.attack;
     guest.enemy_hit_at = now_ms_;
 }
@@ -5896,25 +5910,29 @@ std::vector<RemotePlayer> Session::visible_remotes() const {
     if (!local_.map) {
         return players;
     }
-    const auto alive = [this](PeerId peer) {
+    const auto combat_health = [this](PeerId peer) -> const PlayerHealth* {
         const auto health = peer_health_.find(peer);
-        return health == peer_health_.end() || health->second.current > 0.0f;
+        return health == peer_health_.end() ? nullptr : &health->second;
     };
     for (const auto& [peer, guest] : guests_) {
         if (guest.presence.map == local_.map) {
+            const auto* hp = combat_health(peer);
             players.push_back({peer, local_.map, guest.presence.pose, guest.appearance, guest.presence.sequence,
                                guest.presence.appearance_assets, guest.presence.held_item,
                                guest.presence.action_animation, guest.presence.effects, guest.presence.locomotion_animation,
-                               alive(peer), !guards_.count(peer) && guest.presence.campaign == local_.campaign ?
-                                   guest.presence.companions : CompanionRoster{}, guest.presence.crawl_at_middle_waist});
+                               !hp || hp->current > 0.f, !guards_.count(peer) && guest.presence.campaign == local_.campaign ?
+                                   guest.presence.companions : CompanionRoster{}, guest.presence.crawl_at_middle_waist,
+                               hp ? hp->maximum : 0.f});
         }
     }
     for (const auto& [peer, presence] : replicas_) {
         if (presence.map == local_.map) {
+            const auto* hp = combat_health(peer);
             players.push_back({peer, local_.map, presence.pose, presence.epoch, presence.sequence,
                                presence.appearance_assets, presence.held_item, presence.action_animation,
-                               presence.effects, presence.locomotion_animation, alive(peer),
-                               guards_.count(peer) ? CompanionRoster{} : presence.companions, presence.crawl_at_middle_waist});
+                               presence.effects, presence.locomotion_animation, !hp || hp->current > 0.f,
+                               guards_.count(peer) ? CompanionRoster{} : presence.companions, presence.crawl_at_middle_waist,
+                               hp ? hp->maximum : 0.f});
         }
     }
     return players;

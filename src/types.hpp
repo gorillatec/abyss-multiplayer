@@ -755,6 +755,7 @@ struct EnemyView {
 struct EnemyHit {
     std::uint32_t enemy{}; ///< Identity from the current host roster.
     std::uint32_t attack{}; ///< Identity of the guest's active reliable action.
+    std::optional<std::array<std::int16_t, 3>> sample{}; ///< Swing offset in cm. Only the host can resolve a collision.
 };
 
 /// The host reconstructs these inputs after accepting a hit from the authenticated peer.
@@ -766,6 +767,7 @@ struct GuestEnemyHit {
     float damage{}; ///< Base offense selected on the host from the supported stock weapon.
     std::uint32_t appearance{}; ///< Host-issued lifetime of this guest's current appearance.
     bool machete{}; ///< Weapon family validated against the active stock swing.
+    std::uint16_t item{}; ///< Reconstructed on the owner from the previously admitted grip.
 };
 
 /// A stock hit against another player or one specific member of their party.
@@ -910,16 +912,17 @@ struct StockProjectileEvent {
 };
 
 /// Cosmetic evidence from a stock actor or a verified mining interaction.
-enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine };
+enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine, spinner };
 inline constexpr std::size_t MaxSceneCues = 32;
 struct SceneCue {
     SceneCueKind kind{};
     MapId map{};
-    Pose position{}; // Only the origin is transmitted. Rotation and animation come from local assets.
+    Pose position{}; // Detached rings also carry the stock world-space yaw.
     std::uint16_t node{};
     std::uint8_t stage{};
     PeerId peer{}; // The host binds the following values to the sender's current visit.
     std::uint32_t appearance{}, generation{}, serial{};
+    std::uint32_t enemy{}; // Spinner roster ID. Stage selects regular, ice or fire (0..2).
 };
 
 /// One native throw. Only its launch carries the observed mesh and motion. Bounces carry only a corrected pose.
@@ -1642,6 +1645,7 @@ struct RemotePlayer {
     bool combat_alive{true}; ///< Derived from authenticated health already sent for this peer.
     CompanionRoster companions{}; ///< Stock supporters from this exact authenticated appearance.
     bool crawl_at_middle_waist{}; ///< The stock crawl retained the low-walk capsule.
+    float combat_maximum{}; ///< Latest authenticated health cap. Zero means unavailable.
 };
 
 } // namespace abyss

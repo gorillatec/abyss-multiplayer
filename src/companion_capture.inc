@@ -389,6 +389,27 @@ public:
         return usable(actor) && owned_slot(actor) == static_cast<std::size_t>(slot - 1) ? actor : nullptr;
     }
 
+    /// Only the current local supporter may drop its own stale TargetActor between actions.
+    /// Let the stock tree select the next target. Never substitute a cosmetic replica.
+    void release_parked_targets(AActor* player, UWorld* world, const GuestEnemyView& view, ULONGLONG now) const {
+        if (owner_ != player || world_ != world || !view.count() || next_sample_ != now + SampleInterval) return;
+        for (std::size_t i = 0; i < roster_.size(); ++i) {
+            const auto& row = roster_[i];
+            if (!row.instance || !row.capsule) continue;
+            const auto slot = static_cast<std::uint8_t>(i + 1);
+            auto* ally = party_pawn(slot, row.instance);
+            if (!ally || ally->GetWorld() != world || borrowed(ally) ||
+                enemy_flag(ally, L"bIsDisabled") != false || enemy_flag(ally, L"bHidden") != false) continue;
+            auto* ai = object_field(ally, L"Controller");
+            if (!ai || ai->GetWorld() != world || object_field(ai, L"Pawn") != ally) continue;
+            auto* target = PlayerZeroEnemyTargets::blackboard_target(ai).value_or(nullptr);
+            if (!view.parked_target(target, world) || !PlayerZeroEnemyTargets::between_attacks(ally)) continue;
+            if (party_pawn(slot, row.instance) == ally && object_field(ally, L"Controller") == ai &&
+                object_field(ai, L"Pawn") == ally && PlayerZeroEnemyTargets::blackboard_target(ai) == target)
+                PlayerZeroEnemyTargets::blackboard_target(ai, nullptr, true);
+        }
+    }
+
     /// Retains a verified stock hit at the actual contact, expressed relative to the local mesh origin.
     void observe_damage(AActor* victim, const std::array<float, 3>& point, const std::array<float, 3>& normal,
                         ULONGLONG now) {

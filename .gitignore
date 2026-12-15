@@ -4,3 +4,6 @@
 /tests/build/
 /tests/temp/
 /tests/local-playtest/
+/tests/combat_test/results/
+/tests/combat_test/local.json
+/tests/combat_test/__pycache__/

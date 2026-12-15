@@ -4677,6 +4677,12 @@ public:
             }
         }
         if (!contact.hit.enemy) return std::nullopt;
+        const auto source = actor_pose(player);
+        const std::array offset{center[0]-source.x, center[1]-source.y, center[2]-source.z};
+        if (std::hypot(offset[0],offset[1],offset[2]) <= 275.f) {
+            auto& sample = contact.hit.sample.emplace();
+            for (unsigned i=0; i<3; ++i) sample[i] = static_cast<std::int16_t>(std::lround(offset[i]));
+        }
         if (normal == std::array<float, 3>{}) {
             const auto owner = actor_pose(player); // A sample inside the body points back toward the attacker.
             normal = {owner.x - contact.point[0], owner.y - contact.point[1], owner.z - contact.point[2]};
@@ -4882,8 +4888,11 @@ public:
             std::abs(yaw) < 0.1f && std::abs(pitch_delta) < 0.1f && std::abs(roll_delta) < 0.1f) {
             return;
         }
+        // Smooth small corrections, but never leave a fast turn more than six degrees
+        // behind the latest host sample. Predicting past it would turn after an attack ends.
+        const float remaining = std::clamp(yaw * (1.f - blend), -6.f, 6.f);
         const Pose pose{std::lerp(current.x, target.x, blend), std::lerp(current.y, target.y, blend),
-                        std::lerp(current.z, target.z, blend), current.yaw + yaw * blend};
+                        std::lerp(current.z, target.z, blend), current.yaw + yaw - remaining};
         const float pitch = replica.pitch + pitch_delta * blend, roll = replica.roll + roll_delta * blend;
         if (set_pose(actor, pose, pitch, roll)) {
             replica.pose = pose;
@@ -5786,6 +5795,7 @@ std::optional<bool> checkpoint_player_tag(AActor* actor, const wchar_t* name);
 #include "companion_guard.inc"
 #include "player_reflections.inc"
 #include "player_checkpoint_native.inc"
+#include "enemy_melee_result.inc"
 #include "shared_loot_animation.inc"
 #include "player_colors.inc"
 #include "player_checkpoint_live.inc"
@@ -8725,7 +8735,7 @@ struct GameBridge::Impl {
                 const std::lock_guard lock(mailbox);
                 if (outgoing_cues.size() < MaxSceneCues) outgoing_cues.push_back(cue);
             };
-            encounter_effects.update(world, map, hosting, now, emit);
+            encounter_effects.update(world, map, hosting, now, enemy_mirror, emit);
             loot_native.update_impacts(world, map, now, emit);
             for (const auto& event : effects) {
                 if (event.cue.map == map && event.cue.generation == authority.generation && pending_cues.size() < MaxSceneCues)
@@ -8740,7 +8750,11 @@ struct GameBridge::Impl {
                 if (cue.kind != SceneCueKind::mine && (authority.capture || authority.remote != cue.peer)) return true;
                 if (!budget.take(ReplicaBudget::pickup)) return false;
                 if (cue.kind == SceneCueKind::mine) return loot_native.show_mining(cue, world, now);
-                encounter_effects.show(actor, cue, now);
+                if (cue.kind == SceneCueKind::spinner) {
+                    auto* replica = enemy_mirror.visual_enemy(cue.enemy, world);
+                    if (!replica) return false; // Keep the existing short queue deadline while the body loads.
+                    EncounterEffects::show_ring(replica, cue);
+                } else encounter_effects.show(actor, cue, now);
                 return true;
             });
         }
@@ -8804,6 +8818,8 @@ struct GameBridge::Impl {
         const auto previous_spawners = guest_enemy_view.spawner_count();
         guest_enemy_view.update(actor, world, shared_world || static_cast<bool>(authority.remote),
                                 guest_reports_stock_spawns.load(), now);
+        if (publish && party_contact && shared_world && host && authority.remote == host && !authority.capture)
+            companion_capture.release_parked_targets(actor, world, guest_enemy_view, now);
         if (shared_world) {
             const auto notices = take_guest_spawn_notices(pose);
             if (!notices.empty()) {
@@ -9126,7 +9142,10 @@ struct GameBridge::Impl {
                 const auto blood_asset = stock_enemy_blood_asset(enemy); // Read before a lethal hit can retire the actor.
                 const auto blood = static_cast<std::uint8_t>(!blood_asset.empty());
                 const auto confirmed_cue = cue_asset.empty() ? std::uint8_t{} : cue;
-                if (apply_enemy_hit(enemy, companion, hit, contact)) {
+                auto resolved = hit;
+                resolved.damage = resolved_melee_damage(enemy, companion, hit);
+                if (usable(enemy) && (!companion || usable(companion)) &&
+                    apply_enemy_hit(enemy, companion, resolved, contact)) {
                     next_enemy_capture = 0;
                     PlayerZeroEnemyTargets::alert_splitjaw(enemy, companion, world);
                     const SharedHitEffect effect{map, hit.hit.enemy, contact.point, stock_blood_rotation(contact.normal), confirmed_cue, blood, 1};

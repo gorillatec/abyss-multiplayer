@@ -1028,6 +1028,16 @@ class GuestEnemyView {
     }
 
 public:
+    /// Only a native enemy hidden by this view. Scripted hides and visible handoff meshes stay untouched.
+    bool parked_target(AActor* actor, UWorld* world) const {
+        if (!world || world != world_ || !usable(actor) || actor->GetWorld() != world ||
+            actor->GetActorEnableCollision() || enemy_flag(actor, L"bHidden") != true) return false;
+        return std::ranges::any_of(saved_, [actor](const Saved& saved) {
+            return !saved.hidden && !saved.stand_in && saved.actor.Get() == actor &&
+                   same_controller(saved, actor, object_field(actor, L"Controller"));
+        });
+    }
+
     /// Only a former owner may associate its native pawn with this exact network ID.
     void retain_mesh(UWorld* world, FWeakObjectPtr actor, const EnemyVisual& row, ULONGLONG now) {
         world_ = world;

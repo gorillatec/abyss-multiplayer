@@ -59,6 +59,7 @@ bool party_target_key(UObject* service, UClass* type, const wchar_t* selector_na
 /// Lends audited player-zero enemies the authenticated stock guest pawn as an attack target.
 class PlayerZeroEnemyTargets {
     friend class PvpSupporters; // Share the checked, per-controller TargetActor accessors.
+    friend class CompanionCapture; // Release a stale local supporter key using the same checked accessor.
     static constexpr auto Board = L"/Script/MadeInAbyss.MIAAIBlackboard";
     static constexpr float CandidateRadius = 2000.0f; // Broad phase only. Stock attack rules still apply.
     static constexpr auto Checkpoint =

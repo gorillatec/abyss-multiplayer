@@ -40,16 +40,28 @@ void Session::receive_scene_cue(PeerId sender, const std::uint8_t* bytes, std::s
     if (!reader.scalar(cue.position.x, CoordinateLimit) || !reader.scalar(cue.position.y, CoordinateLimit) ||
         !reader.scalar(cue.position.z, CoordinateLimit)) return;
     if (cue.kind == SceneCueKind::mine && (!reader.read(cue.node) || !reader.read(cue.stage))) return;
+    if (cue.kind == SceneCueKind::spinner && (!reader.read(cue.enemy) || !reader.read(cue.stage) ||
+        (!cue.stage && !reader.scalar(cue.position.yaw, YawLimit)))) return;
     if (reader.empty()) route_scene_cue(*source, cue);
 }
 
 bool Session::route_scene_cue(Presence& source, const SceneCue& cue) {
     if (source.map != cue.map || !newer_epoch(cue.serial, source.last_cue) || !valid_sample(cue.position) ||
-        (cue.kind != SceneCueKind::roar && cue.kind != SceneCueKind::blast && cue.kind != SceneCueKind::mine)) return false;
+        (cue.kind != SceneCueKind::roar && cue.kind != SceneCueKind::blast &&
+         cue.kind != SceneCueKind::mine && cue.kind != SceneCueKind::spinner)) return false;
     const bool mining = cue.kind == SceneCueKind::mine;
     if (mining && (!cue.node || cue.node >= GlassRockIndexBit || !cue.stage || cue.stage > 8)) return false;
     const bool host = role_ == SessionRole::host;
     const bool local = cue.peer == local_id_;
+    if (cue.kind == SceneCueKind::spinner) {
+        // Ring creation is exclusive to the lobby host, even during a map handoff.
+        constexpr std::string_view body = "/Game/MadeInAbyss/Enemies/1280Kame/Meshes/SK_1280_Body.SK_1280_Body";
+        if ((host ? !local : cue.peer != host_peer_) || !cue.enemy || cue.stage > 2 || cue.generation ||
+            enemy_feed_.view.map != cue.map ||
+            std::none_of(enemy_feed_.view.enemies.begin(), enemy_feed_.view.enemies.end(), [&](const auto& row) {
+                return row.id == cue.enemy && row.mesh == body && row.health.current > 0;
+            })) return false;
+    }
     if (host) {
         const auto found = enemy_maps_.find({source.campaign, source.map});
         if (found == enemy_maps_.end() || found->second.retrying || found->second.handoff) return false;
@@ -81,7 +93,11 @@ bool Session::route_scene_cue(Presence& source, const SceneCue& cue) {
             append(bytes, cue.appearance);
         }
         for (const float n : {cue.position.x, cue.position.y, cue.position.z}) append_scalar(bytes, n);
-        if (mining) {
+        if (cue.kind == SceneCueKind::spinner) {
+            append(bytes, cue.enemy);
+            append(bytes, cue.stage);
+            if (!cue.stage) append_scalar(bytes, cue.position.yaw);
+        } else if (mining) {
             append(bytes, cue.node);
             append(bytes, cue.stage);
         }

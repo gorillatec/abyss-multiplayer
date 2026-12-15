@@ -460,8 +460,63 @@ class EnemyGuestTargetLease {
         return !result->GetPropertyValueInContainer(frame.data());
     }
 
+    /// A sequence pawn starts with level-one base stats. Match only an exact
+    /// retail life row; the player supplies neither damage nor a defense value.
+    static bool prepare_proxy_vitals(AActor* target, float maximum) {
+        // DT_LvParameter has 99 distinct life values. The index only selects a
+        // candidate. The live SDK result must independently match the peer.
+        if (!(maximum > 100.f && maximum <= 688.f)) return true;
+        const auto level = 1 + static_cast<int>((maximum - 100.f) / 6.f);
+        if (maximum != 100.f + 6.f * (level - 1)) return true;
+        auto* status = status_manager(target);
+        auto* row = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.MIALvParameter"));
+        auto* db = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
+        auto* fn = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetLvParameter", 2, 64, true);
+        if (!status || status->GetOuterPrivate() != target || !usable(row) || !usable(db) ||
+            !fn || fn->GetOuterPrivate() != db->GetClassPrivate()) return true;
+        const int size = row->GetStructureSize();
+        auto* input = scalar(fn, L"Lv", L"IntProperty", sizeof(int), fn->GetParmsSize());
+        auto* result = scalar(fn, L"ReturnValue", L"StructProperty", size, fn->GetParmsSize());
+        auto* param = scalar(status, L"Parameter", L"StructProperty", size, status->GetClassPrivate()->GetPropertiesSize());
+        auto* life = scalar(row, L"Life", L"FloatProperty", sizeof(float), size);
+        auto* defense = scalar(row, L"Defensive", L"FloatProperty", sizeof(float), size);
+        auto* offense = scalar(row, L"Offensive", L"FloatProperty", sizeof(float), size);
+        if (!input || !result || !param || !life || !defense || !offense ||
+            static_cast<FStructProperty*>(result)->GetStruct().Get() != row ||
+            static_cast<FStructProperty*>(param)->GetStruct().Get() != row) return true;
+        alignas(16) std::array<std::byte, 64> args{};
+        *input->ContainerPtrToValuePtr<int>(args.data()) = level;
+        db->ProcessEvent(fn, args.data());
+        auto* stock = result->ContainerPtrToValuePtr<void>(args.data());
+        const float armor = *defense->ContainerPtrToValuePtr<float>(stock);
+        const float power = *offense->ContainerPtrToValuePtr<float>(stock);
+        if (!(power > 0.f && power <= 1000.f)) return true;
+        if (*life->ContainerPtrToValuePtr<float>(stock) != maximum || !(armor >= 0.f && armor <= 1000.f)) return true;
+        const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+        if (!hp || *hp <= 0.f || *hp >= maximum || status_manager(target) != status) return true;
+        auto* current = param->ContainerPtrToValuePtr<void>(status);
+        auto& cap = *life->ContainerPtrToValuePtr<float>(current);
+        auto& base = *defense->ContainerPtrToValuePtr<float>(current);
+        // Never alter a partially initialized, modified or already levelled character.
+        auto& attack = *offense->ContainerPtrToValuePtr<float>(current);
+        if (cap != 100.f || base != 20.f || attack != 50.f || *hp != cap) return true;
+        attack = power;
+        cap = maximum;
+        base = armor;
+        if (native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetMaxHealth") != maximum) {
+            if (!usable(target) || status_manager(target) != status) return false;
+            cap = 100.f;
+            base = 20.f;
+            attack = 50.f;
+            return true;
+        }
+        // Before Party admission only. A failed native readback retires this private pawn.
+        return recover_life(status, maximum - *hp) && usable(target) && status_manager(target) == status &&
+               native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth") == maximum;
+    }
+
     /// Uses one exact deferred stock construction and rejects occupied placement.
-    AActor* spawn(AActor* host, UWorld* world, Pose pose, float floor) {
+    AActor* spawn(AActor* host, UWorld* world, Pose pose, float floor, float maximum) {
         admission_stage_ = "safe guest position";
         if (!safe_position(pose, floor)) return nullptr;
         admission_stage_ = "stock host animation";
@@ -534,6 +589,8 @@ class EnemyGuestTargetLease {
         if (!independent_storage(target, host, true)) return nullptr;
         admission_stage_ = "unpossessed guest pawn";
         if (object_field(target, L"Controller")) return nullptr;
+        admission_stage_ = "private guest stats";
+        if (!prepare_proxy_vitals(target, maximum) || !usable(target) || pawn_.Get() != target) return nullptr;
         admission_stage_ = "stock capsule or health";
         const auto hp = native_float(target, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
         if (!target->GetActorEnableCollision() || !stock_capsule(target) || !enemy_flag(target, L"bCanBeDamaged").value_or(false) ||
@@ -806,7 +863,7 @@ class EnemyGuestTargetLease {
         state_ = State::retiring; // Retain responsibility for any pawn even if later readiness fails.
         auto placement = peer.pose;
         if (retry_placement) placement.z += RetryClearance;
-        auto* target = spawn(host, world, placement, floor);
+        auto* target = spawn(host, world, placement, floor, peer.combat_maximum);
         if (target) admission_stage_ = "stock item ownership";
         if (target && hide_owned_items(target, host)) {
             admission_stage_ = "host capsule movement ignore";

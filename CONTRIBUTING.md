@@ -51,4 +51,12 @@ cmake --build tests/build --config Release
 ctest --test-dir tests/build -C Release --output-on-failure
 ```
 
+For offline combat catalogue validation and Python regressions, see [the combat runner](tests/combat_test/README.md). Those offline commands require no game installation or local configuration. Optional asset audit rebuilds need your own retail extraction. See [test prerequisites](tests/README.md) for the paired launcher and other probes.
+
 Use copied saves for in-game testing. Follow the [manual playtest checklist](tests/manual.md) for Steam invites, map changes, and shared gameplay. Larger groups still need live testing.
+
+## Before sharing
+
+Review `git diff --cached` and run `python -B tests/check_public.py` to screen the Git index. Add `--since origin/main` before pushing to check new commits and their email metadata too. Check your Git author name separately. GitHub offers a [no-reply address](https://docs.github.com/en/account-and-profile/reference/email-addresses-reference) for public commits.
+
+Keep personal details, local paths, credentials, copied saves and raw test results private. Use relative paths or configuration placeholders in examples. The check covers common patterns only. Review release archives, crash reports and screenshots separately before sharing.

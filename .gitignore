@@ -6,4 +6,22 @@
 /tests/local-playtest/
 /tests/combat_test/results/
 /tests/combat_test/local.json
-/tests/combat_test/__pycache__/
+
+# Local settings, credentials and game evidence
+.env
+.env.*
+!.env.example
+*.local.json
+*.key
+*.pem
+*.pfx
+*.p12
+*.sav
+*.log
+*.dmp
+*.pdb
+__pycache__/
+.vs/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/

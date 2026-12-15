@@ -28,7 +28,7 @@ On older releases, **F6** opens Steam invites directly.
 
 If the game crashes on startup, check that `UE4SS.log` shows `MemberVariableLayout.ini loaded`. If UE4SS uses a custom working directory, put the INI there.
 
-[Report a bug](https://github.com/gorillatec/abyss-multiplayer/issues/new) with the map, your mod and UE4SS versions, whether you were hosting or joining, and what happened. The mod log is in `Mods\AbyssMultiplayer\multiplayer.log`.
+[Report a bug](https://github.com/gorillatec/abyss-multiplayer/issues/new) with the map, your mod and UE4SS versions, whether you were hosting or joining, and what happened. The mod log is in `Mods\AbyssMultiplayer\multiplayer.log`. Before sharing a log, remove account identifiers, player names and local paths. Share only the relevant excerpt and keep saves and credentials private.
 
 ## Contributing
 

@@ -295,14 +295,14 @@ def check(vs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outputs", type=Path, help="Folder with the SDK and Data Toolkit")
-    parser.add_argument("--cooked", type=Path, default=ROOT / "tests/temp/creatures-129/cooked/MadeInAbyss-BSFD/Content/MadeInAbyss")
+    parser.add_argument("--cooked", type=Path, help="Retail parse folder containing Maps and Core")
     parser.add_argument("--vs", type=Path, help="VS 2022 root if outside an x64 developer shell")
     parser.add_argument("--check", action="store_true", help="Recheck native routes against saved CSV fields")
     args = parser.parse_args()
     if args.check:
         return check(args.vs)
-    if not args.outputs:
-        parser.error("--outputs is required to regenerate the placement inventory")
+    if not args.outputs or not args.cooked:
+        parser.error("--outputs and --cooked are required to regenerate the placement inventory")
     catalog = args.outputs / "MadeInAbyssDataToolkit/exports/game.sqlite"
     db = sqlite3.connect(catalog.resolve().as_uri() + "?mode=ro", uri=True)
     db.execute("pragma temp_store=memory")

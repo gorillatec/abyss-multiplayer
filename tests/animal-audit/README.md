@@ -61,6 +61,8 @@ cmake -S tests/animal-audit -B tests/temp/creature-checks -G "Visual Studio 17 2
 cmake --build tests/temp/creature-checks --config Release
 ```
 
+The committed tables and `--check` command work without archived development logs. Full regeneration requires a matching local retail extraction and exporter output; those game files and the original observation archives are not distributed here. Historical run labels in the CSVs identify provenance, not downloadable prerequisites.
+
 To regenerate the reports, set `$outputs` to the folder containing MadeInAbyssModdingKit and MadeInAbyssDataToolkit. Set `$cooked` to the CueExporter parse folder containing MadeInAbyss-BSFD. Use the effective retail packages for Core, Enemies, Fishes, affected map sublevels, stock skeletons and sound banks. The SDK and extracted game files stay local.
 
 ```powershell

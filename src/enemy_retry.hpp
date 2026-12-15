@@ -4,13 +4,14 @@
 
 namespace abyss {
 
-/// One living animal observed when its map owner died. Only copied values survive a map reload.
+/// One living animal retained across a retry or ownership change.
 struct EnemyRetryRecord {
     EnemyVisual enemy;
     Pose actor_pose; ///< Native pawn origin, independent of the displayed skeletal mesh offset.
     std::wstring placement; ///< Exact cooked spawner path, including its streamed level.
     std::wstring enemy_class; ///< Exact stock Blueprint, including variants sharing the same mesh.
     bool original_present{}; ///< A surviving native pawn keeps its claim even while hidden.
+    bool imported{}; ///< An incoming placement is a private binding candidate until a live pawn claims it.
 };
 
 /// Only an exact, locally available class with a corresponding size row can replace a survivor.
@@ -27,18 +28,17 @@ std::optional<std::uint8_t> retry_spawn_index(int classes, int sizes, std::uint8
     return {};
 }
 
-/// Publish the same unmatched residents that the temporary owner draws. Only a live binding,
-/// a confirmed death or leaving the map ends the hold, regardless of how long streaming takes.
+/// A local death has a short display grace. Keep the saved records for later native binding.
 inline void retain_pending_enemies(EnemyView& view, EnemyView& pending,
-                                   const std::vector<EnemyRetryRecord>& survivors, std::size_t reserved) {
+                                   const std::vector<EnemyRetryRecord>& survivors, std::size_t reserved,
+                                   bool respawn_grace = true) {
     pending.map = view.map;
     pending.enemies.clear();
+    if (!respawn_grace) return;
     for (const auto& row : survivors) {
         if (view.enemies.size() + reserved >= MaxSharedEnemies) break;
-        if (row.original_present || !row.enemy.id || !(row.enemy.health.current > 0)) continue;
-        // Preserve the saved ID and HP for rebinding, but never publish a motionless,
-        // untargetable butterfly while its native population is absent.
-        if (row.enemy.mesh == StockMothMesh) continue;
+        if (row.imported || row.original_present || !row.enemy.id || !(row.enemy.health.current > 0) ||
+            row.enemy.mesh == StockMothMesh) continue;
         view.enemies.push_back(row.enemy);
         pending.enemies.push_back(row.enemy);
     }
@@ -73,6 +73,41 @@ inline std::optional<std::size_t> nearest_retry_enemy(const std::vector<EnemyRet
         }
     }
     return best;
+}
+
+/// Hail Jail and Water Crystals each have a single resident lottery for this species.
+struct ResidentLottery {
+    std::size_t survivor;
+    std::int32_t group;
+    bool check_stop;
+};
+
+inline std::optional<ResidentLottery> resident_lottery_retry(const std::vector<EnemyRetryRecord>& records,
+    std::wstring_view site, std::wstring_view type, std::string_view mesh) {
+    constexpr std::wstring_view jail = L"/Game/MadeInAbyss/Maps/41/Enemies/M41_Enemies.M41_Enemies:PersistentLevel.Spawn_Kani_";
+    constexpr std::wstring_view first = L"/Game/MadeInAbyss/Maps/42/Enemies/M42_Enemies.M42_Enemies:PersistentLevel.Spawn_LearfySeaDragon_";
+    constexpr std::wstring_view second = L"/Game/MadeInAbyss/Maps/43/Enemies/M43_Enemies.M43_Enemies:PersistentLevel.Spawn_LearfySeaDragon_";
+    if (site.empty()) return {};
+    const auto prefix = site.substr(0, site.size() - 1);
+    const bool crab = prefix == jail;
+    if (crab) {
+        if (type != L"/Game/MadeInAbyss/Enemies/1300Takaashigani/AI/BP_1300Takaashigani.BP_1300Takaashigani_C" ||
+            mesh != "/Game/MadeInAbyss/Enemies/1300Takaashigani/Meshes/SK_1300_Body.SK_1300_Body") return {};
+    } else if ((prefix != first && prefix != second) ||
+        type != L"/Game/MadeInAbyss/Enemies/1310LeafySeadragon/AI/BP_1310LeafySeadragon.BP_1310LeafySeadragon_C" ||
+        mesh != "/Game/MadeInAbyss/Enemies/1310LeafySeadragon/Meshes/SK_1310_Body.SK_1310_Body") return {};
+    const auto last = crab ? L'C' : L'B';
+    if (site.back() < L'A' || site.back() > last) return {};
+    std::optional<ResidentLottery> match;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& row = records[i];
+        if (row.enemy_class != type || !row.enemy.id || !(row.enemy.health.current > 0)) continue;
+        if (match || !row.imported || row.original_present || row.enemy.mesh != mesh || row.enemy.moth_variant != MothVariant{} ||
+            row.placement.size() != site.size() || std::wstring_view(row.placement).substr(0, prefix.size()) != prefix ||
+            row.placement.back() == site.back() || row.placement.back() < L'A' || row.placement.back() > last) return {};
+        match = ResidentLottery{i, crab ? 1 : 0, !crab};
+    }
+    return match;
 }
 
 /// A lottery can retire the losing site or, in Deep's tutorial, both sites. Reuse an

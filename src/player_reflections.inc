@@ -156,12 +156,7 @@ public:
                         }
                     }
                 };
-                for (const auto& [peer, proxy] : proxies) {
-                    add_mesh(proxy.actor, L"SkeletalMeshComponent");
-                    for (const auto& part : proxy.parts) add_mesh(part, L"SkeletalMeshComponent");
-                    add_mesh(proxy.held_actor, proxy.held_item && proxy.held_item->skeletal ?
-                             L"SkeletalMeshComponent" : L"StaticMeshComponent");
-                }
+                for (const auto& [peer, proxy] : proxies) visit_party_meshes(proxy, add_mesh);
                 companions.visit_mesh_actors(add_mesh);
             }
             reconcile(capture, *list, *wanted);

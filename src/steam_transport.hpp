@@ -1,6 +1,7 @@
 #pragma once
 
 #include "public_lobby.hpp"
+#include "server_save_game.hpp"
 #include "types.hpp"
 
 #include <cstddef>
@@ -45,7 +46,7 @@ public:
     /// Creates a lobby with the chosen visibility or reopens the current host's invite dialog.
     bool host_or_invite(bool show_invites = true, std::string_view name = {},
                         bool public_lobby = false, bool pvp = false, std::uint64_t server_id = 0,
-                        Campaign campaign = Campaign::deep);
+                        Campaign campaign = Campaign::deep, ServerRoutes routes = {});
     /// Reports a recent invitation for this app. Lobby admission verifies protocol and owner.
     PeerId pending_invite_lobby() const;
     /// Accepts only the invitation displayed when the player pressed Join Invite.
@@ -76,6 +77,8 @@ public:
     std::uint64_t lobby_server_id() const;
     /// Selects the stock campaign before the guest loads its isolated save.
     Campaign lobby_campaign() const;
+    /// Immutable Deep layouts, read only after validating Steam's original lobby owner.
+    ServerRoutes lobby_routes() const;
 
     /// Ends this client's participation in the current session.
     void leave();

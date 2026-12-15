@@ -29,6 +29,11 @@ constexpr StockProjectileVisual StockProjectileVisuals[] = {
      "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumLoop.PS_Ene1190_SputumLoop",
      "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1190_SputumHit.PS_Ene1190_SputumHit",
      "/Game/MadeInAbyss/Effects/Enemy/1190/PS_Ene1090_Sputum.PS_Ene1090_Sputum"},
+    {StockProjectileKind::tidal_ice,
+     L"/Game/MadeInAbyss/Enemies/1310LeafySeadragon/Blueprints/BP_Ene1310_IceBlock.BP_Ene1310_IceBlock_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1310/PS_Ene1310_Attack1_IceBlock.PS_Ene1310_Attack1_IceBlock",
+     "/Game/MadeInAbyss/Effects/Enemy/1310/PS_Ene1310_Attack1_IceBlock_Hit.PS_Ene1310_Attack1_IceBlock_Hit",
+     "/Game/MadeInAbyss/Effects/Enemy/1310/PS_Ene1310_Attack1_IceBlock_Time_Out.PS_Ene1310_Attack1_IceBlock_Time_Out"},
     {StockProjectileKind::silkfang_strand,
      L"/Game/MadeInAbyss/Enemies/1070Gokouge/Blueprints/BP_Ene1070_String.BP_Ene1070_String_C",
      "/Game/MadeInAbyss/Effects/Enemy/1070/PS_Ene1070_String.PS_Ene1070_String",
@@ -71,6 +76,11 @@ class EnemyProjectileCapture {
         if (kind == StockProjectileKind::croaker_bubble) {
             return type.starts_with(L"/Game/MadeInAbyss/Enemies/1190Frog/AI/") &&
                    ordinary_enemy(static_cast<AActor*>(owner), world) && enemy_has_no_qte(static_cast<AActor*>(owner));
+        }
+        if (kind == StockProjectileKind::tidal_ice) {
+            return type == TidalFreezerClass &&
+                   object_field(actor, L"RefEnemy") == owner && ordinary_enemy(static_cast<AActor*>(owner), world) &&
+                   enemy_has_no_qte(static_cast<AActor*>(owner));
         }
         if (kind == StockProjectileKind::silkfang_strand) {
             return type == SilkfangClass && view_only_silkfang(static_cast<AActor*>(owner), world);
@@ -125,10 +135,11 @@ class EnemyProjectileCapture {
         if (!std::isfinite(speed) || speed <= 0.0f) return std::nullopt;
 
         const auto flight = AnimRow{actor->GetClassPrivate(), actor};
-        const bool bubble = kind == StockProjectileKind::croaker_bubble;
-        const auto duration = animation_field<float>(flight, bubble ? L"Lifetime" : L"LifeTime", L"FloatProperty");
-        const auto elapsed = bubble ? std::optional{0.f} : animation_field<float>(flight, L"StartTime", L"FloatProperty");
-        const auto range = animation_field<float>(flight, bubble ? L"MaxRange" : L"LifeRange", L"FloatProperty");
+        const bool direct = kind == StockProjectileKind::croaker_bubble || kind == StockProjectileKind::tidal_ice;
+        const auto duration = animation_field<float>(flight, direct ? L"Lifetime" : L"LifeTime", L"FloatProperty");
+        const auto elapsed = kind == StockProjectileKind::croaker_bubble ? std::optional{0.f} :
+            animation_field<float>(flight, direct ? L"CurrentLifetime" : L"StartTime", L"FloatProperty");
+        const auto range = animation_field<float>(flight, direct ? L"MaxRange" : L"LifeRange", L"FloatProperty");
         const auto origin = animation_field<std::array<float, 3>>(flight, L"StartLocation", L"StructProperty");
         const auto* visual = projectile_visual(kind);
         auto* emitter = visual ? effect_component(actor, visual->flight) : nullptr;
@@ -158,14 +169,31 @@ class EnemyProjectileCapture {
         Pose pose{point[0], point[1], point[2], location.yaw,
                   {(*velocity)[0], (*velocity)[1], (*velocity)[2]}};
         if (!finite(pose) || !std::isfinite(remaining) || remaining <= 0.0f) return std::nullopt;
-        const float limit = bubble ? 1000.f : float(MaxStockProjectileLifetimeMs);
+        const float limit = stock_flight_limit(kind);
         const auto ms = static_cast<std::uint16_t>(std::clamp(std::ceil(remaining), 1.f, limit));
         return StockProjectileSpawn{0, kind, pose, ms, 0.f, gravity_z};
+    }
+
+    /// ProjectileMovement sweeps only the root. The ice block's blocking child capsule
+    /// catches a moving local pawn, but a pose-driven visitor never sweeps back into it.
+    /// Let the native ReceiveHit resolve player contacts without changing terrain responses.
+    static void sweep_ice(AActor* actor) {
+        using Collision = RemotePlayerCollision;
+        auto* sphere = object_field(actor, L"Sphere");
+        if (!sphere || sphere->GetOuterPrivate() != actor || sphere != object_field(actor, L"RootComponent") ||
+            sphere != object_field(object_field(actor, L"ProjectileMovement"), L"UpdatedComponent") ||
+            Collision::get_enum(sphere, L"/Script/Engine.PrimitiveComponent:GetCollisionEnabled") != 0 ||
+            !Collision::set_enum(sphere, L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels",
+                                 L"NewResponse", Collision::Ignore) ||
+            Collision::player_response(sphere, Collision::Block) != Collision::Block) return;
+        Collision::set_enum(sphere, L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled", L"NewType", Collision::QueryOnly);
     }
 
     /// Reads the Silkfang trap's static beam transform and remaining stock lifetime.
     static std::optional<StockProjectileSpawn> capture(AActor* actor, StockProjectileKind kind) {
         if (!stock_owner(actor, kind)) return std::nullopt;
+        // A visitor can regain a combat pawn while a previously launched block is in flight.
+        if (kind == StockProjectileKind::tidal_ice) sweep_ice(actor);
         if (kind != StockProjectileKind::silkfang_strand) return capture_flight(actor, kind);
         auto* emitter = effect_component(actor, projectile_visual(StockProjectileKind::silkfang_strand)->flight);
         std::array<float, 3> point{}, rotation{};
@@ -197,12 +225,12 @@ public:
         const auto now = game_time_ms();
         const auto launch = capture(actor, kind);
         const auto position = launch ? launch->pose : actor_pose(actor);
-        const auto limit = kind == StockProjectileKind::silkfang_strand ? MaxStockStrandLifetimeMs : MaxStockProjectileLifetimeMs;
+        const auto limit = stock_flight_limit(kind);
         records_.push_back({identity, kind, now, now + limit + StopGrace, launch,
                             std::nullopt, {position.x, position.y, position.z}});
     }
 
-    /// Croakers disable the flight on contact but leave the empty actor alive for another 1.5 seconds.
+    /// Bubbles and ice blocks disable collision on contact before their actors are destroyed.
     void observe_end(UObject* object, UFunction* event, void* frame) {
         static const FName destroyed(L"ReceiveDestroyed", FNAME_Add);
         static const FName hit_event(L"ReceiveHit", FNAME_Add);
@@ -212,8 +240,8 @@ public:
         });
         if (row == records_.end() || row->end || !usable(object)) return;
         if (event->GetNamePrivate() == hit_event) {
-            if (!frame || row->kind != StockProjectileKind::croaker_bubble ||
-                event->GetOuterPrivate() != find(projectile_visual(StockProjectileKind::croaker_bubble)->actor) ||
+            if (!frame || (row->kind != StockProjectileKind::croaker_bubble && row->kind != StockProjectileKind::tidal_ice) ||
+                event->GetOuterPrivate() != find(projectile_visual(row->kind)->actor) ||
                 static_cast<AActor*>(object)->GetActorEnableCollision()) return;
             auto* point = scalar(event, L"HitLocation", L"StructProperty", sizeof(row->position), event->GetParmsSize());
             if (point) row->position = *point->ContainerPtrToValuePtr<std::array<float, 3>>(frame);
@@ -257,8 +285,14 @@ public:
                 row->position = {pose.x, pose.y, pose.z};
                 spawn(*row->launch);
             }
-            if (!row->end && alive && row->kind == StockProjectileKind::croaker_bubble && !actor->GetActorEnableCollision()) {
-                row->end = StockProjectileStop{0, StockProjectileEnd::vanish, terminal_position(actor).value_or(row->position)};
+            if (!row->end && alive && !actor->GetActorEnableCollision() &&
+                (row->kind == StockProjectileKind::croaker_bubble || row->kind == StockProjectileKind::tidal_ice)) {
+                const auto point = row->kind == StockProjectileKind::tidal_ice ?
+                    object_field(actor, L"ParticleSystem") : object_field(actor, L"Sphere");
+                std::array<float, 3> location{};
+                if (!point || !components(point, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", location))
+                    location = row->position;
+                row->end = StockProjectileStop{0, StockProjectileEnd::vanish, location};
             }
             if (row->end || !alive || now >= row->expires) {
                 auto terminal = row->end.value_or(StockProjectileStop{0, StockProjectileEnd::remove, row->position});

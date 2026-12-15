@@ -32,13 +32,14 @@ namespace {
 constexpr AppId_t GameAppId = 1324340;
 constexpr int VirtualPort = 146;
 constexpr char LobbyKey[] = "abyss_multiplayer_protocol";
-constexpr char LobbyVersion[] = "74"; // Stock player deaths and authoritative enemy landings.
+constexpr char LobbyVersion[] = "75"; // Shared layout, swimming fish and typed collection markers.
 constexpr char LobbyNameKey[] = "abyss_server_name"; // Display metadata owned by the active host.
 constexpr char LobbyHostKey[] = "abyss_multiplayer_host";
 constexpr char LobbyPublicKey[] = "abyss_multiplayer_public";
 constexpr char LobbyPvpKey[] = "abyss_multiplayer_pvp";
 constexpr char LobbyServerKey[] = "abyss_multiplayer_server_id";
 constexpr char LobbyCampaignKey[] = "abyss_multiplayer_campaign";
+constexpr char LobbyRoutesKey[] = "abyss_multiplayer_routes";
 constexpr int MaxPublicLobbies = 50;
 constexpr std::size_t MaxLobbyNameBytes = 128;
 constexpr int KickedReason = k_ESteamNetConnectionEnd_App_Min + 10; // Disconnected by the current host.
@@ -313,7 +314,7 @@ struct SteamTransport::Impl {
 
     /// Creates a private lobby first so it cannot be discovered before it is ready.
     bool host_or_invite(bool show_invites, std::string_view name, bool public_lobby, bool pvp,
-                        std::uint64_t server_id, Campaign campaign) {
+                        std::uint64_t server_id, Campaign campaign, ServerRoutes routes) {
         if (!initialize()) {
             return false;
         }
@@ -341,6 +342,7 @@ struct SteamTransport::Impl {
         lobby_pvp_ = pvp;
         server_on_create_ = server_id;
         campaign_on_create_ = campaign == Campaign::hello ? Campaign::hello : Campaign::deep;
+        lobby_routes_ = campaign_on_create_ == Campaign::deep ? routes : ServerRoutes{};
         name_on_create_ = name.size() <= MaxLobbyNameBytes && name.find('\0') == std::string_view::npos ? name : std::string_view{};
         discard_public_search();
         lobby_pending_ = true;
@@ -375,6 +377,8 @@ struct SteamTransport::Impl {
         lobby_ = CSteamID(signal.id);
         const auto host = std::to_string(local_id_);
         if (!matchmaking_->SetLobbyData(lobby_, LobbyHostKey, host.c_str()) ||
+            (lobby_routes_.valid() &&
+             !matchmaking_->SetLobbyData(lobby_, LobbyRoutesKey, std::to_string(lobby_routes_.pack()).c_str())) ||
             !matchmaking_->SetLobbyData(lobby_, LobbyKey, LobbyVersion) ||
             (server_on_create_ &&
              (!matchmaking_->SetLobbyData(lobby_, LobbyServerKey, std::to_string(server_on_create_).c_str()) ||
@@ -657,6 +661,18 @@ struct SteamTransport::Impl {
             close_session();
             return;
         }
+        // LobbyEnter supplies the owner's data before the authenticated socket can open a guest save.
+        const auto* routes = matchmaking_->GetLobbyData(lobby_, LobbyRoutesKey);
+        lobby_routes_ = ServerRoutes::decode(parse_id(routes));
+        const bool advertised_routes = routes && *routes;
+        lobby_server_id_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyServerKey));
+        lobby_campaign_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyCampaignKey)) == 1
+            ? Campaign::hello : Campaign::deep;
+        if ((advertised_routes || (lobby_server_id_ && lobby_campaign_ == Campaign::deep)) && !lobby_routes_.valid()) {
+            log("The Steam lobby advertised an invalid map layout.");
+            close_session();
+            return;
+        }
         SteamNetworkingIdentity identity{};
         identity.SetSteamID(CSteamID(host));
         const auto handle = sockets_->ConnectP2P(identity, VirtualPort, 0, nullptr);
@@ -665,9 +681,6 @@ struct SteamTransport::Impl {
             close_session();
             return;
         }
-        lobby_server_id_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyServerKey));
-        lobby_campaign_ = parse_id(matchmaking_->GetLobbyData(lobby_, LobbyCampaignKey)) == 1
-            ? Campaign::hello : Campaign::deep;
         role_ = TransportRole::guest;
         connections_.emplace(handle, Connection{host, ConnectionPhase::connecting});
         discard_public_search();
@@ -1009,6 +1022,7 @@ struct SteamTransport::Impl {
         public_lobby_ = false;
         lobby_server_id_ = 0;
         lobby_campaign_ = Campaign::deep;
+        lobby_routes_ = {};
         for (const auto& entry : connections_) {
             sockets_->CloseConnection(entry.first, 0, nullptr, false);
         }
@@ -1081,6 +1095,7 @@ struct SteamTransport::Impl {
     std::uint64_t lobby_server_id_{}; // World ID published by the authenticated lobby owner.
     Campaign campaign_on_create_{Campaign::deep};
     Campaign lobby_campaign_{Campaign::deep};
+    ServerRoutes lobby_routes_{};
     std::map<HSteamNetConnection, Connection> connections_;
     std::map<PeerId, PersonaLabel> personas_; // Display text for connected lobby peers.
     BanStore bans_; // Local storage shared across this host's lobbies.
@@ -1115,8 +1130,8 @@ SteamTransport::~SteamTransport() = default;
 bool SteamTransport::initialize() { return impl_->initialize(); }
 void SteamTransport::tick() { impl_->tick(); }
 bool SteamTransport::host_or_invite(bool show_invites, std::string_view name, bool public_lobby, bool pvp,
-                                    std::uint64_t server_id, Campaign campaign) {
-    return impl_->host_or_invite(show_invites, name, public_lobby, pvp, server_id, campaign);
+                                    std::uint64_t server_id, Campaign campaign, ServerRoutes routes) {
+    return impl_->host_or_invite(show_invites, name, public_lobby, pvp, server_id, campaign, routes);
 }
 
 PeerId SteamTransport::pending_invite_lobby() const { return impl_->pending_invite_lobby(); }
@@ -1139,6 +1154,7 @@ bool SteamTransport::lobby_pending() const { return impl_->lobby_pending_; }
 std::wstring SteamTransport::lobby_name() const { return impl_->lobby_name(); }
 std::uint64_t SteamTransport::lobby_server_id() const { return impl_->lobby_server_id_; }
 Campaign SteamTransport::lobby_campaign() const { return impl_->lobby_campaign_; }
+ServerRoutes SteamTransport::lobby_routes() const { return impl_->lobby_routes_; }
 void SteamTransport::leave() { impl_->leave(); }
 void SteamTransport::disconnect(PeerId peer) { impl_->disconnect(peer); }
 bool SteamTransport::peer_connected(PeerId peer) const { return impl_->peer_connected(peer); }

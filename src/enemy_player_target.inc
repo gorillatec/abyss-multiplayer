@@ -328,6 +328,31 @@ class PlayerZeroEnemyTargets {
     }
 
 public:
+    /// The stock sleeping task waits on a player-zero query before its Party service can run.
+    /// Admit a live visitor to that query only. The Blueprint owns Loop_Out and attack selection.
+    template<class Targets>
+    static bool guest_can_wake(UObject* task, UObject* controller, UWorld* world, MapId map, const Targets& guests) {
+        static const FName sleeping(L"BTTask_Sleeping_C", FNAME_Add);
+        if (!usable(task) || task->GetClassPrivate()->GetNamePrivate() != sleeping ||
+            task->GetClassPrivate() != find(L"/Game/MadeInAbyss/Core/AI/Tasks/BTTask_Sleeping.BTTask_Sleeping_C") ||
+            enemy_flag(task, L"bWeakeUp") != false || object_field(task, L"EnemyAIController") != controller) return false;
+        auto* enemy = static_cast<AActor*>(object_field(task, L"RefEnemyBase"));
+        if (!enemy || object_field(controller, L"Pawn") != enemy || object_field(enemy, L"Controller") != controller ||
+            !enemy_has_no_qte(enemy) || !PeerHealthHud::living(enemy)) return false;
+        auto* source = ordinary_enemy_spawner(enemy, world);
+        if (!source) return false;
+        const auto position = actor_pose(enemy);
+        const StockSpawnTerritory territory;
+        auto* sneak = function(L"/Script/MadeInAbyss.MIAEnemyBase:IsSneaking", 2, 24);
+        for (const auto& guest : guests.active_targets()) {
+            if (guest.map != map || guest.pawn->GetWorld() != world || !guest.pawn->GetActorEnableCollision()) continue;
+            const auto pose = actor_pose(guest.pawn);
+            if (distance(position, pose) <= CandidateRadius && territory.contains(source, pose) &&
+                !actor_predicate(enemy, sneak, L"TargetActor", guest.pawn, L"ReturnValue").value_or(true)) return true;
+        }
+        return false;
+    }
+
     /// The pursuit task reads TargetActor at NavSetup and the service can replace it during a turn.
     /// Attacks cache their own target, and the rear task initially copies the shared PlayerActor.
     template<class Targets>

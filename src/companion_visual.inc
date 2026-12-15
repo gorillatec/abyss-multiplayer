@@ -28,6 +28,7 @@ class CompanionDisplay {
         std::shared_ptr<const HeldItemAppearance> held_item{}; // Current native tool and its grip.
         ULONGLONG next_held_attempt{}; // Bounds retries when the stock tool asset is unavailable.
         RemotePlayerCollision collision; // Query-only capsule for local movement.
+        CameraFade fade;
         std::optional<CompanionCapsule> capsule{}; // Latest checked native shape.
         ULONGLONG next_collision_attempt{}; // Retries only when the stock blocker was unavailable.
         std::array<FWeakObjectPtr, static_cast<std::size_t>(MeshSlot::count)> parts;
@@ -291,7 +292,7 @@ class CompanionDisplay {
 
     /// Updates owned stock blend input only when the buffered motion changes.
     static void update(AActor* local, UWorld* world, Pose local_pose, Replica& replica,
-                       const CompanionSample& sample, ULONGLONG now, bool contact) {
+                       const CompanionSample& sample, ULONGLONG now, bool contact, const PartyCamera& camera) {
         auto* actor = static_cast<AActor*>(replica.actor.Get());
         if (!usable(actor) || actor->GetWorld() != world) return;
         if (now >= replica.renew_at) {
@@ -316,16 +317,21 @@ class CompanionDisplay {
             replica.capsule = sample.capsule;
             replica.next_collision_attempt = 0;
         }
+        auto center = replica.pose;
         if (replica.capsule) {
             const auto& shape = *replica.capsule;
-            const auto center = aligned(replica.pose, {shape.offset[0], shape.offset[1], shape.offset[2]});
+            center = aligned(replica.pose, {shape.offset[0], shape.offset[1], shape.offset[2]});
             if (!replica.collision.ready() && now >= replica.next_collision_attempt) {
                 replica.next_collision_attempt = now + 1000;
                 replica.collision.start(world, local, center, &shape);
             }
             replica.collision.update(center, local_pose, contact);
         }
+        auto* tool = replica.held_actor.Get();
+        auto* attachment = replica.attachment.held_actor.Get();
         sync_tool(replica, world, actor, sample, now);
+        fade_party_member(replica, camera, local_pose, center, now,
+                          tool != replica.held_actor.Get() || attachment != replica.attachment.held_actor.Get());
         const bool playing_action = show_action(replica, actor, sample.action_animation, now);
         sync_remote_effects(replica, sample.effects, now, true);
         if (playing_action || now < replica.retry_at) return;
@@ -369,14 +375,7 @@ public:
     template <typename Visit>
     void visit_mesh_actors(Visit visit) const {
         for (const auto& [peer, owner] : owners_) {
-            for (const auto& replica : owner.slots) {
-                visit(replica.actor, L"SkeletalMeshComponent");
-                for (const auto& part : replica.parts) visit(part, L"SkeletalMeshComponent");
-                if (replica.held_item) {
-                    visit(replica.held_actor, replica.held_item->skeletal ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
-                    if (replica.attachment.held_item) visit(replica.attachment.held_actor, L"StaticMeshComponent");
-                }
-            }
+            for (const auto& replica : owner.slots) visit_party_meshes(replica, visit);
         }
     }
 
@@ -397,7 +396,7 @@ public:
 
     /// Presents same-map stock companions independently of their player owner's render actor.
     void show(AActor* local, UWorld* world, MapId map, Pose local_pose, const std::vector<RemotePlayer>& players,
-              ULONGLONG now, GameBridge::Log log, bool contact, ReplicaBudget& budget) {
+              ULONGLONG now, GameBridge::Log log, bool contact, ReplicaBudget& budget, const PartyCamera& camera) {
         if (map_ != map || !map || !usable(world)) clear();
         if (!map || !usable(world)) return;
         map_ = map;
@@ -428,7 +427,7 @@ public:
                     replica.assets = row.assets;
                 }
                 if (!row.stock_id || !row.instance || !row.assets || !finite(row.pose)) continue;
-                if (usable(replica.actor.Get())) update(local, world, local_pose, replica, row, now, contact);
+                if (usable(replica.actor.Get())) update(local, world, local_pose, replica, row, now, contact, camera);
                 else if (now >= replica.retry_at && budget.take(ReplicaBudget::character)) {
                     replica.retry_at = now + 1500;
                     if (spawn(world, replica, row, now) && log) log("Remote stock companion visual created.");

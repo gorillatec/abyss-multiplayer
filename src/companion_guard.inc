@@ -494,7 +494,7 @@ public:
     /// Only final death retains a party here. A returning player always owns the stock slot again.
     void update(AActor* player, UWorld* world, MapId map, std::vector<RemotePlayer>& retained,
                 const std::vector<RemotePlayer>& allies, ULONGLONG now, bool owns_map, GameBridge::Log log,
-                ReplicaBudget& budget, const EnemyMirror& enemies) {
+                ReplicaBudget& budget, const EnemyMirror& enemies, const PartyCamera& camera) {
         if (player_.Get() != player || map_ != map || retained.empty()) {
             if (map_) clear();
             if (retained.empty()) return;
@@ -605,7 +605,7 @@ public:
             auto visuals = retained;
             for (auto& party : visuals) for (const auto& loan : borrowed_)
                 if (loan.peer && loan.matches(party, loan.remote_slot)) party.companions[loan.remote_slot] = {};
-            display_.show(player, world, map, local, visuals, now, log, true, budget);
-        } else display_.show(player, world, map, local, retained, now, log, true, budget);
+            display_.show(player, world, map, local, visuals, now, log, true, budget, camera);
+        } else display_.show(player, world, map, local, retained, now, log, true, budget, camera);
     }
 };

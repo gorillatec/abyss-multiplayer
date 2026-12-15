@@ -182,6 +182,9 @@ public:
     bool submit_mining_completion(const MiningCompletion& node);
     /// Hands same-map completions to the host's stock mining bridge.
     std::vector<GuestMiningCompletion> take_mining_completions();
+    /// Request a locally observed route change and consume authenticated requests on the map owner.
+    bool submit_route(const RouteRequest& request);
+    std::vector<GuestRouteRequest> take_routes();
 
     /// Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
@@ -307,6 +310,8 @@ private:
         std::optional<std::uint64_t> enemy_hit_at{}; // Retains the cooldown across map visits.
         std::uint32_t damage_serial{}; // Host-issued event order for this connected viewer.
         std::uint32_t loot_revision{}; // Latest reliable loot baseline or delta queued for this map visit.
+        std::uint32_t route_request{};
+        std::uint64_t next_route_request{};
         LootView sent_loot; // The bounded view this guest uses as its reliable delta base.
         std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
         SpawnBudget spawn_budget; // Incoming natural detection limit for the authenticated guest.
@@ -540,6 +545,9 @@ private:
     /// Validates a guest claim against the current host view and peer state.
     void receive_loot_claim(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size, bool verified_pick = false);
     void receive_mining_completion(PeerId peer, const Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    void send_routes(PeerId peer, Guest& guest);
+    void receive_routes(const std::uint8_t* bytes, std::size_t size);
+    void receive_route_request(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
     /// Applies a host grant or decline for a pending guest loot claim.
     void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
 
@@ -689,6 +697,8 @@ private:
     std::set<std::uint32_t> committed_loot_; // Distinct source IDs awarded in this map lifetime.
     std::vector<GuestLootClaim> loot_claims_; // Native host validations still pending.
     std::vector<GuestMiningCompletion> mining_completions_; // Native host validations still pending.
+    std::vector<GuestRouteRequest> route_requests_;
+    std::uint32_t route_serial_{}, route_received_{};
     std::vector<LootGrant> loot_grants_; // Verified results awaiting the guest game thread.
 
     /// Steam appearance and add-on registration lifetime of one negotiated endpoint.

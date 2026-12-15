@@ -102,7 +102,7 @@ public:
     /// Registers the standalone UE4SS mod and opens its diagnostic log.
     MultiplayerMod() : game_(write_log), transport_(write_log) {
         ModName = STR("AbyssMultiplayer");
-        ModVersion = STR("0.1.144");
+        ModVersion = STR("0.1.145");
         ModDescription = STR("Made in Abyss co-op over Steam Networking Sockets");
         /// Windows accepts paths longer than MAX_PATH for the loaded module.
         wchar_t filename[32768];
@@ -436,7 +436,9 @@ private:
             const auto owner = pending.guest_host ? pending.guest_host : id;
             const auto slot = server_save_slot(id, owner, pending.target.id);
             if (!save_locations() || !game_.request_server_save({ServerSaveOperation::launch, slot, {},
-                    pending.target.campaign, pending.create_only, pending.request, transport_.local_name()})) return false;
+                    pending.target.campaign, pending.create_only, pending.request, transport_.local_name(),
+                    pending.guest_host ? 0 : pending.target.id,
+                    pending.guest_host ? transport_.lobby_routes() : ServerRoutes{}})) return false;
             if (!pending.guest_host) {
                 transport_.leave();
                 sync_role(true); // This leave is part of a switch, not an exit to the title.
@@ -545,7 +547,7 @@ private:
             } else if (!result->success) {
                 write_log("Could not start the saved multiplayer world.");
             } else if (transport_.host_or_invite(finished->invite, target.name, target.public_lobby,
-                                                 target.pvp, target.id, target.campaign)) {
+                                                 target.pvp, target.id, target.campaign, result->routes)) {
                 finished->publishing = true;
                 pending_server_save_ = std::move(finished);
             } else {

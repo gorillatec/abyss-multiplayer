@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -145,6 +146,10 @@ struct HeldItemAppearance {
     std::array<float, 3> scale{1, 1, 1};
     bool skeletal{}; ///< Selects the receiver's visual-only component class.
     std::string stance; ///< Stock blend space key, or empty for regular locomotion.
+    bool is_monocular() const {
+        return mesh == "/Game/MadeInAbyss/Items/4317Monocle/S_4317Monocle.S_4317Monocle" ||
+               mesh == "/Game/MadeInAbyss/Items/4318Monocle/S_4318Monocle.S_4318Monocle";
+    }
     /// Compares stable equipment state rather than a component pointer.
     bool operator==(const HeldItemAppearance& other) const {
         return mesh == other.mesh && socket == other.socket && location == other.location &&
@@ -419,6 +424,29 @@ inline constexpr std::string_view StockSplitjawMesh =
 
 /// Only a broad-phase bound. The map owner checks actual reach on the animated physics asset.
 inline constexpr float SplitjawBroadPhaseCm = 1550.0f; // Imported sphere 1214 + pivot offset 22 + 275 cm reach.
+
+/// Large animated bodies can extend past the standard 375 cm pivot check. These are
+/// broad-phase ceilings from (imported sphere + origin offset) * stock scale + 275 cm.
+/// The owner still measures the closest animated body and checks facing and visibility.
+inline float stock_body_melee_limit(std::string_view mesh) {
+    constexpr std::pair<std::string_view, float> limits[]{
+        {"/Game/MadeInAbyss/Enemies/1020Zarigani/Meshes/SK_1020_Body.SK_1020_Body", 1400.f},
+        {"/Game/MadeInAbyss/Enemies/1070Gokouge/Meshes/SK_1070_Body.SK_1070_Body", 750.f},
+        {"/Game/MadeInAbyss/Enemies/1090Ottobus/Meshes/SK_1090_Body.SK_1090_Body", 1525.f},
+        {StockCorpseWeeperMesh, 1000.f},
+        {StockSplitjawMesh, SplitjawBroadPhaseCm},
+        {"/Game/MadeInAbyss/Enemies/1120Madokajaku/Meshes/SK_1120_Body.SK_1120_Body", 1225.f},
+        {"/Game/MadeInAbyss/Enemies/1140Tamaugachi/Meshes/SK_1140_Body.SK_1140_Body", 850.f},
+        {"/Game/MadeInAbyss/Enemies/1150KasshoGashira/Meshes/1150_Body.1150_Body", 1625.f},
+        {"/Game/MadeInAbyss/Enemies/1170BlueBird/Meshes/SK_1170_Body.SK_1170_Body", 4200.f},
+        {"/Game/MadeInAbyss/Enemies/1290Kujaku/Meshes/SK_1290_Body.SK_1290_Body", 1500.f},
+        {"/Game/MadeInAbyss/Enemies/1300Takaashigani/Meshes/SK_1300_Body.SK_1300_Body", 2175.f},
+        {"/Game/MadeInAbyss/Enemies/1310LeafySeadragon/Meshes/SK_1310_Body.SK_1310_Body", 1575.f},
+        {"/Game/MadeInAbyss/Enemies/1320Ryugunotsukai/Meshes/SK_1320_body.SK_1320_body", 3200.f},
+    };
+    for (const auto& [asset, limit] : limits) if (mesh == asset) return limit;
+    return 0.f;
+}
 
 /// A body following a wall or banking through the air cannot be positioned by yaw alone.
 inline bool stock_pitch_and_roll(std::string_view mesh) {
@@ -823,8 +851,16 @@ inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Sil
 
 /// Identifies an approved stock visual without a network-provided asset or class path.
 enum class StockProjectileKind : std::uint8_t {
-    vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3, akatsutsuso_seed = 4, aotsutsuso_seed = 5, inbyo_throw = 6
+    vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3, akatsutsuso_seed = 4, aotsutsuso_seed = 5, inbyo_throw = 6,
+    tidal_ice = 7
 };
+/// Both use BP_ProjectileBase movement and disable collision before delayed cleanup.
+inline constexpr std::uint16_t stock_flight_limit(StockProjectileKind kind) {
+    if (kind == StockProjectileKind::croaker_bubble) return 1000;
+    if (kind == StockProjectileKind::tidal_ice) return 3330;
+    if (kind == StockProjectileKind::silkfang_strand) return MaxStockStrandLifetimeMs;
+    return MaxStockProjectileLifetimeMs;
+}
 enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
 
 /// Starts a stock visual from the host's measured motion; gameplay stays on the host.
@@ -994,9 +1030,18 @@ inline constexpr std::string_view StockExplorerPackMesh =
 /// Cooked gathering marker shared by the regular bait subclasses.
 inline constexpr std::string_view StockBaitMarker =
     "/Game/MadeInAbyss/Effects/Map/Gimmick/CollectionPoint/PS_Collection_Point_Bait.PS_Collection_Point_Bait";
+/// Gas Spore overrides the bait emitter's seven instance parameters without changing its particle asset.
+inline constexpr std::string_view StockSporeMarker =
+    "/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_ItemCollecting047.BP_GM_ItemCollecting047_C";
+
+inline bool stock_bait_marker(std::string_view path) {
+    return path == StockBaitMarker || path == StockSporeMarker;
+}
 
 /// Matches the skeletal assets referenced by the stock catch and fillet Blueprints.
 inline bool stock_fish_mesh(std::string_view path) {
+    constexpr std::string_view root = "/Game/MadeInAbyss/Fishes/";
+    if (path.substr(0, root.size()) != root) return false;
     constexpr std::string_view meshes[] = {
         "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu",
         "/Game/MadeInAbyss/Fishes/2040Iwana/Meshes/SK_2040_Body.SK_2040_Body",
@@ -1137,6 +1182,53 @@ inline std::string harvest_material_path(std::string_view mesh, std::string_view
     return path.append(leaf).append(".").append(leaf);
 }
 
+/// Authored mechanisms with a stock MIAGimmickState slot and an InitializeOnLoaded endpoint.
+enum class RouteKind : std::uint8_t { door = 1, domino, block, seesaw, mirror };
+inline constexpr std::size_t MaxRouteStates = 16; // At most thirteen candidate placements on one retail map.
+struct RouteState {
+    std::uint16_t index{}; ///< Map-local GimmickIndex.
+    RouteKind kind{};
+    std::uint8_t value{}; ///< PickelCount, direction, or a one-based MovableLocations cell.
+    std::uint8_t phase{}; ///< Movable rock physics phase.
+    std::array<std::int16_t, 6> mesh{}; ///< Relative centimeters and tenths of a degree, only for physics.
+
+    bool operator==(const RouteState& other) const {
+        return index == other.index && kind == other.kind && value == other.value &&
+               phase == other.phase && mesh == other.mesh;
+    }
+};
+
+inline bool valid_route(const RouteState& row) {
+    if (!row.index || row.index > 1024 || row.phase > 2 || (row.phase && row.kind != RouteKind::block)) return false;
+    const bool physics = row.kind == RouteKind::seesaw || row.phase;
+    for (std::size_t i = 0; i < row.mesh.size(); ++i) {
+        const auto bound = i >= 3 ? 1800 : row.phase ? 2048 : 300;
+        if (std::abs(static_cast<int>(row.mesh[i])) > (physics ? bound : 0)) return false;
+    }
+    switch (row.kind) {
+    case RouteKind::door: return !row.value || row.value == 4; // The stock loader treats every positive count as open.
+    case RouteKind::domino: return row.value <= 2;
+    case RouteKind::seesaw: return !row.value;
+    case RouteKind::block: case RouteKind::mirror: return row.value && row.value <= 64;
+    default: return false;
+    }
+}
+
+/// A viewer can request one change to a witnessed slot. Only its owner samples physics.
+struct RouteRequest {
+    MapId map{};
+    std::uint16_t index{};
+    std::uint8_t from{}, to{};
+};
+struct GuestRouteRequest {
+    RouteRequest request;
+    PeerId peer{};
+    std::uint32_t appearance{};
+    Pose claimant{};
+    RouteKind kind{}; ///< Chosen from the owner's witnessed row, never supplied by the viewer.
+    std::uint64_t expires{};
+};
+
 /// Snapshot of shared loot and depleted stock gathering and mining points for one map.
 struct LootView {
     MapId map{};
@@ -1145,6 +1237,7 @@ struct LootView {
     std::vector<std::uint16_t> depleted_mines{}; ///< Stock rock indices whose host interaction is finished.
     std::vector<std::uint64_t> depleted_gathers{}; ///< Authored plant placements with a collected stock appearance.
     std::vector<HarvestedPlant> harvested_plants{}; ///< Display-only gray meshes for guests missing the native after component.
+    std::vector<RouteState> routes{}; ///< Separate reliable messages share the loot authority's map lifetime.
 };
 
 /// Mining completions retain a separate bound around the authored rock.

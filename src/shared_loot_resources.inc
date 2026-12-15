@@ -480,11 +480,32 @@ private:
         UObject* interaction{}; // Stock collision component used to enter mining.
         const FScriptArray* stages{}; // Authored mesh stages for this game-thread operation.
         UObject* marker{}; // Optional stock particle marker owned by the rock.
+        bool local_slot{}; // This placement has no exclusive native mining record.
     };
+
+    static constexpr int VisitMineBit = 0x4000; // Above every retail deposit ID, below the glass mask.
+
+    /// Water Crystals 2 A leaves 43 MiningPointIndex values unset. Goblets B shares index 7
+    /// with its common level. Give these actors a distinct presentation key for this visit only.
+    static int local_mine_slot(AActor* actor, UWorld* world, int index) {
+        if ((index != 0 && index != 7) || !native_server_save.active()) return 0;
+        auto* game = object_field(world, L"OwningGameInstance");
+        if (!game || game != native_server_save.instance() || player_campaign(world) != Campaign::deep) return 0;
+        const auto key = stock_number(actor, L"GimmickIndex").value_or(0);
+        const auto path = actor->GetPathName();
+        const bool unassigned = !index && key >= 59 && key <= 184 && stock_number(game, L"PlayMapNo") == 43 &&
+            path.starts_with(L"/Game/MadeInAbyss/Maps/43/M43A_Gimmick.M43A_Gimmick:PersistentLevel.BP_GM_MiningPoint");
+        const bool shared = index == 7 && stock_number(game, L"PlayMapNo") == 30 &&
+            ((key == 588 && path == L"/Game/MadeInAbyss/Maps/30/M30B_Gimmick.M30B_Gimmick:PersistentLevel.BP_GM_MiningPoint88") ||
+             (key == 410 && native_server_save.routes().lots[0] == 2 &&
+              path == L"/Game/MadeInAbyss/Maps/30/M30_Gimmick.M30_Gimmick:PersistentLevel.BP_GM_MiningPoint5_2"));
+        return unassigned || shared ? VisitMineBit | key : 0;
+    }
 
     /// Calls the same native state entry points as each stock mining Blueprint.
     static std::optional<std::pair<std::int32_t, std::int32_t>> mining_record(
         const MiningNode& node, std::optional<std::int32_t> commit = {}) {
+        if (node.local_slot || node.index <= 0 || node.index >= VisitMineBit) return std::nullopt;
         auto* call = function(node.minigame ?
             (commit ? L"/Script/MadeInAbyss.MIAGimmickState:SetMiningPointState" :
                       L"/Script/MadeInAbyss.MIAGimmickState:GetMiningPointState") :
@@ -546,6 +567,7 @@ private:
             L"/Game/MadeInAbyss/Maps/Gimmicks/005/Blueprints/BP_GM_MiningPoint_Logic.BP_GM_MiningPoint_Logic_C")) return std::nullopt;
 
         const auto index = stock_number(actor, L"MiningPointIndex");
+        const int local = index && !crystal && !minigame ? local_mine_slot(actor, world, *index) : 0;
         const auto life = minigame ? 3 : stock_number(actor, L"RockLife").value_or(0); // The stock minigame has three trial meshes.
         auto* rock = object_field(actor, L"RockStaticMeshLogic");
         auto* interaction = object_field(actor, L"InteractionCollisionLogic");
@@ -553,7 +575,7 @@ private:
         auto* inner = array ? static_cast<FArrayProperty*>(array)->GetInner() : nullptr;
         auto* static_component = static_cast<UClass*>(find(L"/Script/Engine.StaticMeshComponent"));
         auto* primitive = static_cast<UClass*>(find(L"/Script/Engine.PrimitiveComponent"));
-        if (!index || *index <= 0 || life <= 0 || !rock || !interaction ||
+        if (!index || (*index <= 0 && !local) || life <= 0 || !rock || !interaction ||
             !usable(static_component) || !usable(primitive) ||
             !rock->IsA(static_component) || !interaction->IsA(primitive) || !inner ||
             inner->GetClass().GetFName().ToString() != L"ObjectProperty" || inner->GetElementSize() != sizeof(UObject*)) {
@@ -565,12 +587,14 @@ private:
         auto* game = object_field(world, L"OwningGameInstance");
         const auto map = stock_number(game, L"PlayMapNo").value_or(0);
         if (map <= 0) return std::nullopt;
-        MiningNode node{*index, map, 0, 0, life, false, minigame, crystal,
+        MiningNode node{local ? local : *index, map, 0, 0, life, false, minigame, crystal,
                         object_field(game, L"GimmickState"), rock, interaction, stages};
+        node.local_slot = local != 0;
         auto* marker = object_field(actor, L"PS_CollectionPoint");
         auto* marker_type = static_cast<UClass*>(find(GatherMarkerComponent));
         if (marker && usable(marker_type) && marker->IsA(marker_type) && marker->GetOuterPrivate() == actor) node.marker = marker;
-        const auto record = mining_record(node);
+        const auto record = local ? std::optional{std::pair{stock_number(actor, L"PickelCount").value_or(-1), 0}} :
+                                    mining_record(node);
         if (!record || record->first < 0 || (minigame && record->first > life) || !mining_stage(node, life)) return std::nullopt;
         node.hits = record->first;
         node.item = record->second;
@@ -973,14 +997,15 @@ private:
         const auto extent = actor->GetClassPrivate()->GetPropertiesSize();
         auto* enabled = scalar(actor, L"bInteractable", L"BoolProperty", 1, extent);
         auto* count = scalar(actor, L"PickelCount", L"IntProperty", sizeof(completed), extent);
-        if (!mesh || !enabled || !count || !mining_record(*current, completed)) return false;
-        if (mining_record(*current) != std::pair{completed, current->item}) return false;
+        if (!mesh || !enabled || !count) return false;
+        if (!current->local_slot && (!mining_record(*current, completed) ||
+            mining_record(*current) != std::pair{completed, current->item})) return false;
         *count->ContainerPtrToValuePtr<std::int32_t>(actor) = completed;
         const bool mesh_applied = finish_mining_visual(actor, *current, *mesh, static_cast<FBoolProperty*>(enabled));
         if (!current->minigame && (!mesh_applied || (*mesh && !start_legacy_mining_fade(actor)))) {
             set_mining_visibility(current->rock, false);
         }
-        return true; // The persistent native state controls the award even if a visual component disappears.
+        return true; // The committed stock count controls the award even if a visual component disappears.
     }
 
     /// Restores the intact stock mesh only if the guest did not independently finish before authority began.

@@ -91,7 +91,7 @@ public:
                 if (gameplay && guest.appearance && guest.combat_alive) visitors.add(guest);
             }
             if (gameplay && (visitors.count || (!held_.empty() && !spawner->IsActorTickEnabled())) &&
-                retain_resident(spawner, visitors, peers)) return;
+                retain_resident(spawner, visitors, peers, player, territory)) return;
             if (!occupied) return;
             const auto identity = enemy_identity(spawner); // Engine-owned weak reference to the exact placement.
             if (identity.Get() == spawner) allowed_.push_back(identity);
@@ -169,7 +169,8 @@ private:
         if (usable(spawner) && !spawner->IsActorTickEnabled()) spawner->SetActorTickEnabled(true);
     }
 
-    bool retain_resident(AActor* spawner, Visitors& visitors, const std::vector<RemotePlayer>& peers) {
+    bool retain_resident(AActor* spawner, Visitors& visitors, const std::vector<RemotePlayer>& peers,
+                         AActor* player, const StockSpawnTerritory& territory) {
         const auto existing = std::ranges::find_if(held_, [spawner](const Hold& h) { return h.spawner.Get() == spawner; });
         if (!visitors.count && existing == held_.end()) return false;
         constexpr auto Simple = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C";
@@ -201,6 +202,10 @@ private:
                 if (((count > 1 || !visitors.count) && !walker) || !spawns_only(spawner, name)) return false;
             }
         }
+        // Stock tick drives the owner's gauge while they are inside. Let the normal release
+        // path resume it on entry. A guest still inside can retain the same resident on exit.
+        if (enemy_flag(members[0], L"bEnableGauge") == true && territory.contains(spawner, actor_pose(player)))
+            return false;
         if (existing != held_.end()) {
             // A second fighter can follow a resident out while the first remains inside.
             if (walker) for (const auto& guest : peers) {

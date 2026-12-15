@@ -170,7 +170,7 @@ class SharedLootDisplay {
         return true;
     }
 
-    /// Displays the fruit marker or the exact host-authorized marker for this available plant.
+    /// Configure the stock emitter before activating it, including pickups made entirely of particles.
     static void show_pickup_sparkle(AActor* actor, Display& display, const LootVisual& item, ULONGLONG now) {
         if (display.gather_sparkle != item.sparkle) {
             stop_remote_effect(display.sparkle);
@@ -179,7 +179,8 @@ class SharedLootDisplay {
         }
         const bool fruit = display.kind == LootKind::fruit && item.mesh == StockAppleMesh;
         const bool ore = display.kind == LootKind::ore;
-        if ((!fruit && ((!mesh_gather_loot(display.kind) && !ore) || !item.sparkle ||
+        const bool marker = display.kind == LootKind::gather_marker && stock_bait_marker(item.mesh);
+        if ((!fruit && !marker && ((!mesh_gather_loot(display.kind) && !ore) || !item.sparkle ||
                          !valid_gather_sparkle(*item.sparkle) || (ore && item.sparkle->blueprint > 2))) ||
             display.sparkle.spawned ||
             now < display.sparkle_attempt) return;
@@ -187,7 +188,9 @@ class SharedLootDisplay {
         CharacterEffect effect;
         effect.instance = item.id;
         UObject* stock{};
-        if (fruit) {
+        if (marker) {
+            stock = SharedLootNative::bait_marker(item.mesh); // Actor already has the emitter's world transform.
+        } else if (fruit) {
             stock = collection_sparkle_template(find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Apple.BP_GM_Apple_C"));
             effect.rotation[0] = -90.0f; // AppleMesh is pitched +90 relative to the native marker root.
         } else {
@@ -543,16 +546,10 @@ private:
         actor->SetActorTickEnabled(false);
         auto* component = object_field(actor, skeletal_actor ? L"SkeletalMeshComponent" : L"StaticMeshComponent");
         // AStaticMeshActor starts static. Bind first so UE accepts the full pitch and roll on slopes.
-        bool ready = component && (marker ? item.mesh == StockBaitMarker && make_movable(component) :
+        bool ready = component && (marker ? stock_bait_marker(item.mesh) && make_movable(component) :
             skeletal ? bind_mesh(component, mesh) : bind_item_static_mesh(component, mesh));
         if (ready && item.body) ready = place(actor, placement);
-        if (ready && marker) {
-            CharacterEffect effect;
-            effect.asset = item.mesh;
-            effect.instance = item.id;
-            RemoteEffectSlot marker_slot;
-            ready = spawn_remote_effect(marker_slot, actor, effect);
-        } else if (ready && item.kind == LootKind::corpse) {
+        if (ready && item.kind == LootKind::corpse) {
             ready = apply_enemy_materials(component, item.mesh, item.corpse_skin) && corpse_pose(component, mesh, item);
             if (ready) EnemyMirror::bind_carcass(actor, component, mesh);
         } else if (ready && item.kind == LootKind::ore) {

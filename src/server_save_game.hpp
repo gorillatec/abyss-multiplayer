@@ -83,6 +83,54 @@ private:
 /// Commands submitted by the session pump and serviced on Unreal's game thread.
 enum class ServerSaveOperation { launch, persist, duplicate, return_title };
 
+/// DeepEvent30, 42 and 43 select sublevels from three adjacent EEventValue entries.
+struct ServerRoutes {
+    static constexpr std::size_t First = 66; // ASEventFlags.as, RANDOM_MAP_30 through RANDOM_MAP_43.
+    std::array<std::uint8_t, 3> lots{};
+
+    bool operator==(const ServerRoutes& other) const { return lots == other.lots; }
+    bool valid() const {
+        return std::all_of(lots.begin(), lots.end(), [](auto lot) { return lot >= 1 && lot <= 3; });
+    }
+    unsigned pack() const { return lots[0] | (lots[1] << 2) | (lots[2] << 4); }
+
+    static ServerRoutes decode(std::uint64_t bits) {
+        ServerRoutes routes;
+        if (bits > 63) return {};
+        for (auto& lot : routes.lots) {
+            lot = static_cast<std::uint8_t>(bits & 3);
+            bits >>= 2;
+        }
+        return routes.valid() ? routes : ServerRoutes{};
+    }
+
+    /// Keep existing host lots. C accommodates Map30's personal story events on new worlds.
+    static ServerRoutes host(std::uint64_t server, const std::int32_t* values) {
+        if (!server) return {};
+        ServerRoutes routes{{3, static_cast<std::uint8_t>(server % 3 + 1),
+                              static_cast<std::uint8_t>((server / 3) % 3 + 1)}};
+        for (std::size_t i = 0; values && i < routes.lots.size(); ++i) {
+            const auto lot = values[First + i];
+            if (lot >= 1 && lot <= 3) routes.lots[i] = static_cast<std::uint8_t>(lot);
+        }
+        return routes;
+    }
+
+    void apply(std::int32_t* values) const {
+        if (values && valid()) std::copy(lots.begin(), lots.end(), values + First);
+    }
+
+    /// Preserve even the stock undrawn value zero across a failed launch or return to title.
+    using Prior = std::optional<std::array<std::int32_t, 3>>;
+    static Prior capture(const std::int32_t* values) {
+        if (!values) return {};
+        return std::array{values[First], values[First + 1], values[First + 2]};
+    }
+    static void restore(const Prior& prior, std::int32_t* values) {
+        if (values && prior) std::copy(prior->begin(), prior->end(), values + First);
+    }
+};
+
 /// Coalesce native saves within a single world visit. A successful stock SaveGame also satisfies a request.
 class ServerSaveSchedule {
 public:
@@ -131,6 +179,8 @@ struct ServerSaveCommand {
     bool create_only{}; ///< New Server must never open an already occupied slot.
     std::uint64_t request{}; ///< Correlates the asynchronous result.
     std::wstring character_name{}; ///< Local suggestion for the first Deep character on this server.
+    std::uint64_t hosting{}; ///< Only the owner chooses lots from a native profile.
+    ServerRoutes routes{}; ///< Guests use the original lobby owner's choice.
 
     /// Only automatic writes may be deferred. A switch must always receive its flush result.
     bool automatic() const noexcept { return operation == ServerSaveOperation::persist && !request; }
@@ -140,6 +190,7 @@ struct ServerSaveResult {
     ServerSaveOperation operation{};
     std::uint64_t request{};
     bool success{};
+    ServerRoutes routes{}; ///< Set before the host publishes its dedicated Deep world.
 };
 
 } // namespace abyss

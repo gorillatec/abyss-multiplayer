@@ -8,12 +8,13 @@ struct ReplicaMaterial {
     };
 
     /// Binds a stock Blueprint-callable setter without assuming native offsets.
-    static Setter parameter(const wchar_t* path, std::wstring_view kind, std::size_t width) {
+    static Setter parameter(const wchar_t* path, std::wstring_view kind, std::size_t width,
+                            const wchar_t* value_name = L"Value") {
         auto* call = function(path, 2, 24);
         if (!call) return {};
         const auto size = call->GetParmsSize();
         auto* key = scalar(call, L"ParameterName", L"NameProperty", sizeof(FName), size);
-        auto* value = scalar(call, L"Value", kind, width, size);
+        auto* value = scalar(call, value_name, kind, width, size);
         return key && value ? Setter{call, key, value} : Setter{};
     }
 

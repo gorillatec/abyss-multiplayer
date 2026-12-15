@@ -1050,6 +1050,22 @@ public:
             std::ranges::none_of(saved_, [actor](const Saved& saved) { return saved.actor.Get() == actor; });
     }
 
+    /// Start the new replica at the visible mesh we just froze, then blend to the owner's latest pose.
+    Pose transfer_pose(const EnemyVisual& enemy) const {
+        const auto row = std::ranges::find(transfers_, enemy.id, &Transfer::id);
+        if (row == transfers_.end() || !row->matches(enemy)) return enemy.pose;
+        auto* actor = static_cast<AActor*>(row->actor.Get());
+        if (!usable(actor) || actor->GetWorld() != world_ || std::ranges::none_of(saved_, [actor](const Saved& saved) {
+            return saved.stand_in && saved.actor.Get() == actor;
+        })) return enemy.pose;
+        auto* mesh = object_field(actor, L"Mesh");
+        std::array<float, 3> point{}, rotation{};
+        if (!mesh || !components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
+            !components(mesh, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) return enemy.pose;
+        const Pose pose{point[0], point[1], point[2], rotation[1]};
+        return finite(pose) ? pose : enemy.pose;
+    }
+
     /// Retire the old visual in the same frame that its replacement appears.
     template<class Ready>
     void finish_transfers(const EnemyView& view, ULONGLONG now, Ready ready) {

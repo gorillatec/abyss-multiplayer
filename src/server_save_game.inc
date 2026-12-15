@@ -7,6 +7,26 @@ public:
     void block_defeat(UWorld* world) { defeated_ = world ? EffectIdentity(world) : EffectIdentity{}; }
     bool defeated(UWorld* world) const { return world && defeated_.matches(world); }
     UObject* instance() const { return instance_.Get(); }
+    ServerRoutes routes() const { return routes_; }
+
+    /// Orth departures clear all lots. Restore them before AngelScript chooses sublevels at BeginPlay.
+    void prepare_routes(UWorld* world, GameBridge::Log log) const {
+        if (!active() || campaign_ != Campaign::deep || !routes_.valid() || title(world)) return;
+        auto* game = game_instance(world);
+        if (!game || game != instance() || player_campaign(world) != campaign_) return;
+        auto* values = event_values(game);
+        if (!values) {
+            if (log) log("The stock map layout values are unavailable.");
+            return;
+        }
+        routes_.apply(values);
+        if (log) {
+            char text[96]{};
+            std::snprintf(text, sizeof(text), "Server map layouts: Map30=%d Map42=%d Map43=%d",
+                          routes_.lots[0], routes_.lots[1], routes_.lots[2]);
+            log(text);
+        }
+    }
     /// Only the game thread uses this to keep Continue out of an active server load.
     bool leaving_title() const { return launch_ && launch_->from_title; }
 
@@ -204,7 +224,8 @@ public:
         const bool title_world = title(world);
         if (!title_world && !playable && !active())
             return fail("Server save launch: wait for the title screen or a playable world.");
-        if (active() && command.slot == slot_ && !title_world) {
+        if (active() && command.slot == slot_ && !title_world &&
+            (command.hosting || command.routes == routes_)) {
             if (command.create_only) return fail("Server save launch: this server is already open.");
             if (campaign_ != command.campaign || player_campaign(world) != campaign_)
                 return fail("Server save launch: the loaded campaign differs from the lobby campaign.");
@@ -261,7 +282,9 @@ public:
         const auto old_campaign = campaign_;
         const auto old_instance = instance_;
         const auto old_thread = owner_thread_;
+        const auto previous_lots = ServerRoutes::capture(event_values(game));
         if (!was_active) {
+            old_lots_ = previous_lots;
             old_title_index_ = *index->ContainerPtrToValuePtr<std::int32_t>(game);
             old_have_save_ = have_save->GetPropertyValueInContainer(game);
             old_hello_mode_ = old_hello;
@@ -280,6 +303,7 @@ public:
             instance_ = old_instance;
             owner_thread_ = old_thread;
             if (usable(game)) mode->SetPropertyValueInContainer(game, old_hello);
+            ServerRoutes::restore(previous_lots, event_values(game));
             active_.store(was_active);
         };
         // Arm the guard before the title's initializer can issue any nested save calls.
@@ -323,6 +347,11 @@ public:
             have_save->SetPropertyValueInContainer(game, true);
             if (log) log("Opening this player's saved multiplayer world.");
         }
+        // ApplyLevelSaveData has restored this player's previous lots. Only the host may adopt them.
+        auto* values = hello ? nullptr : event_values(game);
+        routes_ = hello ? ServerRoutes{} : command.routes;
+        if (!hello && command.hosting) routes_ = ServerRoutes::host(command.hosting, fresh ? nullptr : values);
+        routes_.apply(values);
         *map->ContainerPtrToValuePtr<std::int32_t>(game) = target;
         frame.fill(std::byte{});
         *destination->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = target;
@@ -458,7 +487,7 @@ public:
                 if (fresh && campaign_ == Campaign::deep) intro_until_ = game_time_ms() + 15000;
                 // Character creation may take as long as the player needs. Let the game save after setup.
                 if (log) log(fresh ? "Multiplayer opening loaded at Belchero." : "Multiplayer save destination reached.");
-                return ServerSaveResult{ServerSaveOperation::launch, request, true};
+                return ServerSaveResult{ServerSaveOperation::launch, request, true, routes_};
             }
             if (log) log(matched ? "Server save launch timed out waiting for the saved player to finish loading." :
                          destination_world ? "Server save launch timed out: the destination map or campaign did not match."
@@ -520,6 +549,13 @@ private:
 
     static FBoolProperty* game_bool(UObject* game, const wchar_t* name) {
         return static_cast<FBoolProperty*>(game_property(game, name, L"BoolProperty", 1));
+    }
+
+    /// GetEvVal and SetEvVal in ASEventUtils.as use the game instance's reflected int32 array.
+    static std::int32_t* event_values(UObject* game) {
+        auto* rows = stock_array_view(game, L"EventValues", L"IntProperty", sizeof(std::int32_t), 4096);
+        return rows && rows->Num() >= static_cast<int>(ServerRoutes::First + 3)
+            ? static_cast<std::int32_t*>(rows->GetData()) : nullptr;
     }
 
     static UFunction* instance_event(UObject* game, const wchar_t* name, unsigned count, std::size_t size) {
@@ -712,8 +748,10 @@ private:
             if (auto* cleanup = function(L"/Script/MadeInAbyss.MIAGameInstance:CleanupSaveData", 0, 0)) {
                 game->ProcessEvent(cleanup, nullptr);
             }
+            ServerRoutes::restore(old_lots_, event_values(game));
         }
         active_.store(false);
+        old_lots_.reset();
         defeated_ = {};
         visit_ = {};
         recovery_ = {};
@@ -723,6 +761,7 @@ private:
         creator_ = {};
         completions_.clear();
         slot_.clear();
+        routes_ = {};
         campaign_ = Campaign::unknown;
         instance_ = FWeakObjectPtr{};
     }
@@ -824,6 +863,8 @@ private:
     ULONGLONG recovery_retry_{};
     bool resuming_{};
     std::wstring slot_;
+    ServerRoutes routes_{};
+    ServerRoutes::Prior old_lots_{};
     Campaign campaign_{};
     std::optional<PendingLaunch> launch_;
     CharacterCreation creator_; ///< Only the current local character can supply editable defaults.

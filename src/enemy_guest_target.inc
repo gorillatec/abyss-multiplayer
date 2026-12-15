@@ -143,11 +143,15 @@ bool stock_party_target(UObject* enemy) {
     return targets_party;
 }
 
-/// Limits guest combat to stock enemies that select an actor from the native Party.
+constexpr auto OctoliarClass = L"/Game/MadeInAbyss/Enemies/1340Tako/AI/BP_1340Tako.BP_1340Tako_C";
+constexpr auto TidalFreezerClass = L"/Game/MadeInAbyss/Enemies/1310LeafySeadragon/AI/BP_1310LeafySeadragon.BP_1310LeafySeadragon_C";
+
+/// Admit a guest near a stock Party target or a verified area attack.
 float guest_target_range(UObject* enemy, bool preparing = false) {
     if (!usable(enemy)) return 0.0f;
     const auto type = enemy->GetClassPrivate()->GetPathName(); // Compare the live class, including its cooked package.
     if (type == DeepOzenClass) return 1200.0f; // S4024's authored territory radius.
+    if (type == OctoliarClass) return GuestThreatRadius; // Gas uses a sphere, not TargetActor.
     if (stock_man_toyer(enemy)) {
         return preparing ? 1000.0f : 650.0f; // Prepare ahead of the stock 500 cm acquisition radius.
     }
@@ -1046,18 +1050,25 @@ public:
         return std::any_of(leases_.begin(), leases_.end(), [pawn](const Lease& lease) { return lease.owns_pawn(pawn); });
     }
 
-    /// A guest's hidden combat pawn can cross the same tunnel volumes as the local player.
-    /// Ignore both edges for that pawn only. Enemy hit volumes still need its normal overlaps.
-    bool owns_crawl_overlap(UFunction* event, void* frame) const {
+    /// Tunnels and travel gates control player zero, even when a different player pawn enters.
+    /// Ignore both edges for owned combat proxies only. Enemy hit volumes still need overlaps.
+    bool owns_local_overlap(UFunction* event, void* frame) const {
         if (!event || !frame) return false;
         static const FName enter(L"OnComponentBeginOverlap_Inner", FNAME_Add);
         static const FName leave(L"OnComponentEndOverlap_Outer", FNAME_Add);
+        static const FName gate_enter(L"BndEvt__InteractionCollision_K2Node_ComponentBoundEvent_2_ComponentBeginOverlapSignature__DelegateSignature", FNAME_Add);
+        static const FName gate_leave(L"BndEvt__InteractionCollision_K2Node_ComponentBoundEvent_3_ComponentEndOverlapSignature__DelegateSignature", FNAME_Add);
         const auto name = event->GetNamePrivate();
-        if (name != enter && name != leave) return false;
-        const auto* expected = name == enter
-            ? function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentBeginOverlap_Inner", 6, 256)
-            : function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentEndOverlap_Outer", 4, 32);
-        if (event != expected) return false;
+        if (name == gate_enter || name == gate_leave) {
+            if (event->GetOuterPrivate() != find(L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MapChange.BP_GM_MapChange_C") ||
+                event->GetNumParms() != (name == gate_enter ? 6 : 4)) return false;
+        } else {
+            if (name != enter && name != leave) return false;
+            const auto* expected = name == enter
+                ? function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentBeginOverlap_Inner", 6, 256)
+                : function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentEndOverlap_Outer", 4, 32);
+            if (event != expected) return false;
+        }
         auto* other = scalar(event, L"OtherActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
         return other && owns_pawn(*other->ContainerPtrToValuePtr<UObject*>(frame));
     }

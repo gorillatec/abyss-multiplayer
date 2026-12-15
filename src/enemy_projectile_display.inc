@@ -91,6 +91,7 @@ class EnemyProjectileDisplay {
     bool reported_strand_{};
     bool reported_bubble_{};
     bool reported_throw_{};
+    bool reported_ice_{};
 
 public:
     /// Removes the module's detached effects on map change or loss of host authority.
@@ -101,7 +102,7 @@ public:
         map_ = 0;
         appearance_ = 0;
         next_tangent_ = 0;
-        reported_seed_ = reported_strand_ = reported_bubble_ = reported_throw_ = false;
+        reported_seed_ = reported_strand_ = reported_bubble_ = reported_throw_ = reported_ice_ = false;
     }
 
     /// Presents new launches and moves their stock emitters until a verified stop or expiry.
@@ -138,12 +139,15 @@ public:
                 shots_.push_back({launch->id, launch->kind, identity, pose, now, now + launch->lifetime_ms, launch->gravity_z});
                 if (strand) bend_strand(emitter, 0);
                 const bool arc = launch->kind == StockProjectileKind::inbyo_throw;
-                auto& reported = strand ? reported_strand_ : bubble ? reported_bubble_ : arc ? reported_throw_ : reported_seed_;
+                const bool ice = launch->kind == StockProjectileKind::tidal_ice;
+                auto& reported = strand ? reported_strand_ : bubble ? reported_bubble_ : arc ? reported_throw_ :
+                                 ice ? reported_ice_ : reported_seed_;
                 if (log && !reported) {
                     reported = true;
                     log(strand ? "Guest displayed an authoritative Silkfang strand." :
                         bubble ? "Guest displayed a Valley Croaker bubble." :
                         arc ? "Guest displayed an Inbyo throw." :
+                        ice ? "Guest displayed a Tidal-freezer ice block." :
                                  "Guest displayed an authoritative Vine-stopper projectile.");
                 }
             } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
@@ -153,7 +157,8 @@ public:
                 const auto* visual = projectile_visual(shot->kind);
                 if (visual && stop->kind != StockProjectileEnd::remove) {
                     const auto effect = stop->kind == StockProjectileEnd::impact ? visual->impact : visual->vanish;
-                    if (!effect.empty()) spawn_stock_particle(player, effect, stop->position, {});
+                    const bool ice_hit = shot->kind == StockProjectileKind::tidal_ice && stop->kind == StockProjectileEnd::impact;
+                    if (!effect.empty()) spawn_stock_particle(player, effect, stop->position, {0.f, 0.f, ice_hit ? 60.f : 0.f});
                 }
                 shots_.erase(shot);
             }

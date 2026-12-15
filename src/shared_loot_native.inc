@@ -419,7 +419,8 @@ private:
         if (gathering && !component) {
             const auto body = corpse_body(candidate.actor, gather_marker(candidate.actor), GatherMarkerComponent);
             if (!body) return std::nullopt;
-            return LootVisual{0, LootKind::gather_marker, 0, std::string(StockBaitMarker), candidate.pose, body};
+            const auto marker = item_name(actor_class) == StockSporeMarker ? StockSporeMarker : StockBaitMarker;
+            return LootVisual{0, LootKind::gather_marker, 0, std::string(marker), candidate.pose, body};
         }
         auto mesh = gathering ? mesh_path(component, L"StaticMesh") : ground_mesh(candidate.actor);
         if (mesh.empty() || mesh.size() > MaxLootMeshPath) return std::nullopt;
@@ -444,6 +445,7 @@ private:
 #include "shared_pickup_fish.inc"
 #include "shared_tree_apples.inc"
 #include "shared_loot_reach.inc"
+#include "shared_routes.inc"
 
     /// Calls the exact stock cutter's GetItems and copies only its verified inventory fields.
     static std::optional<std::vector<LootStack>> carve_items(AActor* corpse) {
@@ -618,6 +620,8 @@ private:
     void clear_guest() {
         clear_mining();
         glass_rocks_.clear();
+        guest_routes_.clear();
+        route_changes_.clear();
         guest_unspent_mines_.clear();
         guest_spent_gathers_.clear();
         guest_harvested_keys_.clear();
@@ -768,6 +772,7 @@ public:
         if (!usable(world) || !map) return std::nullopt;
         if (!tracking(world, map)) {
             range_.restore();
+            host_routes_.clear();
             sources_.clear();
             spent_mines_.clear();
             spent_gathers_.clear();
@@ -817,7 +822,9 @@ public:
             bool carcass{}, fishing{}, apple{}, backpack{}, gathering{}, supported{};
         };
         std::unordered_map<UClass*, PickupClass> classes;
+        RouteScan routes{route_state(world)};
         const bool ok = for_each_stock_actor(player, world, GimmickClass, [&](AActor* actor) {
+            if (route_actor(routes, actor)) return;
             auto* type = actor->GetClassPrivate();
             const auto name = type->GetNamePrivate();
             if (name == stone_mine || name == crystal_mine || name == new_mine) {
@@ -986,6 +993,7 @@ public:
             return left.distance < right.distance;
         });
         LootView view{map, {}};
+        capture_routes(routes, view);
         view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
         view.depleted_gathers.reserve(spent_gathers_.size());
         for (const auto& entry : spent_gathers_) {
@@ -1230,7 +1238,9 @@ public:
             restore(prior);
             return true;
         });
-        for_each_stock_actor(player, world, GimmickClass, [this, view, player, world](AActor* actor) {
+        RouteScan routes{route_state(world)};
+        const bool scanned = for_each_stock_actor(player, world, GimmickClass, [this, view, player, world, &routes](AActor* actor) {
+            if (route_actor(routes, actor)) return;
             if (glass_rocks_.mirror(player, actor, world, view->depleted_mines)) return;
             if (const auto mine = mining_node(actor, world); mine && mine->index < GlassRockIndexBit) {
                 watch_mine(actor, *mine, player, view->map);
@@ -1261,10 +1271,21 @@ public:
                 suppress_actor(actor, world, view);
             }
         }, pickup_world);
+        if (scanned) mirror_routes(player, routes, *view, now);
     }
 
     /// Lets the stock local fade finish before adding the host's settled plant display.
     bool gathering_animation(std::uint64_t placement) const { return animated_gathers_.contains(placement); }
+
+    /// Clients can roll a different gathering placement. Resolve the shipped template even
+    /// when the client's copy of the pickup was never spawned.
+    static UObject* bait_marker(std::string_view marker) {
+        if (marker == StockSporeMarker) return gather_sparkle_template(load_stock_class(
+            L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_ItemCollecting047.BP_GM_ItemCollecting047_C"));
+        auto* type = marker == StockBaitMarker ? load_stock_class(BaitGatheringClass) : nullptr;
+        auto* emitter = type ? find((type->GetPathName() + L":PS_CollectionPoint_GEN_VARIABLE").c_str()) : nullptr;
+        return usable(emitter) && emitter->GetOuterPrivate() == type ? emitter : nullptr;
+    }
 
     /// Identifies a still-selected suppressed local pickup without claiming unrelated stock actions.
     bool suppressed_loot(UObject* actor) const {
@@ -1288,6 +1309,7 @@ public:
 
     /// Drop visual overrides when yielding a map, without dropping claims, IDs or saved harvests.
     void release_range() {
+        riders_.clear();
         if (!std::exchange(host_ranges_, false)) return;
         range_.restore();
         for (auto& [actor, source] : sources_) source.range_checked = false;
@@ -1305,6 +1327,8 @@ public:
         spent_mines_.clear();
         spent_gathers_.clear();
         host_mines_.clear();
+        host_routes_.clear();
+        riders_.clear();
         host_world_ = FWeakObjectPtr{};
         map_ = 0;
         next_host_sample_ = 0;

@@ -60,13 +60,13 @@ bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
 }
 
 /// Finds the stock target key selected by a Party-aware native service.
-bool party_target_key(UObject* service, UClass* type) {
-    auto* field = service->GetPropertyByNameInChain(L"Observed");
+bool party_target_key(UObject* service, UClass* type, const wchar_t* selector_name) {
+    auto* field = service->GetPropertyByNameInChain(selector_name);
     if (!field || field->GetOwnerVariant().ToUObject() != type ||
         field->GetClass().GetFName().ToString() != L"StructProperty") return false;
     auto* selector = static_cast<FStructProperty*>(field)->GetStruct().Get();
     if (!usable(selector) || selector->GetPathName() != L"/Script/AIModule.BlackboardKeySelector" ||
-        scalar(service, L"Observed", L"StructProperty", selector->GetStructureSize(), type->GetPropertiesSize()) != field) return false;
+        scalar(service, selector_name, L"StructProperty", selector->GetStructureSize(), type->GetPropertiesSize()) != field) return false;
     const auto key = animation_field<FName>({selector, field->ContainerPtrToValuePtr<void>(service)},
                                            L"SelectedKeyName", L"NameProperty");
     static const FName target_actor(L"TargetActor", FNAME_Add);
@@ -76,9 +76,10 @@ bool party_target_key(UObject* service, UClass* type) {
 /// Reads the stock tree without evaluating it or altering any AI state.
 bool reads_party_target(UObject* tree) {
     auto* composite = static_cast<UClass*>(find(L"/Script/AIModule.BTCompositeNode"));
-    auto* service_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindTerritoryTarget"));
+    auto* territory = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindTerritoryTarget"));
+    auto* multi_range = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindMultiRange"));
     auto* root = object_field(tree, L"RootNode");
-    if (!usable(composite) || !usable(service_type) || !root) return false;
+    if (!usable(composite) || (!usable(territory) && !usable(multi_range)) || !root) return false;
     std::array<UObject*, 128> pending{root}; // Caps the walk before examining any authored tree links.
     std::size_t count = 1;
     bool party_target{};
@@ -95,8 +96,15 @@ bool reads_party_target(UObject* tree) {
         if (services->Num() < 0 || services->Num() > 32 || (services->Num() && !entries)) return false;
         for (int i = 0; i < services->Num(); ++i) {
             auto* service = entries[i];
-            if (!usable(service) || service->GetClassPrivate() != service_type || service->GetOuterPrivate() != tree ||
-                !party_target_key(service, service_type)) continue;
+            if (!usable(service) || service->GetOuterPrivate() != tree) continue;
+            auto* service_type = service->GetClassPrivate();
+            // Rock-walkers publish their matched actor separately from the observed range index.
+            if (service_type == territory && usable(territory)) {
+                if (!party_target_key(service, territory, L"Observed")) continue;
+            } else if (service_type == multi_range && usable(multi_range)) {
+                if (!enemy_flag(service, L"bUseTarget").value_or(false) ||
+                    !party_target_key(service, multi_range, L"MatchTarget")) continue;
+            } else continue;
             if (enemy_flag(service, L"bPlayerOnly").value_or(true)) return false;
             party_target = true;
         }
@@ -234,6 +242,7 @@ class EnemyGuestTargetLease {
     ULONGLONG next_move_{};
     ULONGLONG next_census_{};
     ULONGLONG lease_until_{}; // Last valid nearby threat or authenticated melee request, plus grace.
+    ULONGLONG aim_until_{}; // A running task can retain the pawn after TargetActor changes.
     GameBridge::Log log_{};
 
     /// GetParty calls this stock virtual status check before considering any target.
@@ -711,6 +720,7 @@ class EnemyGuestTargetLease {
         slot_ = -1;
         movement_ignored_ = false;
         lease_until_ = 0;
+        aim_until_ = 0;
         state_ = State::empty;
     }
 
@@ -755,7 +765,7 @@ class EnemyGuestTargetLease {
         hide_visuals(target);
         /// After unlease, keep any AI finishing its current action from landing another contact.
         target->SetActorEnableCollision(false);
-        if (target_referenced(target, target->GetWorld(), target) || object_field(target, L"Controller")) return;
+        if (now < aim_until_ || target_referenced(target, target->GetWorld(), target) || object_field(target, L"Controller")) return;
         state_ = State::destroying;
         target->K2_DestroyActor();
     }
@@ -904,7 +914,17 @@ public:
         hide_owned_items(target->pawn, host);
         if (!hide_visuals(target->pawn)) return interrupt("Guest combat target lost visual isolation.");
         if (!isolate_movement(target->pawn)) return interrupt("Guest combat target lost movement isolation.");
-        if (!set_pose(target->pawn, peer->pose)) interrupt("Guest combat target could not follow its player.");
+        if (!set_pose(target->pawn, peer->pose)) {
+            // UE may discard a sub-tolerance transform and return false. Only keep a
+            // still-owned pawn whose actual position and yaw already match the guest.
+            auto* pawn = static_cast<AActor*>(pawn_.Get());
+            if (pawn == target->pawn && usable(pawn) && pawn->GetWorld() == world) {
+                const auto actual = actor_pose(pawn);
+                if (finite(actual) && threat_distance_squared(actual, peer->pose) <= 0.01f * 0.01f &&
+                    std::abs(std::remainder(actual.yaw - peer->pose.yaw, 360.f)) <= 0.01f) return;
+            }
+            interrupt("Guest combat target could not follow its player.");
+        }
     }
 
     /// Unleases on leaving the map or session; subsequent ticks finish retirement.
@@ -1021,9 +1041,31 @@ public:
         return std::nullopt;
     }
 
-    /// Includes partially initialized and retiring pawns for the proxy-only death guard.
+    /// Includes callbacks during deferred spawning and retirement, outside the active Party slot.
     bool owns_pawn(UObject* pawn) const {
         return std::any_of(leases_.begin(), leases_.end(), [pawn](const Lease& lease) { return lease.owns_pawn(pawn); });
+    }
+
+    /// A guest's hidden combat pawn can cross the same tunnel volumes as the local player.
+    /// Ignore both edges for that pawn only. Enemy hit volumes still need its normal overlaps.
+    bool owns_crawl_overlap(UFunction* event, void* frame) const {
+        if (!event || !frame) return false;
+        static const FName enter(L"OnComponentBeginOverlap_Inner", FNAME_Add);
+        static const FName leave(L"OnComponentEndOverlap_Outer", FNAME_Add);
+        const auto name = event->GetNamePrivate();
+        if (name != enter && name != leave) return false;
+        const auto* expected = name == enter
+            ? function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentBeginOverlap_Inner", 6, 256)
+            : function(L"/Script/MadeInAbyss.MIACrawlArea:OnComponentEndOverlap_Outer", 4, 32);
+        if (event != expected) return false;
+        auto* other = scalar(event, L"OtherActor", L"ObjectProperty", sizeof(UObject*), event->GetParmsSize());
+        return other && owns_pawn(*other->ContainerPtrToValuePtr<UObject*>(frame));
+    }
+
+    /// Both stock Kuwagata aim tasks time out after two seconds. Defer destruction
+    /// through that window, but still release Party membership and collision at once.
+    void retain_aim_target(AActor* pawn, ULONGLONG now) {
+        for (auto& lease : leases_) if (lease.owns_pawn(pawn)) lease.aim_until_ = now + 2000 + Lease::MoveInterval;
     }
 
     /// Records the native result for this pawn only.

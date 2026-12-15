@@ -14,6 +14,12 @@
 namespace abyss {
 namespace {
 
+/// The standalone session runner targets C++17, before std::erase_if.
+template<class Queue, class Predicate>
+void erase_matching(Queue& queue, Predicate matches) {
+    queue.erase(std::remove_if(queue.begin(), queue.end(), matches), queue.end());
+}
+
 /// Packet opcodes are stable within the lobby protocol version.
 enum class Kind : std::uint8_t {
     map = 1, movement, appear, hide, snapshot, join, assets, held_item, action, effects, health, locomotion_animation,
@@ -25,7 +31,7 @@ enum class Kind : std::uint8_t {
     enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
     map_event = MapEventOpcode, map_member, throw_launch, throw_stop, throw_bounce, throw_landed,
-    party_life = 0xE1, rescue, guard_start, guard_stop, guard_pose, guard_action, scene_cue,
+    guard_start = 0xE3, guard_stop, guard_pose, guard_action, scene_cue,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
     enemy_health = 0xD2, party_roles, party_command, pvp_party_contact, pvp_party_damage
 };
@@ -111,7 +117,7 @@ constexpr float HealthLimit = 1'000'000.0f; // Caps HUD input well above stock h
 
 static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559,
               "The motion protocol requires IEEE binary32 floats.");
-static_assert(StockVineStopperMesh.size() + 2 <= MaxEnemyMeshPath,
+static_assert(std::max(StockVineStopperMesh.size(), StockAotsutsusoMesh.size()) + 2 <= MaxEnemyMeshPath,
               "A Vine-stopper's mesh and aim must fit within the existing roster row budget.");
 static_assert(StockCorpseWeeperMesh.size() + sizeof(PeerId) + sizeof(std::uint8_t) + 4 * sizeof(std::uint32_t) +
               sizeof(EnemyVisual::flight_angles) <= MaxEnemyMeshPath,
@@ -174,6 +180,7 @@ bool valid_harvested_plant(const HarvestedPlant& plant) {
 /// Limits network visuals to canonical stock item and corpse packages.
 bool valid_loot_visual(const LootVisual& item) {
     if (!item.id || item.mesh.size() > MaxLootMeshPath ||
+        (item.corpse_skin && (item.kind != LootKind::corpse || !valid_enemy_material(item.mesh, item.corpse_skin))) ||
         (item.sparkle && (!has_collection_sparkle(item.kind) || !valid_gather_sparkle(*item.sparkle) ||
                           (item.kind == LootKind::ore && item.sparkle->blueprint > 2))) ||
         (!(item.reach == LootReach{}) && !valid_loot_reach(item.reach)) ||
@@ -220,7 +227,8 @@ bool valid_loot_visual(const LootVisual& item) {
 /// A source's asset, link and reach need no repetition when only its pose changes.
 bool same_loot_description(const LootVisual& first, const LootVisual& second) {
     return first.id == second.id && first.kind == second.kind && first.enemy == second.enemy &&
-           first.mesh == second.mesh && first.reach == second.reach && first.sparkle == second.sparkle;
+           first.mesh == second.mesh && first.corpse_skin == second.corpse_skin &&
+           first.reach == second.reach && first.sparkle == second.sparkle;
 }
 
 /// A running fade does not require repeated timing updates for existing viewers.
@@ -540,15 +548,22 @@ bool valid_projectile_spawn(const StockProjectileSpawn& spawn) {
     const auto& pose = spawn.pose;
     if (!spawn.id || !spawn.lifetime_ms || !valid_scalar(pose.x, CoordinateLimit) || !valid_scalar(pose.y, CoordinateLimit) ||
         !valid_scalar(pose.z, CoordinateLimit) || !valid_scalar(pose.yaw, YawLimit)) return false;
+    if (spawn.kind != StockProjectileKind::inbyo_throw && spawn.gravity_z != 0.f) return false;
     if (spawn.kind == StockProjectileKind::silkfang_strand) {
         return spawn.lifetime_ms <= MaxStockStrandLifetimeMs && valid_scalar(spawn.strand_pitch, 90.0f) &&
                pose.velocity.x == 0.0f && pose.velocity.y == 0.0f && pose.velocity.z == 0.0f;
     }
     const auto speed = std::hypot(pose.velocity.x, pose.velocity.y, pose.velocity.z);
+    if (spawn.kind == StockProjectileKind::inbyo_throw) {
+        return spawn.lifetime_ms <= MaxStockProjectileLifetimeMs && spawn.gravity_z < 0.f &&
+               valid_scalar(spawn.gravity_z, 10000.f) && speed > 0.f && speed <= InbyoMaxSpeed + 0.01f;
+    }
     if (spawn.kind == StockProjectileKind::croaker_bubble)
         return spawn.lifetime_ms <= 1000 && speed > 0 && speed <= 1000.f;
-    return spawn.kind == StockProjectileKind::vine_seed && spawn.lifetime_ms <= MaxStockProjectileLifetimeMs &&
-           speed <= MaxProjectileSpeed;
+    const bool seed = spawn.kind == StockProjectileKind::vine_seed ||
+                      spawn.kind == StockProjectileKind::akatsutsuso_seed ||
+                      spawn.kind == StockProjectileKind::aotsutsuso_seed;
+    return seed && spawn.lifetime_ms <= MaxStockProjectileLifetimeMs && speed <= MaxProjectileSpeed;
 }
 
 /// Identifies the two reliable host-only stock visual events.
@@ -663,6 +678,12 @@ bool enemy_packet(Kind kind) {
            kind == Kind::enemy_presentation || kind == Kind::enemy_spawn_anchor;
 }
 
+/// A wolf phantom has a stock visual, but no independent spawner or lifetime across map ownership.
+bool temporary_wolf(const EnemyVisual& enemy) {
+    return enemy.mesh == enemy_materials::Mesh1270 && enemy.presentation &&
+           (enemy.presentation->material_id == 1272 || enemy.presentation->material_id == 1273);
+}
+
 /// Restore source names are restricted to cooked map placements and enemy Blueprint classes.
 bool valid_enemy_anchor(const EnemySpawnAnchor& anchor) {
     constexpr std::string_view Allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:";
@@ -673,6 +694,8 @@ bool valid_enemy_anchor(const EnemySpawnAnchor& anchor) {
                path.find_first_not_of(Allowed) == path.npos;
     };
     if (!known_path(placement) || !known_path(type)) return false;
+    if (same_stock_name(type, "/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1272Wolf.BP_1272Wolf_C") ||
+        same_stock_name(type, "/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1273Wolf.BP_1273Wolf_C")) return false;
     const auto level = placement.find(Level);
     if (level == placement.npos || !stock_enemy_cosmetic_path(placement.substr(0, level), "/Game/MadeInAbyss/Maps/") ||
         level + Level.size() == placement.size() ||
@@ -868,7 +891,7 @@ bool pvp_reach(const Pose& origin, const Pose& owner, const CompanionRoster& par
     return in_melee_reach(origin, center, PvpReach);
 }
 
-/// A companion adds its instance only to an active, reliable grab or rescue.
+/// A companion adds its instance only to an active, reliable grab or release.
 void append_captive(std::vector<std::uint8_t>& bytes, const BirdCarry& carry) {
     append(bytes, carry.victim);
     append(bytes, static_cast<std::uint8_t>(carry.companion_slot | (carry.death_serial ? 0x80 : 0)));
@@ -1043,18 +1066,26 @@ bool read_action(Reader& reader, std::shared_ptr<const ActionAnimation>& output,
     return true;
 }
 
-/// Replaces the locomotion clip only with one complete valid update or an explicit clear.
-bool read_locomotion_animation(Reader& reader, std::shared_ptr<const std::string>& output) {
+// Only the exceptional crawl carries this marker. No position, stride or height is encoded here.
+constexpr std::uint8_t MiddleWaistCrawl = 1;
+
+/// Validate the complete reliable loop and stance before replacing either field.
+bool read_locomotion_animation(Reader& reader, std::shared_ptr<const std::string>& output, bool& low_crawl) {
     if (reader.empty()) {
         const bool changed = static_cast<bool>(output);
         output.reset();
+        low_crawl = false;
         return changed;
     }
-    std::string path; // Resolve the asset on the receiving game thread.
-    if (!reader.text(path) || !reader.empty() || !valid_player_loop(path) || (output && *output == path)) {
+    std::string path;
+    if (!reader.text(path) || !valid_player_loop(path)) return false;
+    const bool low = !reader.empty();
+    std::uint8_t marker{};
+    if (low && (!reader.read(marker) || marker != MiddleWaistCrawl || !reader.empty() || !stock_crawl_loop(path)))
         return false;
-    }
+    if (output && *output == path && low_crawl == low) return false;
     output = std::make_shared<const std::string>(std::move(path));
+    low_crawl = low;
     return true;
 }
 
@@ -1260,27 +1291,18 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 
 void Session::on_peer_left(PeerId peer) {
     if (role_ == SessionRole::host) end_guard(peer);
-    if (peer == host_peer_) { guards_.clear(); approved_rescue_ = 0; }
+    if (peer == host_peer_) guards_.clear();
     clear_peer_effects(peer);
     blocked_since_.erase(peer);
     overloaded_.erase(peer);
     for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
-    clear_peer_spawns(peer);
-    pvp_strikes_.erase(std::remove_if(pvp_strikes_.begin(), pvp_strikes_.end(), [peer](const PvpStrike& strike) {
-        return strike.attacker == peer || strike.contact.target == peer;
-    }), pvp_strikes_.end());
-    enemy_hits_.erase(std::remove_if(enemy_hits_.begin(), enemy_hits_.end(),
-        [peer](const GuestEnemyHit& pending) { return pending.peer == peer; }), enemy_hits_.end());
-    loot_claims_.erase(std::remove_if(loot_claims_.begin(), loot_claims_.end(),
-        [peer](const auto& pending) { return pending.peer == peer; }), loot_claims_.end());
-    mining_completions_.erase(std::remove_if(mining_completions_.begin(), mining_completions_.end(),
-        [peer](const auto& pending) { return pending.peer == peer; }), mining_completions_.end());
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
+    clear_peer_actions(peer);
+    erase_matching(outbox_, [peer](const Pending& pending) {
         return pending.packet.peer == peer || (pending.subject == peer &&
                (!pending.packet.reliable || replaceable_state_packet(pending.packet.bytes) ||
                 companion_packet(static_cast<Kind>(pending.packet.bytes.front())) ||
                 pvp_receipt(static_cast<Kind>(pending.packet.bytes.front()))));
-    }), outbox_.end());
+    });
     if (role_ == SessionRole::host) {
         peer_restore_results_.erase(peer);
         const auto found = guests_.find(peer);
@@ -1289,18 +1311,18 @@ void Session::on_peer_left(PeerId peer) {
             guests_.erase(found);
             const bool was_admin = is_admin(peer);
             party_roles_.erase(peer);
-            moderation_.erase(std::remove_if(moderation_.begin(), moderation_.end(), [peer](const Moderation& m) {
+            erase_matching(moderation_, [peer](const Moderation& m) {
                 return m.issuer == peer || m.target == peer;
-            }), moderation_.end());
+            });
             publish_party_roles(was_admin);
-            bodies_.erase(std::remove_if(bodies_.begin(), bodies_.end(), [&](const BodyRecord& record) {
+            erase_matching(bodies_, [&](const BodyRecord& record) {
                 if (record.body.owner != peer) return false;
                 for (const auto& [viewer, guest] : guests_) {
                     if (guest.presence.map == record.body.map && guest.presence.campaign == record.body.campaign)
                         send_bird_body(viewer, guest.presence.epoch, record.body, 0);
                 }
                 return true;
-            }), bodies_.end());
+            });
             clear_missing_body_grips();
             refresh_visibility(peer, departed.presence.map, departed.appearance, {}, 0);
             for (auto& [key, map] : enemy_maps_) {
@@ -1573,7 +1595,7 @@ std::vector<PeerRestoreResult> Session::take_peer_restore_results() {
 
 void Session::sample_guest_checkpoint(PeerId peer, Guest& guest) {
     const auto health = peer_health_.find(peer);
-    if (guest.presence.downed || (health != peer_health_.end() && health->second.current <= 0)) return;
+    if (health != peer_health_.end() && health->second.current <= 0) return;
     if (guest.checkpoint_state == CheckpointState::failed || guest.pending_restore_serial) return;
     const auto& presence = guest.presence;
     PlayerCheckpoint point{presence.map, presence.level, presence.campaign, presence.pose, guest.vitals};
@@ -1617,8 +1639,8 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
     if (size > (host_loot ? MaxHostLootPayload : details ? MaxPlayerCheckpointPacket : MaxPacket)) {
         return;
     }
-    if (bytes[0] >= static_cast<std::uint8_t>(Kind::party_life) && bytes[0] <= static_cast<std::uint8_t>(Kind::guard_action)) {
-        receive_party_event(peer, bytes, size, reliable);
+    if (bytes[0] >= static_cast<std::uint8_t>(Kind::guard_start) && bytes[0] <= static_cast<std::uint8_t>(Kind::guard_action)) {
+        receive_guard(peer, bytes, size, reliable);
         return;
     }
     if (bytes[0] == static_cast<std::uint8_t>(Kind::scene_cue)) {
@@ -1677,9 +1699,9 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         guest.pending_restore_serial = 0;
         restore_expired = true;
         guest.checkpoint_state = CheckpointState::awaiting_sample;
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
+        erase_matching(outbox_, [peer](const Pending& pending) {
             return pending.packet.peer == peer && queued_kind(pending.packet.bytes) == Kind::peer_restore;
-        }), outbox_.end());
+        });
     }
     if (restore_expired) reconcile_enemy_maps();
     // A native cross-map restore may report loading, but sends its result before any playable visit.
@@ -1711,15 +1733,20 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
     }
     const bool same_visit = player && local_.map && player->map == local_.map &&
                             player->campaign == local_.campaign && player->level == local_.level;
-    const bool stood_up = same_visit && local_.downed && !player->downed;
     if (dead) {
         // A dying pawn can vanish between health samples. Publish zero before withdrawing the visit.
         publish_health(PlayerHealth{0.f, local_health_ ? local_health_->maximum : 1.f});
-        if (local_.map) change_life(0, true);
+        if (local_.map && role_ == SessionRole::host) {
+            begin_guard(local_id_, local_, local_appearance_);
+        } else if (local_.map && admitted_ && host_peer_ && companion_mask(local_.companions)) {
+            // Only a confirmed death leaves companions behind. Loading and travel also withdraw a visit.
+            auto bytes = packet(Kind::guard_start);
+            append(bytes, local_.epoch);
+            enqueue(host_peer_, true, std::move(bytes));
+        }
         player.reset();
     } else if (player) {
         publish_health(player->health);
-        if (same_visit && player->downed != local_.downed) change_life(player->downed, false);
     }
     const auto retry_world = retry_enemy_map_.value_or(EnemyMapKey{local_.campaign, local_.map});
     const bool dying_owner = retain_owner_enemies && local_enemy_owner() && player &&
@@ -1742,7 +1769,7 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         return;
     }
     latest_local_pose_ = *pose;
-    const bool can_checkpoint = !player->downed && (!local_health_ || local_health_->current > 0);
+    const bool can_checkpoint = !local_health_ || local_health_->current > 0;
     if (role_ == SessionRole::guest && can_checkpoint) latest_local_stock_ = player->stock;
     if (role_ == SessionRole::host && can_checkpoint) {
         PlayerCheckpoint point{player->map, player->level, player->campaign, *pose};
@@ -1763,9 +1790,6 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
         }
     }
     if (!same_visit) {
-        // A join or a completed restore can be the first observation of a downed pawn.
-        local_.downed = player->downed;
-        local_.downed_since = now_ms_;
         change_map(player->map, *pose, player->level, player->campaign);
         publish_local_assets(player->appearance_assets);
         publish_local_details(*player);
@@ -1781,12 +1805,6 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
             (!local_health_ || local_health_->current > 0.0f) &&
             (!found->second.host_claim_at || now_ms >= found->second.host_claim_at))
             reconcile_enemy_maps(); // A source without a verified placement must not block the host indefinitely.
-    }
-    if (stood_up && can_checkpoint && role_ == SessionRole::guest) {
-        // Establish the first living checkpoint even if the rescued player stays put.
-        send_local_pose(*pose, true);
-        last_motion_ms_ = now_ms;
-        pending_settlement_ = has_velocity(*pose);
     }
     publish_local_assets(player->appearance_assets);
     publish_local_details(*player);
@@ -1820,9 +1838,6 @@ void Session::update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bo
 void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campaign campaign, bool retain_host_loot,
                          bool retain_owner_enemies) {
     const MapId prior_map = local_.map;
-    approved_rescue_ = 0;
-    if (!map) local_.downed = 0;
-    local_.rescue_sent = false;
     if (role_ == SessionRole::guest) guards_.clear();
     else if (map) end_guard(local_id_);
     clear_peer_effects(local_id_);
@@ -1869,22 +1884,30 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     local_.action_animation.reset();
     local_.effects.reset();
     local_.locomotion_animation.reset();
+    local_.crawl_at_middle_waist = false;
     local_.companions = {};
     local_.companion_revisions = {};
     local_.companion_detail_revisions = {};
     companion_motion_ms_ = now_ms_;
     companion_settle_at_.fill(0);
-    // On death, the guest's final roster precedes its life notice. The host in turn has
+    // On death, the guest's final roster precedes its guard request. The host in turn has
     // already queued a guard baseline for every survivor. Keep both until delivery.
     const bool guarding = !map && (guards_.count(local_id_) ||
         (role_ == SessionRole::guest && local_health_ && local_health_->current <= 0));
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [this, holding, returning, guarding](const Pending& pending) {
+    erase_matching(outbox_, [this, holding, guarding](const Pending& pending) {
         const auto kind = static_cast<Kind>(pending.packet.bytes.front());
+        if (role_ == SessionRole::guest && kind == Kind::owned_enemy) {
+            // The host may have the roster but still need its reliable placement and
+            // variant to distinguish a real survivor from a temporary summoned body.
+            const auto detail = queued_kind(pending.packet.bytes);
+            return !holding || !pending.packet.reliable ||
+                   (detail != Kind::enemy_roster && detail != Kind::enemy_presentation && detail != Kind::enemy_spawn_anchor);
+        }
         return kind == Kind::peer_teleport || pvp_intent(kind) || pvp_receipt(kind) ||
-               (role_ == SessionRole::guest && (kind == Kind::owned_enemy ||
-                    (kind == Kind::map_event && !(holding && queued_event(pending.packet, Kind::loot_grant))))) ||
+               (role_ == SessionRole::guest && kind == Kind::map_event &&
+                !(holding && queued_event(pending.packet, Kind::loot_grant))) ||
                (!guarding && pending.subject == local_id_ && companion_packet(kind));
-    }), outbox_.end());
+    });
     pending_settlement_ = has_velocity(pose);
     if (role_ == SessionRole::host) {
         const auto prior_appearance = local_appearance_;
@@ -1910,7 +1933,6 @@ void Session::send_map() {
         append(bytes, local_.level);
         append(bytes, static_cast<std::uint8_t>(local_.campaign));
         append_player_pose(bytes, local_.pose);
-        if (local_.downed) append(bytes, local_.downed); // No additional bytes on ordinary visits.
     } else if (retry_enemy_map_) {
         append(bytes, assigned_enemy_generation_); // Only the current delegated owner can reserve this assignment.
     }
@@ -1956,8 +1978,7 @@ void Session::send_local_pose(const Pose& pose, bool reliable) {
         append(bytes, local_.epoch);
         append(bytes, local_.sequence);
         append_player_pose(bytes, local_.pose);
-        // A downed pose must not overtake the reliable life transition and become a checkpoint.
-        enqueue(host_peer_, reliable || local_.downed, std::move(bytes), local_id_);
+        enqueue(host_peer_, reliable, std::move(bytes), local_id_);
     }
 }
 
@@ -2008,10 +2029,10 @@ void Session::send_companions(PeerId viewer, std::uint32_t viewer_epoch, PeerId 
         }
     }
     if (slot) {
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [&](const Pending& pending) {
+        erase_matching(outbox_, [&](const Pending& pending) {
             return pending.packet.peer == viewer && pending.subject == subject && pending.enemy == *slot &&
                    companion_detail_for(static_cast<Kind>(pending.packet.bytes.front())).has_value();
-        }), outbox_.end());
+        });
     }
     enqueue(viewer, reliable, std::move(bytes), subject, static_cast<std::uint32_t>(slot.value_or(motion_mask)));
     if (slot) {
@@ -2205,7 +2226,6 @@ void Session::send_remote(PeerId viewer, std::uint32_t viewer_epoch, PeerId subj
         }
         const auto recipient = guests_.find(viewer);
         if (recipient != guests_.end() && recipient->second.presence.campaign == presence.campaign) {
-            if (presence.downed) send_life(viewer, viewer_epoch, subject, appearance, presence.downed);
             for (std::size_t slot = 0; slot < presence.companions.size(); ++slot) {
                 if (presence.companions[slot].stock_id) send_companions(viewer, viewer_epoch, subject, presence, appearance, slot, true);
             }
@@ -2327,6 +2347,7 @@ void Session::send_detail(PeerId viewer, std::uint32_t viewer_epoch, PeerId subj
         case Detail::locomotion_animation:
             if (presence.locomotion_animation) {
                 append_text(bytes, *presence.locomotion_animation);
+                if (presence.crawl_at_middle_waist) append(bytes, MiddleWaistCrawl);
             }
             break;
     }
@@ -2365,8 +2386,11 @@ void Session::publish_local_details(const LocalPlayer& player) {
     }
     const auto& gait = player.locomotion_animation;
     const auto clip = gait && !gait->empty() ? gait : nullptr;
-    if (changed_detail(local_.locomotion_animation, clip) && (!clip || valid_player_loop(*clip))) {
+    const bool low = player.crawl_at_middle_waist && clip && stock_crawl_loop(*clip);
+    if ((changed_detail(local_.locomotion_animation, clip) || local_.crawl_at_middle_waist != low) &&
+        (!clip || valid_player_loop(*clip))) {
         local_.locomotion_animation = clip;
+        local_.crawl_at_middle_waist = low;
         forward_detail(local_id_, local_, local_appearance_, Detail::locomotion_animation);
     }
 }
@@ -2384,7 +2408,7 @@ void Session::publish_health(std::optional<PlayerHealth> health) {
 }
 
 void Session::publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t now_ms) {
-    if (local_.downed || (local_health_ && local_health_->current <= 0)) return;
+    if (local_health_ && local_health_->current <= 0) return;
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || !report_vitals_ || now_ms < next_vitals_ms_ ||
         !vitals || vitals == reported_vitals_ || !valid_player_vitals(*vitals)) {
         return;
@@ -2397,7 +2421,7 @@ void Session::publish_vitals(std::optional<PlayerVitals> vitals, std::uint64_t n
 }
 
 void Session::publish_checkpoint_details(const LocalPlayer& player, std::uint64_t now_ms) {
-    if (player.downed || (local_health_ && local_health_->current <= 0)) return;
+    if (local_health_ && local_health_->current <= 0) return;
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || active_peer_restore_ ||
         !report_checkpoint_details_) return;
     if (details_epoch_ != local_.epoch) {
@@ -2485,7 +2509,8 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                        (sample.health.current > 0) == (cached.health.current > 0) &&
                        sample.carry == cached.carry && (!cached.carry.victim || cached.carry_visit ==
                            bird_victim_visit(cached.carry, local_.map, local_.campaign, local_id_)) &&
-                       sample.moth_variant == cached.moth_variant &&
+                       sample.moth_variant == cached.moth_variant && sample.landed == cached.landed &&
+                       sample.settling == cached.settling &&
                        sample.animation == cached.animation && sample.presentation == cached.presentation &&
                        sample.spawn_anchor == cached.spawn_anchor &&
                        valid_sample(sample.pose) && valid_vine_aim(sample.vine_aim) &&
@@ -2518,6 +2543,10 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                 aim, variant, enemy.presentation && valid_enemy_presentation(*enemy.presentation, enemy.mesh) ?
                     enemy.presentation : nullptr});
             if (stock_pitch_and_roll(enemy.mesh)) checked.enemies.back().flight_angles = enemy.flight_angles;
+            if ((enemy.settling != enemy.landed) && stock_landing_clip(checked.enemies.back())) {
+                checked.enemies.back().settling = enemy.settling;
+                checked.enemies.back().landed = enemy.landed;
+            }
             if (!ozen && enemy.spawn_anchor && valid_enemy_anchor(*enemy.spawn_anchor))
                 checked.enemies.back().spawn_anchor = enemy.spawn_anchor;
             if (!carrying && enemy.mesh == StockCorpseWeeperMesh && enemy.health.current > 0 &&
@@ -2544,7 +2573,9 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
                 return old.id == enemy.id && old.mesh == enemy.mesh && old.moth_variant == enemy.moth_variant;
             });
             changed_action[index] = previous == enemy_feed_.view.enemies.end() ? static_cast<bool>(enemy.animation) :
-                !same_action_playback(previous->animation, enemy.animation);
+                !same_action_playback(previous->animation, enemy.animation) ||
+                ((previous->health.current > 0) != (enemy.health.current > 0) && enemy.animation) ||
+                previous->settling != enemy.settling || (!previous->landed && enemy.landed);
             changed_presentation[index] = previous == enemy_feed_.view.enemies.end() ? static_cast<bool>(enemy.presentation) :
                 changed_detail(previous->presentation, enemy.presentation);
             changed_anchor[index] = previous == enemy_feed_.view.enemies.end() ? static_cast<bool>(enemy.spawn_anchor) :
@@ -2571,6 +2602,14 @@ void Session::update_enemies(const EnemyView& view, std::uint64_t now_ms) {
         for (std::size_t index = 0; index < next.enemies.size(); ++index) {
             auto& enemy = enemy_feed_.view.enemies[index];
             if (!reuse_roster) {
+                const auto& sample = checked.enemies[index];
+                // One reliable contact transform wins over all preceding unreliable air samples.
+                if (sample.landed && !enemy.landed) {
+                    enemy.pose = sample.pose;
+                    enemy.flight_angles = sample.flight_angles;
+                    enemy.landed = true;
+                }
+                enemy.settling = sample.settling && !enemy.landed;
                 enemy.animation = std::move(checked.enemies[index].animation);
                 enemy.presentation = std::move(checked.enemies[index].presentation);
                 enemy.spawn_anchor = std::move(checked.enemies[index].spawn_anchor);
@@ -2683,7 +2722,7 @@ void Session::send_enemies(const EnemyFeed& feed, PeerId viewer, std::uint32_t v
                     return enemy.id == pending.enemy;
                 }));
         };
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), stale), outbox_.end());
+        erase_matching(outbox_, stale);
     } else {
         /// Preserve earlier changed rows while a pending unreliable batch is being replaced.
         for (const auto& pending : outbox_) {
@@ -2772,12 +2811,21 @@ void Session::send_enemy_health(const EnemyFeed& feed, PeerId viewer, std::uint3
 }
 
 void Session::send_enemy_action(const EnemyFeed& feed, PeerId viewer, std::uint32_t viewer_epoch,
-                                const EnemyVisual& enemy, std::uint32_t generation) {
+                                const EnemyVisual& enemy, std::uint32_t generation, std::uint16_t relay_sequence) {
     auto bytes = packet(Kind::enemy_action, generation);
     append(bytes, viewer_epoch);
     append(bytes, feed.revision);
     append(bytes, feed.view.map);
     append(bytes, enemy.id);
+    if ((enemy.landed || enemy.settling) && stock_landing_clip(enemy)) {
+        // Asset paths are nonempty. Reserve zero only on a reliable terminal action.
+        append(bytes, std::uint8_t{0});
+        append(bytes, static_cast<std::uint8_t>(enemy.landed ? 2 : 1));
+        if (enemy.settling) append(bytes, generation && role_ == SessionRole::host ? relay_sequence : feed.sequence);
+        for (const float value : {enemy.pose.x, enemy.pose.y, enemy.pose.z, enemy.pose.yaw}) append_scalar(bytes, value);
+        if (stock_pitch_and_roll(enemy.mesh))
+            for (const auto angle : enemy.flight_angles) append(bytes, angle);
+    }
     append_action(bytes, enemy.animation);
     enqueue(viewer, true, std::move(bytes), 0, enemy.id);
 }
@@ -2880,11 +2928,11 @@ void Session::clear_enemies(bool keep_roster) {
         return;
     }
     if (had_view) {
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+        erase_matching(outbox_, [](const Pending& pending) {
             const auto kind = static_cast<Kind>(pending.packet.bytes.front());
             return kind == Kind::enemy_damage || kind == Kind::enemy_hit_confirmed ||
                    kind == Kind::shared_hit_effect || kind == Kind::silkfang_trap;
-        }), outbox_.end());
+        });
         if (keep_roster) return;
         advance(enemy_feed_.revision);
         for (auto& [peer, guest] : guests_) {
@@ -2989,6 +3037,8 @@ std::optional<std::uint32_t> Session::receive_enemies(EnemyFeed& feed, MapId exp
                 if (previous != feed.view.enemies.end() &&
                     (previous->health.current > 0.0f) == (enemy.health.current > 0.0f)) {
                     enemy.animation = previous->animation;
+                    enemy.settling = previous->settling;
+                    enemy.landed = previous->landed;
                 }
                 if (previous != feed.view.enemies.end()) {
                     enemy.presentation = previous->presentation;
@@ -3145,16 +3195,45 @@ const EnemyVisual* Session::receive_enemy_detail(EnemyFeed& feed, MapId expected
         }
         return &*enemy;
     }
+    if (enemy->landed) return nullptr; // The roster gives a new life a fresh identity.
     if (reader.empty()) {
         enemy->animation.reset();
+        enemy->settling = false;
         return &*enemy;
+    }
+    Pose impact{};
+    std::array<std::uint8_t, 2> angles{};
+    std::uint8_t phase{};
+    std::uint16_t sequence{};
+    if (!*reader.current()) {
+        std::uint8_t marker{};
+        if (enemy->health.current != 0 || !reader.read(marker) || !reader.read(phase) ||
+            (phase != 1 && phase != 2) || (phase == 1 && !reader.read(sequence)) ||
+            !reader.scalar(impact.x, CoordinateLimit) ||
+            !reader.scalar(impact.y, CoordinateLimit) || !reader.scalar(impact.z, CoordinateLimit) ||
+            !reader.scalar(impact.yaw, YawLimit) || !read_flight_angles(reader, enemy->mesh, angles)) return nullptr;
     }
     std::shared_ptr<const ActionAnimation> animation;
-    if (read_action(reader, animation, enemy->mesh)) {
-        enemy->animation = std::move(animation);
-        return &*enemy;
+    if (!read_action(reader, animation, enemy->mesh)) return nullptr;
+    if (phase) {
+        if (!animation || animation->looping || stock_fall_phase(enemy->mesh, animation->asset) != FallPhase::end)
+            return nullptr;
+        // A reliable landing section can cross unreliable poses in either direction.
+        // Fence only this enemy's motion. Other rows may still use older batches.
+        auto& last = feed.pose_ticks[enemy - feed.view.enemies.begin()];
+        const auto tick = newer(sequence, feed.sequence) ?
+            feed.motion_tick + static_cast<std::uint16_t>(sequence - feed.sequence) :
+            feed.motion_tick - std::min<std::uint64_t>(feed.motion_tick, static_cast<std::uint16_t>(feed.sequence - sequence));
+        if (phase == 2 || tick >= last) {
+            enemy->pose = impact;
+            enemy->flight_angles = angles;
+            if (phase == 1) last = tick;
+        }
     }
-    return nullptr;
+    enemy->settling = phase == 1;
+    enemy->landed = phase == 2;
+    enemy->animation = std::move(animation);
+    return &*enemy;
 }
 
 bool Session::local_enemy_owner() const {
@@ -3486,9 +3565,9 @@ void Session::settle_bird_body(BirdCarry prior, const Pose& pose, const EnemyVie
 void Session::freeze_survivors(EnemyFeed& feed, MapId map) {
     feed.view.map = map;
     auto& rows = feed.view.enemies;
-    rows.erase(std::remove_if(rows.begin(), rows.end(), [](const EnemyVisual& enemy) {
-        return enemy.health.current <= 0 || enemy.mesh == DeepOzenMesh;
-    }), rows.end());
+    erase_matching(rows, [](const EnemyVisual& enemy) {
+        return enemy.health.current <= 0 || enemy.mesh == DeepOzenMesh || temporary_wolf(enemy);
+    });
     for (auto& row : rows) {
         row.pose.velocity = {};
         row.animation.reset();
@@ -3546,7 +3625,7 @@ bool Session::can_reclaim_enemy_map(const EnemyMapKey& key, const EnemyMap& map)
     if (map.host_claim_at && now_ms_ >= map.host_claim_at) return true;
     return map.feed.view.map == local_.map &&
            std::all_of(map.feed.view.enemies.begin(), map.feed.view.enemies.end(), [](const EnemyVisual& row) {
-               return row.health.current <= 0.0f || row.spawn_anchor;
+               return row.health.current <= 0.0f || row.spawn_anchor || temporary_wolf(row);
            });
 }
 
@@ -3708,9 +3787,9 @@ void Session::reconcile_enemy_maps() {
         if (occupied.count(it->first)) ++it;
         else it = enemy_maps_.erase(it);
     }
-    bodies_.erase(std::remove_if(bodies_.begin(), bodies_.end(), [&](const BodyRecord& record) {
+    erase_matching(bodies_, [&](const BodyRecord& record) {
         return !occupied.count({record.body.campaign, record.body.map});
-    }), bodies_.end());
+    });
     for (const auto& [key, candidate] : occupied) {
         auto& map = enemy_maps_[key];
         const auto prior = guests_.find(map.owner);
@@ -3779,13 +3858,13 @@ void Session::reconcile_enemy_maps() {
             continue;
         }
         // Drop the old generation before publishing the new owner and its baseline.
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer](const Pending& pending) {
+        erase_matching(outbox_, [peer](const Pending& pending) {
             const auto kind = queued_kind(pending.packet.bytes);
             return pending.packet.peer == peer &&
                    (enemy_packet(kind) || kind == Kind::enemy_owner || kind == Kind::enemy_handoff_ready ||
                     kind == Kind::enemy_hit_confirmed || kind == Kind::enemy_damage || kind == Kind::bird_shot ||
                     kind == Kind::shared_hit_effect || kind == Kind::silkfang_trap || projectile_packet(kind));
-        }), outbox_.end());
+        });
         guest.enemy_owner_generation = generation;
         if (map && map->owner != peer) additions.emplace_back(map->owner, peer);
         guest.loot_revision = 0;
@@ -3865,10 +3944,10 @@ void Session::receive_enemy_owner(const std::uint8_t* bytes, std::size_t size, b
         for (auto& row : enemy_feed_.view.enemies) row.spawn_anchor.reset(); // Only trust the new seed's anchors.
         enemy_feed_.revision = 0;
     }
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+    erase_matching(outbox_, [](const Pending& pending) {
         const auto kind = static_cast<Kind>(pending.packet.bytes.front());
         return kind == Kind::owned_enemy || kind == Kind::map_event || kind == Kind::enemy_hit || kind == Kind::bird_shot;
-    }), outbox_.end());
+    });
     assigned_enemy_owner_ = owner;
     assigned_enemy_generation_ = generation;
     awaiting_enemy_seed_ = handoff && owner == local_id_;
@@ -3901,7 +3980,7 @@ void Session::send_owned_enemy_baseline(PeerId peer, const Guest& viewer, const 
             send_enemy_presentation(map.feed, peer, viewer.presence.epoch, enemy, map.generation);
         }
         if ((entering && enemy.animation) || queued(Kind::enemy_action)) {
-            send_enemy_action(map.feed, peer, viewer.presence.epoch, enemy, map.generation);
+            send_enemy_action(map.feed, peer, viewer.presence.epoch, enemy, map.generation, map.relay_sequence);
         }
     }
 }
@@ -3965,7 +4044,7 @@ void Session::receive_owned_enemy(PeerId sender, const std::uint8_t* bytes, std:
         else if (kind == Kind::enemy_motion) send_enemies(map.feed, peer, epoch, false, *rows, generation, map.relay_sequence);
         else if (kind == Kind::enemy_health) send_enemy_health(map.feed, peer, epoch, *rows, generation);
         else if (kind == Kind::enemy_presentation) send_enemy_presentation(map.feed, peer, epoch, *enemy, generation);
-        else send_enemy_action(map.feed, peer, epoch, *enemy, generation);
+        else send_enemy_action(map.feed, peer, epoch, *enemy, generation, map.relay_sequence);
     }
 }
 
@@ -3999,10 +4078,10 @@ void Session::set_pvp_enabled(bool enabled) {
     pvp_enabled_ = enabled;
     advance(pvp_revision_);
     pvp_strikes_.clear();
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+    erase_matching(outbox_, [](const Pending& pending) {
         const auto kind = static_cast<Kind>(pending.packet.bytes.front());
         return kind == Kind::pvp_rule || pvp_receipt(kind);
-    }), outbox_.end());
+    });
     for (const auto& member : guests_) send_pvp_rule(member.first);
 }
 
@@ -4373,7 +4452,10 @@ bool Session::publish_projectile_spawn(MapId map, const StockProjectileSpawn& sp
             for (const float value : {spawn.pose.x, spawn.pose.y, spawn.pose.z, spawn.pose.yaw, spawn.strand_pitch}) {
                 append_scalar(bytes, value);
             }
-        } else append_pose(bytes, spawn.pose);
+        } else {
+            append_pose(bytes, spawn.pose);
+            if (spawn.kind == StockProjectileKind::inbyo_throw) append_scalar(bytes, spawn.gravity_z);
+        }
         send_map_event(viewer.first, std::move(bytes));
     }
     last_projectile_spawn_ = spawn.id;
@@ -4388,11 +4470,11 @@ bool Session::publish_projectile_stop(MapId map, const StockProjectileStop& stop
     const auto shot = projectiles_.find(stop.id);
     if (shot == projectiles_.end()) return false;
     auto& viewers = shot->second.viewers;
-    viewers.erase(std::remove_if(viewers.begin(), viewers.end(), [&](const auto& viewer) {
+    erase_matching(viewers, [&](const auto& viewer) {
         const auto guest = map_viewers().find(viewer.first);
         return guest == map_viewers().end() || guest->second.appearance != viewer.second || guest->second.presence.map != map ||
                guest->second.presence.campaign != local_.campaign || !guest->second.enemy_revision;
-    }), viewers.end());
+    });
     if (!can_queue_projectiles(viewers.size(), false)) return false;
 
     for (const auto& viewer : viewers) {
@@ -4428,7 +4510,10 @@ void Session::receive_projectile(const std::uint8_t* bytes, std::size_t size) {
             if (!reader.scalar(pose.x, CoordinateLimit) || !reader.scalar(pose.y, CoordinateLimit) ||
                 !reader.scalar(pose.z, CoordinateLimit) || !reader.scalar(pose.yaw, YawLimit) ||
                 !reader.scalar(spawn.strand_pitch, 90.0f)) return;
-        } else if (!reader.pose(pose)) return;
+        } else {
+            if (!reader.pose(pose)) return;
+            if (spawn.kind == StockProjectileKind::inbyo_throw && !reader.scalar(spawn.gravity_z, 10000.f)) return;
+        }
         if (!reader.empty() || !valid_projectile_spawn(spawn) || projectiles_.size() >= MaxStockProjectiles ||
             projectile_events_.size() + projectiles_.size() + 2 > MaxPendingProjectileEvents) return;
         last_projectile_spawn_ = id;
@@ -4450,9 +4535,9 @@ std::vector<StockProjectileEvent> Session::take_projectile_events() {
 void Session::clear_projectiles() {
     projectiles_.clear();
     projectile_events_.clear();
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& message) {
+    erase_matching(outbox_, [](const Pending& message) {
         return projectile_packet(static_cast<Kind>(message.packet.bytes.front()));
-    }), outbox_.end());
+    });
 }
 
 bool Session::SpawnBudget::reserve(std::uint64_t placement, std::uint64_t now) {
@@ -4525,18 +4610,24 @@ std::vector<GuestSpawnRequest> Session::take_spawn_requests() {
     return ready;
 }
 
-void Session::clear_peer_spawns(PeerId peer) {
-    spawn_requests_.erase(std::remove_if(spawn_requests_.begin(), spawn_requests_.end(),
-        [peer](const auto& pending) { return pending.request.peer == peer; }), spawn_requests_.end());
+void Session::clear_peer_actions(PeerId peer) {
+    erase_matching(spawn_requests_, [peer](const auto& row) { return row.request.peer == peer; });
+    erase_matching(pvp_strikes_, [peer](const PvpStrike& strike) {
+        return strike.attacker == peer || strike.contact.target == peer;
+    });
+    const auto from_peer = [peer](const auto& row) { return row.peer == peer; };
+    erase_matching(enemy_hits_, from_peer);
+    erase_matching(loot_claims_, from_peer);
+    erase_matching(mining_completions_, from_peer);
 }
 
 void Session::clear_spawn_requests() {
     local_spawn_budget_ = {};
     spawn_requests_.clear();
     for (auto& [peer, guest] : map_viewers()) guest.spawn_budget = {};
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+    erase_matching(outbox_, [](const Pending& pending) {
         return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::stock_spawn_request);
-    }), outbox_.end());
+    });
 }
 
 void Session::update_loot(const LootView& view) {
@@ -4552,7 +4643,8 @@ void Session::update_loot(const LootView& view) {
         const auto& item = view.items[index];
         const auto pose = valid_sample(item.pose);
         if (!pose || !valid_loot_visual(item) || (!carve_loot(item.kind) && committed_loot_.count(item.id))) continue;
-        next.items.push_back({item.id, item.kind, item.enemy, item.mesh, *pose, item.body, item.fade_ms, item.reach, item.sparkle});
+        next.items.push_back(item);
+        next.items.back().pose = *pose;
         next.items.back().pose.velocity = {}; // Reliable loot sources never use motion prediction.
     }
     std::stable_sort(next.items.begin(), next.items.end(), [](const auto& first, const auto& second) {
@@ -4695,12 +4787,14 @@ void Session::send_loot(PeerId peer, Guest& guest) {
         append_scalar(bytes, item.pose.z);
         append_scalar(bytes, item.pose.yaw);
         if (separate_loot_pose(item.kind)) {
-            append(bytes, static_cast<std::uint8_t>((item.body ? 1 : 0) | (item.fade_ms ? 2 : 0)));
+            const bool skin = describe && item.corpse_skin;
+            append(bytes, static_cast<std::uint8_t>((item.body ? 1 : 0) | (item.fade_ms ? 2 : 0) | (skin ? 4 : 0)));
             if (item.body) {
                 for (const auto value : item.body->position) append_scalar(bytes, value);
                 for (const auto angle : item.body->rotation) append_scalar(bytes, angle);
             }
             if (item.fade_ms) append(bytes, item.fade_ms);
+            if (skin) append(bytes, item.corpse_skin);
         }
     }
     const auto removals = bytes.size(); // Sorted removed IDs need no item data.
@@ -4788,10 +4882,10 @@ void Session::clear_loot() {
     loot_claims_.clear();
     mining_completions_.clear();
     loot_grants_.clear();
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [suspended](const Pending& pending) {
+    erase_matching(outbox_, [suspended](const Pending& pending) {
         const auto kind = static_cast<Kind>(pending.packet.bytes.front());
         return loot_packet(kind) && (!suspended || kind != Kind::loot_grant);
-    }), outbox_.end());
+    });
     if (role_ != SessionRole::host) {
         loot_revision_ = 0;
         return;
@@ -4846,19 +4940,22 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
             item.mesh = position->mesh;
             item.reach = position->reach;
             item.sparkle = position->sparkle;
+            item.corpse_skin = position->corpse_skin;
         }
         if (!reader.scalar(item.pose.x, CoordinateLimit) ||
             !reader.scalar(item.pose.y, CoordinateLimit) || !reader.scalar(item.pose.z, CoordinateLimit) ||
             !reader.scalar(item.pose.yaw, YawLimit)) return;
         if (separate_loot_pose(item.kind)) {
             std::uint8_t flags{};
-            if (!reader.read(flags) || flags > (carve_loot(item.kind) ? 3 : 1)) return;
+            const bool variant = description && item.kind == LootKind::corpse;
+            if (!reader.read(flags) || flags > (variant ? 7 : carve_loot(item.kind) ? 3 : 1)) return;
             if (flags & 1) {
                 auto& body = item.body.emplace();
                 for (auto& value : body.position) if (!reader.scalar(value, CoordinateLimit)) return;
                 for (auto& angle : body.rotation) if (!reader.scalar(angle, 360.0f)) return;
             }
             if ((flags & 2) && (!reader.read(item.fade_ms) || !item.fade_ms)) return;
+            if ((flags & 4) && (!reader.read(item.corpse_skin) || !item.corpse_skin)) return;
         }
         if (!valid_loot_visual(item)) return;
         previous_id = item.id;
@@ -4940,15 +5037,13 @@ void Session::receive_loot_roster(const std::uint8_t* bytes, std::size_t size) {
         })) return;
     if (!next.map) {
         loot_requests_.clear();
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+        erase_matching(outbox_, [](const Pending& pending) {
             return pending.packet.bytes.front() == static_cast<std::uint8_t>(Kind::loot_claim);
-        }), outbox_.end());
+        });
     }
     loot_ = std::move(next);
     displayed_loot_ = loot_;
-    displayed_loot_.items.erase(std::remove_if(displayed_loot_.items.begin(), displayed_loot_.items.end(),
-        [&](const auto& item) { return !carve_loot(item.kind) && committed_loot_.count(item.id); }),
-        displayed_loot_.items.end());
+    erase_matching(displayed_loot_.items, [&](const auto& item) { return !carve_loot(item.kind) && committed_loot_.count(item.id); });
     loot_revision_ = revision;
 }
 
@@ -5109,8 +5204,7 @@ void Session::receive_loot_grant(const std::uint8_t* bytes, std::size_t size) {
     loot_requests_.erase(grant.id);
     if (!count) return;
     committed_loot_.insert(grant.id);
-    displayed_loot_.items.erase(std::remove_if(displayed_loot_.items.begin(), displayed_loot_.items.end(),
-        [&](const auto& item) { return item.id == grant.id && !carve_loot(item.kind); }), displayed_loot_.items.end());
+    erase_matching(displayed_loot_.items, [&](const auto& item) { return item.id == grant.id && !carve_loot(item.kind); });
     loot_grants_.push_back(std::move(grant));
 }
 
@@ -5196,7 +5290,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
     }
     const auto can_checkpoint = [&] {
         const auto status = peer_health_.find(peer);
-        return !guest.presence.downed && (status == peer_health_.end() || status->second.current > 0);
+        return status == peer_health_.end() || status->second.current > 0;
     };
     if ((kind == Kind::vitals || kind == Kind::player_details) && !can_checkpoint()) return;
     if (kind == Kind::vitals) {
@@ -5224,10 +5318,10 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         if (reliable && read_health(reader, health)) {
             const auto current = peer_health_.find(peer);
             if (current == peer_health_.end() || !(current->second == health)) {
-                const bool revived = current != peer_health_.end() && current->second.current <= 0 && health.current > 0;
+                const bool became_alive = current != peer_health_.end() && current->second.current <= 0 && health.current > 0;
                 peer_health_.insert_or_assign(peer, health);
                 forward_health(peer, health);
-                if (revived && guest.presence.map) reconcile_enemy_maps();
+                if (became_alive && guest.presence.map) reconcile_enemy_maps();
             }
         }
         return;
@@ -5246,11 +5340,9 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             return;
         }
         std::uint32_t retry_generation{};
-        if (next.map && !reader.empty()) {
-            if (!reader.read(next.downed) || !next.downed || !reader.empty()) return;
-            next.downed_since = now_ms_;
-        } else if (!reader.empty()) {
-            if (!reader.read(retry_generation) || !retry_generation || !reader.empty()) return;
+        if (!reader.empty()) {
+            // Only a departing map owner can include a Retry generation.
+            if (next.map || !reader.read(retry_generation) || !retry_generation || !reader.empty()) return;
             const auto map = enemy_maps_.find({guest.presence.campaign, guest.presence.map});
             if (map == enemy_maps_.end() || map->second.owner != peer || map->second.owner_epoch != guest.presence.epoch ||
                 map->second.generation != retry_generation) {
@@ -5264,19 +5356,10 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
         const MapId prior_map = guest.presence.map;
         const auto prior_appearance = guest.appearance;
         for (auto& [key, channel] : mod_channels_) leave_mod_channel(key, channel, peer);
-        clear_peer_spawns(peer);
+        clear_peer_actions(peer);
         guest.spawn_budget = {};
-        pvp_strikes_.erase(std::remove_if(pvp_strikes_.begin(), pvp_strikes_.end(), [peer](const PvpStrike& strike) {
-            return strike.attacker == peer || strike.contact.target == peer;
-        }), pvp_strikes_.end());
-        enemy_hits_.erase(std::remove_if(enemy_hits_.begin(), enemy_hits_.end(),
-            [peer](const GuestEnemyHit& pending) { return pending.peer == peer; }), enemy_hits_.end());
-        loot_claims_.erase(std::remove_if(loot_claims_.begin(), loot_claims_.end(),
-            [peer](const auto& pending) { return pending.peer == peer; }), loot_claims_.end());
-        mining_completions_.erase(std::remove_if(mining_completions_.begin(), mining_completions_.end(),
-            [peer](const auto& pending) { return pending.peer == peer; }), mining_completions_.end());
         const bool guarding = !next.map && guards_.count(peer);
-        outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [peer, guarding](const Pending& pending) {
+        erase_matching(outbox_, [peer, guarding](const Pending& pending) {
             const auto opcode = queued_kind(pending.packet.bytes);
             return (companion_packet(opcode) && ((!guarding && pending.subject == peer) || pending.packet.peer == peer)) ||
                    (pvp_receipt(opcode) && pending.subject == peer) ||
@@ -5287,7 +5370,7 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
                      opcode == Kind::peer_teleport || opcode == Kind::peer_restore || pvp_receipt(opcode) ||
                      opcode == Kind::peer_heal || opcode == Kind::mod_channel ||
                      loot_packet(opcode) || projectile_packet(opcode)));
-        }), outbox_.end());
+        });
         if (next.map) end_guard(peer);
         guest.presence = next;
         guest.appearance = next.map ? advance(appearance_counter_) : 0;
@@ -5378,7 +5461,8 @@ void Session::receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t 
             forward_detail(peer, guest.presence, guest.appearance, Detail::action);
         } else if (kind == Kind::effects && read_effects(reader, guest.presence.effects)) {
             forward_detail(peer, guest.presence, guest.appearance, Detail::effects);
-        } else if (kind == Kind::locomotion_animation && read_locomotion_animation(reader, guest.presence.locomotion_animation)) {
+        } else if (kind == Kind::locomotion_animation &&
+                   read_locomotion_animation(reader, guest.presence.locomotion_animation, guest.presence.crawl_at_middle_waist)) {
             forward_detail(peer, guest.presence, guest.appearance, Detail::locomotion_animation);
         }
     }
@@ -5457,9 +5541,9 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             pvp_revision_ = revision;
             pvp_enabled_ = enabled != 0;
             pvp_strikes_.clear();
-            outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+            erase_matching(outbox_, [](const Pending& pending) {
                 return pvp_intent(static_cast<Kind>(pending.packet.bytes.front()));
-            }), outbox_.end());
+            });
         }
         return;
     }
@@ -5630,10 +5714,10 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
                 clear_projectiles();
                 last_projectile_spawn_ = 0;
                 /// Retain transmitted claim IDs to accept awards earned before the host vanished.
-                outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), [](const Pending& pending) {
+                erase_matching(outbox_, [](const Pending& pending) {
                     const auto opcode = static_cast<Kind>(pending.packet.bytes.front());
                     return opcode == Kind::loot_claim || opcode == Kind::mining_complete;
-                }), outbox_.end());
+                });
             }
             clear_peer_effects(subject);
             map_viewers_.erase(subject);
@@ -5679,7 +5763,7 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
             } else if (kind == Kind::effects) {
                 read_effects(reader, found->second.effects);
             } else {
-                read_locomotion_animation(reader, found->second.locomotion_animation);
+                read_locomotion_animation(reader, found->second.locomotion_animation, found->second.crawl_at_middle_waist);
             }
         }
         return;
@@ -5749,8 +5833,7 @@ bool Session::enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> byte
                        std::pair{blocked_since_.count(b.first), b.second};
             })->first;
             overloaded_.insert(victim);
-            outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(),
-                [victim](const Pending& row) { return row.packet.peer == victim; }), outbox_.end());
+            erase_matching(outbox_, [victim](const Pending& row) { return row.packet.peer == victim; });
             if (peer == victim) return false;
         } else {
             overflowed_ = true;
@@ -5784,15 +5867,16 @@ std::vector<RemotePlayer> Session::visible_remotes() const {
             players.push_back({peer, local_.map, guest.presence.pose, guest.appearance, guest.presence.sequence,
                                guest.presence.appearance_assets, guest.presence.held_item,
                                guest.presence.action_animation, guest.presence.effects, guest.presence.locomotion_animation,
-                               alive(peer), !guards_.count(peer) && guest.presence.campaign == local_.campaign ? guest.presence.companions : CompanionRoster{},
-                               guest.presence.campaign == local_.campaign ? guest.presence.downed : 0});
+                               alive(peer), !guards_.count(peer) && guest.presence.campaign == local_.campaign ?
+                                   guest.presence.companions : CompanionRoster{}, guest.presence.crawl_at_middle_waist});
         }
     }
     for (const auto& [peer, presence] : replicas_) {
         if (presence.map == local_.map) {
             players.push_back({peer, local_.map, presence.pose, presence.epoch, presence.sequence,
                                presence.appearance_assets, presence.held_item, presence.action_animation,
-                               presence.effects, presence.locomotion_animation, alive(peer), guards_.count(peer) ? CompanionRoster{} : presence.companions, presence.downed});
+                               presence.effects, presence.locomotion_animation, alive(peer),
+                               guards_.count(peer) ? CompanionRoster{} : presence.companions, presence.crawl_at_middle_waist});
         }
     }
     return players;
@@ -5820,7 +5904,7 @@ std::set<PeerId> Session::drain_packets(std::uint64_t now, std::size_t budget,
         return false;
     };
     // A failed reliable send skips the rest of that peer's queue for this pump only.
-    outbox_.erase(std::remove_if(outbox_.begin(), outbox_.end(), sent), outbox_.end());
+    erase_matching(outbox_, sent);
     for (auto it = blocked_since_.begin(); it != blocked_since_.end();) {
         const auto peer = it->first;
         if (!stalled.count(peer) && std::none_of(outbox_.begin(), outbox_.end(),

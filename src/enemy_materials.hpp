@@ -8,7 +8,7 @@
 namespace abyss {
 namespace enemy_materials {
 
-/// Only cooked CharacterMesh0 overrides which differ from the mesh defaults. Moths have their own selector.
+/// Cooked CharacterMesh0 overrides which differ from the mesh defaults.
 struct Skin {
     std::uint16_t id;
     std::string_view mesh;
@@ -28,6 +28,7 @@ inline constexpr std::string_view Mesh1020 = "/Game/MadeInAbyss/Enemies/1020Zari
 inline constexpr std::string_view Mesh1040 = "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body";
 inline constexpr std::string_view Mesh1150 = "/Game/MadeInAbyss/Enemies/1150KasshoGashira/Meshes/1150_Body.1150_Body";
 inline constexpr std::string_view Mesh1190 = "/Game/MadeInAbyss/Enemies/1190Frog/Meshes/SK_1190_Body.SK_1190_Body";
+inline constexpr std::string_view Mesh1200 = "/Game/MadeInAbyss/Enemies/1200Chou/Meshes/SK_1200_Body.SK_1200_Body";
 inline constexpr std::string_view Mesh1210 = "/Game/MadeInAbyss/Enemies/1210Hachidori/Meshes/SK_1210_Body.SK_1210_Body";
 inline constexpr std::string_view Mesh1220 = "/Game/MadeInAbyss/Enemies/1220Suzumushi/Meshes/SK_1220_Body.SK_1220_Body";
 inline constexpr std::string_view Mesh1260 = "/Game/MadeInAbyss/Enemies/1260Morokutokage/Meshes/SK_1260_Body.SK_1260_Body";
@@ -51,6 +52,8 @@ inline constexpr Skin Skins[] = {
      {"1191", "1191_Mouth", "1191_Eye"}},
     {1192, Mesh1190, L"/Game/MadeInAbyss/Enemies/1190Frog/AI/BP_1192YellowFrog.BP_1192YellowFrog_C",
      {"1192", "1192_Mouth", "1192_Eye"}},
+    {1201, Mesh1200, L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1201Chou.BP_1201Chou_C", {"1201_Body"}},
+    {1202, Mesh1200, L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1202Chou.BP_1202Chou_C", {"1202_Body"}},
     {1211, Mesh1210, L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1211Hachidori.BP_1211Hachidori_C",
      {"1211_Body", "1211_Beak", "1211_Eyes", "1211_Wings"}},
     {1212, Mesh1210, L"/Game/MadeInAbyss/Enemies/1210Hachidori/AI/BP_1212Hachidori.BP_1212Hachidori_C",

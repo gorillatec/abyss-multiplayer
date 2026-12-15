@@ -17,12 +17,6 @@ public:
     /// Receives short bridge diagnostics on the calling thread.
     using Log = void (*)(const char*);
 
-    /// One natural stock spawn observed on the guest's current map.
-    struct SpawnNotice {
-        MapId map{};
-        std::uint64_t placement{}; // Identity of a cooked stock spawner.
-    };
-
     /// Creates a bridge without touching Unreal before UE4SS initialization.
     explicit GameBridge(Log log = nullptr);
     /// Ends sampling and queues game-thread cleanup.
@@ -38,7 +32,7 @@ public:
         MapId enemy_map{}; ///< A confirmed death of the local enemy simulator on this map.
         bool dead{}; ///< Confirmed local death including a guest who did not own the map.
     };
-    /// Exchange teammate rescue actions and temporarily unaccompanied supporters.
+    /// Exchange scene cues and temporarily unaccompanied supporters.
     void exchange_party(Session& session);
     /// Reads the pawn and its retry hold from the same game-thread snapshot.
     std::optional<LocalPlayer> local_player(RetryHold* retry = nullptr) const;
@@ -95,60 +89,28 @@ public:
     std::vector<BirdBody> take_bird_bodies();
     /// Supplies only bodies accepted by the lobby host for this client's current map.
     void publish_bird_bodies(bool enabled, std::vector<BirdBody> bodies);
-    /// Moves guest stock spawn requests to the session pump.
-    std::vector<SpawnNotice> take_spawn_notices();
-    /// Hands authenticated guest requests to the host's stock spawner owner.
-    void queue_spawn_requests(std::vector<GuestSpawnRequest> requests);
+    /// Forward projectile events and natural spawn requests for this map.
+    void exchange_encounters(Session& session, MapId map);
     /// Drains the local guest's newly observed weapon contacts.
     std::vector<EnemyHit> take_local_enemy_hits();
-    /// Queues the host's validated hit requests for the game thread.
-    void queue_guest_enemy_hits(std::vector<GuestEnemyHit> hits);
+    /// Exchange authenticated contacts and feedback without holding the mailbox during session calls.
+    void exchange_combat(Session& session);
     /// Transfers the authenticated PvP rule and strikes to the game thread.
     void publish_pvp(std::uint32_t rule, PeerId local_id, bool hosting, std::vector<PvpStrike> strikes);
     std::optional<PvpContact> take_pvp_contact();
     /// Mark a sampled swing consumed only after the network session accepts it.
     void accept_pvp_contact(const PvpContact& contact);
     std::vector<PvpStrike> take_approved_pvp_strikes();
-    /// Moves confirmed melee feedback between the native damage call and the attacking guest.
-    std::vector<HostEnemyHitConfirmation> take_host_hit_confirmations();
-    /// A stock hit and the player who already sees it through local combat.
-    struct WitnessedHit {
-        SharedHitEffect effect;
-        PeerId exclude{};
-    };
-    /// Drains stock hit visuals observed on the authoritative game thread.
-    std::vector<WitnessedHit> take_witnessed_hits();
     /// Swaps remote flight events for throws observed on the locally controlled pawn.
     std::vector<PlayerThrowEvent> exchange_throws(std::vector<PlayerThrowEvent> incoming);
-    /// Drains real stock projectile launches and stops observed on the host.
-    std::vector<StockProjectileEvent> take_host_projectiles();
-    /// Queues confirmed stock impact effects for local presentation.
-    void queue_enemy_hit_confirmations(MapId map, std::vector<EnemyHitConfirmation> impacts);
-    /// Drains the native enemy hits observed against a host-owned guest target.
-    std::vector<HostEnemyDamage> take_host_enemy_damage();
-    /// Drains verified stock binds or releases addressed to their victim.
-    std::vector<HostSilkfangTrap> take_host_silkfang_traps();
-    /// Schedules authenticated incoming enemy damage on the local game thread.
-    void queue_enemy_damage(MapId map, std::vector<EnemyDamage> damage);
-    /// Moves stock loot through the game thread and reliable session independently of combat motion.
-    std::optional<LootView> take_local_loot();
+    /// Send already committed awards before death or travel can invalidate their claims.
+    void send_loot_grants(Session& session);
+    /// Exchange pickups, mining completions and awards in claim order.
+    void exchange_loot(Session& session);
     /// Replaces the host loot view shown by the local game thread.
     void publish_loot(const LootView& view);
     /// Publishes the current interaction edge for guest loot claims.
     void request_loot(bool interaction_key);
-    /// Consumes the next requested authoritative loot source ID.
-    std::uint32_t take_local_loot_request();
-    /// Queues authenticated loot claims for host-side native processing.
-    void queue_loot_claims(std::vector<GuestLootClaim> claims);
-    /// Queues native excavation reports for the host game thread.
-    void queue_mining_completions(std::vector<GuestMiningCompletion> completions);
-    /// Returns excavations completed through the local player's stock mining interaction.
-    std::vector<MiningCompletion> take_mining_completions();
-    /// Retrieves inventory grants produced by completed host claims.
-    std::vector<LootGrant> take_host_loot_grants();
-    /// Queues confirmed host inventory grants for the local game thread.
-    void queue_loot_grants(std::vector<LootGrant> grants);
-
     GameBridge(const GameBridge&) = delete;
     GameBridge& operator=(const GameBridge&) = delete;
 

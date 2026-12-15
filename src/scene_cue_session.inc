@@ -55,7 +55,7 @@ bool Session::route_scene_cue(Presence& source, const SceneCue& cue) {
         if (found == enemy_maps_.end() || found->second.retrying || found->second.handoff) return false;
         const bool owner = found->second.owner == cue.peer;
         // A guest can report only a nearby native mining strike. Only the simulator can report enemy events.
-        if (!owner && (!mining || source.downed || !close_to_mining(source.pose, cue.position))) return false;
+        if (!owner && (!mining || !close_to_mining(source.pose, cue.position))) return false;
         if (!local && !owner && now_ms_ < source.next_mine_cue) return false;
         if (!owner) source.next_mine_cue = now_ms_ + 100;
     } else if (!mining && (local ? !local_enemy_owner() : remote_enemy_owner() != cue.peer)) return false;

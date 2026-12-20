@@ -1,3 +1,90 @@
+/// Validate both map visits and the original occupied slot on send, receipt and inbox delivery.
+bool Session::support_scope(SupportMessage& m, bool receiving) const {
+    const bool host = role_ == SessionRole::host;
+    if (!local_.map || local_.map != m.map || !m.peer || !m.token || !m.instance || !m.id ||
+        m.slot >= MaxStockCompanions || pvp_enabled_ || enemy_owner_generation() || retry_enemy_map_ ||
+        !local_health_ || local_health_->current <= 0 || guards_.count(m.peer) || m.phase > SupportPhase::release) return false;
+    const bool from_host = host != receiving;
+    if (m.phase != SupportPhase::release &&
+        from_host != (m.phase == SupportPhase::offer || m.phase == SupportPhase::state)) return false;
+    auto visit = local_.epoch;
+    auto owner = local_appearance_;
+    std::uint32_t appearance{};
+    const Presence* party = &local_;
+    if (host) {
+        const auto it = guests_.find(m.peer);
+        if (!local_enemy_owner() || it == guests_.end() || it->second.pending_restore_serial) return false;
+        party = &it->second.presence;
+        if (party->map != local_.map || party->campaign != local_.campaign || party->level != local_.level) return false;
+        visit = party->epoch;
+        appearance = it->second.appearance;
+    } else {
+        const auto it = replicas_.find(m.peer);
+        if (role_ != SessionRole::guest || !admitted_ || host_peer_ != m.peer || remote_enemy_owner() != m.peer ||
+            it == replicas_.end() || it->second.map != local_.map || awaiting_enemy_seed_) return false;
+        appearance = owner = it->second.epoch;
+    }
+    const auto health = peer_health_.find(m.peer);
+    const auto& member = party->companions[m.slot];
+    if (!visit || !owner || !appearance || health == peer_health_.end() || health->second.current <= 0 ||
+        member.stock_id != m.id || member.instance != m.instance || !member.capsule ||
+        (receiving ? !m.guest_visit || !m.host_visit : m.appearance != appearance) ||
+        (m.guest_visit && m.guest_visit != visit) || (m.host_visit && m.host_visit != owner)) return false;
+    m.appearance = appearance;
+    m.guest_visit = visit;
+    m.host_visit = owner;
+    return true;
+}
+
+bool Session::send_support(SupportMessage m) {
+    if (!support_scope(m, false) || outbox_.size() >= (role_ == SessionRole::host ? HostOutboxLimit : GuestOutboxLimit) / 2) return false;
+    auto bytes = packet(Kind::live_support);
+    append(bytes, std::uint8_t{1});
+    append(bytes, static_cast<std::uint8_t>(m.phase));
+    append(bytes, advance(support_serial_));
+    append(bytes, m.guest_visit);
+    append(bytes, m.host_visit);
+    append(bytes, m.map);
+    append(bytes, static_cast<std::uint8_t>(local_.campaign));
+    append(bytes, m.slot);
+    append(bytes, m.id);
+    append(bytes, m.instance);
+    append(bytes, m.token);
+    if (m.phase == SupportPhase::state) {
+        if (!valid_sample(m.pose) || !(m.hp >= 0 && m.hp <= HealthLimit) ||
+            (m.action && (!valid_action(*m.action) || !valid_locomotion_animation(m.action->asset)))) return false;
+        append_pose(bytes, m.pose);
+        append_scalar(bytes, m.hp);
+        append_action(bytes, m.action);
+    }
+    return enqueue(m.peer, true, std::move(bytes));
+}
+
+void Session::receive_support(PeerId sender, const std::uint8_t* bytes, std::size_t size) {
+    if (support_inbox_.size() >= MaxGuests * MaxStockCompanions * 2) return;
+    Reader reader(bytes + 1, size - 1);
+    SupportMessage m{};
+    m.peer = sender;
+    std::uint8_t version{}, phase{}, campaign{};
+    std::uint32_t serial{};
+    if (!reader.read(version) || version != 1 || !reader.read(phase) || !reader.read(serial) || !serial ||
+        !reader.read(m.guest_visit) || !reader.read(m.host_visit) || !reader.read(m.map) ||
+        !reader.read(campaign) || campaign != static_cast<std::uint8_t>(local_.campaign) ||
+        !reader.read(m.slot) || !reader.read(m.id) || !reader.read(m.instance) || !reader.read(m.token)) return;
+    m.phase = static_cast<SupportPhase>(phase);
+    if (!support_scope(m, true) || !newer_epoch(serial, support_seen_[sender])) return;
+    if (m.phase == SupportPhase::state && (!reader.pose(m.pose) || !reader.scalar(m.hp, HealthLimit) || m.hp < 0 ||
+        (!reader.empty() && (!read_action(reader, m.action) || !valid_locomotion_animation(m.action->asset))))) return;
+    if (!reader.empty()) return;
+    support_seen_[sender] = serial;
+    support_inbox_.push_back(std::move(m));
+}
+
+std::vector<SupportMessage> Session::take_support() {
+    erase_matching(support_inbox_, [&](auto& message) { return !support_scope(message, true); });
+    return std::exchange(support_inbox_, {});
+}
+
 /// Preserve only the last living stock party. The owner never changes, even while a map is delegated.
 void Session::begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance) {
     if (!source.map || !appearance || guards_.count(peer) || !companion_mask(source.companions)) return;

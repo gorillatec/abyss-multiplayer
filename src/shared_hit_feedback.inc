@@ -81,6 +81,19 @@ std::optional<StockHitPoint> companion_hit_point(UFunction* event, void* frame, 
     return sample;
 }
 
+/// Both native and relayed swings consult the same live invincibility test.
+std::optional<bool> stock_melee_blocked(UObject* weapon, AActor* target) {
+    auto* test = function(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase:IsInvincible", 2, 16);
+    if (!test || !weapon->IsA(static_cast<UClass*>(test->GetOuterPrivate()))) return std::nullopt;
+    auto* input = scalar(test, L"Target", L"ObjectProperty", sizeof(UObject*), test->GetParmsSize());
+    auto* output = scalar(test, L"ReturnValue", L"BoolProperty", 1, test->GetParmsSize());
+    if (!input || !output) return std::nullopt;
+    alignas(16) std::array<std::byte, 16> native{};
+    *input->ContainerPtrToValuePtr<UObject*>(native.data()) = target;
+    weapon->ProcessEvent(test, native.data());
+    return static_cast<FBoolProperty*>(output)->GetPropertyValueInContainer(native.data());
+}
+
 /// Copies one stock hit without retaining the native event frame or running the attack.
 std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFunction* call, void* frame,
                                                        AActor* target, MapId map, std::uint32_t enemy) {
@@ -101,15 +114,9 @@ std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFuncti
     const auto family = *kind->ContainerPtrToValuePtr<std::uint8_t>(stats);
     if (family != 1 && family != 6) return std::nullopt; // SDK EWeaponKind Pickel or Machete.
 
-    auto* test = function(L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase:IsInvincible", 2, 16);
-    if (!test || !weapon->IsA(static_cast<UClass*>(test->GetOuterPrivate()))) return std::nullopt;
-    auto* input = scalar(test, L"Target", L"ObjectProperty", sizeof(UObject*), test->GetParmsSize());
-    auto* output = scalar(test, L"ReturnValue", L"BoolProperty", 1, test->GetParmsSize());
-    if (!input || !output) return std::nullopt;
-    alignas(16) std::array<std::byte, 16> native{};
-    *input->ContainerPtrToValuePtr<UObject*>(native.data()) = target;
-    weapon->ProcessEvent(test, native.data());
-    const bool blocked = static_cast<FBoolProperty*>(output)->GetPropertyValueInContainer(native.data());
+    const auto blocked_result = stock_melee_blocked(weapon, target);
+    if (!blocked_result) return std::nullopt;
+    const bool blocked = *blocked_result;
     const bool critical_hit = static_cast<FBoolProperty*>(critical)->GetPropertyValueInContainer(stats);
 
     using Vector = std::array<float, 3>;
@@ -123,7 +130,7 @@ std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFuncti
 
 /// Creates a stock world-space Cascade emitter with engine-managed cleanup.
 UObject* spawn_stock_particle(AActor* context, std::string_view path, const std::array<float, 3>& point,
-                              const std::array<float, 3>& rotation) {
+                              const std::array<float, 3>& rotation, bool* dispatched = nullptr) {
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
     auto* spawn = function(L"/Script/Engine.GameplayStatics:SpawnEmitterAtLocation", 9, 96, true);
     auto* asset = load_typed_asset(path, L"/Script/Engine.ParticleSystem", L"ParticleSystem");
@@ -148,6 +155,7 @@ UObject* spawn_stock_particle(AActor* context, std::string_view path, const std:
     *scale->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {1, 1, 1};
     static_cast<FBoolProperty*>(cleanup)->SetPropertyValueInContainer(frame.data(), true);
     static_cast<FBoolProperty*>(activate)->SetPropertyValueInContainer(frame.data(), true);
+    if (dispatched) *dispatched = true;
     library->ProcessEvent(spawn, frame.data());
     auto* particle = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
     return usable(particle) ? particle : nullptr;

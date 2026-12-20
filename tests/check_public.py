@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 PRIVATE = {".sav", ".log", ".dmp", ".pdb", ".pem", ".key", ".pfx", ".p12", ".zip"}
 PATTERNS = {
     "local path": rb"(?<!\w)(?:[a-z]:[\\/]+(?!path[\\/]to\b)[^\\/<>:|*?\"'\r\n]+[\\/]|/(?:users|home|mnt|volumes)/[\w.-]+/)",
-    "personal email": rb"(?<![\w.+-])(?!(?:noreply@github\.com|[\w.+-]+@users\.noreply\.github\.com)\b)[\w.+-]{1,64}@[\w.-]+\.[a-z]{2,}\b",
+    "personal email": rb"(?<![\w.+-])(?!(?:noreply@github\.com|[\w.+-]+@users\.noreply\.github\.com|maintainers@abyss-multiplayer\.invalid)\b)[\w.+-]{1,64}@[\w.-]+\.[a-z]{2,}\b",
     "account ID": rb"\b7656119\d{10}\b",
     "credential": rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-proj-)[\w-]{16,}",
     "embedded secret": rb"""\b(?:password|api[_-]?key|access[_-]?token|secret|private_key)['"]?\s*[:=]\s*['"][\w./+=-]{10,}""",

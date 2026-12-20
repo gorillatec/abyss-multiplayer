@@ -61,7 +61,8 @@ struct Drive {
     std::vector<fs::path> images;
     const char* role()const{return baseline?"baseline":guest?"client":"host";}
     bool running()const{return startAt && GetTickCount64()>=startAt && phase==Phase::play;}
-    ULONGLONG elapsed()const{auto now=GetTickCount64();return startAt&&now>startAt?now-startAt:0;}
+    ULONGLONG relative_to_start(ULONGLONG at)const{return startAt&&at>startAt?at-startAt:0;}
+    ULONGLONG elapsed()const{return relative_to_start(GetTickCount64());}
     bool safe_seed()const{
         return combat_ipc::profile_path()==profile && seed==profile/L"Saved/SaveGames"/seedName &&
             combat_ipc::sha256_file(seed)==seedHash;
@@ -71,8 +72,10 @@ struct Drive {
     }
     void log_row(std::ofstream& file,std::string_view kind,const std::string& fields,bool image){
         if(!file.is_open())return;
-        file<<"{\"event\":"<<jsonq(kind)<<",\"role\":"<<jsonq(role())<<",\"t_ms\":"<<elapsed()
-            <<",\"clock_ms\":"<<GetTickCount64()<<",\"run_phase\":"<<jsonq(running()?(elapsed()>=spec.duration_ms?"postcombat":"active"):startAt?"waiting":"setup");
+        const auto at=GetTickCount64(),dt=relative_to_start(at);
+        const bool playing=startAt&&at>=startAt&&phase==Phase::play;
+        file<<"{\"event\":"<<jsonq(kind)<<",\"role\":"<<jsonq(role())<<",\"t_ms\":"<<dt
+            <<",\"clock_ms\":"<<at<<",\"run_phase\":"<<jsonq(playing?(dt>=spec.duration_ms?"postcombat":"active"):startAt?"waiting":"setup");
         if(!fields.empty())file<<','<<fields;
         file<<"}\n";
         if(image && observing && triggers.size()<520) {
@@ -207,12 +210,15 @@ struct Drive {
         std::string why=triggers.empty()?(last?"end":"interval"):std::exchange(triggers,{});
         char name[48];std::snprintf(name,sizeof(name),"frame_%06u",++requested);
         const fs::path image=directory/"frames"/(std::string(name)+".png");
-        const auto relative=elapsed();
+        const auto capture_at=GetTickCount64();
+        const auto relative=relative_to_start(capture_at);
         const auto entities=world_entities(pawn,world);
         const auto effects=effects_snapshot();
+        const auto finished_at=GetTickCount64();
         std::ofstream file(directory/"snapshots"/(std::string(name)+".json"),std::ios::binary);
         file<<"{\"role\":"<<jsonq(role())<<",\"frame\":"<<jsonq(name)<<",\"t_ms\":"<<relative
-            <<",\"clock_ms\":"<<now<<",\"event\":"<<jsonq(why)<<",\"entities\":"<<entities<<",\"effects\":"<<effects<<"}\n";
+            <<",\"clock_ms\":"<<capture_at<<",\"tick_ms\":"<<now<<",\"end_clock_ms\":"<<finished_at
+            <<",\"event\":"<<jsonq(why)<<",\"entities\":"<<entities<<",\"effects\":"<<effects<<"}\n";
         file.flush();
         if(!file)throw std::runtime_error("snapshot output");
         bool ok=spec.visual&&capture(pawn,image);

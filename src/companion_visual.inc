@@ -395,7 +395,7 @@ public:
     }
 
     /// Presents same-map stock companions independently of their player owner's render actor.
-    void show(AActor* local, UWorld* world, MapId map, Pose local_pose, const std::vector<RemotePlayer>& players,
+    void show(AActor* local, UWorld* world, MapId map, Pose local_pose, std::span<const RemotePlayer> players,
               ULONGLONG now, GameBridge::Log log, bool contact, ReplicaBudget& budget, const PartyCamera& camera) {
         if (map_ != map || !map || !usable(world)) clear();
         if (!map || !usable(world)) return;

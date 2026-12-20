@@ -31,7 +31,7 @@ enum class Kind : std::uint8_t {
     enemy_spawn_anchor, enemy_handoff_ready, companion_locomotion,
     motion_batch = 0xD1,
     map_event = MapEventOpcode, map_member, throw_launch, throw_stop, throw_bounce, throw_landed,
-    guard_start = 0xE3, guard_stop, guard_pose, guard_action, scene_cue,
+    guard_start = 0xE3, guard_stop, guard_pose, guard_action, scene_cue, live_support,
     mod_channel = 0xE0, // Optional extension outside the ordinary co-op opcode range.
     route_snapshot = 0xE1, route_request,
     enemy_health = 0xD2, party_roles, party_command, pvp_party_contact, pvp_party_damage
@@ -1295,6 +1295,8 @@ void Session::on_peer_joined(PeerId peer, std::optional<PlayerCheckpoint> checkp
 }
 
 void Session::on_peer_left(PeerId peer) {
+    support_seen_.erase(peer);
+    erase_matching(support_inbox_, [peer](const auto& message) { return message.peer == peer; });
     if (role_ == SessionRole::host) end_guard(peer);
     if (peer == host_peer_) guards_.clear();
     clear_peer_effects(peer);
@@ -1650,6 +1652,10 @@ void Session::on_message(PeerId peer, const std::uint8_t* bytes, std::size_t siz
         receive_guard(peer, bytes, size, reliable);
         return;
     }
+    if (bytes[0] == static_cast<std::uint8_t>(Kind::live_support)) {
+        if (reliable) receive_support(peer, bytes, size);
+        return;
+    }
     if (bytes[0] == static_cast<std::uint8_t>(Kind::scene_cue)) {
         if (reliable) receive_scene_cue(peer, bytes, size);
         return;
@@ -1893,6 +1899,7 @@ void Session::change_map(MapId map, const Pose& pose, std::uint32_t level, Campa
     local_.effects.reset();
     local_.locomotion_animation.reset();
     local_.crawl_at_middle_waist = false;
+    support_inbox_.clear();
     local_.companions = {};
     local_.companion_revisions = {};
     local_.companion_detail_revisions = {};
@@ -4242,7 +4249,7 @@ void Session::receive_pvp_damage(const std::uint8_t* bytes, std::size_t size) {
 
 bool Session::submit_enemy_hit(EnemyHit hit) {
     if (role_ != SessionRole::guest || !host_peer_ || !admitted_ || overflowed_ || !local_.map || !latest_local_pose_ ||
-        !hit.enemy || !newer_epoch(hit.attack, submitted_enemy_attack_) || !local_.action_animation ||
+        !hit.enemy || !valid_enemy_sweep(hit) || !newer_epoch(hit.attack, submitted_enemy_attack_) || !local_.action_animation ||
         local_.action_animation->instance != hit.attack ||
         !stock_melee_damage(local_.action_animation.get(), local_.held_item.get())) {
         return false;
@@ -4263,12 +4270,8 @@ bool Session::submit_enemy_hit(EnemyHit hit) {
     append(bytes, enemy_feed_.revision);
     append(bytes, hit.enemy);
     append(bytes, hit.attack);
-    if (hit.sample) {
-        for (auto value : *hit.sample) {
-            if (std::abs(int(value)) > 275) return false;
-            append(bytes, static_cast<std::uint16_t>(value));
-        }
-    }
+    if (hit.sample) for (auto value : *hit.sample) append(bytes, static_cast<std::uint16_t>(value));
+    if (hit.prior) for (auto value : *hit.prior) append(bytes, static_cast<std::uint16_t>(value));
     if (!send_map_event(host_peer_, std::move(bytes))) return false;
     submitted_enemy_attack_ = hit.attack;
     if (unconfirmed_hits_.size() == MaxPendingEnemyDamage) unconfirmed_hits_.pop_front();
@@ -4294,12 +4297,9 @@ void Session::receive_enemy_hit(PeerId peer, Guest& guest, const std::uint8_t* b
         !guest.presence.action_animation || guest.presence.action_animation->instance != hit.attack) {
         return;
     }
-    if (!reader.empty()) {
-        for (auto& value : hit.sample.emplace()) {
-            if (!reader.read(value) || std::abs(int(value)) > 275) return;
-        }
-        if (!reader.empty()) return;
-    }
+    if (!reader.empty()) for (auto& value : hit.sample.emplace()) if (!reader.read(value)) return;
+    if (!reader.empty()) for (auto& value : hit.prior.emplace()) if (!reader.read(value)) return;
+    if (!reader.empty() || !valid_enemy_sweep(hit)) return;
     const auto damage = stock_melee_damage(guest.presence.action_animation.get(), guest.presence.held_item.get());
     const auto enemy = std::find_if(enemy_feed_.view.enemies.begin(), enemy_feed_.view.enemies.end(),
                                     [&](const EnemyVisual& candidate) { return candidate.id == hit.enemy; });
@@ -4390,10 +4390,10 @@ std::vector<SharedHitEffect> Session::take_shared_hit_effects() {
 }
 
 bool Session::send_enemy_damage(const HostEnemyDamage& hit) {
-    const auto& [peer, map, enemy, amount, appearance, stock_enemy_id] = hit;
+    const auto& [peer, map, enemy, amount, appearance, stock_enemy_id, impact] = hit;
     if (!runs_map() || overflowed_ || outbox_.size() >= HostOutboxLimit || !map || !enemy || !appearance ||
         map != local_.map || map != enemy_feed_.view.map || amount <= 0.0f || !valid_scalar(amount, MaxEnemyDamage) ||
-        !valid_damage_enemy_id(stock_enemy_id)) {
+        !valid_damage_enemy_id(stock_enemy_id) || !impact.valid() || (!impact.empty() && !stock_enemy_id)) {
         return false;
     }
     const auto found = map_viewers().find(peer);
@@ -4418,6 +4418,10 @@ bool Session::send_enemy_damage(const HostEnemyDamage& hit) {
     append(bytes, enemy);
     append_scalar(bytes, amount);
     if (stock_enemy_id) append(bytes, stock_enemy_id);
+    if (role_ == SessionRole::host && !impact.empty()) {
+        append(bytes, impact.kind);
+        for (auto c : impact.direction) append(bytes, static_cast<std::uint8_t>(c));
+    }
     return send_map_event(peer, std::move(bytes));
 }
 
@@ -5654,12 +5658,20 @@ void Session::receive_host(const std::uint8_t* bytes, std::size_t size, bool rel
         std::uint32_t viewer_epoch{};
         MapId map{};
         EnemyDamage damage{};
+        const auto read_details = [&] {
+            if (reader.empty()) return true;
+            if (!reader.read(damage.stock_enemy_id) || !valid_damage_enemy_id(damage.stock_enemy_id)) return false;
+            if (reader.empty()) return true;
+            auto& impact = damage.impact;
+            if (!damage.stock_enemy_id || assigned_enemy_generation_ || !reader.read(impact.kind)) return false;
+            for (auto& c : impact.direction) if (!reader.read(c)) return false;
+            return reader.empty() && !impact.empty() && impact.valid();
+        };
         if (reliable && local_.map && enemy_authority_map() == local_.map && reader.read(viewer_epoch) &&
             viewer_epoch == local_.epoch && reader.read(map) && map == local_.map &&
             reader.read(damage.serial) && newer_epoch(damage.serial, received_damage_serial_) &&
             reader.read(damage.enemy) && damage.enemy && reader.scalar(damage.amount, MaxEnemyDamage) &&
-            damage.amount > 0.0f &&
-            (reader.empty() || (reader.read(damage.stock_enemy_id) && valid_damage_enemy_id(damage.stock_enemy_id) && reader.empty()))) {
+            damage.amount > 0.0f && read_details()) {
             received_damage_serial_ = damage.serial;
             if (enemy_damage_.size() < MaxPendingEnemyDamage) {
                 enemy_damage_.push_back(damage);

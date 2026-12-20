@@ -1,6 +1,7 @@
 /// A surviving player lends vacant native Party slots to the deceased player's supporters.
 /// The original network owner and the local saved HiredSupporter list remain unchanged.
 class CompanionGuards {
+    friend class LiveSupport;
     struct Attack {
         ActionAnimation clip;
         float damage{}, reach{};
@@ -66,13 +67,58 @@ class CompanionGuards {
                list->Num() <= list->Max() && list->GetData() && !static_cast<const int*>(list->GetData())[seat];
     }
 
+    /// The first three event seats can be reserved before their characters finish spawning.
+    static bool seat_matches(UWorld* world, std::size_t seat, std::uint16_t id, std::uint16_t exclude = 0) {
+        auto* game = object_field(world, L"OwningGameInstance");
+        auto* hired = stock_array_view(game, L"HiredSupporter", L"IntProperty", sizeof(int), MaxSavedCompanions);
+        if (!hired || seat >= static_cast<std::size_t>(hired->Num()) ||
+            static_cast<const int*>(hired->GetData())[seat] != id) return false;
+        const auto* ids = static_cast<const int*>(hired->GetData());
+        if (exclude && std::find(ids, ids + hired->Num(), exclude) != ids + hired->Num()) return false;
+        auto* events = stock_array_view(game, L"EventValues", L"IntProperty", sizeof(int), 4096);
+        if (!events || events->Num() < 5) return false;
+        const auto* story = static_cast<const int*>(events->GetData()) + 2;
+        if (exclude && std::find(story, story + 3, exclude) != story + 3) return false;
+        const int reserved = seat < 3 ? story[seat] : 0;
+        return !reserved || reserved == id;
+    }
+
+    static bool owns_native_seat(const Borrowed& loan, std::size_t seat) {
+        auto* pawn = static_cast<AActor*>(loan.capture.actor.Get());
+        auto* mode = static_cast<AActor*>(loan.mode.Get());
+        if (!usable(pawn) || !usable(mode) || pawn->GetWorld() != mode->GetWorld() || !CompanionCapture::borrowed(pawn)) return false;
+        const auto* seats = stock_party_slots(mode);
+        return seats && static_cast<UObject* const*>(seats->GetData())[seat + 1] == pawn;
+    }
+
+    static bool duplicate_member(UObject* const* party, std::size_t seat, std::uint16_t id) {
+        for (std::size_t i = 0; i < MaxStockCompanions; ++i) {
+            auto* actor = party[i + 1];
+            if (i != seat && usable(actor) &&
+                animation_field<int>({actor->GetClassPrivate(), actor}, L"SupporterID", L"IntProperty") == id) return true;
+        }
+        return false;
+    }
+
+    static bool loan_valid(const Borrowed& loan, std::size_t seat, AActor* player, UWorld* world) {
+        auto* pawn = static_cast<AActor*>(loan.capture.actor.Get());
+        auto* mode = static_cast<AActor*>(loan.mode.Get());
+        const auto* slots = stock_party_slots(mode);
+        const auto* party = slots ? static_cast<UObject* const*>(slots->GetData()) : nullptr;
+        if (!loan.peer || loan.leader.Get() != player || !usable(pawn) || pawn->GetWorld() != world ||
+            !party || party[0] != player || party[seat + 1] != pawn || duplicate_member(party, seat, loan.id) ||
+            !seat_matches(world, seat, 0, loan.id) || !CompanionCapture::borrowed(pawn)) return false;
+        auto* controller = object_field(pawn, L"Controller");
+        return controller && object_field(controller, L"Pawn") == pawn;
+    }
+
     /// Remove only our exact temporary occupant. DeletePartyFromID could remove an unrelated local supporter.
-    static void release(Borrowed& loan, std::size_t seat) {
+    static void release(Borrowed& loan, std::size_t seat, bool retry = false) {
         const auto actor_key = loan.capture.actor, mode_key = loan.mode, leader_key = loan.leader;
         auto* pawn = static_cast<AActor*>(actor_key.Get());
         auto* mode = static_cast<AActor*>(mode_key.Get());
-        loan = {};
-        if (!usable(pawn) || !usable(mode) || !CompanionCapture::borrowed(pawn)) return;
+        if (!retry) loan = {};
+        if (!usable(pawn) || !usable(mode) || !CompanionCapture::borrowed(pawn)) { loan = {}; return; }
         auto* world = mode->GetWorld();
         if (!world || pawn->GetWorld() != world) return;
         auto* slots = stock_party_slots(mode);
@@ -105,42 +151,51 @@ class CompanionGuards {
         slots = stock_party_slots(mode);
         if (!slots) return;
         party = static_cast<UObject**>(slots->GetData());
-        if (std::find(party, party + slots->Num(), pawn) == party + slots->Num() && usable(pawn))
+        if (std::find(party, party + slots->Num(), pawn) == party + slots->Num() && usable(pawn)) {
             pawn->K2_DestroyActor(); // Stock unpossession also releases this pawn's AIController.
+            loan = {};
+        }
     }
 
     /// ASPreloadActor.Spawn assigns SupporterID and Index before FinishSpawningActor.
     /// Native possession then assigns the AIController, its follow target and the vacant Party entry.
     Borrowed* admit(AActor* player, UWorld* world, const RemotePlayer& party, std::size_t remote_slot,
-                    ULONGLONG now, ReplicaBudget& budget, GameBridge::Log log) {
+                    ULONGLONG now, ReplicaBudget& budget, GameBridge::Log log, bool live = false) {
         const auto& sample = party.companions[remote_slot];
+        const auto refuse = [&](const char* reason) -> Borrowed* {
+            if (live && log) log(reason);
+            return nullptr;
+        };
+        const auto free_seat = [&](std::size_t slot) {
+            return live ? seat_matches(world, slot, 0, sample.stock_id) : seat_available(world, slot);
+        };
         const auto profile = std::ranges::find(CompanionCapture::Stock, sample.stock_id, &CompanionCapture::Identity::wire);
-        if (profile == std::end(CompanionCapture::Stock) || profile->wire == profile->character) return nullptr;
+        if (profile == std::end(CompanionCapture::Stock) || profile->wire == profile->character)
+            return refuse("Live supporter rejected an unsupported or story-only identity.");
         auto* mode = stock_party_mode(player, world);
         const auto* slots = stock_party_slots(mode);
-        if (!slots || static_cast<UObject* const*>(slots->GetData())[0] != player) return nullptr;
+        if (!slots || static_cast<UObject* const*>(slots->GetData())[0] != player)
+            return refuse("Live supporter could not verify the host Party leader.");
         const auto* entries = static_cast<UObject* const*>(slots->GetData());
-        std::size_t seat = MaxStockCompanions;
-        for (std::size_t i = 0; i < MaxStockCompanions; ++i) {
-            if (!entries[i + 1] && !borrowed_[i].peer && seat_available(world, i)) {
-                if (seat == MaxStockCompanions) seat = i;
-            } else if (usable(entries[i + 1]) &&
-                       animation_field<int>({entries[i + 1]->GetClassPrivate(), entries[i + 1]}, L"SupporterID", L"IntProperty") == sample.stock_id) {
-                return nullptr; // The game has dedicated character references, notably for Reg.
-            }
-        }
-        if (seat == MaxStockCompanions || !budget.take(ReplicaBudget::character)) return nullptr;
+        if (duplicate_member(entries, MaxStockCompanions, sample.stock_id))
+            return refuse("Live supporter identity already exists in the host Party.");
+        std::size_t seat = 0;
+        while (seat < MaxStockCompanions && (entries[seat + 1] || borrowed_[seat].peer || !free_seat(seat))) ++seat;
+        if (seat == MaxStockCompanions) return refuse("Live supporter found no free, unreserved Party seat.");
+        if (!budget.take(ReplicaBudget::character)) return refuse("Live supporter deferred to the character budget.");
         next_admission_ = now + 120;
-        if (database_supporter_character(sample.stock_id) != profile->character) return nullptr;
+        if (database_supporter_character(sample.stock_id) != profile->character)
+            return refuse("Live supporter database identity mismatch.");
         const std::wstring stem(profile->stem);
         const auto path = L"/Game/MadeInAbyss/Characters/" + stem + L"/AI/BP_" + stem + L"AI.BP_" + stem + L"AI_C";
         auto* type = load_stock_class(path.c_str());
         auto* base = static_cast<UClass*>(find(CompanionCapture::SupporterBase));
         auto* set = function(L"/Script/Engine.Actor:SetOwner", 1, sizeof(UObject*));
         if (!usable(type) || !usable(base) || !type->IsChildOf(base) || (type->GetClassFlags() & CLASS_Abstract) ||
-            !set || !scalar(set, L"NewOwner", L"ObjectProperty", sizeof(UObject*), set->GetParmsSize())) return nullptr;
+            !set || !scalar(set, L"NewOwner", L"ObjectProperty", sizeof(UObject*), set->GetParmsSize()))
+            return refuse("Live supporter class or ownership contract unavailable.");
         const auto mode_key = enemy_identity(mode), leader = enemy_identity(player);
-        if (mode_key.Get() != mode || leader.Get() != player) return nullptr;
+        if (mode_key.Get() != mode || leader.Get() != player) return refuse("Live supporter leader identity expired.");
         const auto& offset = sample.capsule->offset;
         auto point = aligned(sample.pose, {offset[0],offset[1],offset[2]});
         point.yaw = sample.pose.yaw + 90.f;
@@ -149,14 +204,14 @@ class CompanionGuards {
             auto* index = scalar(candidate, L"Index", L"IntProperty", sizeof(int), type->GetPropertiesSize());
             const auto* current = stock_party_slots(mode);
             if (!id || !index || !current || static_cast<UObject* const*>(current->GetData())[seat + 1] ||
-                !seat_available(world, seat) || !CompanionCapture::borrowed(candidate, true)) return false;
+                !free_seat(seat) || !CompanionCapture::borrowed(candidate, true)) return false;
             *id->ContainerPtrToValuePtr<int>(candidate) = sample.stock_id;
             *index->ContainerPtrToValuePtr<int>(candidate) = static_cast<int>(seat);
             auto* owner = player;
             candidate->ProcessEvent(set, &owner);
             return object_field(candidate, L"Owner") == player;
         });
-        if (!usable(pawn)) return nullptr;
+        if (!usable(pawn)) return refuse("Live supporter transient spawn or seat recheck failed.");
         auto& loan = borrowed_[seat];
         loan.peer = party.peer;
         loan.appearance = party.appearance;
@@ -172,11 +227,11 @@ class CompanionGuards {
         const auto* current = stock_party_slots(mode);
         if (loan.capture.actor.Get() != pawn || !current || static_cast<UObject* const*>(current->GetData())[seat + 1] != pawn ||
             !controller || object_field(controller, L"Pawn") != pawn || CompanionCapture::stock_identity(pawn) != loan.id ||
-            !seat_available(world, seat)) {
-            release(loan, seat);
-            return nullptr;
+            !free_seat(seat)) {
+            release(loan, seat, live);
+            return refuse("Live supporter failed possession, identity or Party readback.");
         }
-        if (log) log("Stock supporter joined the surviving player's party temporarily.");
+        if (log && !live) log("Stock supporter joined the surviving player's party temporarily.");
         return &loan;
     }
 
@@ -607,5 +662,251 @@ public:
                 if (loan.peer && loan.matches(party, loan.remote_slot)) party.companions[loan.remote_slot] = {};
             display_.show(player, world, map, local, visuals, now, log, true, budget, camera);
         } else display_.show(player, world, map, local, retained, now, log, true, budget, camera);
+    }
+};
+
+/// Native Party seats are host-local. The guest's slot and instance stay attached to every handshake.
+class LiveSupport {
+    CompanionGuards native_; // Uses only checked seat admission, native sampling and exact release.
+    CompanionDisplay display_;
+    std::uint32_t serial_{};
+    std::array<ULONGLONG, MaxStockCompanions> retry_{};
+    static constexpr ULONGLONG Lease = 1800, Heartbeat = 500;
+
+public:
+    struct Binding {
+        SupportMessage key;
+        FWeakObjectPtr pawn;
+        GuestEnemyView parked;
+        ULONGLONG expires{}, next{}, heartbeat{};
+        float hp{};
+    };
+    std::array<Binding, MaxStockCompanions> links{};
+    std::array<FWeakObjectPtr, MaxStockCompanions> suspended{};
+
+    bool active() const {
+        return std::ranges::any_of(links, [](const Binding& link) { return link.key.token; }) ||
+               std::ranges::any_of(native_.borrowed_, [](const auto& loan) { return loan.peer; });
+    }
+
+    void retire(std::size_t seat) {
+        auto& link = links[seat];
+        suspended[seat] = FWeakObjectPtr{};
+        auto& loan = native_.borrowed_[seat];
+        if (loan.peer) {
+            link.key.phase = SupportPhase::release;
+            CompanionGuards::release(loan, seat, true);
+            if (loan.peer) {
+                // Keep a failed removal inert until its exact weak identity can be released.
+                if (!link.parked.count() && CompanionGuards::owns_native_seat(loan, seat))
+                    link.parked.hold_supporter(static_cast<AActor*>(loan.capture.actor.Get()));
+                return;
+            }
+        }
+        link.parked.clear();
+        link = {};
+    }
+
+    void clear() {
+        for (std::size_t i = 0; i < links.size(); ++i) if (links[i].key.token || native_.borrowed_[i].peer) retire(i);
+        if (!display_.empty()) display_.clear();
+    }
+
+    /// Preserve the owner's slot while its local actor is paused. Only copy host presentation.
+    void present(CompanionRoster& roster) const {
+        for (std::size_t i = 0; i < links.size(); ++i) {
+            const auto& key = links[i].key;
+            auto& row = roster[i];
+            if (!suspended[i].Get() || key.phase != SupportPhase::state ||
+                row.stock_id != key.id || row.instance != key.instance) continue;
+            row.pose = key.pose;
+            row.action_animation = key.action;
+            row.effects.reset();
+        }
+    }
+
+    template<class Send>
+    void update(AActor* player, UWorld* world, MapId map, PeerId local, PeerId host, bool hosting,
+                const CompanionCapture& capture, std::vector<RemotePlayer>& peers, const std::vector<SupportMessage>& inbox,
+                ULONGLONG now, ReplicaBudget& budget, GameBridge::Log log, const PartyCamera& camera, Send send) {
+        std::optional<GuestEnemyView::Api> parked_api;
+        const auto peer_for = [&](const SupportMessage& key) -> RemotePlayer* {
+            const auto it = std::ranges::find(peers, key.peer, &RemotePlayer::peer);
+            if (it == peers.end() || !it->combat_alive || it->map != map || key.map != map ||
+                it->appearance != key.appearance || key.slot >= MaxStockCompanions || !key.token) return nullptr;
+            const auto& row = hosting ? it->companions[key.slot] : capture.roster()[key.slot];
+            return row.instance == key.instance && row.stock_id == key.id && row.assets && row.capsule &&
+                   (hosting || it->peer == host) ? &*it : nullptr;
+        };
+        const auto release = [&](std::size_t seat) {
+            auto& link = links[seat];
+            if (link.key.phase != SupportPhase::release) {
+                if (log && now >= link.expires) log("Live supporter binding timed out.");
+                link.key.phase = SupportPhase::release;
+                send(link.key);
+            }
+            retry_[seat] = now + Lease;
+            retire(seat);
+        };
+        for (std::size_t i = 0; i < links.size(); ++i) {
+            auto& link = links[i];
+            auto* pawn = static_cast<AActor*>(link.pawn.Get());
+            if (!link.key.token) {
+                if (native_.borrowed_[i].peer) retire(i);
+                continue;
+            }
+            if (link.parked.count() && !parked_api) parked_api.emplace();
+            if (link.key.phase == SupportPhase::release || now >= link.expires) { release(i); continue; }
+            if (!peer_for(link.key) || !usable(pawn) || pawn->GetWorld() != world) {
+                if (log) log("Live supporter peer or actor left its visit.");
+                release(i);
+            } else if (hosting ? !CompanionGuards::loan_valid(native_.borrowed_[i], i, player, world) :
+                       capture.party_pawn(static_cast<std::uint8_t>(i + 1), link.key.instance) != pawn ||
+                       !CompanionGuards::seat_matches(world, i, link.key.id)) {
+                if (log) log("Live supporter lost its original Party seat or reservation.");
+                release(i);
+            } else if (link.parked.count() && !link.parked.holds_supporter(pawn, *parked_api)) {
+                if (log) log("Live supporter lost its actor or AI hold.");
+                release(i);
+            }
+        }
+        for (const auto& m : inbox) {
+            auto* peer = peer_for(m);
+            if (!peer) continue;
+            auto it = std::ranges::find_if(links, [&](const auto& entry) {
+                const auto& key = entry.key;
+                return key.token && key.peer == m.peer && key.appearance == m.appearance && key.slot == m.slot;
+            });
+            if (hosting && m.phase == SupportPhase::request) {
+                if (it != links.end()) continue;
+                if (now < native_.next_admission_ && log) log("Live supporter admission is cooling down.");
+                auto* loan = now >= native_.next_admission_ ?
+                    native_.admit(player, world, *peer, m.slot, now, budget, log, true) : nullptr;
+                if (!loan) {
+                    auto rejected = m;
+                    rejected.phase = SupportPhase::release;
+                    send(rejected);
+                    continue;
+                }
+                const auto seat = static_cast<std::size_t>(loan - native_.borrowed_.data());
+                auto& link = links[seat];
+                link.key = m;
+                link.pawn = loan->capture.actor;
+                link.expires = now + Lease;
+                if (!link.parked.hold_supporter(static_cast<AActor*>(link.pawn.Get()), log)) { release(seat); continue; }
+                link.key.phase = SupportPhase::offer;
+                if (log) log("Host reserved a parked native supporter and offered the binding.");
+                send(link.key);
+                continue;
+            }
+            if (it == links.end() || it->key.token != m.token || it->key.id != m.id || it->key.instance != m.instance ||
+                it->key.phase == SupportPhase::release) continue;
+            const auto seat = static_cast<std::size_t>(it - links.begin());
+            if (m.phase == SupportPhase::release) {
+                it->key.phase = SupportPhase::release;
+                release(seat);
+            } else if (hosting && m.phase == SupportPhase::ack) {
+                if (it->key.phase == SupportPhase::offer) {
+                    if (!it->parked.resume_supporter(static_cast<AActor*>(it->pawn.Get()))) {
+                        if (log) log("Host supporter activation readback failed.");
+                        release(seat);
+                        continue;
+                    }
+                    it->key.phase = SupportPhase::state;
+                    if (log) log("Host activated one acknowledged native guest supporter.");
+                }
+                it->expires = now + Lease;
+            } else if (!hosting && m.phase == SupportPhase::offer && it->key.phase == SupportPhase::request) {
+                it->key = m;
+                if (log && capture.roster()[seat].action_animation) log("Guest is waiting for the current supporter montage.");
+            } else if (!hosting && m.phase == SupportPhase::state && suspended[seat].Get()) {
+                if (log && it->key.phase == SupportPhase::ack) log("Guest received the first live supporter state.");
+                it->key = m;
+                it->hp = m.hp;
+                it->expires = now + Lease;
+            }
+        }
+        if (hosting) {
+            for (std::size_t i = 0; i < links.size(); ++i) {
+                auto& link = links[i];
+                if (link.key.phase != SupportPhase::state) continue;
+                auto* peer = peer_for(link.key);
+                auto* pawn = static_cast<AActor*>(link.pawn.Get());
+                if (!peer || !usable(pawn)) { release(i); continue; }
+                auto& row = peer->companions[link.key.slot];
+                if (now >= link.next) {
+                    const auto hp = native_float(pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+                    if (!hp || !(*hp >= 0)) { release(i); continue; }
+                    CompanionGuards::publish(native_.borrowed_[i], row, now);
+                    if (now >= link.heartbeat || !(link.key.pose == row.pose) || link.key.action != row.action_animation ||
+                        link.hp != *hp) {
+                        link.key.pose = row.pose;
+                        link.key.action = row.action_animation;
+                        link.hp = link.key.hp = *hp;
+                        link.heartbeat = now + Heartbeat;
+                        send(link.key);
+                    }
+                    link.next = now + 67;
+                }
+                row = {}; // Only this display snapshot loses the inert double.
+            }
+            return;
+        }
+        const auto source = std::ranges::find(peers, host, &RemotePlayer::peer);
+        if (source == peers.end() || !source->combat_alive) { clear(); return; }
+        RemotePlayer visible{};
+        visible.peer = local;
+        visible.map = map;
+        visible.appearance = source->appearance;
+        bool has_body{};
+        for (std::size_t i = 0; i < links.size(); ++i) {
+            auto& link = links[i];
+            const auto& row = capture.roster()[i];
+            if (!link.key.token && now >= retry_[i] && row.stock_id && row.instance && row.capsule && row.assets &&
+                CompanionGuards::seat_matches(world, i, row.stock_id)) {
+                auto* pawn = capture.party_pawn(static_cast<std::uint8_t>(i + 1), row.instance);
+                if (!usable(pawn) || pawn->GetWorld() != world) continue;
+                if (!++serial_) ++serial_;
+                link.key.peer = host;
+                link.key.appearance = source->appearance;
+                link.key.map = map;
+                link.key.instance = row.instance;
+                link.key.id = row.stock_id;
+                link.key.slot = static_cast<std::uint8_t>(i);
+                link.key.token = serial_;
+                link.pawn = pawn;
+                link.expires = now + Lease;
+                if (log) log("Guest requested a live supporter binding.");
+                send(link.key);
+            }
+            // A busy supporter keeps its current montage. The original handshake deadline still applies.
+            if (link.key.phase == SupportPhase::offer && !row.action_animation) {
+                auto* pawn = static_cast<AActor*>(link.pawn.Get());
+                if (!parked_api) parked_api.emplace();
+                // The last recorded segment can finish before the montage and its notify states finish blending.
+                auto* anim = animation_object(object_field(pawn, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+                if (parked_api->montage(anim) == true) continue;
+                if (!link.parked.hold_supporter(pawn, log)) continue; // Keep the original deadline and the owner's AI.
+                suspended[i] = link.pawn;
+                link.key.phase = SupportPhase::ack;
+                link.expires = now + Lease;
+                link.next = now + Heartbeat;
+                if (log) log("Guest paused the original supporter and acknowledged its host binding.");
+                send(link.key);
+            }
+            if (!suspended[i].Get()) continue;
+            if (now >= link.next && link.key.phase == SupportPhase::state) {
+                auto ack = link.key;
+                ack.phase = SupportPhase::ack;
+                send(ack);
+                link.next = now + Heartbeat;
+            }
+            visible.companions[i] = row;
+            has_body = true;
+        }
+        if (has_body) {
+            present(visible.companions);
+            display_.show(player, world, map, actor_pose(player), std::span(&visible, 1), now, log, true, budget, camera);
+        } else if (!display_.empty()) display_.clear();
     }
 };

@@ -180,6 +180,7 @@ class Link {
     DWORD pid_{};
     ULONGLONG opened_{},next_check_{};
     std::uint32_t sent_{},read_{};
+    std::uint64_t reliable_bytes_{}, motion_bytes_{};
     std::deque<detail::Signal> inbox_,outbox_;
     std::vector<unsigned char> buf_=std::vector<unsigned char>(detail::Limit+sizeof(detail::Header));
     bool active_{};
@@ -300,6 +301,7 @@ public:
             if(!packet)break;
             if(packet->peer!=remote)return fail("unexpected Session recipient");
             if(!write(packet->reliable?Reliable:Fast,packet->bytes.data(),packet->bytes.size()))return !failed();
+            (packet->reliable?reliable_bytes_:motion_bytes_)+=packet->bytes.size();
             session.finish_packet();
         }
         while(!outbox_.empty()){
@@ -329,6 +331,8 @@ public:
     const std::string& dll_hash()const{return module_;}
     std::uint32_t sent()const{return sent_;}
     std::uint32_t received()const{return read_;}
+    std::uint64_t reliable_bytes()const{return reliable_bytes_;}
+    std::uint64_t transient_bytes()const{return motion_bytes_;}
     bool pending()const{return !outbox_.empty();}
 };
 } // namespace combat_ipc

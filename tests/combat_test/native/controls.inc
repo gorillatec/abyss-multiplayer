@@ -51,6 +51,21 @@ void terminal_checks(AActor* pawn,UWorld* world) {
     }
     if(stoodAttempt&&!returned&&dt>=at+1400){
         returned=encounter_move(pawn,world,pawn,priorPose);
+        const bool original=returned;
+        if (!returned && encounter_pawn(pawn,world)) {
+            // A living actor may now occupy the old position. Recheck nearby ground without
+            // moving that actor or disabling collision. Never alter the measured combat window.
+            for (const float side : {105.f,-105.f,175.f,-175.f}) {
+                auto other=priorPose;
+                const float yaw=priorPose.yaw*DegreesToRadians;
+                other.x-=std::sin(yaw)*side;
+                other.y+=std::cos(yaw)*side;
+                const auto ground=encounter_floor(pawn,pawn,other);
+                if (ground && encounter_move(pawn,world,pawn,*ground)) {returned=true;break;}
+            }
+        }
+        record("platform_return","\"original\":"+std::string(original?"true":"false")+
+            ",\"success\":"+(returned?"true":"false")+",\"position\":"+encounter_xyz(actor_pose(pawn)),true);
         if(!returned)return reject("return from platform refused");
     }
     if(!finishedHit&&dt>=3950){

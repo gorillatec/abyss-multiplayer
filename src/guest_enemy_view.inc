@@ -499,6 +499,7 @@ bool verified_event_resident(AActor* enemy, UObject* spawner) {
 
 /// Disables a guest's eligible stock enemies until the authenticated host view expires or leaves.
 class GuestEnemyView {
+    friend class LiveSupport; // Share a checked API for the duration of one game-thread pass.
     friend class CorpseWeeperCarry; // Share the stock AI lock while the bird follows its carry flight.
     /// A bound bool function uses Unreal's reflected parameter layout for both reads and writes.
     struct BoolCall {
@@ -852,10 +853,11 @@ class GuestEnemyView {
     }
 
     /// Waits for an idle or passive stock sleep pose and verifies that native AI paused.
-    void suppress(const Api& api, AActor* actor, bool ozen = false) {
+    void suppress(const Api& api, AActor* actor, bool ozen = false, bool supporter = false) {
         auto* controller = object_field(actor, L"Controller");
-        auto* controller_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAEnemyAIController"));
-        const auto* sleep = stock_vine_sleep(actor);
+        auto* controller_type = static_cast<UClass*>(find(supporter ? L"/Script/MadeInAbyss.MIAAIControllerBase" :
+            L"/Script/MadeInAbyss.MIAEnemyAIController"));
+        const auto* sleep = supporter ? nullptr : stock_vine_sleep(actor);
         const auto hidden = enemy_flag(actor, L"bHidden");
         if (!controller || !usable(controller_type) || !controller->IsA(controller_type) ||
             object_field(controller, L"Pawn") != actor || !hidden || (*hidden && !sleep)) return;
@@ -897,7 +899,8 @@ class GuestEnemyView {
         const auto running = api.running(saved.brain);
         const auto paused = api.paused(saved.brain);
         saved.brain_locked = running.value_or(false) && !paused.value_or(true);
-        if ((ozen || park) && !saved.brain_locked) return; // Never assume ownership of a scripted AI pause.
+        if (supporter && (active || !*collision || api.montage(anim) != false)) return;
+        if ((ozen || park || supporter) && !saved.brain_locked) return; // Never assume ownership of a scripted AI pause.
         if (saved.brain_locked) {
             if (!api.lock.ready(api.library) || !api.unlock.ready(api.library)) return;
         } else {
@@ -990,7 +993,7 @@ class GuestEnemyView {
         if (ozen) {
             ozen_ = saved_.back();
             saved_.pop_back(); // This event spawner must never send a normal spawn request.
-        } else if (patrol != CroakerExit) notice_existing_guest_spawn(actor);
+        } else if (!supporter && patrol != CroakerExit) notice_existing_guest_spawn(actor);
     }
 
     /// Releases the tick lease for a live spawner without changing its spawn stack or timers.
@@ -1028,6 +1031,43 @@ class GuestEnemyView {
     }
 
 public:
+    /// A separate single-actor view owns a reversible AI lock for the live supporter handshake.
+    bool hold_supporter(AActor* actor, GameBridge::Log log = nullptr) {
+        auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAAISupporterBase"));
+        if (!usable(actor) || !usable(base) || !actor->IsA(base) || !saved_.empty() ||
+            enemy_flag(actor, L"bIsDisabled") != false) {
+            if (log) log("Live supporter hold requires an enabled native supporter.");
+            return false;
+        }
+        const Api api;
+        auto* brain = object_field(object_field(actor, L"Controller"), L"BrainComponent");
+        if (api.running(brain) != true || api.paused(brain) != false) {
+            if (log) log("Live supporter brain is missing, inactive or already paused.");
+            return false;
+        }
+        auto* anim = animation_object(object_field(actor, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+        if (api.montage(anim) != false) {
+            if (log) log("Live supporter has an active montage or unavailable animation state.");
+            return false;
+        }
+        suppress(api, actor, false, true);
+        if (saved_.size() == 1 && saved_.front().actor.Get() == actor) return true;
+        if (log) log("Live supporter could not verify a safe pose, AI lock, ticks or collision.");
+        return false;
+    }
+    bool resume_supporter(AActor* actor) {
+        if (!holds_supporter(actor, Api{})) return false;
+        const auto saved = saved_.front();
+        clear();
+        return saved.actor.Get() == actor && usable(actor) && same_controller(saved, actor, object_field(actor, L"Controller")) &&
+               actor->GetActorEnableCollision() == saved.collision && enemy_flag(actor, L"bHidden") == saved.hidden &&
+               BoolCall(L"/Script/AIModule.BrainComponent:IsPaused", L"ReturnValue")(saved.brain) == false;
+    }
+    bool holds_supporter(AActor* actor, const Api& api) const {
+        return saved_.size() == 1 && saved_.front().actor.Get() == actor && usable(actor) &&
+               still_suspended(api, saved_.front(), actor);
+    }
+
     /// Only a native enemy hidden by this view. Scripted hides and visible handoff meshes stay untouched.
     bool parked_target(AActor* actor, UWorld* world) const {
         if (!world || world != world_ || !usable(actor) || actor->GetWorld() != world ||

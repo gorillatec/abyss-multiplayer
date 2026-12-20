@@ -756,7 +756,18 @@ struct EnemyHit {
     std::uint32_t enemy{}; ///< Identity from the current host roster.
     std::uint32_t attack{}; ///< Identity of the guest's active reliable action.
     std::optional<std::array<std::int16_t, 3>> sample{}; ///< Swing offset in cm. Only the host can resolve a collision.
+    std::optional<std::array<std::int16_t, 3>> prior{}; ///< Optional preceding center relative to the same authenticated pose.
 };
+
+inline bool valid_enemy_sweep(const EnemyHit& hit) {
+    if (!hit.sample) return !hit.prior;
+    const auto& b = *hit.sample;
+    if (std::hypot(float(b[0]), float(b[1]), float(b[2])) > 275.f) return false;
+    if (!hit.prior) return true;
+    const auto& a = *hit.prior;
+    return a != b && std::hypot(float(a[0]), float(a[1]), float(a[2])) <= 275.f &&
+           std::hypot(float(b[0]-a[0]), float(b[1]-a[1]), float(b[2]-a[2])) <= 120.f;
+}
 
 /// The host reconstructs these inputs after accepting a hit from the authenticated peer.
 struct GuestEnemyHit {
@@ -813,12 +824,31 @@ struct SharedHitEffect {
     std::uint8_t spark{}; ///< Zero for none, or a normal, critical, or blocked stock spark.
 };
 
+/// One of the allowed stock damage classes and a signed unit vector from EventSendDamage.
+struct EnemyImpact {
+    static constexpr unsigned KindCount = 15;
+    std::uint8_t kind{};
+    std::array<std::int8_t, 3> direction{};
+
+    bool empty() const { return !kind && direction == decltype(direction){}; }
+    bool valid() const {
+        int squared{};
+        for (int component : direction) {
+            if (component == -128) return false;
+            squared += component * component;
+        }
+        // Rounding each axis to the nearest signed byte changes the length by less than one.
+        return kind < KindCount && (!squared || (squared >= 126 * 126 && squared <= 128 * 128));
+    }
+};
+
 /// One confirmed stock enemy hit, routed only to its target by the host.
 struct EnemyDamage {
     std::uint32_t serial{}; ///< Reliable per-guest receipt identity.
     std::uint32_t enemy{}; ///< Host roster actor that caused the hit.
     float amount{}; ///< Observed health loss on the native host target.
     std::uint16_t stock_enemy_id{}; ///< Native enemy species for the stock death sequence. Zero keeps ordinary damage.
+    EnemyImpact impact{};
 };
 
 /// A confirmed receipt moving from the host's game thread to its session.
@@ -829,6 +859,7 @@ struct HostEnemyDamage {
     float amount{}; ///< Measured loss of native health.
     std::uint32_t appearance{}; ///< Identifies the guest's exact map visit.
     std::uint16_t stock_enemy_id{}; ///< Validated species of the authoritative attacker.
+    EnemyImpact impact{};
 };
 
 inline constexpr std::uint16_t MaxSilkfangBindMs = 30000; ///< Bounded by the stock web lifetime.

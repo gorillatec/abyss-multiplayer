@@ -4,7 +4,23 @@ set(bridge "${src}/game_bridge.cpp")
 set(plates "${src}/enemy_labels.inc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${bridge}" "${plates}")
 file(READ "${bridge}" source)
+set(member "    std::vector<EnemyDamage> incoming_enemy_damage;")
+set(report "                if (!applied || !after || *after > 0.0f) {")
+foreach(marker IN ITEMS member report)
+    string(FIND "${source}" "${${marker}}" at)
+    if(at LESS 0)
+        message(FATAL_ERROR "The damage observation location has changed")
+    endif()
+endforeach()
+string(REPLACE "${member}" "    struct DamageReadback { EnemyDamage event; float before, after; bool applied; ULONGLONG at; };
+    std::vector<DamageReadback> observed_damage;
+${member}" source "${source}")
+string(REPLACE "${report}" "                if (observed_damage.size()<32) observed_damage.push_back({damage,*before,after.value_or(-1.f),applied,GetTickCount64()});
+${report}" source "${source}")
 file(READ "${plates}" widgets)
+set(supporters "${src}/companion_guard.inc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${supporters}")
+file(READ "${supporters}" support_code)
 function(add_view text needle replacement output)
     string(FIND "${text}" "${needle}" at)
     if(at LESS 0)
@@ -13,12 +29,20 @@ function(add_view text needle replacement output)
     string(REPLACE "${needle}" "${replacement}" modified "${text}")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${output}" "${modified}")
 endfunction()
+add_view("${support_code}" "class LiveSupport {" [=[class LiveSupport {
+public:
+    const CompanionDisplay& observed_display() const { return display_; }
+private:]=] "companion_guard.inc")
 add_view("${widgets}" "class Plate {" [=[class Plate {
 public:
     UObject* observed_widget() const { return widget_.Get(); }
 private:]=] "enemy_labels.inc")
 set(method "    AActor* visual_enemy(std::uint32_t id, UWorld* world) const {")
-set(observer [=[    UObject* observed_gauge(AActor* actor) const {
+set(observer [=[    const Replica* observed_replica(std::uint32_t id, AActor* actor) const {
+        const auto row = replicas_.find(id);
+        return row != replicas_.end() && row->second.actor.Get() == actor ? &row->second : nullptr;
+    }
+    UObject* observed_gauge(AActor* actor) const {
         for (const auto& [id, visual] : replicas_)
             if (visual.actor.Get() == actor) return visual.label.observed_widget();
         return nullptr;

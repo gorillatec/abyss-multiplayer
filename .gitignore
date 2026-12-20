@@ -16,6 +16,12 @@
 *.pem
 *.pfx
 *.p12
+*.bundle
+*.dpapi
+UE4SS_ObjectDump.txt
+Bindings.sqlite
+game.sqlite
+recovery.sqlite
 *.sav
 *.log
 *.dmp

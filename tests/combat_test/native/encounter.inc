@@ -239,6 +239,7 @@ void encounter_request(AActor* pawn,UWorld* world,const Site& site) {
     const auto token=inside?guest_spawn_placement_key(location):0;
     const bool submitted=token && session.submit_spawn_request(token);
     record("stock_spawn_request","\"mob\":"+jsonq(site.mob)+",\"placement\":"+jsonq(item_name(site.placement))+
+           ",\"placement_key\":"+to_string(token)+
            ",\"inside\":"+(inside?"true":"false")+",\"submitted\":"+(submitted?"true":"false"));
 }
 
@@ -343,12 +344,12 @@ void encounter_orient(AActor* pawn,const Pose& p) {
                  std::array<float,3>{std::clamp(pitch-6.f,-55.f,50.f),yaw,0.f});
 }
 
-bool encounter_target(AActor* pawn,UWorld* world,AActor* target,const Pose& goal,const char* stage_name) {
+bool encounter_target(AActor* pawn,UWorld* world,AActor* target,const Pose& goal,const char* stage_name,bool visitor=false) {
     if (!target || !encounter_move(pawn,world,target,goal)) return false;
     const auto actual=actor_pose(target);
     const bool companion=target!=pawn;
     record("target_placed","\"actor_id\":"+jsonq(entity_id(target))+
-           ",\"target_type\":"+jsonq(companion?encounter_companion_role():encounter_player_role())+
+           ",\"target_type\":"+jsonq(visitor?"client_companion":companion?encounter_companion_role():encounter_player_role())+
            ",\"physical_role\":"+jsonq(companion?(guest?"client_companion":"host_companion"):(guest?"client":"host"))+
            ",\"stage\":"+jsonq(stage_name)+",\"position\":"+encounter_xyz(actual)+
            ",\"requested\":"+encounter_xyz(goal)+",\"yaw\":"+std::to_string(actual.yaw));
@@ -430,7 +431,7 @@ std::optional<Pose> encounter_approach(AActor* pawn,UWorld* world) {
 
 // Candidate offsets use the same map-fixed heading on both machines. The
 // physical pawn remains in the world as an independently observable target.
-enum class Landing { Stage, Player, Ally, Withdraw };
+enum class Landing { Stage, Player, Ally, GuestAlly, Withdraw };
 Pose encounter_goal(Landing which) const {
     auto goal=encounter_.approach;
     const float yaw=goal.yaw*DegreesToRadians;
@@ -440,7 +441,9 @@ Pose encounter_goal(Landing which) const {
     const bool focus=mixed ? !second : spec.scenario==encounter_player_role() || spec.scenario==encounter_companion_role();
     if (which==Landing::Stage) {back=320.f;side=focus?-160.f:160.f;}
     else if (which==Landing::Withdraw) {back=245.f;side=-155.f;}
-    else if (which==Landing::Ally) {if (mixed) {back=150.f;side=second?87.f:-87.f;}}
+    else if (which==Landing::Ally || which==Landing::GuestAlly) {
+        if (mixed) {back=150.f;side=(second||which==Landing::GuestAlly)?87.f:-87.f;}
+    }
     else if (mixed) {back=second?60.f:0.f;side=second?160.f:-160.f;}
     else if (ally_case) {back=focus?262.f:300.f;side=focus?-158.f:158.f;}
     else if (!focus) {back=286.f;side=153.f;}
@@ -500,8 +503,14 @@ bool encounter_land(AActor* pawn,UWorld* world,AActor* subject,Landing where,con
         auto yaw=encounter_.approach.yaw*DegreesToRadians;
         candidate.x+=shift*std::cos(yaw);
         candidate.y+=shift*std::sin(yaw);
-        if (auto goal=encounter_floor(pawn,subject,candidate))
-            return encounter_target(pawn,world,subject,*goal,stage_name);
+        if (auto goal=encounter_floor(pawn,subject,candidate)) {
+            if (encounter_target(pawn,world,subject,*goal,stage_name,where==Landing::GuestAlly)) return true;
+            record("landing_refused","\"stage\":"+jsonq(stage_name)+",\"goal\":"+encounter_xyz(*goal));
+            // After withdrawal a creature can occupy the old landing. Stay within the
+            // existing candidate set. The raw requested and actual positions remain in evidence.
+            if (!encounter_pawn(pawn,world) || !usable(subject) || subject->GetWorld()!=world ||
+                !PeerHealthHud::living(subject)) return false;
+        }
     }
     return false;
 }
@@ -533,8 +542,17 @@ void encounter_tick(AActor* pawn,UWorld* world,ULONGLONG now) {
         }
         if (!encounter_land(pawn,world,pawn,Landing::Player,wants_player?"approach":"stand_off"))
             return reject("native player placement refused");
-        if (ally && (!encounter_summon(ally,pawn) || !encounter_land(pawn,world,ally,Landing::Ally,"approach")))
+        const auto& support=bridge.impl_->live_support;
+        const bool bound=guest && ally && support.suspended[0].Get()==ally;
+        if (bound) record("placement_delegated","\"target_type\":\"client_companion\"");
+        if (ally && !bound && (!encounter_summon(ally,pawn) || !encounter_land(pawn,world,ally,Landing::Ally,"approach")))
             return reject("native companion placement refused");
+        if (!guest && !baseline) for (const auto& member:support.links) {
+            if (member.key.phase!=SupportPhase::state || member.key.peer!=Guest || member.key.slot!=0) continue;
+            auto* loan=static_cast<AActor*>(member.pawn.Get());
+            if (!encounter_land(pawn,world,loan,Landing::GuestAlly,"approach"))
+                return reject("host companion placement refused");
+        }
         run.placed=true;
         encounter_orient(pawn,focus);
     } else if (!run.requested && dt>=250) {

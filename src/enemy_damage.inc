@@ -68,9 +68,47 @@ FWeakObjectPtr enemy_identity(AActor* actor) {
 struct StockHitPoint {
     std::array<float, 3> point{}, normal{};
     FName bone{}; // Set only by the owner's local physics query.
+    UObject* shape{}; // Borrowed only for the synchronous host damage call.
+    UClass* damage_type{};
 };
 
-/// Applies an admitted normal hit through the game's stock point-damage path.
+// Only stock combat effects are transferable. Travel, curse, QTE and scripted throws have their own owners.
+constexpr std::wstring_view ImpactKinds[]{
+    L"Normal", L"ArmInjury", L"FootInjury",
+    L"BluePoison", L"BluePoisonAndArmInjury", L"BluePoisonAndFootInjury",
+    L"RedPoison", L"RedPoisonAndArmInjury", L"RedPoisonAndFootInjury",
+    L"TamaPoison", L"TamaPoisonAndArmInjury", L"TamaPoisonAndFootInjury",
+    L"Numbness", L"NumbnessAndArmInjury", L"NumbnessAndFootInjury"};
+static_assert(std::size(ImpactKinds) == EnemyImpact::KindCount);
+constexpr std::wstring_view ImpactPrefix = L"/Script/MadeInAbyss.MIADamageType_";
+
+EnemyImpact stock_enemy_impact(UFunction* event, void* frame) {
+    EnemyImpact impact;
+    const auto size = event->GetParmsSize();
+    if (auto* field = scalar(event, L"DamageTypeClass", L"ClassProperty", sizeof(UClass*), size)) {
+        auto* type = *field->ContainerPtrToValuePtr<UClass*>(frame);
+        if (usable(type)) {
+            const auto full = type->GetPathName();
+            const std::wstring_view name{full};
+            if (name.starts_with(ImpactPrefix)) {
+                const auto found = std::ranges::find(ImpactKinds, name.substr(ImpactPrefix.size()));
+                if (found != std::end(ImpactKinds)) impact.kind = static_cast<std::uint8_t>(found - ImpactKinds);
+            }
+        }
+    }
+    auto* field = scalar(event, L"HitFromDirection", L"StructProperty", 3 * sizeof(float), size);
+    if (field && static_cast<FStructProperty*>(field)->GetStruct().Get() == find(L"/Script/CoreUObject.Vector")) {
+        const auto* v = field->ContainerPtrToValuePtr<float>(frame);
+        const float length = std::hypot(v[0], v[1], v[2]);
+        if (std::isfinite(length) && length > 0.001f) {
+            for (int i = 0; i < 3; ++i)
+                impact.direction[i] = static_cast<std::int8_t>(std::lround((v[i] / length) * 127.f));
+        }
+    }
+    return impact;
+}
+
+/// Applies an admitted hit through the game's stock point-damage path.
 bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controller, Pose source, float amount,
                               StockHitPoint* contact = nullptr) {
     auto* collider = object_field(victim, L"CapsuleComponent");
@@ -98,7 +136,8 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     auto* make = function(L"/Script/Engine.GameplayStatics:MakeHitResult", 17, 512, true);
     auto* apply = function(L"/Script/Engine.GameplayStatics:ApplyPointDamage", 8, 512, true);
     auto* hit_type = static_cast<UScriptStruct*>(find(L"/Script/Engine.HitResult"));
-    auto* damage_type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageType_Normal"));
+    auto* damage_type = contact && contact->damage_type ? contact->damage_type :
+        static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageType_Normal"));
     if (!usable(library) || !make || !apply || !usable(hit_type) || !usable(damage_type) ||
         hit_type->GetStructureSize() <= 0 || make->GetOuterPrivate() != library->GetClassPrivate() ||
         apply->GetOuterPrivate() != library->GetClassPrivate()) {
@@ -113,9 +152,9 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     /// Build the native hit direction from the source and the real target capsule.
     std::array<float, 3> point{};
     const bool skeletal_hit = contact && contact->bone != FName{};
-    if (skeletal_hit) {
-        collider = object_field(victim, L"Mesh");
-        if (!collider || collider->GetOuterPrivate() != victim) return false;
+    if (skeletal_hit || (contact && contact->shape)) {
+        collider = contact->shape ? contact->shape : object_field(victim, L"Mesh");
+        if (!usable(collider) || collider->GetOuterPrivate() != victim) return false;
         point = contact->point;
     } else if (!components(collider, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point)) {
         return false;
@@ -127,7 +166,8 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
         return false;
     }
     const std::array<float, 3> direction{delta[0] / distance, delta[1] / distance, delta[2] / distance};
-    const std::array<float, 3> normal{-direction[0], -direction[1], -direction[2]};
+    const auto normal = contact && contact->shape ? contact->normal :
+        std::array<float, 3>{-direction[0], -direction[1], -direction[2]};
 
     alignas(16) std::array<std::byte, 512> make_frame{};
     alignas(16) std::array<std::byte, 512> apply_frame{};
@@ -201,7 +241,8 @@ bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit,
            companion->GetClassPrivate()->GetPathName() == CompanionClass &&
            !enemy_flag(companion, L"bPlayableCharacter").value_or(true) &&
            !object_field(companion, L"Controller") &&
-           apply_stock_point_damage(enemy, companion, nullptr, actor_pose(companion), hit.damage, &contact);
+           apply_stock_point_damage(enemy, companion, nullptr, contact.shape ? hit.attacker : actor_pose(companion),
+                                    hit.damage, &contact);
 }
 
 /// Read damage only from the stock JumpPress contact, never from proximity to a moving replica.
@@ -228,22 +269,37 @@ float croaker_landing_damage(AActor* enemy, UFunction* event, void* frame) {
 }
 
 /// The stock generic damage path handles a valid hit even if its visual source retired before arrival.
-bool apply_shared_enemy_damage(AActor* player, AActor* mirror, float amount) {
+bool apply_shared_enemy_damage(AActor* player, AActor* mirror, float amount, const EnemyImpact& impact) {
     auto* controller = object_field(player, L"Controller");
     if (!usable(player) || !controller || object_field(controller, L"Pawn") != player ||
         !std::isfinite(amount) || amount <= 0.0f || amount > 1000.0f) {
         return false;
     }
+    if (!impact.valid()) return false;
+    StockHitPoint contact;
+    if (impact.kind) {
+        const auto path = std::wstring(ImpactPrefix).append(ImpactKinds[impact.kind]);
+        auto* type = static_cast<UClass*>(find(path.c_str()));
+        auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageTypeBase"));
+        if (usable(type) && usable(base) && type->IsChildOf(base)) contact.damage_type = type;
+    }
     if (usable(mirror) && mirror->GetWorld() == player->GetWorld()) {
-        const auto source = actor_pose(mirror);
+        auto source = actor_pose(mirror);
         const auto current = actor_pose(player);
+        if (impact.direction != decltype(impact.direction){}) {
+            // The attacker may have turned or moved since the hit. Preserve the host's incoming direction.
+            source.x = current.x - impact.direction[0];
+            source.y = current.y - impact.direction[1];
+            source.z = current.z - impact.direction[2];
+        }
         if (finite(source) && std::hypot(source.x - current.x, source.y - current.y, source.z - current.z) >= 1.0f) {
-            return apply_stock_point_damage(player, mirror, nullptr, source, amount);
+            return apply_stock_point_damage(player, mirror, nullptr, source, amount, &contact);
         }
     }
     auto* apply = function(L"/Script/Engine.GameplayStatics:ApplyDamage", 6, 48, true);
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
-    auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageType_Normal"));
+    auto* type = contact.damage_type ? contact.damage_type :
+        static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageType_Normal"));
     if (!apply || !usable(library) || apply->GetOuterPrivate() != library->GetClassPrivate() || !usable(type)) {
         return false;
     }

@@ -49,6 +49,20 @@ struct PeerRestoreResult {
 enum class CompanionDetail : std::size_t { action, effects, held_item, locomotion, count };
 using CompanionDetailRevisions = std::array<std::array<std::uint32_t, static_cast<std::size_t>(CompanionDetail::count)>, MaxStockCompanions>;
 
+/// The guest can request or acknowledge a supporter, only the host supplies combat state.
+enum class SupportPhase : std::uint8_t { request, offer, ack, state, release };
+struct SupportMessage {
+    PeerId peer{};
+    MapId map{};
+    std::uint32_t appearance{}, instance{}, token{}, guest_visit{}, host_visit{};
+    std::uint16_t id{};
+    std::uint8_t slot{};
+    SupportPhase phase{};
+    Pose pose{};
+    float hp{};
+    std::shared_ptr<const ActionAnimation> action;
+};
+
 /// Routes presence and movement through the host. All methods run on the session pump.
 class Session {
 public:
@@ -71,6 +85,8 @@ public:
     /// Supporters left in the current world while their owner is at the stock defeat screen.
     std::vector<RemotePlayer> orphaned_parties() const;
     void update_guards(const std::vector<RemotePlayer>& parties);
+    bool send_support(SupportMessage message);
+    std::vector<SupportMessage> take_support();
 
     /// Advances each registered add-on's same-map handshake and lease.
     void set_mod_channels(const std::set<ModChannelKey>& channels);
@@ -592,6 +608,11 @@ private:
         std::uint64_t sent_at{};
     };
     std::map<PeerId, GuardParty> guards_;
+    std::vector<SupportMessage> support_inbox_;
+    std::map<PeerId, std::uint32_t> support_seen_;
+    std::uint32_t support_serial_{};
+    bool support_scope(SupportMessage& message, bool receiving) const;
+    void receive_support(PeerId sender, const std::uint8_t* bytes, std::size_t size);
     void begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance);
     void end_guard(PeerId peer);
     void send_guard(PeerId viewer, const Presence& viewer_state, PeerId peer, const GuardParty& party);

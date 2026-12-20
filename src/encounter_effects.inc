@@ -109,17 +109,22 @@ public:
     }
 
     /// Only play the local Cascade asset. The explosion and rotation actors deal damage.
-    static void show_ring(AActor* replica, const SceneCue& cue) {
-        if (cue.stage >= std::size(Rings) || !usable(replica) || !finite(cue.position)) return;
+    enum class RingResult { waiting, spawned, rejected };
+    static RingResult show_ring(AActor* replica, const SceneCue& cue) {
+        if (cue.stage >= std::size(Rings) || !usable(replica) || !finite(cue.position)) return RingResult::rejected;
+        bool dispatched{};
         if (!cue.stage) {
-            spawn_stock_particle(replica, Rings[0], {cue.position.x, cue.position.y, cue.position.z}, {0, cue.position.yaw, 0});
-            return;
+            if (spawn_stock_particle(replica, Rings[0], {cue.position.x, cue.position.y, cue.position.z},
+                                     {0, cue.position.yaw, 0}, &dispatched)) return RingResult::spawned;
+        } else {
+            CharacterEffect effect;
+            effect.asset = Rings[cue.stage];
+            effect.socket = "@00"; // BP_1281Kame and BP_1282Kame inherit the same attachment.
+            RemoteEffectSlot burst{};
+            if (spawn_remote_effect(burst, replica, effect, false, true, nullptr, &dispatched)) return RingResult::spawned;
         }
-        CharacterEffect effect;
-        effect.asset = Rings[cue.stage];
-        effect.socket = "@00"; // BP_1281Kame and BP_1282Kame inherit the same attachment.
-        RemoteEffectSlot burst{};
-        spawn_remote_effect(burst, replica, effect);
+        // Only retry before engine dispatch. An unverified return could already have spawned a particle.
+        return dispatched ? RingResult::rejected : RingResult::waiting;
     }
 
     /// The stock timeline applies spatial attenuation locally and destroys its own visual actor.

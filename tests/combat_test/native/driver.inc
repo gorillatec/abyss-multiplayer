@@ -13,13 +13,24 @@ void network(const LocalPlayer& here,ULONGLONG now) {
         hosted=true;send(Step::hosted);
     }
     bridge.exchange_party(session);
+    bridge.publish_pvp(session.pvp_enabled()?session.pvp_rule():0,guest?Guest:Host,!guest,session.take_pvp_strikes());
     for(const auto& e:bridge.exchange_throws(session.take_throws()))session.publish_throw(e);
     if(auto enemies=bridge.local_enemies(session.enemy_owner_generation()))session.update_enemies(*enemies,now);
     if(auto shot=bridge.exchange_bird_shots(here.map,session.enemy_owner_generation(),session.take_bird_shots())){
         if(shot->attack)session.report_bird_shot(shot->enemy,shot->carry,shot->attack);
         else session.abort_bird_carry(shot->enemy,shot->carry);
     }
+    // A resident can exist before an explicit request. Distinguish native notices and accepted placements.
+    if (guest) {
+        for (const auto& n:bridge.impl_->local_spawn_notices)
+            record("native_spawn_notice","\"map\":"+to_string(n.map)+",\"placement_key\":"+to_string(n.placement));
+    }
+    const auto queued=bridge.impl_->pending_spawn_requests.size();
     bridge.exchange_encounters(session,here.map);
+    for (auto i=queued;i<bridge.impl_->pending_spawn_requests.size();++i) {
+        const auto& n=bridge.impl_->pending_spawn_requests[i];
+        record("spawn_received","\"map\":"+to_string(n.map)+",\"placement_key\":"+to_string(n.placement));
+    }
     for(auto hit:contacts)record("guest_attack_request","\"accepted\":"+std::string(session.submit_enemy_hit(hit)?"true":"false"));
     bridge.exchange_combat(session);
     bridge.exchange_loot(session);
@@ -39,6 +50,8 @@ void network(const LocalPlayer& here,ULONGLONG now) {
     if(now>=nextNet){
         nextNet=now+500;
         record("network","\"sent\":"+to_string(link.sent())+",\"received\":"+to_string(link.received())+
+            ",\"reliable_bytes\":"+to_string(link.reliable_bytes())+
+            ",\"transient_bytes\":"+to_string(link.transient_bytes())+
             ",\"host_authority\":"+((guest?authority.remote==Host:authority.capture)?"true":"false")+
             ",\"peers\":"+to_string(session.visible_remotes().size()));
     }
@@ -76,6 +89,11 @@ void tick(){
     }
     if(phase==Phase::drain){
         if(!images.empty()&&!capture_ready(images.back())&&now<due+1800)return;
+        if (observed_party && !baseline) {
+            auto* subject=player();
+            if (subject && subject==localPawn.Get() && usable(subject->GetWorld()))
+                observe_party_return(subject,subject->GetWorld());
+        }
         end_case();send(Step::finish);
         next(Phase::advance,0,30000);return;
     }
@@ -136,7 +154,20 @@ void tick(){
     }
     if(phase!=Phase::play)return;
     if(a!=localPawn.Get()||here->map!=spec.map)return reject("controlled pawn or map changed");
+    using Clock=std::chrono::steady_clock;
+    const auto begun=Clock::now();
+    for (const auto& receipt:bridge.impl_->observed_damage) {
+        const auto& event=receipt.event;
+        const auto& v=event.impact.direction;
+        record("damage_applied","\"serial\":"+to_string(event.serial)+",\"net_id\":"+to_string(event.enemy)+
+               ",\"at_ms\":"+to_string(relative_to_start(receipt.at))+",\"kind\":"+to_string(event.impact.kind)+
+               ",\"direction\":"+obs_xyz(v[0],v[1],v[2])+",\"amount\":"+obs_n(event.amount)+
+               ",\"before\":"+obs_n(receipt.before)+",\"after\":"+obs_n(receipt.after)+
+               ",\"applied\":"+(receipt.applied?"true":"false"));
+    }
+    bridge.impl_->observed_damage.clear();
     network(*here,now);
+    const auto published=Clock::now();
     if(!reason.empty())return;
     if(running()&&elapsed()>=spec.duration_ms)terminal_checks(a,world);
     else encounter_tick(a,world,now);
@@ -149,13 +180,26 @@ void tick(){
     }
     if(running()&&!announced){announced=true;record("start","\"scheduled_ms\":"+to_string(startAt),true);}
     const bool stop=running()&&elapsed()>=spec.duration_ms+8300;
+    const auto before_watch=Clock::now();
     observe_tick(a,world,now);
+    const auto before_fx=Clock::now();
     effects_tick(a,world,now);
+    const auto before_sample=Clock::now();
     sample(a,world,now,stop);
+    const auto finished=Clock::now();
+    const auto us=[](auto d){return to_string(std::chrono::duration_cast<std::chrono::microseconds>(d).count());};
+    record("observation_cost","\"tick_ms\":"+to_string(now)+",\"network_us\":"+us(published-begun)+
+           ",\"watch_us\":"+us(before_fx-before_watch)+",\"fx_us\":"+us(before_sample-before_fx)+
+           ",\"sample_us\":"+us(finished-before_sample));
     protect_player(a,now);
     if(stop){
         observing=false;
         record("end","\"hp\":"+to_string(hp(a)));
+        if (observed_party && !baseline) {
+            bridge.publish_enemies(false,{},0,0,{},{});
+            bridge.publish_remotes({},{},{},{},{});
+            bridge.publish_pvp(0,0,false,{});
+        }
         next(Phase::drain,300,25000);
     } else if(!ready&&now+spec.duration_ms+15000>deadline)reject("no synchronized participant");
 }

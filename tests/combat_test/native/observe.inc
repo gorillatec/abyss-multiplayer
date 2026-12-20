@@ -26,6 +26,9 @@ AActor* obs_player{};
 ULONGLONG obs_next{};
 unsigned obs_pass{};
 bool obs_reading{};
+bool observed_party{};
+std::array<std::string, MaxStockCompanions> previous_binding{};
+std::array<std::string, MaxStockCompanions> observed_slot{};
 
 static std::string entity_id(UObject* o) {
     if (!usable(o)) return {};
@@ -39,8 +42,17 @@ static std::string entity_id(UObject* o) {
     return out;
 }
 static bool obs_is(UObject* o, const wchar_t* type) {
-    auto* cls=static_cast<UClass*>(find(type));
-    return usable(o) && usable(cls) && o->IsA(cls);
+    if (!usable(o)) return false;
+    // Native script classes are shared across observations. Retry a miss or expired handle.
+    static std::map<std::wstring, FWeakObjectPtr, std::less<>> classes;
+    auto it=classes.find(type);
+    auto* cls=it==classes.end()?nullptr:static_cast<UClass*>(it->second.Get());
+    if (!usable(cls)) {
+        cls=static_cast<UClass*>(find(type));
+        if (!usable(cls)) return false;
+        classes[type]=cls;
+    }
+    return o->IsA(cls);
 }
 std::string obs_q(std::string_view v) const { return v.empty() ? "null" : jsonq(v); }
 static std::string obs_b(std::optional<bool> f) { return !f ? "null" : *f ? "true" : "false"; }
@@ -96,6 +108,67 @@ static std::string obs_type(AActor* actor,const std::string& type) {
     if (obs_is(actor,L"/Script/MadeInAbyss.MIAGimmickBase")) return "gimmick";
     return "actor";
 }
+
+// Observe the real party before and after the normal disconnect path. A slot
+// can belong to a visitor even though the native controller lives on the host.
+std::array<std::string,MaxStockCompanions> party_ids(AActor* pawn,UWorld* world){
+    std::array<std::string,MaxStockCompanions> ids{};
+    const auto* slots=stock_party_slots(stock_party_mode(pawn,world));
+    if (!slots || slots->Num()<1) {ids.fill("unknown");return ids;}
+    auto* entries=static_cast<UObject* const*>(slots->GetData());
+    for (int i=1; i<slots->Num() && i<=static_cast<int>(ids.size()); ++i)
+        ids[i-1]=entity_id(entries[i]);
+    return ids;
+}
+void observe_party_return(AActor* pawn,UWorld* world){
+    const auto ids=party_ids(pawn,world);
+    const bool verified=ids==observed_slot && !std::ranges::any_of(ids,[](const auto& id){return id=="unknown";});
+    record("support_teardown","\"active\":"+obs_b(bridge.impl_->live_support.active())+
+           ",\"same_party\":"+obs_b(verified)+",\"slot_one\":"+obs_q(ids.front()));
+}
+void observe_support(AActor* pawn,UWorld* w) {
+    auto& game=*bridge.impl_;
+    const auto& support=game.live_support;
+    if (!observed_party && !support.active()) {
+        observed_slot=party_ids(pawn,w);
+        observed_party=observed_slot[0]!="unknown" && (!encounter_.companion_id || !observed_slot[0].empty());
+    }
+    for (std::size_t i=0;i<support.links.size();++i) {
+        const auto& link=support.links[i];
+        const auto& key=link.key;
+        auto* body=static_cast<AActor*>(link.pawn.Get());
+        AActor* display{};
+        if (key.token && usable(body) && body->GetWorld()==w && key.slot<MaxStockCompanions) {
+            obs_links[body]={"companion","client_companion","native",0,key.id};
+            if (guest && support.suspended[i].Get()==body) {
+                RemotePlayer local{};
+                local.peer=Guest;
+                local.map=key.map;
+                local.appearance=key.appearance;
+                local.companions[i].instance=key.instance;
+                display=support.observed_display().swoop_target(local,i).first;
+                if (usable(display)) {
+                    auto& view=obs_links[display];
+                    view={"companion","client_companion","replica",0,key.id};
+                    view.delivered=link.hp;
+                }
+            }
+        }
+        std::string binding;
+        if (key.token) binding=to_string(key.token)+"/"+to_string(static_cast<unsigned>(key.phase))+
+                             "/"+entity_id(body)+"/"+entity_id(display);
+        if (previous_binding[i]==binding) continue;
+        previous_binding[i]=std::move(binding);
+        record("support_binding","\"seat\":"+to_string(i+1)+",\"slot\":"+to_string(key.slot)+
+            ",\"stock_id\":"+to_string(key.id)+",\"instance\":"+to_string(key.instance)+
+            ",\"token\":"+to_string(key.token)+",\"phase\":"+to_string(static_cast<unsigned>(key.phase))+
+            ",\"state\":"+obs_b(key.token && key.phase==SupportPhase::state)+
+            ",\"pawn\":"+obs_q(entity_id(body))+",\"display\":"+obs_q(entity_id(display))+
+            ",\"brain_held\":"+obs_b(bird_curse_flag(object_field(object_field(body,L"Controller"),L"BrainComponent"),
+                                                     L"/Script/AIModule.BrainComponent:IsPaused"))+
+            ",\"suspended\":"+obs_b(support.suspended[i].Get()!=nullptr),true);
+    }
+}
 void obs_refresh(AActor* pawn,UWorld* w) {
     obs_world=w;
     obs_player=pawn;
@@ -130,6 +203,7 @@ void obs_refresh(AActor* pawn,UWorld* w) {
             if (usable(cap)) obs_links[cap]={"proxy",team,"proxy",0,member.stock_id};
         }
     }
+    observe_support(pawn,w);
     const auto& view=guest ? session.visible_enemies() : game.enemy_mirror.roster();
     for (const auto& row:view.enemies) {
         auto* actor=guest ? game.enemy_mirror.visual_enemy(row.id,w) : game.enemy_mirror.live_enemy(w,row.id);
@@ -148,6 +222,16 @@ void obs_refresh(AActor* pawn,UWorld* w) {
             if (row.animation) link.wire_clip=row.animation->asset;
             if (row.presentation) link.stock=row.presentation->gauge_id;
         }
+    }
+    // A corpse can outlive its wire roster row. Preserve the witnessed weak actor identity
+    // only until its lifetime ends. A replacement actor must earn its own link.
+    if (guest) for (std::size_t i=0;i<encounter_.subjects.size();++i) {
+        const auto& subject=encounter_.subjects[i];
+        const auto& site=i?spec.secondary:spec.primary;
+        auto* body=encounter_subject(i);
+        if (subject.linked && subject.network && site.kind=="enemy_fauna" && body &&
+            body->GetWorld()==w && !obs_links.contains(body))
+            obs_links[body]={"enemy","enemy","replica",subject.network,site.stock_id};
     }
 }
 static std::string obs_status(AActor* actor) {
@@ -188,7 +272,8 @@ void obs_animation(UObject* body,ObsSample& row) {
     } else if (obs_is(anim,L"/Script/Engine.AnimSingleNodeInstance")) {
         auto* track=animation_object(anim,L"/Script/Engine.AnimSingleNodeInstance:GetAnimationAsset");
         if (track) row.clip=key(track);
-        row.phase=native_float(anim,L"/Script/Engine.AnimSingleNodeInstance:GetCurrentTime");
+        // Retail exposes playback position on the mesh for a single-node animation.
+        row.phase=native_float(body,L"/Script/Engine.SkeletalMeshComponent:GetPosition");
     }
     row.attack=obs_attack(row.clip);
 }
@@ -386,6 +471,12 @@ ObsSample obs_sample(AActor* actor,bool snapshot=false) {
     if (replicated) {
         out+=",\"wire_class\":"+obs_q(link->wire_class)+",\"wire_clip\":"+obs_q(link->wire_clip)+
              ",\"received_health\":"+obs_n(link->delivered)+",\"received_yaw\":"+obs_n(link->received_yaw);
+        if (guest && link->net && type=="enemy") {
+            const auto* applied=bridge.impl_->enemy_mirror.observed_replica(link->net,actor);
+            out+=",\"actor_bound\":"+obs_b(applied!=nullptr);
+            if (applied) out+=",\"actor_target_yaw\":"+obs_n(applied->target.yaw)+
+                ",\"actor_pose_yaw\":"+obs_n(applied->pose.yaw)+",\"applied_health\":"+obs_n(applied->health.current);
+        }
     }
     if (character||body||focus>=0||type=="fish"||type=="projectile") {
         out+=",\"velocity\":"+obs_vec(actor,L"/Script/Engine.Actor:GetVelocity")+
@@ -440,6 +531,7 @@ std::string world_entities(AActor* pawn,UWorld* w) {
 }
 void observe_reset(){
     obs_world=nullptr;
+    observed_party=false;previous_binding={};observed_slot={};
     obs_links.clear(); obs_last.clear();
     obs_player=nullptr;
     obs_next=0;obs_pass=0;
@@ -541,10 +633,21 @@ void observe_event(UObject* o,UFunction* f,void* args,bool after) {
         contact(L"OnHitCollisionOverlap",FNAME_Add),dead(L"OnDeaded",FNAME_Add),
         knock(L"Knockback",FNAME_Add),lost(L"OnShowLost",FNAME_Add),
         attack(L"OnNotifyHitColsOn",FNAME_Add),off(L"OnNotifyHitColsOff",FNAME_Add),
-        fire(L"OnNotifyAimFireBegin",FNAME_Add),retire(L"OnPreDisappear",FNAME_Add);
+        fire(L"OnNotifyAimFireBegin",FNAME_Add),retire(L"OnPreDisappear",FNAME_Add),
+        endPlay(L"ReceiveEndPlay",FNAME_Add),removed(L"ReceiveDestroyed",FNAME_Add),
+        point(L"ReceivePointDamage",FNAME_Add),condition(L"BP_OnDetrimentalEffectAdd",FNAME_Add);
     const auto fn=f->GetNamePrivate();
+    if (fn==endPlay || fn==removed) {
+        for (std::size_t i=0;i<encounter_.subjects.size();++i) {
+            const auto& subject=encounter_.subjects[i];
+            if (subject.observed && subject.actor.Get()==o)
+                record("actor_retired","\"focus_index\":"+to_string(i)+",\"net_id\":"+to_string(subject.network)+
+                       ",\"id\":"+obs_q(entity_id(o))+",\"method\":"+obs_q(key(f)),true);
+        }
+        return;
+    }
     if (fn!=execute&&fn!=tick&&fn!=damage&&fn!=received&&fn!=post&&fn!=any&&fn!=contact&&
-        fn!=dead&&fn!=knock&&fn!=lost&&fn!=attack&&fn!=off&&fn!=fire&&fn!=retire) return;
+        fn!=dead&&fn!=knock&&fn!=lost&&fn!=attack&&fn!=off&&fn!=fire&&fn!=retire&&fn!=point&&fn!=condition) return;
     if (!usable(o)||!usable(f)) return;
     ObsGuard lock(obs_reading);
     auto object=[&](const wchar_t* field)->UObject* {
@@ -571,6 +674,21 @@ void observe_event(UObject* o,UFunction* f,void* args,bool after) {
             record("ai",prefix+",\"ai_state\":"+obs_q(task_name));
         prev.task=std::move(task_name);
         return;
+    }
+    if (fn==condition || fn==post || fn==point || fn==damage) {
+        auto* v=args?scalar(f,fn==point?L"ShotFromDirection":L"HitFromDirection",L"StructProperty",12,f->GetParmsSize()):nullptr;
+        auto* direction=v?v->ContainerPtrToValuePtr<float>(args):nullptr;
+        auto* source=object(L"DamageType");
+        const auto* field=fn==condition?L"State":L"reactType";
+        auto* prop=args?scalar(f,field,L"EnumProperty",1,f->GetParmsSize()):nullptr;
+        if (!prop && args) prop=scalar(f,field,L"ByteProperty",1,f->GetParmsSize());
+        auto* cls=args?scalar(f,L"DamageTypeClass",L"ClassProperty",sizeof(UClass*),f->GetParmsSize()):nullptr;
+        record("native_response",prefix+",\"damage_type\":"+obs_q(entity_id(
+                cls?*cls->ContainerPtrToValuePtr<UClass*>(args):usable(source)?source->GetClassPrivate():nullptr))+
+            ",\"direction\":"+(direction?obs_xyz(direction[0],direction[1],direction[2]):"null")+
+            (fn==condition?",\"condition\":" : ",\"reaction\":")+
+            (prop?to_string(*prop->ContainerPtrToValuePtr<std::uint8_t>(args)):"null"));
+        if (fn==condition || fn==point) return;
     }
     if(fn==post||fn==any||fn==received) {
         auto* amount=args?scalar(f,fn==received?L"damageAmount":L"Damage",L"FloatProperty",4,f->GetParmsSize()):nullptr;

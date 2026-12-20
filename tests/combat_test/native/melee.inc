@@ -1,15 +1,18 @@
 // Optional passive test observation. No ProcessEvent, replay, damage,
 // RNG draw, object construction, or reflected property write occurs here.
 void melee_witness(UObject* o,UFunction* f,void* args,bool after) {
-    if (after || !args || !o || !f || !obs_world || obs_reading) return;
-    static const FName hit(L"BP_OnHit",FNAME_Find), any(L"ReceiveAnyDamage",FNAME_Find);
+    if (!args || !o || !f || !obs_world || obs_reading) return;
+    static const FName hit(L"BP_OnHit",FNAME_Find), any(L"ReceiveAnyDamage",FNAME_Find),
+        calc(L"CalcAttackResultFromMeleeWeapon",FNAME_Add);
     const auto method=f->GetNamePrivate();
-    if ((method!=hit && method!=any) || !usable(o) || !usable(f) || o->GetWorld()!=obs_world) return;
+    if (after ? method!=calc : (method!=hit && method!=any)) return;
+    if (!usable(o) || !usable(f) || (!after && o->GetWorld()!=obs_world)) return;
+    if (after && f->GetOuterPrivate()!=find(L"/Script/MadeInAbyss.MIABattleFunctionLibrary")) return;
     const auto parameter=[&](const wchar_t* name){
         auto* field=scalar(f,name,L"ObjectProperty",sizeof(UObject*),f->GetParmsSize());
         return field?*field->ContainerPtrToValuePtr<UObject*>(args):nullptr;
     };
-    auto* actor=method==hit?parameter(L"inDamagedActor"):o;
+    auto* actor=after?parameter(L"Target"):method==hit?parameter(L"inDamagedActor"):o;
     if (!obs_is(actor,L"/Script/MadeInAbyss.MIAEnemyBase") || actor->GetWorld()!=obs_world) return;
     int focus=obs_focus(static_cast<AActor*>(actor));
     if (focus<0) return;
@@ -20,7 +23,14 @@ void melee_witness(UObject* o,UFunction* f,void* args,bool after) {
     UObject* collider=nullptr;
     void* outcome=nullptr;
     std::optional<float> received;
-    if (method==hit) {
+    if (after) {
+        owner=parameter(L"Attacker");
+        causer=owner?object_field(holding_manager(static_cast<AActor*>(owner)),L"CurrentHoldingItem"):nullptr;
+        collider=parameter(L"Collision");
+        auto* attack=enemy_hit_result(f,L"AttackResult",result);
+        if (!attack) return;
+        outcome=attack->ContainerPtrToValuePtr<void>(args);
+    } else if (method==hit) {
         const auto* expected=find(L"/Game/MadeInAbyss/Core/Items/Holding/BP_HoldingItem_MeleeWeaponBase.BP_HoldingItem_MeleeWeaponBase_C:BP_OnHit");
         if (f!=expected || f->GetNumParms()!=4 || !obs_is(o,L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase")) return;
         owner=object_field(o,L"Owner");

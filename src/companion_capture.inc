@@ -389,8 +389,18 @@ public:
         return usable(actor) && owned_slot(actor) == static_cast<std::size_t>(slot - 1) ? actor : nullptr;
     }
 
-    /// Only the current local supporter may drop its own stale TargetActor between actions.
-    /// Let the stock tree select the next target. Never substitute a cosmetic replica.
+    /// A spawn-manager query must belong to a living local supporter and a pawn this viewer parked.
+    bool reject_parked_enemy(AActor* ally, AActor* target, UWorld* world, const GuestEnemyView& view) const {
+        if (!world || world_ != world || !usable(ally) || ally->GetWorld() != world ||
+            !view.parked_target(target, world)) return false;
+        const auto slot = owned_slot(ally);
+        if (!slot || !roster_[*slot].instance || !roster_[*slot].capsule || borrowed(ally) ||
+            enemy_flag(ally, L"bIsDisabled") != false || enemy_flag(ally, L"bHidden") != false) return false;
+        auto* ai = object_field(ally, L"Controller");
+        return ai && ai->GetWorld() == world && object_field(ai, L"Pawn") == ally;
+    }
+
+    /// Native behavior services can bypass a reflected query. Never replace the target with a visual actor.
     void release_parked_targets(AActor* player, UWorld* world, const GuestEnemyView& view, ULONGLONG now) const {
         if (owner_ != player || world_ != world || !view.count() || next_sample_ != now + SampleInterval) return;
         for (std::size_t i = 0; i < roster_.size(); ++i) {
@@ -403,7 +413,11 @@ public:
             auto* ai = object_field(ally, L"Controller");
             if (!ai || ai->GetWorld() != world || object_field(ai, L"Pawn") != ally) continue;
             auto* target = PlayerZeroEnemyTargets::blackboard_target(ai).value_or(nullptr);
-            if (!view.parked_target(target, world) || !PlayerZeroEnemyTargets::between_attacks(ally)) continue;
+            if (!view.parked_target(target, world)) continue;
+            // A stock draw or stow montage is not an attack. The clip comes from this tick's local sample.
+            const std::string_view clip = row.action_animation ? std::string_view(row.action_animation->asset) : std::string_view{};
+            const bool changing_weapon = (clip.ends_with("_Equip") || clip.ends_with("_Unequip")) && action_sound_weapon(clip);
+            if (!changing_weapon && !PlayerZeroEnemyTargets::between_attacks(ally)) continue;
             if (party_pawn(slot, row.instance) == ally && object_field(ally, L"Controller") == ai &&
                 object_field(ai, L"Pawn") == ally && PlayerZeroEnemyTargets::blackboard_target(ai) == target)
                 PlayerZeroEnemyTargets::blackboard_target(ai, nullptr, true);
@@ -439,7 +453,7 @@ public:
     }
 
     /// Returns one companion row per stock slot of the currently possessed local player.
-    CompanionRoster sample(AActor* pawn, ULONGLONG now) {
+    CompanionRoster sample(AActor* pawn, ULONGLONG now, std::span<const FWeakObjectPtr> suspended = {}) {
         auto* world = usable(pawn) ? pawn->GetWorld() : nullptr;
         if (owner_ != pawn || world_ != world) {
             clear();
@@ -476,6 +490,9 @@ public:
             auto& slot = slots_[index];
             auto& row = roster_[index];
             auto* actor = usable(supporters[index]) && supporters[index]->IsA(type) ? static_cast<AActor*>(supporters[index]) : nullptr;
+            // Preserve the original slot identity only while this exact supporter is paused for its host binding.
+            if (actor && index < suspended.size() && suspended[index].Get() == actor && slot.actor.Get() == actor &&
+                actor->GetWorld() == world && row.instance && row.stock_id) continue;
             if (!actor || borrowed(actor) || pickup_world(actor) != world || enemy_flag(actor, L"bHidden").value_or(true) ||
                 animation_field<std::int32_t>({actor->GetClassPrivate(), actor}, L"Index", L"IntProperty") != static_cast<std::int32_t>(index)) {
                 slot = Slot{};

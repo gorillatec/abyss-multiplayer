@@ -60,6 +60,15 @@ class ArenaCommand(unittest.TestCase):
     def test_no_duplicate_modes(self):
         self.assertEqual(len(self.cases("-e","1281","-m"," separate, SEPARATE ")),1)
 
+    def test_independent_capture_flags(self):
+        for flags,show,record in [((),False,False),(("--show",),True,False),
+                                  (("--record",),False,True),(("--show","--record"),True,True)]:
+            args=arena.arguments(["-e","1281",*flags])
+            self.assertEqual((args.show,args.record),(show,record))
+            row=self.cases("-e","1281",*flags)[0]
+            self.assertEqual(line(row).split("\t")[11],"summary-video" if flags else "summary")
+        self.assertEqual(self.cases("-e","1281","--full","--record")[0]["evidence"],"telemetry-video")
+
     def test_all_covers_every_enemy_without_fabricating_placements(self):
         rows=self.cases("--all","-m","separate,companion,join,join-companion")
         roster=arena.arena_sites.coverage()
@@ -73,7 +82,25 @@ class ArenaCommand(unittest.TestCase):
                 self.assertEqual(len(line(row).split("\t")),48)
         self.assertEqual(sum(not row["blocked"] for row in rows),224)
 
-    def test_clean_pair_per_case_and_readable_report(self):
+    def test_reuse_pair_across_species_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            out=Path(tmp)
+            launch=Mock()
+            for key,value in (("OUTPUT",out),("config",lambda _:{}),("inventory",dict),
+                              ("compile_driver",lambda _:Path(__file__)),("launcher",lambda *a:launch)):
+                stack.enter_context(patch.object(arena.run,key,value))
+            stack.enter_context(patch("builtins.print"))
+            stack.enter_context(patch.object(arena,"report",return_value=dict(complete=True,contaminated=False,flags=[])))
+            stack.enter_context(patch.object(arena,"markdown",return_value=""))
+            self.assertEqual(arena.main(["-e","1280","-e","1281"]),0)
+            launch.assert_called_once()
+            cases,baseline=launch.call_args.args
+            self.assertFalse(baseline)
+            self.assertEqual(len({c["key"] for c in cases}),4)
+            self.assertEqual({c["mob"] for c in cases},{"1280","1281"})
+            self.assertGreaterEqual(arena.arguments(["--all"]).batch,224)
+
+    def test_explicit_clean_pair_per_case_and_readable_report(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             out=Path(tmp)
             pair=Mock()
@@ -85,8 +112,16 @@ class ArenaCommand(unittest.TestCase):
             row=dict(complete=True,contaminated=False,flags=[],group="mixed",scenario="arena",
                      host=side,client=side,similarity_10={"enemy_player_attack_count":10})
             stack.enter_context(patch.object(arena,"report",return_value=row))
-            self.assertEqual(arena.main(["--enemy","1281"]),0)
+            self.assertEqual(arena.main(["--enemy","1281","--batch","1"]),0)
             self.assertEqual([len(call.args[0]) for call in pair.call_args_list],[1,1])
             self.assertTrue(all(call.args[1] is False for call in pair.call_args_list))
             self.assertIn("| Yes | Yes |", next(out.glob("*/summary.md")).read_text(encoding="utf-8"))
+            self.assertIn("2/2 processed", next(out.glob("*/progress.txt")).read_text(encoding="utf-8-sig"))
             self.assertEqual(len(json.loads(next(out.glob("*/index.json")).read_bytes())),2)
+            build=json.loads(next(out.glob("*/manifest.json")).read_bytes())["build"]
+            self.assertRegex(build["started_utc"],r"^\d{4}-\d{2}-\d{2}T.*Z$")
+            self.assertRegex(build["version"],r"^\d+\.\d+\.\d+")
+            for file in ("summary.md","progress.txt"):
+                text=next(out.glob("*/"+file)).read_text("utf-8-sig")
+                for key in ("version","source_sha256","driver_sha256","started_utc"):
+                    self.assertIn(build[key],text)

@@ -15,7 +15,7 @@ struct Case {
     int level{};
     Site primary,secondary;
     std::uint32_t request{};
-    bool visual{},compact{};
+    bool visual{},compact{},video{};
     bool arena() const { return scenario=="arena" || scenario=="arena_party"; }
 };
 
@@ -72,8 +72,9 @@ std::vector<Case> read_plan(const fs::path& path) {
         c.seed=static_cast<unsigned>(number());c.duration_ms=static_cast<unsigned>(number());
         c.interval_ms=static_cast<unsigned>(number());c.request=static_cast<unsigned>(number());
         const auto policy=field();
-        c.compact=c.arena() && policy=="summary";
-        if(!c.compact && policy!="telemetry" && policy!="visual")throw std::runtime_error("unknown evidence mode");
+        c.video=c.arena() && (policy=="summary-video" || policy=="telemetry-video");
+        c.compact=c.arena() && (policy=="summary" || policy=="summary-video");
+        if(!c.compact && !c.video && policy!="telemetry" && policy!="visual")throw std::runtime_error("unknown evidence mode");
         c.visual=policy=="visual";
         c.primary=site();c.secondary=site();
         if (c.arena() && (c.origin!="host" || (c.primary.kind!="enemy_fauna" && c.primary.kind!="plant_hazard") ||
@@ -85,7 +86,7 @@ std::vector<Case> read_plan(const fs::path& path) {
            !c.primary.valid||c.mob!=c.primary.mob||!c.map||!c.request||c.level<1||c.level>80||c.level==27||c.level==36||
            (c.origin!="host"&&c.origin!="client")||(c.group!="solo"&&c.group!="mixed")||
            c.secondary.valid!=(c.group=="mixed")||c.duration_ms<3000||c.duration_ms>180000||
-           c.interval_ms<125||c.interval_ms>10000||plan.size()>=128||line.peek()!=EOF)
+           c.interval_ms<125||c.interval_ms>10000||plan.size()>=256||line.peek()!=EOF)
             throw std::runtime_error("unsafe or unresolved case");
         plan.push_back(std::move(c));
     }

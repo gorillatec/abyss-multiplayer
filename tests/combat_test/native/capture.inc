@@ -68,3 +68,27 @@ static bool capture_ready(const fs::path& filename) {
     CloseHandle(file);
     return ready;
 }
+
+// One SHOT can be pending per viewport. Skip missed slots instead of slowing
+// simulation to catch up. The file name carries the request time on the shared clock.
+fs::path video_pending;
+ULONGLONG video_next{},video_at{};
+bool video_ready(){
+    if(video_pending.empty())return true;
+    if(!capture_ready(video_pending))return false;
+    record("viewport_ready","\"requested_ms\":"+to_string(video_at));
+    video_pending.clear();
+    return true;
+}
+void video_tick(AActor* pawn){
+    if(!spec.video || !running() || !video_ready())return;
+    const auto now=elapsed();
+    if(now<video_next || now>=spec.duration_ms)return;
+    video_next=(now/125+1)*125;
+    char name[24]{};
+    std::snprintf(name,sizeof(name),"v_%06u.png",static_cast<unsigned>(now));
+    auto file=directory/"frames"/name;
+    const bool sent=capture(pawn,file);
+    if(sent){video_pending=file;video_at=now;}
+    record("viewport_request","\"requested_ms\":"+to_string(now)+",\"sent\":"+(sent?"true":"false"));
+}

@@ -8,6 +8,7 @@ cycle starts with a stock AI action or a fresh attack, never a damage callback.
 import argparse
 import json
 import statistics
+from arena_media import report as media_report
 from collections import defaultdict
 from pathlib import Path
 
@@ -17,11 +18,15 @@ MOBS = ("enemy0", "enemy1")
 PARTY = ("host_companion", "client_companion")
 SAMPLE_MS = 250
 TIMING_MS = 150
+WATCH_EVENTS = {"companion_guard", "spectator_mode", "companion_guard_release", "companion_target",
+                "companion_target_violation", "companion_exposure", "companion_outcome", "spectator_damage"}
 
 
 class Trace:
     def __init__(self, path, side, errors):
         self.rows = []
+        self.watch = defaultdict(list)
+        self.teardown_failed = False
         self.actors = {}
         self.net = {}
         self.key = self.digest = self.start = None
@@ -43,6 +48,11 @@ class Trace:
                         self.start = row.get("scheduled_ms")
                     if event == "end":
                         ended = True
+                    # Setup and teardown are outside the active scoring window.
+                    if event in WATCH_EVENTS:
+                        self.watch[event].append(row)
+                    if event == "support_teardown" and (row.get("same_party") is not True or row.get("active") is not False):
+                        self.teardown_failed = True
                     if event in ("spawn_observed", "spawn_link") and row.get("index") in (0, 1):
                         i = row["index"]
                         if row.get("actor_id"):
@@ -51,6 +61,8 @@ class Trace:
                         if row.get("enemy_id") and self.net.setdefault(i, row["enemy_id"]) != row["enemy_id"]:
                             errors.add(side + ".enemy_rebound")
                     if row.get("run_phase") == "active" and row["t_ms"] >= 0:
+                        if event == "companion_target":
+                            row.update(id=row.get("actor_id"), target=None if row.get("ally") else "none")
                         self.rows.append(row)
         except (OSError, ValueError, KeyError, TypeError):
             errors.add(side + ".unreadable_log")
@@ -58,6 +70,8 @@ class Trace:
             errors.add(side + ".incomplete")
 
     def validate(self, side, count, errors, mixed):
+        if any(r.get("pvp_enabled") or r.get("pvp_rule") for r in self.rows if r["event"]=="network"):
+            errors.add(side+".pvp_enabled")
         if (len(self.actors) != count or set(self.actors.values()) != set(range(count))
                 or set(self.net) != set(range(count)) or len(set(self.net.values())) != count):
             errors.add(side + ".missing_or_ambiguous_enemy_link")
@@ -72,6 +86,94 @@ class Trace:
                 i = self.actors.get(r.get("id"))
                 if i is None or r.get("focus_index") != i or r.get("net_id") not in (None, self.net.get(i)):
                     errors.add(side + ".focus_identity_mismatch")
+
+
+def spectator_evidence(host, client, indexes, hard, mixed):
+    """Validate isolation first. A missing outcome invalidates only its own encounter."""
+    def single(rows, phase):
+        return rows[0] if len(rows) == 1 and rows[0].get("run_phase") == phase else {}
+
+    guard = single(host.watch["companion_guard"], "setup")
+    mode = single(host.watch["spectator_mode"], "setup")
+    identities = dict(zip(SIDES + PARTY, (guard.get(k) for k in
+                      ("host_player", "guest_proxy", "host_ally", "guest_ally"))))
+    observed = {(r.get("team"), r.get("id")) for r in host.rows if r["event"] == "motion"
+                and r.get("source") == ("proxy" if r.get("team") == "client" else "native")
+                and r.get("hidden") is not True}
+    if (guard.get("verified") is not True or not all(isinstance(v, str) and v for v in identities.values())
+            or len(set(identities.values())) != 4 or not identities.items() <= observed):
+        hard.add("spectator_guard_unverified")
+    elif any(actor != identities[team] for team, actor in observed if team in PARTY):
+        hard.add("spectator_ally_changed")
+    if mode.get("both_confirmed") is not True or mode.get("mode") not in ("smoke", "retreat"):
+        hard.add("spectator_mode_unverified")
+
+    for side, trace in zip(SIDES, (host, client)):
+        release = single(trace.watch["companion_guard_release"], "postcombat")
+        if trace.teardown_failed or release.get("tags_restored") is not True or release.get("returned") is not True:
+            hard.add(side + ".spectator_cleanup_unverified")
+        if not any(r["event"] == "network" and r.get("pvp_enabled") is False and r.get("pvp_rule") == 0
+                   for r in trace.rows):
+            hard.add(side + ".pvp_unverified")
+        if trace.watch["companion_target_violation"] or trace.watch["spectator_damage"]:
+            mixed.add("human_in_companion_fight")
+        humans = {r["id"] for r in trace.rows if r.get("id") and r.get("team") in SIDES}
+        if trace is host:
+            humans.update(identities[s] for s in SIDES if identities[s])
+        for r in trace.rows:
+            ev = r["event"]
+            if (r.get("target") in SIDES or r.get("target_id") in humans
+                    or (ev == "attack_input" and r.get("handled"))
+                    or (ev == "guest_attack_request" and r.get("accepted"))
+                    or (ev == "damage_applied" and r.get("applied"))
+                    or (ev in ("hit", "damage_callback", "melee_witness", "contact")
+                        and (r.get("victim") in SIDES or r.get("team") in SIDES
+                             or any(r.get(k) in humans for k in ("id","victim_id","attacker_id","causer","owner"))))):
+                mixed.add("human_in_companion_fight")
+
+    outcomes = {}
+    if client.watch["companion_outcome"] or any(type(r.get("focus_index")) is not int or
+                                               r["focus_index"] not in indexes for r in host.watch["companion_outcome"]):
+        hard.add("unexpected_spectator_outcome")
+    for i in set(indexes):
+        def rows(event):
+            return [r for r in host.watch[event] if r.get("focus_index") == i]
+        def linked(r):
+            return (host.actors.get(r.get("actor_id")) == i and type(r.get("enemy_id")) is int
+                    and r["enemy_id"] == host.net.get(i))
+
+        result = single(rows("companion_outcome"), "postcombat")
+        expected = {ally: identities[ally] for ally, index in zip(PARTY, indexes) if index == i}
+        exposures = [r for r in rows("companion_exposure") if r.get("run_phase") == "active"]
+        released = [r for r in exposures if r.get("release") is True]
+        exposed = {r.get("ally"): r.get("ally_id") for r in released
+                   if all(r.get(k) is True for k in ("exposed", "inside", "unobstructed"))
+                   and all(type(r.get(k)) in (int, float) for k in ("distance_cm", "reach_cm"))
+                   and 0 <= r["distance_cm"] <= r["reach_cm"] and r["reach_cm"] > 0}
+        if (len(released) != len(expected) or exposed != expected
+                or any(not linked(r) or expected.get(r.get("ally")) != r.get("ally_id") for r in exposures)
+                or result.get("fled") is not any(r.get("fled") is True for r in exposures)):
+            continue
+        samples = [r for r in rows("companion_target") if r.get("run_phase") == "active"]
+        acquired = any(r.get("ally") is True for r in samples)
+        seen = all(any(r["event"] == "motion" and r.get("focus_index") == i and r.get("team") == "enemy"
+                       and r.get("net_id") == trace.net.get(i) and trace.actors.get(r.get("id")) == i
+                       for r in trace.rows) for trace in (host, client))
+        if not acquired and any(r.get("id") == result.get("actor_id") and r.get("target_id") in expected.values()
+                                for r in host.rows):
+            continue
+        if (not linked(result) or not seen or not samples
+                or any(not linked(r) or r.get("retreat") is not (mode.get("mode") == "retreat")
+                       or not ((r.get("ally") is True and r.get("target_id") in expected.values())
+                               or (r.get("ally") is False and r.get("target_id") in ("", None))) for r in samples)
+                or type(result.get("samples")) is not int or result["samples"] < len(samples)
+                or result.get("acquired") is not acquired or result.get("exposure_verified") is not True
+                or result.get("outcome") != ("companion_acquired" if acquired else "no_target_observed")
+                or type(result.get("fled")) is not bool or type(result.get("exposure_ms")) is not int
+                or result["exposure_ms"] < (0 if acquired or result["fled"] else 750)):
+            continue
+        outcomes[i] = {key: result[key] for key in ("enemy_id", "outcome", "acquired", "samples", "exposure_ms", "fled")}
+    return outcomes
 
 
 class Flow:
@@ -179,7 +281,7 @@ def measure(host, client, indexes, party, errors, mixed, notes):
             continue
         if event == "motion" and r.get("hidden") is not True:
             seen.add(a)
-        if event in ("aggro", "switch", "disengage", "motion", "attack") and a in MOBS + PARTY:
+        if event in ("aggro", "switch", "disengage", "motion", "attack", "companion_target") and a in MOBS + PARTY:
             b = resolve(r.get("target_id"))
             tag = r.get("target")
             if tag not in (None, "none") and not b:
@@ -390,8 +492,29 @@ def report(case_dir):
     # authority or binding cannot establish that the two records describe one fight.
     stopped = {e for e in errors if e.endswith((".incomplete",".unreadable_log"))}
     hard = errors - stopped
+    spectators = case.get("spectators") is True or bool(host.watch or client.watch)
+    outcomes = {}
+    if spectators:
+        if scenario != "arena_party" or case.get("spectators") is False:
+            hard.add("spectator_scenario_mismatch")
+        if not host.key or host.start is None:
+            hard.add("spectator_pair_unverified")
+        outcomes = spectator_evidence(host, client, indexes, hard, mixed)
+        errors.update(f"enemy{i}.spectator_outcome_unverified" for i in set(indexes) - outcomes.keys())
     sides = measure(host, client, indexes, scenario == "arena_party", hard, mixed, notes)
+    if spectators:
+        if any(v is True for side in sides.values() for k,v in side["checks"].items() if "player" in k):
+            mixed.add("human_in_companion_fight")
+        if mixed:
+            hard.add("spectator_interference")
+        for side, index in zip(SIDES, indexes):
+            valid = not hard and index in outcomes
+            for section in ("checks", "metrics"):
+                sides[side][section] = {k:v if valid else None for k,v in sides[side][section].items()
+                                        if "companion" in k}
     errors.update(hard)
+    pvp = [r.get("pvp_enabled") for trace in (host,client) for r in trace.rows
+           if r["event"]=="network" and "pvp_enabled" in r]
     scores = {}
     for key, a in sides["host"]["metrics"].items():
         b = sides["client"]["metrics"][key]
@@ -404,21 +527,37 @@ def report(case_dir):
                 if value is False:
                     side["checks"][name] = None
     partial = bool(errors or mixed or any(n.endswith(".not_observed") for n in notes))
-    return dict(scenario=scenario, group=group, complete=not errors, contaminated=bool(mixed),
-                partial=partial, flags=sorted(errors | mixed | notes), **sides, similarity_10=scores)
+    if spectators and any(None in side["checks"].values() for side in sides.values()):
+        partial = True
+    media = media_report(root) if not hard else {"flags":["unverified_pair"], "focus":{}, "participants":{}}
+    if spectators:
+        for i in set(indexes) - outcomes.keys():
+            media["focus"].pop(str(i), None)
+    return dict(scenario=scenario, group=group, spectators=spectators, pvp_enabled=any(pvp) if pvp else None,
+                companion_outcomes={str(i):v for i,v in outcomes.items()} if not hard else {},
+                complete=not errors, contaminated=bool(mixed),
+                partial=partial, flags=sorted(errors | mixed | notes), **sides, similarity_10=scores, media=media)
 
 
-def markdown(cases):
+def markdown(cases, names=None):
     """A side-by-side summary of the same booleans and measurements as index.json."""
     lines = ["# Paired combat results", "", "Each score measures agreement between the two sides. "
              "Unknown means the recording did not establish an answer. A dash means no comparable score.", ""]
     for key, row in cases.items():
         name = key.split("_arena_", 1)[0].split("_", 1)[-1]
+        if names and key in names:
+            name += " " + names[key]
         layout = "shared" if row["group"] == "solo" else "separate"
-        party = "with companions" if row["scenario"] == "arena_party" else "without companions"
+        party = ("companions only" if row.get("spectators") else
+                 "with companions" if row["scenario"] == "arena_party" else "without companions")
         state = ("Incomplete" if not row["complete"] else "Contaminated" if row["contaminated"]
                  else "Partial" if row.get("partial") else "Measured")
         lines += [f"## {name} · {layout} {party}", "", f"**{state}**", ""]
+        lines += [f"[Comparison]({key}/summary.json) · [Host]({key}/host/events.jsonl) · [Guest]({key}/client/events.jsonl)", ""]
+        if clip := row.get("capture"):
+            link = f"[Paired video]({key}/fight.mp4)" if clip["saved"] else "Viewport samples"
+            lines += [f"{link} · {clip['fps']} fps target · Host {clip['host']['frames']}/{clip['slots']} "
+                      f"· Guest {clip['client']['frames']}/{clip['slots']}", ""]
         if row.get("partial"):
             lines += ["Scores apply only to measured fields in the recorded window. This case has unresolved checks.", ""]
         if row["flags"]:
@@ -433,6 +572,21 @@ def markdown(cases):
             a,b = (s["metrics"][k] for s in sides)
             values = " | ".join("—" if v is None else str(v) for v in (a,b,score))
             lines.append(f"| {k.replace('_',' ').capitalize()} | {values} |")
+        media=row.get("media",{})
+        if media.get("focus"):
+            lines += ["","| Subject and playback | Host | Guest | Paired | Missing | Extra | Late | Events / 10 | Timing / 10 |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            subjects={f"Enemy {int(i)+1}": data for i,data in media["focus"].items()}
+            subjects.update(media["participants"])
+            for actor,data in subjects.items():
+                for channel in ("animation","audio","particle"):
+                    values=data[channel]
+                    counts=[values[k] for k in ("host","client","matched","missing","extra","late")]
+                    counts.extend(values["similarity_10"].get(k) for k in ("events","timing"))
+                    detail=" | ".join(str(n) if n is not None else "—" for n in counts)
+                    lines.append(f"| {actor.replace('_',' ')} · {channel} | {detail} |")
+            if media["flags"]:
+                lines += ["", "Some playback samples lack coverage. See the media flags in the JSON report."]
         lines.append("")
     return "\n".join(lines)
 

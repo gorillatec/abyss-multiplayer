@@ -28,6 +28,13 @@ class LauncherTests(unittest.TestCase):
                 self.plan.write_text(key + "\ttest")
                 launch.cases(self.plan)
 
+    def test_large_roster_batch(self):
+        self.plan.write_text("".join(f"enemy_{i}\tcase\n" for i in range(224)))
+        self.assertEqual(len(launch.cases(self.plan)),224)
+        self.plan.write_text("".join(f"enemy_{i}\tcase\n" for i in range(257)))
+        with self.assertRaises(RuntimeError):
+            launch.cases(self.plan)
+
     @patch.object(launch, "active")
     def test_lock_is_exclusive(self, active):
         active.return_value = {123}

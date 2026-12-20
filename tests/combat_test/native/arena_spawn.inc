@@ -14,6 +14,7 @@ const Site& arena_site(unsigned i) const { return i ? spec.secondary : spec.prim
 
 void arena_release() {
     if (thread!=GetCurrentThreadId() || !guest_spawn_native::arena_level) return;
+    watch_release();
     arena_.waiting.clear();
     arena_.background.clear();
     auto* site=static_cast<AActor*>(arena_.remote_spawner.Get());
@@ -22,7 +23,7 @@ void arena_release() {
     guest_spawn_native::arena_residents={};
     guest_spawn_native::arena_level=0;
 }
-void arena_reset() { arena_release(); arena_={}; }
+void arena_reset() { arena_release(); arena_={}; watch_={}; }
 
 bool arena_arm() {
     using namespace guest_spawn_native;
@@ -46,6 +47,7 @@ bool arena_arm() {
     }
     arena_blocked=0;
     arena_level=static_cast<unsigned>(spec.level);
+    arena_watch=!guest && spec.scenario=="arena_party";
     record("arena_armed","\"count\":"+to_string(arena_count())+",\"level\":"+to_string(spec.level));
     return true;
 }
@@ -102,6 +104,10 @@ AActor* arena_source(UWorld* world,unsigned i) {
     auto* site=encounter_site_actor(world,s.placement);
     auto* native=static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
     if (!site || !usable(native) || !site->IsA(native)) return nullptr;
+    // Only the host draws the stock encounter. The guest needs the exact
+    // cooked territory for staging, never a matching local lottery winner.
+    if (guest) return guest_spawn_native::cooked_spawn_placement(site) &&
+        (s.spawn!="encounter" || !silkfang_qte_in_progress(site)) ? site : nullptr;
     if (s.spawn=="resident")
         return guest_spawn_native::arena_resident_site(site,s.class_path) ? site : nullptr;
     if (s.spawn=="encounter")
@@ -274,8 +280,14 @@ bool arena_land(AActor* pawn,UWorld* world,bool final) {
         arena_.projected=encounter_approach(pawn,world,&site);
         if (!arena_.projected) return false;
     }
-    const auto approach=arena_.projected.value_or(site.approach);
     const auto body=final ? actor_pose(actor) : site.spawn_pose==Pose{} ? actor_pose(source) : site.spawn_pose;
+    if (!finite(body)) return false;
+    auto approach=arena_.projected.value_or(site.approach);
+    // Roaming residents can have moved onto another ledge since staging.
+    // Reuse the navigation, gate and floor checks around the actual body.
+    if (final && (std::abs(approach.z-body.z)>155.f || gap(approach,body)>600.f)) {
+        if (auto revised=encounter_approach(pawn,world,&site,&body)) approach=*revised;
+    }
     const auto side=guest?1.f:-1.f;
     const auto offset=arena_count()==1 ? side*38.f : 0.f;
     const auto radius=stock_body_melee_limit(site.mesh)>0.f ? 405.f : 190.f;
@@ -344,6 +356,7 @@ void arena_tick(AActor* pawn,UWorld* world,ULONGLONG now) {
         return reject("arena gate, pawn or world lost");
     const bool start=running() && !a.started;
     if (!arena_census(pawn,world,now,start)) return;
+    if (spec.scenario=="arena_party" && !watch_tick(pawn,world,now)) return;
     if (start) {
         if (!encounter_.ready || !peerReady) return reject("arena started before both bindings");
         if (!guest) {
@@ -367,7 +380,10 @@ void arena_tick(AActor* pawn,UWorld* world,ULONGLONG now) {
     const auto partner=peers.front().pose;
     if (!a.staged) {
         if (!arena_source(world,arena_focus())) {
-            if (now>=encounter_.arrived+8000) reject("arena placement unavailable or unsupported");
+            if (now>=encounter_.arrived+8000) {
+                auto* site=encounter_site_actor(world,arena_site(arena_focus()).placement);
+                reject(!site ? "arena placement absent from loaded map" : "arena placement ineligible");
+            }
             return;
         }
         if (!arena_land(pawn,world,false)) return reject("arena staging floor unavailable");
@@ -399,6 +415,18 @@ void arena_tick(AActor* pawn,UWorld* world,ULONGLONG now) {
     }
     // The host sees the final guest position before publishing the start barrier.
     if (!guest && !peerReady) return;
+    if (!guest && spec.scenario=="arena_party" && watch_.request) {
+        if (!watch_.ack || !watch_outside(world,partner) || !watch_guest_outside(world)) {
+            if (now>=watch_.deadline) reject("both spectators did not reach safety");
+            return;
+        }
+        if (!watch_verify(pawn,world,now)) return;
+        record("spectator_mode","\"mode\":\"retreat\",\"both_confirmed\":true");
+        encounter_.ready=true;
+        record("arena_ready","\"position\":"+encounter_xyz(actor_pose(pawn))+",\"focus_index\":0,\"count\":"+
+               to_string(arena_count())+",\"spectator\":true",true);
+        return;
+    }
     const auto position=actor_pose(pawn);
     const auto own_gap=gap(position,actor_pose(encounter_subject(arena_focus())));
     if (!finite(position) || own_gap>600.f) return reject("arena player left contact range");
@@ -409,7 +437,9 @@ void arena_tick(AActor* pawn,UWorld* world,ULONGLONG now) {
             if (now>=a.spawned_at+9000) reject("arena peer placement out of range");
             return;
         }
-        if (!arena_ally(pawn,world,partner,true)) return reject("arena hosted companion placement refused");
+        if (spec.scenario=="arena_party" && !watch_prepare(pawn,world,partner,now)) return;
+        if (spec.scenario!="arena_party" && !arena_ally(pawn,world,partner,true))
+            return reject("arena hosted companion placement refused");
     }
     if (!arena_census(pawn,world,now,true)) return;
     encounter_.ready=true;

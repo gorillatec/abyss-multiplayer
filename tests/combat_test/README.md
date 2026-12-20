@@ -34,8 +34,10 @@ After setup, run these commands from the repository root. The script builds a te
 | List enemies and supported layouts | `python -B tests/combat_test/arena.py --list` |
 | Fire Mountain-spinner, first without companions and then with one per player | `python -B tests/combat_test/arena.py --enemy 1281` |
 | Ten random enemies with the same two tests, 15 seconds each | `python -B tests/combat_test/arena.py --qty 10` |
-| Every catalogue enemy across four layouts | `python -B tests/combat_test/arena.py --all -m "separate,companion,join,join-companion" --batch 4` |
+| Every catalogue enemy across four layouts on one game pair | `python -B tests/combat_test/arena.py --all -m "separate,companion,join,join-companion"` |
 | Select modes and change the active time to 25 seconds | `python -B tests/combat_test/arena.py -e 1281 -m "companion, join, separate" -t 25` |
+| Watch both views during combat | `python -B tests/combat_test/arena.py -e 1281 --show` |
+| Record the paired encounters in the background | `python -B tests/combat_test/arena.py -e 1281 --record` |
 | Preview a repeatable draw without launching | `python -B tests/combat_test/arena.py -q 10 --seed 216 --plan-only` |
 
 Use `-m` for a comma-separated list of independent tests. The default is `separate,companion`.
@@ -43,25 +45,53 @@ Use `-m` for a comma-separated list of independent tests. The default is `separa
 - `separate` gives each player a different instance of the same enemy on one map.
 - `companion` repeats the separated setup with Jiruo on the host and Tiare on the guest.
 - `join` puts both players against one shared enemy.
-- `join-companion` puts both players and their allies against one shared enemy.
+- `join-companion` puts Jiruo and Tiare against one shared enemy.
 
-`-t` or `--seconds` sets the active interval from 3 to 180 seconds, excluding setup. Each mode loads a fresh copy of the seed save to prevent poisoning, injuries and inventory changes carrying over. The default launches a fresh pair per mode. Use `--batch 2` to reuse a pair across both default modes of one enemy. The script uses a new dedicated save slot each time and flags observed starting conditions.
+`-t` or `--seconds` sets the active interval from 3 to 180 seconds, excluding setup. The same two game processes handle successive creatures and modes. Each test resets the network session, loads a new copy of the seed save, travels to the selected map and checks the new pawn and encounter before combat. The script flags observed starting conditions. The default batch holds up to 256 tests, enough for the current roster. For shorter collection intervals use `--batch 10`. For a fresh pair every time use `--batch 1`. The live list updates during the batch. Comparison and encoding run after the copies close.
 
-The host suppresses ordinary automatic spawns during the test. Existing enemies are taken out of combat through reversible suspension. The driver blocks a result if it cannot isolate the fight. It checks actual floors, territories and stock queues, then binds each guest visual to its host-issued enemy ID. Both parties must be ready before the timed window. The client never runs its own duplicate enemy AI. Each player approaches using ordinary movement and attempts stock weapon input at 40%, 62% and 84% of the active time. Stock cooldowns, injuries, misses and damage rules still apply. Player HP is restored after measurement. There is no scripted finishing blow in this mode.
+The host suppresses ordinary automatic spawns and suspends unrelated enemies until cleanup. The driver checks floors, territories and stock queues, then binds each guest visual to its host-issued enemy ID. Both sides must be ready before the timed window. The client mirrors the host's enemies. Arena tests require PvP off.
+
+In `separate` and `join`, each player approaches using ordinary movement and attempts stock weapon input at 40%, 62% and 84% of the active time. Stock cooldowns, injuries, misses and damage rules still apply. Player HP is restored after measurement. There is no scripted finishing blow.
+
+In both companion modes the players observe without swinging. The host checks that the enemy ignores both humans using stock smoke cover or verified distance, then leaves target selection to the AI. The test requires two active supporters and records whether the enemy acquired an ally. Unsafe placement, an unconfirmed loan, a human target or damage to an observer invalidates that trial. Unsupported targeting services stay unverified.
 
 The script draws eligible classes without replacement. Reuse the printed `--seed` to repeat a draw. Separate fights prefer sites with at least 30 m of territory clearance and 40 m of spacing between opposing contacts. Cases marked `reduced_spacing` have at least 10 m and 20 m respectively. Actual cross-targeting invalidates isolation. If a recorded approach is missing, navigation and floor checks must succeed in the loaded map. A joined fight needs one compatible site.
 
-Use `--all --plan-only` to preview the roster or `--list` to see selectable classes. `blocked.json` accounts for missing layouts and story or event requirements. Never force a boss outside its original sequence. Put a file called `STOP` in the printed results folder to stop between batches. Continue with `--resume "<results folder>"` using the same sources, driver and PAK. Recorded cases are preserved.
+Use `--all --plan-only` to preview the roster or `--list` to see selectable classes. `blocked.json` accounts for missing layouts and story or event requirements. Never force a boss outside its original sequence. Put a file called `STOP` in the printed results folder to stop between batches. Continue with `--resume "<results folder>"` using the same sources, driver, PAK, batch size and capture flags. Recorded cases are preserved.
 
 For compatible modded enemies, pass `--catalog "<directory>" --mod-pak "<content.pak>" --enemy "<class key>"`. The directory contains `roster.csv`, `sites.csv` and `map-spawners.csv` in the same formats as this checkout. Use a stable, non-personal key and a generated class with a supported mesh under the game's enemy content path. The PAK is copied to both disposable games. The class must be the actual single eligible enemy in its ordinary spawner. A class name alone cannot supply placement, AI or assets. No input may specify a remote URL. Test only local content you trust.
 
+### Watching and recording
+
+Both flags are optional and can be combined. `--show` opens a read-only preview of both game views. The games keep running on the private desktop. Close the preview to stop watching. This leaves the test running. Preview requires Python with Tcl/Tk.
+
+`--record` (also `--video`) writes a silent `fight.mp4` per encounter. The host is on the left and the guest on the right. Install `opencv-python-headless` in the runner's Python environment if OpenCV is missing. Recording uses only the two game viewports. It captures neither desktop content nor system audio.
+
+The game renders each requested frame synchronously. Capture can affect frame times and combat timing. Use plain runs for performance comparisons. Both options target eight frames per second during the active fight. A blank panel marks a missed frame. The times below the views are capture requests on the shared clock. Check `video.json` for counts and gaps. At 800 × 450 per view, budget up to 350 MiB of scratch space per 15-second encounter in a batch. The runner removes the temporary video frames after a successful decode check or a preview-only run. A failed encode leaves the source frames available. Setup failures may produce no video.
+
 ### Reading results
 
-Start with `results/<timestamp>_arena/summary.md`. The matching `index.json` and per-case `summary.json` separate boolean checks from measured counts, HP loss and timing in milliseconds. The evaluator distinguishes targeting, one attack, repeated attack cycles, actual damage and accepted player input. Party tests also check enemy-to-ally and ally-to-enemy interactions. A missing or ambiguous observation is `null`. A shared fight can legitimately favor one player.
+Open `results/<timestamp>_arena/progress.txt` for one row per creature. It updates at case boundaries. A recorded case still needs analysis. Done means the measurements are complete. A negative result can still be a complete measurement.
+
+Read `summary.md` for the results. The matching `index.json` and per-case `summary.json` separate boolean checks from measured counts, HP loss and timing in milliseconds. The evaluator distinguishes targeting, one attack, repeated attack cycles, actual damage and accepted player input. Companion tests check enemy-to-ally and ally-to-enemy interactions. A missing or ambiguous observation is `null`. A shared fight can legitimately favor one target.
+
+The combined report and progress file identify the UTC start, multiplayer version, Git revision when available, SHA-256 fingerprints of the mod source and full test source, and SHA-256 of the test DLL loaded by both copies. The source hashes include uncommitted changes. The test DLL includes instrumentation, so its hash is specific to the test build.
+
+### Comparing repeated runs
+
+Repeat the same command and pass the printed result directories to the averaging script. Use the same `--seed` with `--qty` for the same sample.
+
+```powershell
+python -B tests/combat_test/arena_average.py "tests/combat_test/results/RUN_A" "tests/combat_test/results/RUN_B" -o "tests/combat_test/results/averages.txt"
+```
+
+Each creature and mode gets separate host and guest counts. A result of 3/4 means three positive observations in four measured runs. Each similarity score shows its own sample count. Missing readings, invalid pairs and interference do not count as negative answers. Each run counts once even if a directory is repeated. The script rejects incompatible measurements for a shared creature and mode, including different capture settings. Review the listed hashes before interpreting small differences.
 
 The `similarity_10` scores compare the two sides field by field. Counts and durations use ten times the smaller value divided by the larger. First-event times within 150 ms score 10, then fall as 1,500 divided by the difference in milliseconds. Missing observations and two zero counts get no score. Warnings such as a pre-existing injury or a missing companion leave other measured scores available. For interrupted cases the scores describe only the recorded window. An invalid pairing or a lost host authority invalidates the comparison. Equal counts alone cannot establish success. Check the booleans first.
 
-The default records focused telemetry. Add `--full` for the heavier world snapshots and effects log. Re-evaluate saved data without launching via `python -B tests/combat_test/arena_report.py "<case directory>"`. Keep all raw data private.
+The default also compares playback on each machine. The probe reads animation progress, playing audio components and active particles directly from the engine. It pairs observations by actor and asset within one second. A network message alone earns no playback credit. Short effects can escape sampling, a sound bank may contain several cues, and component state alone cannot prove audibility or final pixels. Check `media` in the JSON for missing coverage and timing differences.
+
+Add `--full` for world snapshots, projectile trajectories and additional effects. Re-evaluate saved data without launching via `python -B tests/combat_test/arena_report.py "<case directory>"`. Keep all raw data private.
 
 ## Commands
 

@@ -374,17 +374,17 @@ void encounter_input(AActor* pawn,bool press) {
 
 // Use native navigation only when the historic observation was too far from
 // a stock spawn to be an encounter. Candidate order is stable across both origins.
-std::optional<Pose> encounter_approach(AActor* pawn,UWorld* world,const Site* alternate=nullptr) {
+std::optional<Pose> encounter_approach(AActor* pawn,UWorld* world,const Site* alternate=nullptr,const Pose* live=nullptr) {
     const auto& s=alternate ? *alternate : spec.primary;
     const bool wildlife=s.spawn=="ordinary"||s.spawn=="resident"||s.spawn=="encounter";
-    if (!(s.approach==Pose{}) && (!wildlife || s.spawn_pose==Pose{} ||
+    if (!live && !(s.approach==Pose{}) && (!wildlife || s.spawn_pose==Pose{} ||
          encounter_distance(s.approach,s.spawn_pose)<=550.f)) return s.approach;
     auto* source=encounter_site_actor(world,s.placement);
     if (!source || !encounter_pawn(pawn,world) || !wildlife) return {};
     auto* placement_type=static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
     if (!usable(placement_type) || !source->IsA(placement_type)) return {};
     const auto center=actor_pose(source);
-    const auto body=s.spawn_pose==Pose{}?center:s.spawn_pose;
+    const auto body=live?*live:s.spawn_pose==Pose{}?center:s.spawn_pose;
     const auto half=native_float(object_field(pawn,L"CapsuleComponent"),L"/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight");
     const auto kill=stock_kill_z(world);
     if (!kill || !half || !(*half>25.f && *half<160.f) || !finite(center) || !finite(body)) return {};
@@ -406,7 +406,7 @@ std::optional<Pose> encounter_approach(AActor* pawn,UWorld* world,const Site* al
         const float a=body.yaw*DegreesToRadians+arc+float(k)*45.f*DegreesToRadians;
         alignas(16) std::array<std::byte,96> frame{};
         *context->ContainerPtrToValuePtr<UObject*>(frame.data())=pawn;
-        *point->ContainerPtrToValuePtr<V>(frame.data())={body.x+r*std::cos(a),body.y+r*std::sin(a),center.z+85.f};
+        *point->ContainerPtrToValuePtr<V>(frame.data())={body.x+r*std::cos(a),body.y+r*std::sin(a),(live?body.z:center.z)+85.f};
         *extent->ContainerPtrToValuePtr<V>(frame.data())={150.f,150.f,520.f};
         system->ProcessEvent(project,frame.data());
         if (!static_cast<FBoolProperty*>(ok)->GetPropertyValueInContainer(frame.data())) continue;

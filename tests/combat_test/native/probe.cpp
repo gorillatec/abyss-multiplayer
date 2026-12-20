@@ -31,7 +31,7 @@ void report(const char* text){
     std::lock_guard guard(logMutex);
     if(output.is_open())output<<text<<std::endl;
 }
-enum class Step:std::uint32_t { prepared, request, approved, hosted, ready, start, finish, advance, ack, cancel, staged, bound };
+enum class Step:std::uint32_t { prepared, request, approved, hosted, ready, start, finish, advance, ack, cancel, staged, bound, withdraw, withdrawn };
 struct Command {
     Step step{};
     std::uint32_t index{}, request{};
@@ -56,7 +56,7 @@ struct Drive {
     enum class Phase {title,load,authorize,travel,arrival,play,drain,advance,complete};
     Phase phase=Phase::title;
     ULONGLONG due{},deadline{},startAt{},nextFrame{},nextBurst{},burstUntil{},nextNet{},caseAt{};
-    FWeakObjectPtr previousPawn,localPawn;
+    FWeakObjectPtr previousPawn,localPawn,retiredPawn;
     std::ofstream events,effectsLog;
     unsigned requested{},saved{};
     std::vector<fs::path> images;
@@ -97,6 +97,7 @@ struct Drive {
 #include "capture.inc"
 #include "encounter.inc"
 #include "arena_spawn.inc"
+#include "arena_companions.inc"
 #include "arena_actions.inc"
 #include "controls.inc"
 #include "observe.inc"
@@ -146,6 +147,7 @@ struct Drive {
         events.open(directory/"events.jsonl");effectsLog.open(directory/"effects.jsonl");
         if(!events||!effectsLog)throw std::runtime_error("evidence output");
         reason.clear();triggers.clear();requested=saved=0;images.clear();
+        video_pending.clear();video_next=video_at=0;
         startAt=nextFrame=nextBurst=burstUntil=nextNet=0;
         caseAt=GetTickCount64();asked=approved=hosted=ready=peerReady=peerPrepared=peerDone=released=acknowledged=announced=false;
         localPawn=FWeakObjectPtr{};observing=false;
@@ -187,6 +189,14 @@ struct Drive {
                 if(!guest||!spec.arena()||!peerStaged||arena_.ids||!std::uint32_t(c.at)||
                    (bool(c.at>>32)!=(arena_count()==2)))throw std::runtime_error("invalid arena binding");
                 arena_.ids=c.at;break;
+            case Step::withdraw:
+                if(!guest||spec.scenario!="arena_party"||!ready||startAt||c.at||watch_.request)
+                    throw std::runtime_error("unexpected spectator request");
+                watch_.request=true;break;
+            case Step::withdrawn:
+                if(guest||spec.scenario!="arena_party"||!watch_.request||startAt||c.at||watch_.ack)
+                    throw std::runtime_error("unexpected spectator acknowledgment");
+                watch_.ack=true;break;
             case Step::start:
                 if(!guest||!ready||startAt||!c.at)throw std::runtime_error("bad encounter barrier");
                 startAt=c.at;break;
@@ -254,7 +264,10 @@ struct Drive {
     void event(UObject* o,UFunction* f,void* frame,bool after){
         if(!active||!observing||done||!f||!o||thread!=GetCurrentThreadId()||busy)return;
         busy=true;
-        try{melee_witness(o,f,frame,after);observe_event(o,f,frame,after);if(!spec.compact)effects_event(o,f,frame,after);}
+        try{
+            if(!after && spec.scenario=="arena_party") watch_damage(o,f,frame);
+            melee_witness(o,f,frame,after);observe_event(o,f,frame,after);if(!spec.compact||after)effects_event(o,f,frame,after);
+        }
         catch(...){reject("event observation error");}
         busy=false;
     }
@@ -266,6 +279,8 @@ class PairedGame final:public RC::CppUserModBase{
 public:
     PairedGame(){ModName=STR("AbyssTitleProbe");ModVersion=STR("1.0");}
     ~PairedGame() override{
+        try { if (drive->thread==GetCurrentThreadId()) drive->watch_release(); }
+        catch (...) { report("FAIL: spectator cleanup exception"); }
         drive->active=false;drive->bridge.stop();
         std::lock_guard lock(logMutex);output.close();
     }

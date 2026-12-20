@@ -32,6 +32,14 @@ endfunction()
 add_view("${support_code}" "class LiveSupport {" [=[class LiveSupport {
 public:
     const CompanionDisplay& observed_display() const { return display_; }
+    bool observed_loan(AActor* pawn,AActor* leader,UWorld* world) const {
+        for (std::size_t i=0;i<links.size();++i) {
+            const auto& loan=native_.borrowed_[i];
+            if (links[i].pawn.Get()==pawn && loan.capture.actor.Get()==pawn)
+                return CompanionGuards::loan_valid(loan,i,leader,world);
+        }
+        return false;
+    }
 private:]=] "companion_guard.inc")
 add_view("${widgets}" "class Plate {" [=[class Plate {
 public:

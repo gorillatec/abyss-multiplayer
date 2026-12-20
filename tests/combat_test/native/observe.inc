@@ -8,8 +8,9 @@ struct ObsLink {
     std::string placement, wire_class, wire_clip;
 };
 struct ObsSample {
-    std::string fields, target, clip, status, montage;
-    std::optional<float> hp, phase;
+    std::string fields, target, clip, status, montage, anim_instance, anim_mode, sequence_path;
+    std::optional<float> hp, phase, sequence_seconds;
+    std::optional<bool> anim_bound, anim_playing;
     bool attack{};
 };
 struct ObsLast {
@@ -261,19 +262,62 @@ static bool obs_attack(std::string_view name) {
         if (name.find(token)!=name.npos) return true;
     return false;
 }
-void obs_animation(UObject* body,ObsSample& row) {
+// Native methods live for the process. Resolve each optional query once. A
+// missing signature is unknown, including when a newer loader lacks the call.
+static std::optional<bool> obs_playback(UObject* node,UFunction* call,UObject* montage=nullptr) {
+    if (!usable(node) || !usable(call) || !node->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return {};
+    const auto size=call->GetParmsSize();
+    auto* result=scalar(call,L"ReturnValue",L"BoolProperty",1,size);
+    if (!result || size>16) return {};
+    alignas(16) std::array<std::byte,16> frame{};
+    if (montage) {
+        auto* input=scalar(call,L"Montage",L"ObjectProperty",sizeof(UObject*),size);
+        if (!input || !obs_is(montage,L"/Script/Engine.AnimMontage")) return {};
+        *input->ContainerPtrToValuePtr<UObject*>(frame.data())=montage;
+    }
+    node->ProcessEvent(call,frame.data());
+    return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+}
+void obs_animation(UObject* body,ObsSample& row,AActor* subject) {
     auto* anim=animation_object(body,L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+    if (subject && obs_is(anim,L"/Script/Engine.AnimInstance")) {
+        row.anim_instance=entity_id(anim);
+        row.anim_mode="graph";
+        auto* mesh=animation_object(anim,L"/Script/Engine.AnimInstance:GetOwningComponent");
+        auto* owner=animation_object(body,L"/Script/Engine.ActorComponent:GetOwner");
+        if (mesh && owner) row.anim_bound=(mesh==body && owner==subject);
+    }
     auto* action=animation_object(anim,L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
     if (action) {
         row.montage=key(action);
         row.phase=montage_value(anim,action,L"/Script/Engine.AnimInstance:Montage_GetPosition");
-        if (row.phase) if(auto part=sample_montage(action,*row.phase,1.f)) row.clip=key(part->sequence);
+        if (subject) {
+            static auto* playing=function(L"/Script/Engine.AnimInstance:Montage_IsPlaying",2,16);
+            row.anim_mode="montage";
+            row.anim_playing=obs_playback(anim,playing,action);
+        }
+        if (row.phase) if(auto part=sample_montage(action,*row.phase,1.f)) {
+            row.clip=key(part->sequence);
+            if (subject && obs_is(part->sequence,L"/Script/Engine.AnimSequence")) {
+                row.sequence_path=entity_id(part->sequence);
+                row.sequence_seconds=part->position; // Sequence-local, not montage timeline.
+            }
+        }
         if (row.clip.empty()) row.clip=key(action);
     } else if (obs_is(anim,L"/Script/Engine.AnimSingleNodeInstance")) {
         auto* track=animation_object(anim,L"/Script/Engine.AnimSingleNodeInstance:GetAnimationAsset");
         if (track) row.clip=key(track);
         // Retail exposes playback position on the mesh for a single-node animation.
         row.phase=native_float(body,L"/Script/Engine.SkeletalMeshComponent:GetPosition");
+        if (subject) {
+            static auto* playing=function(L"/Script/Engine.SkeletalMeshComponent:IsPlaying",1,8);
+            row.anim_mode="single_node";
+            row.anim_playing=obs_playback(body,playing);
+            if (obs_is(track,L"/Script/Engine.AnimSequence")) {
+                row.sequence_path=entity_id(track);
+                row.sequence_seconds=row.phase;
+            }
+        }
     }
     row.attack=obs_attack(row.clip);
 }
@@ -438,9 +482,10 @@ ObsSample obs_sample(AActor* actor,bool snapshot=false) {
     if (stock_id<=0 && link && link->stock>0) stock_id=link->stock;
     auto* body=object_field(actor,replicated?L"SkeletalMeshComponent":L"Mesh");
     if (!obs_is(body,MeshComponentClass)) body=nullptr;
+    const bool media=spec.arena() && (focus>=0 || type=="player" || type=="companion");
     std::optional<bool> visible;
     if(body) {
-        obs_animation(body,row);
+        obs_animation(body,row,media?actor:nullptr);
         visible=visible_part(body);
     }
     if (character) {
@@ -498,6 +543,12 @@ ObsSample obs_sample(AActor* actor,bool snapshot=false) {
         }
     }
     if(actor==obs_player)out+=obs_support(actor);
+    if(media) {
+        out+=",\"anim_mode\":"+obs_q(row.anim_mode)+",\"anim_instance\":"+obs_q(row.anim_instance)+
+             ",\"anim_bound\":"+obs_b(row.anim_bound)+",\"anim_playing\":"+obs_b(row.anim_playing)+
+             ",\"sequence_path\":"+obs_q(row.sequence_path)+",\"sequence_seconds\":"+obs_n(row.sequence_seconds);
+        if(focus<0)out+=",\"montage\":"+obs_q(row.montage)+",\"rendered\":"+obs_b(fx_rendered(body));
+    }
     if(focus>=0) {
         const auto dying=[](const std::string& s){return s.find("Dead")!=s.npos||s.find("Death")!=s.npos||s.find("Die")!=s.npos;};
         out+=",\"montage\":"+obs_q(row.montage)+",\"death_clip\":"+obs_q(dying(row.clip)?row.clip:dying(row.montage)?row.montage:"")+

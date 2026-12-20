@@ -72,7 +72,7 @@ def save(path, data):
 
 def cases(plan):
     keys = [line.split("\t", 1)[0] for line in plan.read_text(encoding="utf-8").splitlines()]
-    require(1 <= len(keys) <= 128 and all(re.fullmatch("[A-Za-z0-9_-]{1,78}", k) and not Path(k).is_reserved()
+    require(1 <= len(keys) <= 256 and all(re.fullmatch("[A-Za-z0-9_-]{1,78}", k) and not Path(k).is_reserved()
                          and k.lower() not in {"_batches", "_scratch"} for k in keys),
             "Unsafe or empty combat case key")
     require(len(set(k.lower() for k in keys)) == len(keys), "Duplicate case keys in plan")
@@ -368,6 +368,9 @@ class Client:
         self.log_position = 0
         self.unfinished = b""
         self.detail = {"role": role, "done": False}
+        self.on_case = config.get("on_case") if role=="host" else None
+        self.preview = config.get("preview")
+        self.keys = keys
         report["results"].append(self.detail)
         installed = Path(config["game"]).resolve()
         seeds = Path(config["fixtures"]).resolve() / ("GuestSaveGames" if guest else "SaveGames")
@@ -464,6 +467,8 @@ class Client:
             self.log_position = file.tell()
         self.unfinished = lines.pop()
         for line in lines:
+            if line.startswith((b"CASE ",b"END ")) and getattr(self,"on_case",None):
+                self.on_case(line.split()[1].decode("ascii"), "Running" if line.startswith(b"CASE ") else "Recorded")
             if line.startswith(b"Title travel probe ready"):
                 self.detail["ready"] = True
             if line.startswith((b"DONE:", b"FAIL:")):
@@ -567,6 +572,8 @@ def play(clients, desktop, audio, lock, timeout_s):
         desktop.guard()
         now = time.monotonic()
         require(now < deadline, "Combat test timed out")
+        if clients[0].preview:
+            clients[0].preview.tick(clients,clients[0].keys)
         if now >= next_check:
             require(own_lock(lock, desktop.nonce), "Lost game-test lock")
             running = {c.proc.pid for c in clients if c.proc}
@@ -646,6 +653,8 @@ def run(config: dict, plan: Path, results: Path, dll: Path, baseline: bool, time
                     try:
                         play(clients, desktop, audio, lock, timeout_s)
                     finally:
+                        if config.get("preview"):
+                            config["preview"].pause()
                         close_games(desktop, clients)
                 finally:
                     desktop.close()

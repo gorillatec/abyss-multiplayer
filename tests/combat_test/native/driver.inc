@@ -4,6 +4,8 @@ void network(const LocalPlayer& here,ULONGLONG now) {
     if(baseline || (guest&&!hosted))return;
     auto contacts=bridge.take_local_enemy_hits();
     session.update(here,now);
+    if(spec.arena() && (session.pvp_enabled() || session.pvp_rule() || bridge.impl_->pvp_rule.load()))
+        return reject("PvP enabled during co-op test");
     if(session.enemy_owner_generation() || (guest&&session.local_enemy_owner()) ||
        (!guest&&session.remote_enemy_owner()) || (guest&&session.remote_enemy_owner()&&session.remote_enemy_owner()!=Host)){
         record("host_authority_violation",{},true);
@@ -36,6 +38,7 @@ void network(const LocalPlayer& here,ULONGLONG now) {
     bridge.exchange_combat(session);
     bridge.exchange_loot(session);
     pump();
+    if(spec.arena() && session.pvp_enabled())return reject("PvP enabled by incoming rule");
     const GameBridge::EnemyAuthority authority{here.map,session.remote_enemy_owner(),
                                               session.enemy_owner_generation(),session.local_enemy_owner()};
     if(authority.generation || (guest&&authority.capture) || (!guest&&authority.remote)){
@@ -51,6 +54,8 @@ void network(const LocalPlayer& here,ULONGLONG now) {
     if(now>=nextNet){
         nextNet=now+500;
         record("network","\"sent\":"+to_string(link.sent())+",\"received\":"+to_string(link.received())+
+            ",\"pvp_enabled\":"+obs_b(session.pvp_enabled())+
+            ",\"pvp_rule\":"+to_string(session.pvp_rule())+
             ",\"reliable_bytes\":"+to_string(link.reliable_bytes())+
             ",\"transient_bytes\":"+to_string(link.transient_bytes())+
             ",\"host_authority\":"+((guest?authority.remote==Host:authority.capture)?"true":"false")+
@@ -58,7 +63,11 @@ void network(const LocalPlayer& here,ULONGLONG now) {
     }
 }
 void tick(){
-    if(done||!active)return;
+    if(done||!active){
+        if(thread==GetCurrentThreadId() && spec.scenario=="arena_party" &&
+           (watch_.armed || watch_.moved.Get() || guest_spawn_native::arena_watch)) watch_release();
+        return;
+    }
     const auto now=GetTickCount64();
     if(!thread)thread=GetCurrentThreadId();
     if(thread!=GetCurrentThreadId())return fail("engine thread changed");
@@ -67,6 +76,7 @@ void tick(){
         if(!link.ready()){if(link.failed())fail(link.error());return;}
         joined=true;
         session.reset(guest?SessionRole::guest:SessionRole::host,guest?Guest:Host);
+        if(!guest)session.set_pvp_enabled(false);
         session.on_peer_joined(guest?Host:Guest);
     }
     if(phase>=Phase::authorize && phase<Phase::complete)pump();
@@ -90,11 +100,18 @@ void tick(){
         return;
     }
     if(!reason.empty()&&phase<Phase::drain){
+        watch_release();
+        if(spec.arena() && !baseline){
+            bridge.publish_enemies(false,{},0,0,{},{});
+            bridge.publish_remotes({},{},{},{},{});
+            bridge.publish_pvp(0,0,false,{});
+        }
         send(Step::cancel);
         next(Phase::drain,250,20000);
         return;
     }
     if(phase==Phase::drain){
+        if(spec.video && !video_ready() && now<due+1800)return;
         if(!images.empty()&&!capture_ready(images.back())&&now<due+1800)return;
         if (observed_party && !baseline) {
             auto* subject=player();
@@ -120,9 +137,13 @@ void tick(){
         if(!baseline){
             bridge.publish_enemies(false,{},0,0,{},{});bridge.publish_remotes({},{},{},{},{});
             session.reset(guest?SessionRole::guest:SessionRole::host,guest?Guest:Host);
+            if(!guest)session.set_pvp_enabled(false);
             session.on_peer_joined(guest?Host:Guest);
         }
         if (plan[index].arena()) {
+            retiredPawn=localPawn;
+            bridge.impl_->observed_damage.clear();
+            bridge.take_local_enemy_hits();
             if (!prepare_copy() || !bridge.request_server_save(
                 {ServerSaveOperation::launch,slot,{},Campaign::deep,false,1+index}))
                 return fail("arena fixture reload unavailable");
@@ -162,6 +183,7 @@ void tick(){
     }
     if(phase==Phase::arrival){
         if(here->map!=spec.map||here->level!=spec.level||previousPawn.Get()==a)return;
+        if(spec.arena() && index && retiredPawn.Get()==a)return reject("previous arena pawn survived reload");
         if(!safe_seed()||hp(a)<=0.f||!encounter_start(a,world))return reject("spawn gate or local player unavailable");
         localPawn=enemy_identity(a);
         observing=true;next(Phase::play,0,45000+spec.duration_ms);
@@ -174,6 +196,8 @@ void tick(){
     const auto begun=Clock::now();
     for (const auto& receipt:bridge.impl_->observed_damage) {
         const auto& event=receipt.event;
+        if (spec.scenario=="arena_party" && receipt.applied && receipt.after<receipt.before)
+            reject("guest player took damage during companion test");
         const auto& v=event.impact.direction;
         record("damage_applied","\"serial\":"+to_string(event.serial)+",\"net_id\":"+to_string(event.enemy)+
                ",\"at_ms\":"+to_string(relative_to_start(receipt.at))+",\"kind\":"+to_string(event.impact.kind)+
@@ -187,7 +211,7 @@ void tick(){
     if(!reason.empty())return;
     if(spec.arena()){
         arena_tick(a,world,now);
-        if(reason.empty() && running() && arena_.started)arena_actions(a,now);
+        if(reason.empty() && running() && arena_.started && spec.scenario!="arena_party")arena_actions(a,now);
     }
     else if(running()&&elapsed()>=spec.duration_ms)terminal_checks(a,world);
     else encounter_tick(a,world,now);
@@ -203,16 +227,18 @@ void tick(){
     const auto before_watch=Clock::now();
     observe_tick(a,world,now);
     const auto before_fx=Clock::now();
-    if(!spec.compact)effects_tick(a,world,now);
+    effects_tick(a,world,GetTickCount64());
     const auto before_sample=Clock::now();
     if(!spec.compact)sample(a,world,now,stop);
+    if(spec.video && !stop)video_tick(a);
     const auto finished=Clock::now();
     const auto us=[](auto d){return to_string(std::chrono::duration_cast<std::chrono::microseconds>(d).count());};
     if(!spec.compact)record("observation_cost","\"tick_ms\":"+to_string(now)+",\"network_us\":"+us(published-begun)+
            ",\"watch_us\":"+us(before_fx-before_watch)+",\"fx_us\":"+us(before_sample-before_fx)+
            ",\"sample_us\":"+us(finished-before_sample));
-    protect_player(a,now);
+    if (spec.scenario!="arena_party") protect_player(a,now);
     if(stop){
+        watch_finish();
         observing=false;
         record("end","\"hp\":"+to_string(hp(a)));
         if ((observed_party || spec.arena()) && !baseline) {

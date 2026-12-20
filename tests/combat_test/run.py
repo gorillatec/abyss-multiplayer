@@ -91,7 +91,13 @@ def launcher(root, cfg, dll, args):
         if sha(dll)!=file_hash:
             raise RuntimeError("Test DLL changed in the middle of a round")
         free=shutil.disk_usage(cfg["scratch"] if Path(cfg["scratch"]).exists() else root).free
-        if free < (args.reserve_gib+len(todo))*1024**3:
+        # Two 800x450 private viewports at 8 Hz plus headroom for encoding.
+        video=sum((c["duration_ms"]+124)//125*4*1024**2 for c in todo if c.get("evidence","").endswith("-video"))
+        # Compact arena cases store sampled logs and copied slots. Full world
+        # snapshots retain the original 1 GiB allowance per encounter.
+        logs=sum((64+2*(c["duration_ms"]//1000)) if c.get("evidence","").startswith("summary")
+                 else 1024 for c in todo)*1024**2
+        if free < args.reserve_gib*1024**3+logs+video:
             raise RuntimeError("Disk headroom reached; preserve results and resume after making space")
         path=root/"_plans"/(todo[0]["key"]+"_"+subset+".tsv")
         path.parent.mkdir(exist_ok=True)

@@ -13,8 +13,58 @@ if(passive_at LESS 0)
 endif()
 string(REPLACE "${passive}" "if (!guest_spawn_native::arena_level && authority.capture && guest_triggers_host_spawns.load() && !restore_seed)" source "${source}")
 
+# Preserve proxy movement, Party membership, collision and LiveSupport recall.
+# Omit only the two multiplayer paths that can explicitly select a human.
+foreach(targeting IN ITEMS "const bool scan_targets = player_zero_targets.needs_scan(now);"
+                           "player_zero_targets.aim_rock_walker(receiver, event, frame, pawn_hint, world_hint, map, guest_targets, finished, moving);")
+    string(FIND "${source}" "${targeting}" index)
+    if(index LESS 0)
+        message(FATAL_ERROR "Review the changed human targeting path in the test bridge")
+    endif()
+    if(targeting MATCHES "^const bool")
+        set(guard "const bool scan_targets = !guest_spawn_native::arena_watch && player_zero_targets.needs_scan(now);")
+    else()
+        set(guard "if (!guest_spawn_native::arena_watch) ${targeting}")
+    endif()
+    string(REPLACE "${targeting}" "${guard}" source "${source}")
+endforeach()
+
+# Keep the conservative spectator exclusion distance separate from the actual
+# service radius used to check companion proximity. Neither implies acquisition.
+set(target_file "${src}/enemy_guest_target.inc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${target_file}")
+file(READ "${target_file}" targeting_source)
+set(tree "bool reads_party_target(UObject* tree) {")
+string(FIND "${targeting_source}" "${tree}" location)
+if(location LESS 0)
+    message(FATAL_ERROR "Recheck the native party target service traversal")
+endif()
+string(REPLACE "${tree}" "bool reads_party_target(UObject* tree,float* reach=nullptr,float* exposure=nullptr) {" targeting_source "${targeting_source}")
+add_view("${targeting_source}" "            party_target = true;" [=[            if (reach || exposure) {
+                const AnimRow config{service_type,service};
+                const auto include=[&](std::optional<float> distance,float margin=0.f){
+                    if (!distance || !std::isfinite(*distance) || *distance<=0.f || !std::isfinite(*distance+margin))
+                        return false;
+                    if (reach) *reach=std::max(*reach,*distance+margin);
+                    if (exposure) *exposure=std::max(*exposure,*distance);
+                    return true;
+                };
+                if (service_type==territory) {
+                    const auto maximum=animation_field<float>(config,L"RadiusMax",L"FloatProperty");
+                    const auto margin=animation_field<float>(config,L"RadiusOffset",L"FloatProperty");
+                    if (!margin || !std::isfinite(*margin) || !include(maximum,std::max(0.f,*margin))) return false;
+                } else {
+                    const auto rows=animation_rows(config,L"RangeInfos",L"/Script/MadeInAbyss.MIADecoratorRangeInfo",32);
+                    if (rows.count<1) return false;
+                    for (int k=0;k<rows.count;++k)
+                        if (!include(animation_field<float>(rows.row(k),L"Length",L"FloatProperty"))) return false;
+                }
+            }
+            party_target = true;]=] "enemy_guest_target.inc")
+
 set(intercept "bool intercept_spawn(AActor* spawner, bool restore) noexcept {")
 set(gate [=[thread_local std::uint32_t arena_level{};
+thread_local bool arena_watch{};
 thread_local unsigned arena_blocked{};
 thread_local AActor* arena_permit{};
 

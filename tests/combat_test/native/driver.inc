@@ -78,10 +78,16 @@ void tick(){
         next(Phase::load,300,120000);return;
     }
     if(phase==Phase::load){
-        auto result=bridge.take_server_save_result();
-        if(!result)return;
-        if(!result->success||result->request!=1)return fail("seed load");
-        begin_case();return;
+        while (auto result=bridge.take_server_save_result()) {
+            // An automatic map checkpoint from the preceding case uses the same mailbox.
+            if (result->operation==ServerSaveOperation::persist && !result->request) continue;
+            if (result->operation!=ServerSaveOperation::launch || result->request!=1+index)
+                return fail("unexpected save reply during seed load");
+            if (!result->success) return fail("seed load failed");
+            begin_case();
+            break;
+        }
+        return;
     }
     if(!reason.empty()&&phase<Phase::drain){
         send(Step::cancel);
@@ -115,6 +121,13 @@ void tick(){
             bridge.publish_enemies(false,{},0,0,{},{});bridge.publish_remotes({},{},{},{},{});
             session.reset(guest?SessionRole::guest:SessionRole::host,guest?Guest:Host);
             session.on_peer_joined(guest?Host:Guest);
+        }
+        if (plan[index].arena()) {
+            if (!prepare_copy() || !bridge.request_server_save(
+                {ServerSaveOperation::launch,slot,{},Campaign::deep,false,1+index}))
+                return fail("arena fixture reload unavailable");
+            next(Phase::load,300,120000);
+            return;
         }
         begin_case();return;
     }

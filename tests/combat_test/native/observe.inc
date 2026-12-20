@@ -229,7 +229,7 @@ void obs_refresh(AActor* pawn,UWorld* w) {
         const auto& subject=encounter_.subjects[i];
         const auto& site=i?spec.secondary:spec.primary;
         auto* body=encounter_subject(i);
-        if (subject.linked && subject.network && site.kind=="enemy_fauna" && body &&
+        if (subject.linked && subject.network && (site.kind=="enemy_fauna" || site.kind=="plant_hazard") && body &&
             body->GetWorld()==w && !obs_links.contains(body))
             obs_links[body]={"enemy","enemy","replica",subject.network,site.stock_id};
     }

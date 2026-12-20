@@ -182,7 +182,7 @@ class ArenaReportTests(unittest.TestCase):
             self.assertIsNone(result[side]["checks"]["player_damaged_enemy"])
             self.assertIsNone(result[side]["metrics"]["player_enemy_hit_count"])
 
-    def test_wrong_lane_and_stray_enemy_invalidate_scores(self):
+    def test_wrong_lane_and_stray_enemy_keep_observed_scores_flagged(self):
         self.setup_arena()
         self.attack(0, 100, "host")
         self.attack(1, 200, "client")
@@ -192,7 +192,32 @@ class ArenaReportTests(unittest.TestCase):
         self.assertTrue(result["contaminated"])
         self.assertIn("host.unrelated_enemies", result["flags"])
         self.assertIn("enemy0->client", result["flags"])
-        self.assertTrue(all(n is None for n in result["similarity_10"].values()))
+        self.assertEqual(result["similarity_10"]["enemy_player_first_attack_ms"],10)
+        self.assertTrue(result["partial"])
+        self.assertIsNone(result["similarity_10"]["enemy_player_median_interval_ms"])
+
+    def test_incomplete_pair_keeps_observed_fields_only(self):
+        self.setup_arena(party=True)
+        self.attack(0, 100, "host")
+        self.attack(1, 400, "client")
+        self.add("incomplete", 1000, "client")
+        self.rows["client"]=[r for r in self.rows["client"] if r["event"]!="end"]
+        result=self.read()
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["similarity_10"]["enemy_player_first_attack_ms"],5)
+        self.assertEqual(result["similarity_10"]["enemy_player_attack_count"],10)
+        self.assertIsNone(result["similarity_10"]["companion_enemy_first_hit_ms"])
+
+    def test_poison_warning_preserves_attack_measurements(self):
+        self.setup_arena()
+        self.add("motion",0,id="host",type="player",team="host",source="native",statuses={"mask":2})
+        self.attack(0,100,"host")
+        self.attack(1,100,"client")
+        result=self.read()
+        self.assertTrue(result["contaminated"])
+        self.assertEqual(result["similarity_10"]["enemy_player_attack_count"],10)
+        self.assertIsNone(result["similarity_10"]["enemy_player_median_interval_ms"])
 
     def test_input_requires_process_local_link_and_guest_request_is_only_attempt(self):
         self.setup_arena(shared=True)

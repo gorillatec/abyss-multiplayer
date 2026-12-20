@@ -124,11 +124,18 @@ struct Drive {
         auto size=GetEnvironmentVariableW(L"LOCALAPPDATA",env.data(),DWORD(env.size()));
         if(!size||size>=env.size()||fs::path(env.data())!=profile/L"AppData/Local"||
            !combat_ipc::detail::plain_dir(fs::path(env.data()))||seedHash.empty()||!safe_seed())return false;
-        slot=server_save_slot(guest?76543211:76543210,76543210,120801);
-        copy=seed.parent_path()/(slot+L".sav");
-        if(slot.empty()||!CopyFileW(seed.c_str(),copy.c_str(),TRUE)||combat_ipc::sha256_file(copy)!=seedHash)return false;
+        if (!prepare_copy()) return false;
         next(Phase::title,0,180000);
         return true;
+    }
+    bool prepare_copy() {
+        // Reusing a server slot skips the native load. Give each mode a fresh
+        // matching save, keeping previous trial data in its own disposable slot.
+        if (!safe_seed() || index>=plan.size()) return false;
+        slot=server_save_slot(guest?76543211:76543210,76543210,120801+index);
+        copy=seed.parent_path()/(slot+L".sav");
+        return !slot.empty() && CopyFileW(seed.c_str(),copy.c_str(),TRUE) &&
+               combat_ipc::sha256_file(copy)==seedHash;
     }
     void begin_case(){
         spec=plan.at(index);

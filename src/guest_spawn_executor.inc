@@ -470,14 +470,16 @@ struct State {
 };
 
 State state(AActor* spawner, bool require_begun = true) {
-    if (!usable(spawner)) return {};
-    const auto* bytes = reinterpret_cast<const std::uint8_t*>(spawner);
-    if (require_begun && (bytes[ActorPlayOffset] & ActorPlayMask) != ActorPlayStarted) return {};
+    // The private lifecycle bytes are only known for the pinned game image.
+    if (!verified_executor().entry || !usable(spawner)) return {};
+    auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
+    if (!usable(base) || base->GetPropertiesSize() != SpawnerBytes || !spawner->IsA(base)) return {};
+    static_assert(ActorPlayOffset < ReadyOffset && ReadyOffset < SpawnerBytes);
     auto* world = placement_world(spawner);
     auto* level = spawner->GetLevel();
-    auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
-    if (!usable(world) || !usable(level) || level->GetWorld() != world || !usable(base) ||
-        base->GetPropertiesSize() != SpawnerBytes || !spawner->IsA(base) || !object_field(spawner, L"RootComponent")) return {};
+    if (!usable(world) || !usable(level) || level->GetWorld() != world || !object_field(spawner,L"RootComponent")) return {};
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(spawner);
+    if (require_begun && (bytes[ActorPlayOffset] & ActorPlayMask) != ActorPlayStarted) return {};
     auto* queue = stock_array(spawner, base, L"SpawnStack", 0x2B0, L"StructProperty", 12,
                               L"/Script/MadeInAbyss.SpawnEnemyInfo");
     auto* spawned = stock_array(spawner, base, L"SpawnedList", 0x2A0, L"ObjectProperty", sizeof(UObject*));

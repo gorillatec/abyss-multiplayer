@@ -3,6 +3,7 @@
 struct ArenaState {
     GuestEnemyView background, waiting;
     FWeakObjectPtr remote_spawner;
+    std::optional<Pose> projected;
     ULONGLONG ids{}, next_scan{}, next_report{}, spawned_at{}, next_setup{};
     bool clear{}, staged{}, placed{}, started{};
 } arena_;
@@ -18,6 +19,7 @@ void arena_release() {
     auto* site=static_cast<AActor*>(arena_.remote_spawner.Get());
     if (usable(site) && !site->IsActorTickEnabled()) site->SetActorTickEnabled(true);
     guest_spawn_native::arena_permit=nullptr;
+    guest_spawn_native::arena_residents={};
     guest_spawn_native::arena_level=0;
 }
 void arena_reset() { arena_release(); arena_={}; }
@@ -29,13 +31,19 @@ bool arena_arm() {
         !safe_seed() || !guest_spawn_executor_ready()) return false;
     for (unsigned i=0;i<arena_count();++i) {
         const auto& s=arena_site(i);
-        if (!s.valid || s.spawn!="ordinary" || !stock_enemy_mesh(s.mesh) ||
+        if (!s.valid || (s.spawn!="ordinary" && s.spawn!="resident" &&
+            !(s.spawn=="encounter" && s.class_path==SilkfangClass)) || !stock_enemy_mesh(s.mesh) ||
             !s.class_path.starts_with(L"/Game/MadeInAbyss/Enemies/") ||
             cooked_spawn_level(s.placement)!=static_cast<unsigned>(spec.level) ||
-            s.approach==Pose{} || s.spawn_pose==Pose{} || !finite(s.approach) || !finite(s.spawn_pose)) return false;
+            !finite(s.approach) || !finite(s.spawn_pose)) return false;
     }
+    const auto pivot=[](const Site& s){return s.approach==Pose{} ? s.spawn_pose : s.approach;};
     if (arena_count()==2 && (spec.primary.placement==spec.secondary.placement ||
-        gap(spec.primary.approach,spec.secondary.approach)<1000.f)) return false;
+        gap(pivot(spec.primary),pivot(spec.secondary))<1000.f)) return false;
+    if (!guest) for (unsigned i=0;i<arena_count();++i) {
+        const auto& s=arena_site(i);
+        if (s.spawn=="resident") arena_residents[i]={s.placement,s.class_path};
+    }
     arena_blocked=0;
     arena_level=static_cast<unsigned>(spec.level);
     record("arena_armed","\"count\":"+to_string(arena_count())+",\"level\":"+to_string(spec.level));
@@ -51,7 +59,23 @@ bool arena_census(AActor* pawn,UWorld* world,ULONGLONG now,bool force=false) {
     std::string extra;
     const bool scanned=for_each_enemy(pawn,world,[&](AActor* actor){
         ++native;
+        // Preserve the one naturally selected, non-scripted roaming resident.
+        // Never execute a resident's lottery, event controller or finisher.
+        if (!guest && !arena_.spawned_at) for (unsigned i=0;i<arena_count();++i) {
+            const auto& s=arena_site(i);
+            auto& candidate=encounter_.subjects[i];
+            if (s.spawn!="resident" || candidate.observed || encounter_subject(i) ||
+                actor->GetClassPrivate()->GetPathName()!=s.class_path) continue;
+            auto* owner=authoritative_spawn_source(actor,world);
+            if (!owner || owner->GetPathName()!=s.placement || !spawner_tracks_enemy(owner,actor) ||
+                !guest_spawn_native::arena_resident_site(owner,s.class_path) || !enemy_has_no_qte(actor)) continue;
+            candidate.actor=enemy_identity(actor);
+            record("arena_resident","\"index\":"+to_string(i)+",\"actor_id\":"+jsonq(entity_id(actor))+
+                ",\"placement\":"+jsonq(item_name(s.placement)));
+        }
         if (!guest && (actor==encounter_subject(0) || actor==encounter_subject(1))) {
+            if (!arena_.spawned_at && actor->GetActorEnableCollision() && enemy_flag(actor,L"bHidden")==false)
+                arena_.waiting.arena_hold(actor,world,true);
             ++selected; return;
         }
         if ((guest && bridge.impl_->guest_enemy_view.parked_target(actor,world)) ||
@@ -76,11 +100,54 @@ bool arena_census(AActor* pawn,UWorld* world,ULONGLONG now,bool force=false) {
 AActor* arena_source(UWorld* world,unsigned i) {
     const auto& s=arena_site(i);
     auto* site=encounter_site_actor(world,s.placement);
-    return site && ordinary_spawner(site,world) && !native_butterfly_population(site) &&
-        spawns_only(site,s.class_path) ? site : nullptr;
+    auto* native=static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnBase"));
+    if (!site || !usable(native) || !site->IsA(native)) return nullptr;
+    if (s.spawn=="resident")
+        return guest_spawn_native::arena_resident_site(site,s.class_path) ? site : nullptr;
+    if (s.spawn=="encounter")
+        return shared_silkfang_spawner(site,world) && !silkfang_qte_in_progress(site) ? site : nullptr;
+    if (!ordinary_spawner(site,world)) return nullptr;
+    if (spawns_only(site,s.class_path)) return site;
+    auto* cls=site->GetClassPrivate();
+    const auto* slots=stock_array_view(site,L"SpawnEnemies",L"ClassProperty",sizeof(UClass*));
+    if (!slots || slots->Num()<1 || slots->Num()>256 || !slots->GetData()) return nullptr;
+    auto* const* entries=static_cast<UClass* const*>(slots->GetData());
+    if (ambient_table_spawner(site,cls->GetSuperClass(),cls->GetPathName())) {
+        for (int k=0;k<slots->Num();++k)
+            if (usable(entries[k]) && entries[k]->GetPathName()==s.class_path) return site;
+    }
+    // Reinforcement sites can register a second class at runtime. The stock
+    // roll decides which is actually born. A different result fails the case.
+    if (cls->GetSuperClass()!=find(L"/Script/MadeInAbyss.MIASpawnReinforce") || slots->Num()>2) return nullptr;
+    auto* field=scalar(site,L"RareEnemy",L"ClassProperty",sizeof(UClass*),cls->GetPropertiesSize());
+    auto* rare=field ? *field->ContainerPtrToValuePtr<UClass*>(site) : nullptr;
+    if (!usable(rare) || !usable(entries[0]) || (slots->Num()==2 && entries[1]!=rare)) return nullptr;
+    return (rare->GetPathName()==s.class_path || entries[0]->GetPathName()==s.class_path) ? site : nullptr;
 }
 
-// First prove both queues before touching either. Let the game's placement,
+bool arena_table(AActor* site) {
+    auto* cls=site->GetClassPrivate();
+    return ambient_table_spawner(site,cls->GetSuperClass(),cls->GetPathName());
+}
+
+bool arena_eligible(AActor* site,UWorld* world,unsigned i) {
+    if (!site) return false;
+    const auto& s=arena_site(i);
+    if (s.spawn=="resident") {
+        auto* resident=encounter_subject(i);
+        return resident && authoritative_spawn_source(resident,world)==site &&
+            enemy_has_no_qte(resident) && spawner_tracks_enemy(site,resident) && hp(resident)>0.f;
+    }
+    const bool table=arena_table(site);
+    if (requested_guest_spawn_status(site,table || s.spawn=="encounter" || ambient_raid_spawner(site))
+        !=RequestedSpawnStatus::queued) return false;
+    if (!table) return true;
+    const auto state=guest_spawn_native::state(site);
+    return state.world==world && state.queue && state.queue->Num()>0 &&
+        guest_spawn_native::survivor_index(site,state,s.class_path).has_value();
+}
+
+// First prove both sources before touching either. Let the game's placement,
 // collision, class table, controller initialization and health stay authoritative.
 bool arena_spawn(UWorld* world,ULONGLONG now) {
     if (guest || !session.local_enemy_owner() || session.enemy_owner_generation() ||
@@ -88,12 +155,14 @@ bool arena_spawn(UWorld* world,ULONGLONG now) {
     std::array<FWeakObjectPtr,2> sources{};
     for (unsigned i=0;i<arena_count();++i) {
         auto* site=arena_source(world,i);
-        const auto state=site ? requested_guest_spawn_status(site,false) : RequestedSpawnStatus::unavailable;
-        if (state!=RequestedSpawnStatus::queued) {
-            if (now>=encounter_.arrived+8000) {
+        if (!arena_eligible(site,world,i)) {
+            if (now>=encounter_.arrived+14000) {
+                const auto state=site ? requested_guest_spawn_status(site,false) : RequestedSpawnStatus::unavailable;
                 record("arena_missing_queue","\"index\":"+to_string(i)+",\"placement\":"+
-                    jsonq(item_name(arena_site(i).placement))+",\"state\":"+to_string(static_cast<unsigned>(state)));
-                reject("missing, occupied or unsupported native arena queue");
+                    jsonq(item_name(arena_site(i).placement))+",\"route\":"+jsonq(arena_site(i).spawn)+
+                    ",\"state\":"+to_string(static_cast<unsigned>(state)));
+                reject(arena_site(i).spawn=="resident" ? "stock resident did not become available" :
+                    "missing, occupied or unsupported native arena queue");
             }
             return false;
         }
@@ -103,15 +172,17 @@ bool arena_spawn(UWorld* world,ULONGLONG now) {
     for (unsigned i=0;i<arena_count();++i) {
         const auto& plan_site=arena_site(i);
         auto* site=arena_source(world,i);
-        if (!site || sources[i].Get()!=site || requested_guest_spawn_status(site,false)!=RequestedSpawnStatus::queued) {
+        if (!site || sources[i].Get()!=site || !arena_eligible(site,world,i)) {
             reject("arena stock queue changed"); return false;
         }
+        if (plan_site.spawn=="resident") continue;
         auto& selected=encounter_.subjects[i];
         selected.activation_attempted=true;
         {
             struct EndPermit { ~EndPermit() { guest_spawn_native::arena_permit=nullptr; } } permit;
             guest_spawn_native::arena_permit=site;
-            selected.activated=activate_guest_spawn(site);
+            selected.activated=activate_guest_spawn(site,plan_site.spawn=="encounter",
+                arena_table(site) ? std::wstring_view(plan_site.class_path) : std::wstring_view{});
         }
         record("spawn_queue","\"index\":"+to_string(i)+",\"mob\":"+jsonq(plan_site.mob)+
             ",\"placement\":"+jsonq(item_name(plan_site.placement))+",\"accepted\":"+(selected.activated?"true":"false"));
@@ -157,14 +228,14 @@ bool arena_bind(UWorld* world) {
         if (!id) return false;
         if (guest) {
             const auto row=std::ranges::find(view.enemies,id,&EnemyVisual::id);
-            if (row==view.enemies.end() || row->health.current<=0.f || row->mesh!=site.mesh ||
+            if (row==view.enemies.end() || row->health.current<=0.f || !same_stock_name(row->mesh,site.mesh) ||
                 !finite(row->pose)) return false;
             actor=bridge.impl_->enemy_mirror.visual_enemy(id,world);
             if (!usable(actor) || !finite(actor_pose(actor)) || gap(actor_pose(actor),row->pose)>100.f) return false;
         }
         auto* mesh=object_field(actor,guest?L"SkeletalMeshComponent":L"Mesh");
         auto* asset=object_field(mesh,L"SkeletalMesh");
-        if (!usable(asset) || item_name(asset->GetPathName())!=site.mesh || !visible_part(mesh) ||
+        if (!usable(asset) || !same_stock_name(item_name(asset->GetPathName()),site.mesh) || !visible_part(mesh) ||
             enemy_flag(actor,L"bHidden")!=false) return false;
         if ((subject.linked && (actor!=encounter_subject(i) || subject.network!=id)) ||
             (i && (id==encounter_.subjects[0].network || actor==encounter_subject(0)))) {
@@ -180,7 +251,8 @@ bool arena_bind(UWorld* world) {
         const auto fields="\"actor_id\":"+jsonq(entity_id(actor))+",\"mob\":"+jsonq(site.mob)+
             ",\"index\":"+to_string(i)+",\"enemy_id\":"+to_string(id)+",\"type\":"+
             jsonq(item_name(actor->GetClassPrivate()->GetPathName()))+",\"placement\":"+jsonq(item_name(site.placement))+
-            ",\"source\":"+jsonq(guest?"visual":"queued")+",\"binding\":"+jsonq(guest?"network":"native")+
+            ",\"source\":"+jsonq(guest?"visual":site.spawn=="resident"?"resident":"queued")+
+            ",\"binding\":"+jsonq(guest?"network":"native")+
             ",\"position\":"+encounter_xyz(p)+",\"yaw\":"+to_string(p.yaw)+
             ",\"mesh_position\":"+obs_vec(mesh,L"/Script/Engine.SceneComponent:K2_GetComponentLocation");
         record("spawn_observed",fields,true);
@@ -198,16 +270,21 @@ bool arena_land(AActor* pawn,UWorld* world,bool final) {
     auto* source=arena_source(world,i);
     auto* actor=encounter_subject(i);
     if (!source || (final && !actor)) return false;
-    const auto body=final ? actor_pose(actor) : site.spawn_pose;
+    if (!final && site.approach==Pose{}) {
+        arena_.projected=encounter_approach(pawn,world,&site);
+        if (!arena_.projected) return false;
+    }
+    const auto approach=arena_.projected.value_or(site.approach);
+    const auto body=final ? actor_pose(actor) : site.spawn_pose==Pose{} ? actor_pose(source) : site.spawn_pose;
     const auto side=guest?1.f:-1.f;
     const auto offset=arena_count()==1 ? side*38.f : 0.f;
     const auto radius=stock_body_melee_limit(site.mesh)>0.f ? 405.f : 190.f;
-    const auto yaw=site.approach.yaw;
+    const auto yaw=approach.yaw;
     StockSpawnTerritory territory;
     for (float r : {0.f,radius,radius+70.f,radius+125.f}) for (float shift : {0.f,18.f,-15.f,52.f,95.f,135.f}) {
         if (!r && (final || shift!=0.f)) continue;
         const float angle=(yaw+offset+side*shift)*DegreesToRadians;
-        auto goal=site.approach;
+        auto goal=approach;
         if (r) { goal.x=body.x-r*std::cos(angle); goal.y=body.y-r*std::sin(angle); }
         else if (arena_count()==1) {
             goal.x+=side*100.f*std::sin(yaw*DegreesToRadians);

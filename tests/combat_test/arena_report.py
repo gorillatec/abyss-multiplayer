@@ -386,13 +386,26 @@ def report(case_dir):
     indexes = (0, 0) if group == "solo" else (0, 1)
     host.validate("host", len(set(indexes)), errors, mixed)
     client.validate("client", len(set(indexes)), errors, mixed)
-    sides = measure(host, client, indexes, scenario == "arena_party", errors, mixed, notes)
+    # A stopped recording can still contain matched observations. Wrong identities,
+    # authority or binding cannot establish that the two records describe one fight.
+    stopped = {e for e in errors if e.endswith((".incomplete",".unreadable_log"))}
+    hard = errors - stopped
+    sides = measure(host, client, indexes, scenario == "arena_party", hard, mixed, notes)
+    errors.update(hard)
     scores = {}
     for key, a in sides["host"]["metrics"].items():
         b = sides["client"]["metrics"][key]
-        scores[key] = None if errors or mixed else similarity(key, a, b)
+        # A zero inferred from an interrupted window does not prove absence.
+        unknown_zero = stopped and (a == 0 or b == 0) and not ("first_" in key)
+        scores[key] = None if hard or unknown_zero else similarity(key, a, b)
+    if stopped:
+        for side in sides.values():
+            for name, value in side["checks"].items():
+                if value is False:
+                    side["checks"][name] = None
+    partial = bool(errors or mixed or any(n.endswith(".not_observed") for n in notes))
     return dict(scenario=scenario, group=group, complete=not errors, contaminated=bool(mixed),
-                flags=sorted(errors | mixed | notes), **sides, similarity_10=scores)
+                partial=partial, flags=sorted(errors | mixed | notes), **sides, similarity_10=scores)
 
 
 def markdown(cases):
@@ -403,8 +416,11 @@ def markdown(cases):
         name = key.split("_arena_", 1)[0].split("_", 1)[-1]
         layout = "shared" if row["group"] == "solo" else "separate"
         party = "with companions" if row["scenario"] == "arena_party" else "without companions"
-        state = "Incomplete" if not row["complete"] else "Contaminated" if row["contaminated"] else "Measured"
+        state = ("Incomplete" if not row["complete"] else "Contaminated" if row["contaminated"]
+                 else "Partial" if row.get("partial") else "Measured")
         lines += [f"## {name} · {layout} {party}", "", f"**{state}**", ""]
+        if row.get("partial"):
+            lines += ["Scores apply only to measured fields in the recorded window. This case has unresolved checks.", ""]
         if row["flags"]:
             lines += ["Flags include " + ", ".join(row["flags"]) + ".", ""]
         lines += ["| Check | Host | Guest |", "| --- | --- | --- |"]
@@ -415,8 +431,6 @@ def markdown(cases):
         lines += ["", "| Measurement | Host | Guest | Similarity / 10 |", "| --- | ---: | ---: | ---: |"]
         for k, score in row["similarity_10"].items():
             a,b = (s["metrics"][k] for s in sides)
-            if a is None and b is None:
-                continue
             values = " | ".join("—" if v is None else str(v) for v in (a,b,score))
             lines.append(f"| {k.replace('_',' ').capitalize()} | {values} |")
         lines.append("")

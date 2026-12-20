@@ -60,6 +60,19 @@ class ArenaCommand(unittest.TestCase):
     def test_no_duplicate_modes(self):
         self.assertEqual(len(self.cases("-e","1281","-m"," separate, SEPARATE ")),1)
 
+    def test_all_covers_every_enemy_without_fabricating_placements(self):
+        rows=self.cases("--all","-m","separate,companion,join,join-companion")
+        roster=arena.arena_sites.coverage()
+        self.assertEqual(len(roster),86)
+        self.assertEqual(len({(r["mob"],r["mode"]) for r in rows}),len(roster)*4)
+        self.assertEqual(len({r["key"] for r in rows}),len(rows))
+        for row in rows:
+            kind="joined" if row["mode"].startswith("join") else "separate"
+            self.assertEqual(bool(row["blocked"]),not roster[row["mob"]][kind])
+            if not row["blocked"]:
+                self.assertEqual(len(line(row).split("\t")),48)
+        self.assertEqual(sum(not row["blocked"] for row in rows),224)
+
     def test_clean_pair_per_case_and_readable_report(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             out=Path(tmp)

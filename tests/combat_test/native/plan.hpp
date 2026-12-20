@@ -76,7 +76,7 @@ std::vector<Case> read_plan(const fs::path& path) {
         if(!c.compact && policy!="telemetry" && policy!="visual")throw std::runtime_error("unknown evidence mode");
         c.visual=policy=="visual";
         c.primary=site();c.secondary=site();
-        if (c.arena() && (c.origin!="host" || c.primary.kind!="enemy_fauna" ||
+        if (c.arena() && (c.origin!="host" || (c.primary.kind!="enemy_fauna" && c.primary.kind!="plant_hazard") ||
             (c.secondary.valid && (c.secondary.class_path!=c.primary.class_path ||
               c.secondary.mesh!=c.primary.mesh || c.secondary.placement==c.primary.placement))))
             throw std::runtime_error("invalid arena pair");

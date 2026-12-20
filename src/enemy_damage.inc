@@ -225,26 +225,6 @@ bool apply_stock_point_damage(AActor* victim, AActor* causer, UObject* controlle
     return true;
 }
 
-/// Uses native companion attribution when available. Man-toyers also accept stock damage without a causer.
-bool apply_enemy_hit(AActor* enemy, AActor* companion, const GuestEnemyHit& hit, StockHitPoint& contact) {
-    if (!usable(enemy) || (!ordinary_enemy_damage_target(enemy) &&
-        !(companion && combat_ozen(enemy, enemy->GetWorld()) && enemy_flag(enemy, L"bCanBeDamaged").value_or(false))))
-        return false;
-    if (!companion) {
-        // Retail MIAEnemyBase::CalcDamage applies normal damage to 1180 with a null causer.
-        return stock_man_toyer(enemy) && apply_stock_point_damage(enemy, nullptr, nullptr, hit.attacker, hit.damage, &contact);
-    }
-    constexpr auto CompanionClass =
-        L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C";
-    auto* world = usable(companion) ? companion->GetWorld() : nullptr;
-    return usable(world) && enemy != companion && enemy->GetWorld() == world &&
-           companion->GetClassPrivate()->GetPathName() == CompanionClass &&
-           !enemy_flag(companion, L"bPlayableCharacter").value_or(true) &&
-           !object_field(companion, L"Controller") &&
-           apply_stock_point_damage(enemy, companion, nullptr, contact.shape ? hit.attacker : actor_pose(companion),
-                                    hit.damage, &contact);
-}
-
 /// Read damage only from the stock JumpPress contact, never from proximity to a moving replica.
 float croaker_landing_damage(AActor* enemy, UFunction* event, void* frame) {
     const AnimRow row{enemy->GetClassPrivate(), enemy};

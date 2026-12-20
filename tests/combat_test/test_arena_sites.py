@@ -19,8 +19,10 @@ class ArenaSitesTests(unittest.TestCase):
             self.assertEqual(a["class_path"], b["class_path"])
             self.assertEqual(a["map_key"], b["map_key"])
             self.assertNotEqual(a["placement"], b["placement"])
-            self.assertGreaterEqual(case["territory_gap_cm"], 3000)
-            self.assertGreaterEqual(case["min_cross_cm"], 4000)
+            self.assertGreaterEqual(case["territory_gap_cm"], 1000)
+            self.assertGreaterEqual(case["min_cross_cm"], 2000)
+            self.assertEqual(case["reduced_spacing"],
+                             case["territory_gap_cm"] < 3000 or case["min_cross_cm"] < 4000)
             self.assertEqual((case["scenario"], case["group"], case["origin"]), ("arena", "mixed", "host"))
             self.assertEqual(len(plan.line(case).split("\t")), 48)
 
@@ -37,10 +39,49 @@ class ArenaSitesTests(unittest.TestCase):
                 self.assertEqual(row["primary"], sep["primary"])
                 self.assertEqual((row["group"], row["secondary"]), ("solo", {}))
                 self.assertEqual(len(plan.line(row).split("\t")), 48)
-        one, = arena.build("A", ["1280"], joined=True)
-        self.assertEqual(one["level"], 23)
+        one, = arena.build("A", ["1020"], joined=True)
+        self.assertEqual(one["primary"]["spawn"], "resident")
         with self.assertRaises(ValueError):
-            arena.build("A", ["1280"])
+            arena.build("A", ["1020"])
+
+    def test_entire_enemy_catalogue(self):
+        report = arena.coverage()
+        roster, _ = plan.catalog()
+        self.assertEqual(set(report), {k for k, x in roster.items() if x["role"] == "enemy"})
+        self.assertEqual(len(report), 86)
+        for joined, mode, total in ((True, "joined", 62), (False, "separate", 50)):
+            cases = arena.build("A", joined=joined)
+            self.assertEqual(len(cases), total)
+            self.assertEqual({c["mob"] for c in cases}, {k for k, x in report.items() if x[mode]})
+            for entry in report.values():
+                self.assertNotEqual(bool(entry[mode]), bool(entry[mode + "_reason"]))
+            for case in cases:
+                sides = [case["primary"]] if joined else [case["primary"], case["secondary"]]
+                self.assertEqual([s["site"] for s in sides], report[case["mob"]][mode])
+                self.assertEqual(case["site"], report[case["mob"]]["joined"][0])
+                self.assertEqual(len(plan.line(case).split("\t")), 48)
+                for site in sides:
+                    self.assertEqual(site["spawn"], site["authority"])
+                    self.assertIn(site["spawn"], ("ordinary", "resident", "encounter"))
+                    if site["projection_required"]:
+                        self.assertEqual(plan.encode_site(site)[-4:], ["0"] * 4)
+                        self.assertTrue(any(float(x) for x in plan.encode_site(site)[-8:-5]))
+        self.assertIn("zero quota", report["1190"]["joined_reason"])
+        self.assertFalse(report["1650"]["joined"])
+        self.assertTrue(report["1280"]["reduced_spacing"])
+        self.assertFalse(report["1281"]["reduced_spacing"])
+        self.assertEqual(sum(bool(report[str(i)]["joined"]) for i in
+                             (1370, 1371, 1380, 1390, 1400, 1410, 1420, 1421, 1422)), 9)
+
+    def test_native_prerequisites(self):
+        rows = {k: pair[0] for k, pair in arena.available(joined=True).items()}
+        self.assertEqual(rows["1070"]["spawn"], "encounter")
+        self.assertEqual(rows["1070"]["campaign"], "Deep")
+        self.assertEqual(rows["1140"]["spawn"], "resident")
+        self.assertEqual(rows["1250"]["channel"], "RareEnemy")
+        self.assertEqual(rows["1340"]["reference"], "spawn")
+        self.assertEqual(rows["1191"]["slot"], "1")
+        self.assertEqual(rows["1192"]["slot"], "2")
 
     def test_refuses_unavailable_or_invalid_selection(self):
         for args in (dict(mobs=["missing"]), dict(mobs=[]), dict(mobs=["1281"], count=1),

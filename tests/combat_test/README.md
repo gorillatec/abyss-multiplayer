@@ -34,6 +34,7 @@ After setup, run these commands from the repository root. The script builds a te
 | List enemies and supported layouts | `python -B tests/combat_test/arena.py --list` |
 | Fire Mountain-spinner, first without companions and then with one per player | `python -B tests/combat_test/arena.py --enemy 1281` |
 | Ten random enemies with the same two tests, 15 seconds each | `python -B tests/combat_test/arena.py --qty 10` |
+| Every catalogue enemy across four layouts | `python -B tests/combat_test/arena.py --all -m "separate,companion,join,join-companion" --batch 4` |
 | Select modes and change the active time to 25 seconds | `python -B tests/combat_test/arena.py -e 1281 -m "companion, join, separate" -t 25` |
 | Preview a repeatable draw without launching | `python -B tests/combat_test/arena.py -q 10 --seed 216 --plan-only` |
 
@@ -44,11 +45,13 @@ Use `-m` for a comma-separated list of independent tests. The default is `separa
 - `join` puts both players against one shared enemy.
 - `join-companion` puts both players and their allies against one shared enemy.
 
-`-t` or `--seconds` sets the active interval from 3 to 180 seconds, excluding setup. Each mode starts from fresh copies to prevent poisoning, injuries and inventory changes carrying over. Ten enemies with the default modes means twenty paired launches. Start with one enemy or a single mode for a quicker check.
+`-t` or `--seconds` sets the active interval from 3 to 180 seconds, excluding setup. Each mode loads a fresh copy of the seed save to prevent poisoning, injuries and inventory changes carrying over. The default launches a fresh pair per mode. Use `--batch 2` to reuse a pair across both default modes of one enemy. The script uses a new dedicated save slot each time and flags observed starting conditions.
 
 The host suppresses ordinary automatic spawns during the test. Existing enemies are taken out of combat through reversible suspension. The driver blocks a result if it cannot isolate the fight. It checks actual floors, territories and stock queues, then binds each guest visual to its host-issued enemy ID. Both parties must be ready before the timed window. The client never runs its own duplicate enemy AI. Each player approaches using ordinary movement and attempts stock weapon input at 40%, 62% and 84% of the active time. Stock cooldowns, injuries, misses and damage rules still apply. Player HP is restored after measurement. There is no scripted finishing blow in this mode.
 
-The script draws eligible classes without replacement. Reuse the printed `--seed` to repeat a draw. Separated encounters require two verified placements with at least 30 m between territory boundaries and 40 m between opposite approaches and spawn points. Use `--list` before choosing a quantity. A joined fight needs one compatible placement. Timing, class choices and gameplay can still vary.
+The script draws eligible classes without replacement. Reuse the printed `--seed` to repeat a draw. Separate fights prefer sites with at least 30 m of territory clearance and 40 m of spacing between opposing contacts. Cases marked `reduced_spacing` have at least 10 m and 20 m respectively. Actual cross-targeting invalidates isolation. If a recorded approach is missing, navigation and floor checks must succeed in the loaded map. A joined fight needs one compatible site.
+
+Use `--all --plan-only` to preview the roster or `--list` to see selectable classes. `blocked.json` accounts for missing layouts and story or event requirements. Never force a boss outside its original sequence. Put a file called `STOP` in the printed results folder to stop between batches. Continue with `--resume "<results folder>"` using the same sources, driver and PAK. Recorded cases are preserved.
 
 For compatible modded enemies, pass `--catalog "<directory>" --mod-pak "<content.pak>" --enemy "<class key>"`. The directory contains `roster.csv`, `sites.csv` and `map-spawners.csv` in the same formats as this checkout. Use a stable, non-personal key and a generated class with a supported mesh under the game's enemy content path. The PAK is copied to both disposable games. The class must be the actual single eligible enemy in its ordinary spawner. A class name alone cannot supply placement, AI or assets. No input may specify a remote URL. Test only local content you trust.
 
@@ -56,7 +59,7 @@ For compatible modded enemies, pass `--catalog "<directory>" --mod-pak "<content
 
 Start with `results/<timestamp>_arena/summary.md`. The matching `index.json` and per-case `summary.json` separate boolean checks from measured counts, HP loss and timing in milliseconds. The evaluator distinguishes targeting, one attack, repeated attack cycles, actual damage and accepted player input. Party tests also check enemy-to-ally and ally-to-enemy interactions. A missing or ambiguous observation is `null`. A shared fight can legitimately favor one player.
 
-The `similarity_10` scores compare the two sides. Counts and durations use ten times the smaller value divided by the larger. First-event times within 150 ms score 10, then fall as 1,500 divided by the difference in milliseconds. Missing events, two zero counts and invalid or crossed fights get no score. Equal counts alone cannot establish success. Check the booleans first.
+The `similarity_10` scores compare the two sides field by field. Counts and durations use ten times the smaller value divided by the larger. First-event times within 150 ms score 10, then fall as 1,500 divided by the difference in milliseconds. Missing observations and two zero counts get no score. Warnings such as a pre-existing injury or a missing companion leave other measured scores available. For interrupted cases the scores describe only the recorded window. An invalid pairing or a lost host authority invalidates the comparison. Equal counts alone cannot establish success. Check the booleans first.
 
 The default records focused telemetry. Add `--full` for the heavier world snapshots and effects log. Re-evaluate saved data without launching via `python -B tests/combat_test/arena_report.py "<case directory>"`. Keep all raw data private.
 

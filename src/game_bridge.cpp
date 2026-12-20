@@ -185,8 +185,11 @@ UObject* local_player_controller(UObject* context) {
     const auto size = method->GetParmsSize();
     auto* input = scalar(method, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), size);
     auto* output = scalar(method, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
-    if (!input || !output) return nullptr;
-    alignas(16) std::array<std::byte, 24> frame{}; // Stock local player index defaults to zero.
+    auto* index = scalar(method, L"PlayerIndex", L"IntProperty", sizeof(std::int32_t), size);
+    if (!input || !index || !output) return nullptr;
+    alignas(16) std::array<std::byte, 24> frame{};
+    // This helper owns local UI and save input only. Combat resolves an actual party pawn.
+    *index->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = 0;
     *input->ContainerPtrToValuePtr<UObject*>(frame.data()) = context;
     library->ProcessEvent(method, frame.data());
     auto* owner = *output->ContainerPtrToValuePtr<UObject*>(frame.data());
@@ -8750,7 +8753,7 @@ struct GameBridge::Impl {
             std::ranges::any_of(companion_capture.roster(), [](const auto& ally) { return ally.instance && ally.capsule; }));
         if (can_borrow && party_contact && publish && local_peer && !death && !delegated && !pvp_rule.load() &&
             (hosting || host) && !carrying_bird && guest_combat_world(actor, world)) {
-            live_support.update(actor, world, map, local_peer, host, hosting, companion_capture, remotes,
+            live_support.update(actor, world, map, local_peer, host, hosting, guest_targets, companion_capture, remotes,
                 support, now, budget, log, camera, [&](const SupportMessage& note) {
                     const std::lock_guard lock(mailbox);
                     if (outgoing_support.size() < MaxStockCompanions * 2) outgoing_support.push_back(note);
@@ -9207,15 +9210,14 @@ struct GameBridge::Impl {
                 const auto blood_asset = stock_enemy_blood_asset(enemy); // Read before a lethal hit can retire the actor.
                 const auto blood = static_cast<std::uint8_t>(!blood_asset.empty());
                 const auto confirmed_cue = cue_asset.empty() ? std::uint8_t{} : cue;
-                auto resolved = hit;
-                resolved.damage = resolved_melee_damage(enemy, companion, hit, contact, log);
-                if (resolved.damage > 0.f && usable(enemy) && (!companion || usable(companion)) &&
-                    apply_enemy_hit(enemy, companion, resolved, contact)) {
+                const bool native_cue = companion && ordinary_enemy_damage_target(enemy);
+                if (apply_enemy_hit(enemy, companion, hit, contact, log)) {
                     next_enemy_capture = 0;
                     PlayerZeroEnemyTargets::alert_splitjaw(enemy, companion, world);
                     const SharedHitEffect effect{map, hit.hit.enemy, contact.point, stock_blood_rotation(contact.normal), confirmed_cue, blood, 1};
                     play_stock_impact(host, effect, blood_asset); // The host applied damage directly, outside the stock weapon effect.
-                    play_stock_contact(usable(enemy) ? enemy : host, cue_asset);
+                    // The native damage wrapper supplies the melee sound on this machine.
+                    if (!native_cue) play_stock_contact(usable(enemy) ? enemy : host, cue_asset);
                     const std::lock_guard<std::mutex> lock(mailbox);
                     if (host_hit_confirmations.size() < MaxPendingPartyHits) host_hit_confirmations.push_back({hit, confirmed_cue, blood});
                     if (witnessed_hits.size() < MaxPendingPartyHits) witnessed_hits.push_back({effect, hit.peer});

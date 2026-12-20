@@ -808,12 +808,31 @@ class GuestEnemyView {
             invincibility_only(state);
     }
 
+    /// The Seeker idle loop holds its facial expression for the entire sequence.
+    static bool supporter_idle_face(const AnimRows& states) {
+        if (states.count != 1) return false;
+        const auto row = states.row(0);
+        const auto cue = animation_field<UObject*>(row, L"Notify", L"ObjectProperty");
+        auto* state = animation_field<UObject*>(row, L"NotifyStateClass", L"ObjectProperty").value_or(nullptr);
+        if (!cue || *cue || !usable(state) ||
+            state->GetClassPrivate()->GetPathName() != L"/Script/MadeInAbyss.MIAANS_Facial") return false;
+        auto* owner = state->GetOuterPrivate();
+        if (!usable(owner) || owner->GetPathName() !=
+            L"/Game/MadeInAbyss/Characters/Seeker/Animations/Default/A_Seeker_C_Idle.A_Seeker_C_Idle") return false;
+        const auto tags = animation_tags({state->GetClassPrivate(), state});
+        const FName idle(L"Facial.Idle.Normal", FNAME_Find);
+        return tags.count == 1 && idle != FName{} &&
+            animation_field<FName>(tags.row(0), L"TagName", L"NameProperty") == idle;
+    }
+
     /// Confirm every live notify on the specific passive montage before suspending its duplicate.
-    static bool safe_pose(const Api& api, std::wstring_view clip, UObject* anim, UObject* active, bool croaker, bool ozen) {
+    static bool safe_pose(const Api& api, std::wstring_view clip, UObject* anim, UObject* active,
+                          bool croaker, bool ozen, bool supporter) {
         const auto playing = api.montage(anim);
         if (!playing) return false;
         // UE keeps IsAnyMontagePlaying set during blend-out even after clearing the active montage.
         const bool graph_only = !*playing && !active;
+        if (supporter && !graph_only) return false;
         if (!graph_only && (active ? clip.empty() || active->GetPathName() != clip : ozen)) return false;
         /// A combat notify from a preceding blended-out montage must already have ended.
         auto* notifies = scalar(anim, L"ActiveAnimNotifyState", L"ArrayProperty", sizeof(FScriptArray),
@@ -824,6 +843,7 @@ class GuestEnemyView {
         if (!graph_only && (active ? !passive_enemy_montage(clip) : !croaker)) return false;
         const auto states = animation_rows({anim->GetClassPrivate(), anim}, L"ActiveAnimNotifyState",
                                            L"/Script/Engine.AnimNotifyEvent", 16);
+        if (supporter) return supporter_idle_face(states);
         if (states.count <= 0) return false;
         for (int i = 0; i < states.count; ++i) {
             auto* state = animation_field<UObject*>(states.row(i), L"NotifyStateClass", L"ObjectProperty").value_or(nullptr);
@@ -893,7 +913,7 @@ class GuestEnemyView {
         const bool park = !ozen && ((croaker && pausable_croaker_action(patrol)) ||
                           (rule.attack && enemy_has_no_qte(actor)));
         if (!health || *health <= 0.0f || !collision || !api.set_tick.field ||
-            (!park && !safe_pose(api, passive, anim, active, croaker, ozen)) ||
+            (!park && !safe_pose(api, passive, anim, active, croaker, ozen, supporter)) ||
             animation_object(anim, L"/Script/Engine.AnimInstance:TryGetPawnOwner") != actor) return;
 
         const auto running = api.running(saved.brain);
@@ -1052,7 +1072,18 @@ public:
         }
         suppress(api, actor, false, true);
         if (saved_.size() == 1 && saved_.front().actor.Get() == actor) return true;
-        if (log) log("Live supporter could not verify a safe pose, AI lock, ticks or collision.");
+        if (log && usable(anim)) {
+            const auto states = animation_rows({anim->GetClassPrivate(), anim}, L"ActiveAnimNotifyState",
+                                               L"/Script/Engine.AnimNotifyEvent", 16);
+            auto* state = states.count ? animation_field<UObject*>(states.row(0), L"NotifyStateClass",
+                L"ObjectProperty").value_or(nullptr) : nullptr;
+            if (usable(state)) {
+                char line[384]{};
+                std::snprintf(line, sizeof(line), "Live supporter hold deferred with %d active states, first %ls.",
+                              states.count, state->GetPathName().c_str());
+                log(line);
+            } else log("Live supporter could not verify a safe pose, AI lock, ticks or collision.");
+        }
         return false;
     }
     bool resume_supporter(AActor* actor) {

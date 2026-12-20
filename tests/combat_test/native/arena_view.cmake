@@ -18,17 +18,48 @@ set(gate [=[thread_local std::uint32_t arena_level{};
 thread_local unsigned arena_blocked{};
 thread_local AActor* arena_permit{};
 
+// Only the stock game can start a resident encounter. Match one approved
+// authored site and one class, then defer to the unchanged production gate.
+struct ArenaResident { std::wstring path, type; bool used{}; };
+thread_local std::array<ArenaResident,2> arena_residents{};
+bool arena_resident_site(AActor* site, std::wstring_view type) {
+    if (!cooked_spawn_placement(site) || !spawns_only(site,type) || enemy_flag(site,L"bEventBattle")!=false)
+        return false;
+    const auto path=site->GetPathName();
+    const auto invoke=enemy_flag(site,L"bInvokeEvent");
+    if (!invoke || !path.starts_with(MapDirectory)) return false;
+    const auto relative=std::wstring_view(path).substr(MapDirectory.size());
+    if (stock_spawner_placement(relative)==StockSpawnerPlacement::forest_bird)
+        return *invoke && type==ForestCorpseWeeperClass;
+    return stock_resident_spawner(relative,stock_blueprint_package(site->GetClassPrivate()->GetPathName(),
+        L"/Game/MadeInAbyss/Core/AI/Spawner/"),stock_blueprint_package(type,L"/Game/MadeInAbyss/Enemies/"),
+        *invoke)!=ResidentSpawner::none;
+}
+
+bool arena_first_resident(AActor* site) {
+    if (gate_policy.load()!=((static_cast<std::uint64_t>(GetCurrentThreadId())<<2)|HostRole)) return false;
+    for (auto& entry:arena_residents) {
+        if (entry.used || entry.path.empty() || site->GetPathName()!=entry.path ||
+            !arena_resident_site(site,entry.type) || !natural_spawn_ready(site)) continue;
+        auto* occupants=stock_spawned_enemies(site);
+        if (!occupants || occupants->Num()) return false;
+        entry.used=true;
+        return true;
+    }
+    return false;
+}
+
 bool intercept_spawn(AActor* spawner, bool restore) noexcept {
     // The guest may still be travelling when its first stock queues fire.
     // Match the authored package before relying on the new world's role.
     if (arena_level && spawner && !(spawner == arena_permit && spawner == running_spawner && allow_one_spawn && !restore)) {
         try {
             if (cooked_spawn_placement(spawner) && cooked_spawn_level(spawner->GetPathName()) == arena_level) {
-                ++arena_blocked;
-                return false;
-            }
-            auto* world = usable(spawner) ? placement_world(spawner) : nullptr;
-            if (usable(world)) {
+                if (restore || running_spawner || !arena_first_resident(spawner)) {
+                    ++arena_blocked;
+                    return false;
+                }
+            } else if (auto* world=usable(spawner) ? placement_world(spawner) : nullptr; usable(world)) {
                 const auto path = world->GetPathName();
                 if (travel_level(std::wstring_view(path).substr(0, path.find(L'.'))) == arena_level) {
                     ++arena_blocked;
@@ -44,7 +75,7 @@ add_view("${stock_executor}" "${intercept}" "${gate}" "guest_spawn_executor.inc"
 set(keep "    bool hold_supporter(AActor* actor, GameBridge::Log log = nullptr) {")
 set(hold [=[    bool arena_hold(AActor* actor, UWorld* world, bool visible) {
         if (!usable(actor) || actor->GetWorld()!=world || (world_ && world_!=world) ||
-            !ordinary_enemy(actor,world) || !enemy_has_no_qte(actor)) return false;
+            (!ordinary_enemy(actor,world) && !view_only_silkfang(actor,world)) || !enemy_has_no_qte(actor)) return false;
         world_=world;
         const Api api;
         const auto existing=std::ranges::find_if(saved_,[&](const Saved& s){return s.actor.Get()==actor;});

@@ -126,15 +126,91 @@ UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike,
     return reject(returned ? "Host melee rejected a trace with invalid impact data." : "Host melee missed every eligible component.");
 }
 
-/// The native calculation runs once after verified possession, equipment, cooldown and contact.
-float resolved_melee_damage(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike, StockHitPoint& contact,
-                            GameBridge::Log log = nullptr) {
-    const auto reject = [log](const char* why) { if (log) log(why); return 0.f; };
-    if (!pawn) return stock_man_toyer(enemy) ? strike.damage : 0.f;
-    if (!ordinary_enemy_damage_target(enemy)) return combat_ozen(enemy, enemy->GetWorld()) ? strike.damage : 0.f;
+/// The retail calculator needs a current combo before it evaluates weak collisions.
+/// Only the temporary guest pawn may start one. Stock start also disables foot IK.
+bool with_guest_combo(AActor* pawn, const FWeakObjectPtr& identity, const auto& calculate) {
+    auto* valid = function(L"/Script/MadeInAbyss.MIASeekerBase:IsValidCurrentCombo", 1, 8);
+    auto* ready = valid ? static_cast<FBoolProperty*>(scalar(valid, L"ReturnValue", L"BoolProperty", 1, valid->GetParmsSize())) : nullptr;
+    if (!ready || !pawn->IsA(static_cast<UClass*>(valid->GetOuterPrivate()))) return false;
+    const auto active = [&] {
+        alignas(8) std::array<std::byte, 8> frame{};
+        pawn->ProcessEvent(valid, frame.data());
+        return ready->GetPropertyValueInContainer(frame.data());
+    };
+    if (active()) return calculate();
+    if (identity.Get() != pawn || !object_field(pawn, L"ComboInfoSet") || !object_field(pawn, L"MeleeAttackInfoSet")) return false;
+    auto* start = function(L"/Script/MadeInAbyss.MIASeekerBase:OnComboStart", 1, 8);
+    auto* end = function(L"/Script/MadeInAbyss.MIASeekerBase:OnComboEnd", 1, 8);
+    if (!start || !end || start->GetOuterPrivate() != valid->GetOuterPrivate() || end->GetOuterPrivate() != valid->GetOuterPrivate()) return false;
+    auto* attack = scalar(start, L"attackType", L"EnumProperty", 1, start->GetParmsSize());
+    auto* foot = static_cast<FBoolProperty*>(scalar(end, L"bEnableFootIK", L"BoolProperty", 1, end->GetParmsSize()));
+    if (!attack || !foot) return false;
+    struct Finish {
+        const FWeakObjectPtr& pawn;
+        UFunction* end;
+        alignas(8) std::array<std::byte, 8> frame{};
+        ~Finish() {
+            if (auto* live = pawn.Get(); usable(live)) live->ProcessEvent(end, frame.data());
+        }
+    } finish{identity, end};
+    foot->SetPropertyValueInContainer(finish.frame.data(), true);
+    alignas(8) std::array<std::byte, 8> frame{};
+    *attack->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 0; // EMIAComboAttackType::Normal
+    pawn->ProcessEvent(start, frame.data());
+    return identity.Get() == pawn && active() && calculate();
+}
+
+/// Keep the weapon, weapon kind and effects together through the synchronous stock hit.
+AActor* guest_melee_causer(AActor* pawn, UObject* item, const StockHitPoint& contact, UObject* library,
+                           UScriptStruct* result_type, void* attack_result, const auto& current) {
+    auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageCauser"));
+    auto* damage = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.MIADamageType"));
+    auto* normal = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageType_Normal"));
+    auto* merge = function(L"/Script/MadeInAbyss.MIABattleFunctionLibrary:GetDamageTypeFromAttackResult", 3, 128, true);
+    if (!usable(type) || !usable(damage) || !usable(normal) || !merge || merge->GetOuterPrivate() != library->GetClassPrivate()) return nullptr;
+    auto* input = enemy_hit_result(merge, L"AttackResult", result_type);
+    auto* extra = scalar(merge, L"ExtraDamageTypeClass", L"ClassProperty", sizeof(UClass*), merge->GetParmsSize());
+    auto* output = enemy_hit_result(merge, L"ReturnValue", damage);
+    if (!input || !extra || !output) return nullptr;
+    alignas(16) std::array<std::byte, 128> frame{};
+    input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(frame.data()), attack_result);
+    *extra->ContainerPtrToValuePtr<UClass*>(frame.data()) = normal;
+    library->ProcessEvent(merge, frame.data());
+
+    if (!current()) return nullptr;
+    const auto& p = contact.point;
+    return spawn_actor(pawn->GetWorld(), type, {p[0], p[1], p[2]}, true, nullptr, [&](AActor* actor) {
+        if (!current()) return false;
+        const auto record = checkpoint_native::object_record(actor);
+        auto* causer = scalar(actor, L"Causer", L"ObjectProperty", sizeof(UObject*), record.size);
+        auto* instigator = scalar(actor, L"Instigator", L"ObjectProperty", sizeof(UObject*), record.size);
+        auto hit = checkpoint_native::struct_record(record, L"AttackResult", L"/Script/MadeInAbyss.AttackResult");
+        auto kind = checkpoint_native::struct_record(record, L"DamageType", L"/Script/MadeInAbyss.MIADamageType");
+        if (!causer || !instigator || hit.type != result_type || kind.type != damage) return false;
+        *causer->ContainerPtrToValuePtr<UObject*>(actor) = item;
+        *instigator->ContainerPtrToValuePtr<UObject*>(actor) = pawn;
+        input->CopyCompleteValue(hit.data, attack_result);
+        output->CopyCompleteValue(kind.data, output->ContainerPtrToValuePtr<void>(frame.data()));
+        return true;
+    });
+}
+
+/// The ordinary guest path uses one stock calculation and one point-damage call.
+bool apply_enemy_hit(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike, StockHitPoint& contact, GameBridge::Log log) {
+    const auto reject = [log](const char* why) { if (log) log(why); return false; };
+    if (!usable(enemy)) return false;
+    const bool ordinary = ordinary_enemy_damage_target(enemy);
+    if (!pawn) return ordinary && stock_man_toyer(enemy) &&
+        apply_stock_point_damage(enemy, nullptr, nullptr, strike.attacker, strike.damage, &contact);
+    auto* world = enemy->GetWorld();
+    if (!usable(world) || !usable(pawn) || enemy == pawn || pawn->GetWorld() != world ||
+        pawn->GetClassPrivate()->GetPathName() != L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C" ||
+        enemy_flag(pawn, L"bPlayableCharacter") != false || object_field(pawn, L"Controller"))
+        return reject("Host melee proxy is ineligible.");
+    if (!ordinary) return combat_ozen(enemy, world) && enemy_flag(enemy, L"bCanBeDamaged") == true &&
+        apply_stock_point_damage(enemy, pawn, nullptr, contact.shape ? strike.attacker : actor_pose(pawn), strike.damage, &contact);
     if (!enemy_has_no_qte(enemy)) return reject("Host melee target has a QTE or no sequence field.");
-    if (pawn->GetWorld() != enemy->GetWorld() || object_field(pawn, L"Controller") ||
-        !pawn->HasAnyFlags(RF_Transient) || !status_manager(pawn)) return reject("Host melee proxy is ineligible.");
+    if (!pawn->HasAnyFlags(RF_Transient) || !status_manager(pawn)) return reject("Host melee proxy is ineligible.");
     if (!strike.item || checkpoint_native::held_item_id(pawn) != strike.item)
         return reject("Host melee proxy does not hold the admitted item.");
     auto* item = object_field(holding_manager(pawn), L"CurrentHoldingItem");
@@ -151,7 +227,7 @@ float resolved_melee_damage(AActor* enemy, AActor* pawn, const GuestEnemyHit& st
     auto* result=enemy_hit_result(fn,L"AttackResult",output);
     if (!result) return reject("Host melee calculator result field unavailable.");
     auto* shape = contact_shape(enemy, pawn, strike, item, contact, log);
-    if (!shape) return 0.f;
+    if (!shape) return false;
     alignas(16) std::array<std::byte,128> args{};
     const auto put=[&](const wchar_t* name,UObject* obj){
         auto* p=scalar(fn,name,L"ObjectProperty",sizeof(UObject*),fn->GetParmsSize());
@@ -166,26 +242,46 @@ float resolved_melee_damage(AActor* enemy, AActor* pawn, const GuestEnemyHit& st
     if (!kind||!amount) return reject("Host melee weapon kind or damage field unavailable.");
     auto* weak = scalar(output,L"bWeak",L"BoolProperty",1,output->GetStructureSize());
     if (!weak) return reject("Host melee weak flag unavailable.");
-    auto* classify = function(L"/Script/MadeInAbyss.MIABattleFunctionLibrary:GetDamageTypeClassFromAttackResult", 2, 128, true);
-    auto* base = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIADamageTypeBase"));
-    if (!classify || classify->GetOuterPrivate() != lib->GetClassPrivate() || !usable(base)) return reject("Host melee damage class lookup unavailable.");
-    auto* input = enemy_hit_result(classify, L"AttackResult", output);
-    auto* type_out = scalar(classify, L"ReturnValue", L"ClassProperty", sizeof(UClass*), classify->GetParmsSize());
-    if (!input || !type_out) return reject("Host melee damage class parameters unavailable.");
-    if (log) log(shape == object_field(enemy, L"Mesh") ? "Host melee confirmed a native body contact." :
-                                                      "Host melee confirmed a tagged native weak component contact.");
-    lib->ProcessEvent(fn, args.data());
+    const bool body = shape == object_field(enemy, L"Mesh");
+    const auto owner = enemy_identity(pawn);
+    const auto victim = enemy_identity(enemy);
+    const auto weapon = enemy_identity(static_cast<AActor*>(item));
+    const EffectIdentity part(shape);
+    // Both combo delegates can change the equipped item or retire the proxy.
+    const auto current = [&] {
+        return owner.Get() == pawn && victim.Get() == enemy && weapon.Get() == item &&
+               pawn->GetWorld() == world && enemy->GetWorld() == world && item->GetWorld() == world &&
+               status_manager(pawn) && !object_field(pawn, L"Controller") && enemy_flag(pawn, L"bPlayableCharacter") == false &&
+               object_field(holding_manager(pawn), L"CurrentHoldingItem") == item && object_field(item, L"Owner") == pawn &&
+               object_field(enemy, body ? L"Mesh" : L"WeakPoint") == shape && part.matches(shape);
+    };
+    if (!current() || !with_guest_combo(pawn, owner, [&] {
+            if (!current() || checkpoint_native::held_item_id(pawn) != strike.item) return false;
+            lib->ProcessEvent(fn, args.data());
+            return true;
+        }) || !current()) return reject("Host melee lost its proxy, weapon, contact or stock combo.");
     auto* fields = result->ContainerPtrToValuePtr<void>(args.data());
     const float damage = *amount->ContainerPtrToValuePtr<float>(fields);
     const auto family = *kind->ContainerPtrToValuePtr<std::uint8_t>(fields);
-    if (family != (strike.machete ? 6 : 1) || !(damage > 0.f && damage <= 10000.f) ||
-        (shape == object_field(enemy, L"Mesh") && static_cast<FBoolProperty*>(weak)->GetPropertyValueInContainer(fields))) return reject("Host melee rejected inconsistent stock attack result.");
-
-    alignas(16) std::array<std::byte, 128> frame{};
-    input->CopyCompleteValue(input->ContainerPtrToValuePtr<void>(frame.data()), fields);
-    lib->ProcessEvent(classify, frame.data());
-    auto* damage_type = *type_out->ContainerPtrToValuePtr<UClass*>(frame.data());
-    if (!usable(damage_type) || !damage_type->IsChildOf(base)) return reject("Host melee received no stock damage class.");
-    contact.damage_type = damage_type;
-    return damage;
+    const bool weak_hit = static_cast<FBoolProperty*>(weak)->GetPropertyValueInContainer(fields);
+    if (family != (strike.machete ? 6 : 1) || !(damage > 0.f && damage <= 10000.f) || (body && weak_hit))
+        return reject("Host melee rejected inconsistent stock attack result.");
+    if (log) log(body ? "Host melee confirmed a native body contact." :
+                 weak_hit ? "Host melee confirmed a stock weak hit." : "Host melee touched a tagged component without a stock weak result.");
+    auto* wrapper = guest_melee_causer(pawn, item, contact, lib, output, fields, current);
+    if (!wrapper) return reject("Host melee could not prepare the stock damage causer.");
+    const auto source = enemy_identity(wrapper);
+    if (source.Get() != wrapper) {
+        if (usable(wrapper)) wrapper->K2_DestroyActor();
+        return reject("Host melee could not pin its temporary damage causer.");
+    }
+    struct Retire {
+        const FWeakObjectPtr& source;
+        ~Retire() {
+            if (auto* live = source.Get(); usable(live)) static_cast<AActor*>(live)->K2_DestroyActor();
+        }
+    } retire{source};
+    return current() && ordinary_enemy_damage_target(enemy) &&
+        object_field(wrapper, L"Causer") == item && object_field(wrapper, L"Instigator") == pawn &&
+        apply_stock_point_damage(enemy, wrapper, nullptr, strike.attacker, damage, &contact);
 }

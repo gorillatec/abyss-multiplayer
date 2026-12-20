@@ -374,8 +374,8 @@ void encounter_input(AActor* pawn,bool press) {
 
 // Use native navigation only when the historic observation was too far from
 // a stock spawn to be an encounter. Candidate order is stable across both origins.
-std::optional<Pose> encounter_approach(AActor* pawn,UWorld* world) {
-    const auto& s=spec.primary;
+std::optional<Pose> encounter_approach(AActor* pawn,UWorld* world,const Site* alternate=nullptr) {
+    const auto& s=alternate ? *alternate : spec.primary;
     const bool wildlife=s.spawn=="ordinary"||s.spawn=="resident"||s.spawn=="encounter";
     if (!(s.approach==Pose{}) && (!wildlife || s.spawn_pose==Pose{} ||
          encounter_distance(s.approach,s.spawn_pose)<=550.f)) return s.approach;

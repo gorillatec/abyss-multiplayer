@@ -678,7 +678,7 @@ public:
         SupportMessage key;
         FWeakObjectPtr pawn;
         GuestEnemyView parked;
-        ULONGLONG expires{}, next{}, heartbeat{};
+        ULONGLONG expires{}, next{}, heartbeat{}, show_deadline{};
         float hp{};
     };
     std::array<Binding, MaxStockCompanions> links{};
@@ -725,8 +725,26 @@ public:
         }
     }
 
+    // A restored AI brain alone does not mean the game has shown its supporter.
+    // Give the stock reveal one attempt, scoped to the owner's exact map visit.
+    static bool show_loan(AActor* pawn, const SupportMessage& key, const EnemyGuestTargets& targets) {
+        const auto owner = targets.active_target(key.peer);
+        if (!owner || owner->map != key.map || owner->appearance != key.appearance ||
+            !usable(owner->pawn) || owner->pawn->GetWorld() != pawn->GetWorld() ||
+            enemy_flag(pawn,L"bIsDisabled") != false) return false;
+        auto* show = function(L"/Script/MadeInAbyss.MIAAISupporterBase:ShowAndTeleport", 1, 8);
+        if (!show || !pawn->IsA(static_cast<UClass*>(show->GetOuterPrivate()))) return false;
+        auto* target = scalar(show,L"Target",L"ObjectProperty",sizeof(AActor*),show->GetParmsSize());
+        if (!target) return false;
+        alignas(8) std::array<std::byte,8> args{};
+        *target->ContainerPtrToValuePtr<AActor*>(args.data()) = owner->pawn;
+        pawn->ProcessEvent(show,args.data());
+        return true;
+    }
+
     template<class Send>
     void update(AActor* player, UWorld* world, MapId map, PeerId local, PeerId host, bool hosting,
+                const EnemyGuestTargets& targets,
                 const CompanionCapture& capture, std::vector<RemotePlayer>& peers, const std::vector<SupportMessage>& inbox,
                 ULONGLONG now, ReplicaBudget& budget, GameBridge::Log log, const PartyCamera& camera, Send send) {
         std::optional<GuestEnemyView::Api> parked_api;
@@ -837,6 +855,17 @@ public:
                 if (now >= link.next) {
                     const auto hp = native_float(pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
                     if (!hp || !(*hp >= 0)) { release(i); continue; }
+                    if (*hp > 0 && (enemy_flag(pawn,L"bHidden") != false || !pawn->GetActorEnableCollision())) {
+                        if (!link.show_deadline) {
+                            if (!CompanionGuards::owns_native_seat(native_.borrowed_[i],i) ||
+                                !show_loan(pawn, link.key, targets)) { release(i); continue; }
+                            link.show_deadline = now + Heartbeat;
+                        } else if (now >= link.show_deadline) {
+                            if (log) log("Stock supporter stayed hidden after recall. Returning its original seat.");
+                            release(i);
+                        }
+                        continue; // Recheck ownership, collision and life before advertising the pawn.
+                    }
                     CompanionGuards::publish(native_.borrowed_[i], row, now);
                     if (now >= link.heartbeat || !(link.key.pose == row.pose) || link.key.action != row.action_animation ||
                         link.hp != *hp) {
@@ -886,7 +915,10 @@ public:
                 // The last recorded segment can finish before the montage and its notify states finish blending.
                 auto* anim = animation_object(object_field(pawn, L"Mesh"), L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
                 if (parked_api->montage(anim) == true) continue;
-                if (!link.parked.hold_supporter(pawn, log)) continue; // Keep the original deadline and the owner's AI.
+                if (!link.parked.hold_supporter(pawn, now >= link.next ? log : nullptr)) {
+                    link.next = link.expires; // Retry every frame, report only once per offer.
+                    continue;
+                }
                 suspended[i] = link.pawn;
                 link.key.phase = SupportPhase::ack;
                 link.expires = now + Lease;

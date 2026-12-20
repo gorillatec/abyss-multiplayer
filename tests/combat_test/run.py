@@ -62,12 +62,8 @@ def create_plan(args, stamp):
     return cases
 
 
-def execute(root, manifest, cfg, dll, args):
+def launcher(root, cfg, dll, args):
     from launch import run
-    from compare import compare_case, compare_round
-    from archive import pack as compress
-    plan={c["key"]:c for c in manifest["cases"]}
-    pending=[c for c in plan.values() if not c["blocked"]]
     file_hash=sha(dll)
     def launch(rows, baseline):
         if not rows:
@@ -102,6 +98,15 @@ def execute(root, manifest, cfg, dll, args):
         path.write_text("".join(map(line,todo)),encoding="ascii")
         print(f"{subset}: {len(todo)} case(s) starting with {todo[0]['key']}",flush=True)
         run(cfg,path,root,dll,baseline,timeout)
+    return launch
+
+
+def execute(root, manifest, cfg, dll, args):
+    from compare import compare_case, compare_round
+    from archive import pack as compress
+    plan={c["key"]:c for c in manifest["cases"]}
+    pending=[c for c in plan.values() if not c["blocked"]]
+    launch=launcher(root,cfg,dll,args)
     # Each launch starts with a clean profile. A batch defaults to one trial.
     primary=[c for c in pending if c["origin"]=="host"]
     if args.focus:

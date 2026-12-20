@@ -48,5 +48,6 @@ set(observer [=[    const Replica* observed_replica(std::uint32_t id, AActor* ac
         return nullptr;
     }
 ]=])
+include("${CMAKE_CURRENT_LIST_DIR}/arena_view.cmake")
 add_view("${source}" "${method}" "${observer}${method}" "combat_bridge.inc")
 include_directories("${CMAKE_CURRENT_BINARY_DIR}")

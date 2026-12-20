@@ -391,6 +391,13 @@ class Client:
             require(source.is_file() and regular(source) and source.stat().st_size == size,
                     f"Stock content changed {item}")
             os.link(source, self.game / PAKS / item)
+        if config.get("arena_pak"):
+            # Only the explicitly selected content archive goes into these two disposable copies.
+            pak = Path(config["arena_pak"])
+            require(pak.suffix.lower() == ".pak" and regular(pak) and pak.name not in ARCHIVES,
+                    "Expected one additional regular content PAK")
+            copy_file(pak, self.game / PAKS / pak.name, config["arena_pak_sha256"])
+            self.detail["arena_pak_sha256"] = config["arena_pak_sha256"]
         self.probe.parent.mkdir()
         (self.probe.parent / "mods.txt").write_text("\n", encoding="ascii")
         self.saves = self.profile / "Saved/SaveGames"

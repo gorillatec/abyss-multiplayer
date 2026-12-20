@@ -75,7 +75,7 @@ void encounter_begin(AActor* actor) {
 bool encounter_prepare(AActor* pawn, UWorld* world) {
     if (!approved || !encounter_pawn(pawn,world)) return false;
     if (spec.scenario!="host" && spec.scenario!="client" && spec.scenario!="host_companion" &&
-        spec.scenario!="client_companion" && spec.scenario!="mixed") return false;
+        spec.scenario!="client_companion" && spec.scenario!="mixed" && !spec.arena()) return false;
     using namespace checkpoint_native;
     auto* game = object_field(world,L"OwningGameInstance");
     if (!usable(game)) return false;
@@ -83,7 +83,7 @@ bool encounter_prepare(AActor* pawn, UWorld* world) {
     auto* event_values = stock_array_view(game,L"EventValues",L"IntProperty",4,4096);
     auto ids_to_load = ids(list);
     if (!event_values || event_values->Num() < 5 || ids_to_load.size() < 3) return false;
-    const bool party = spec.scenario == "mixed" || spec.scenario == encounter_companion_role();
+    const bool party = spec.scenario == "mixed" || spec.scenario == "arena_party" || spec.scenario == encounter_companion_role();
     encounter_.companion_id = party ? (encounter_client_side() ? 9 : 3) : 0;
     ids_to_load[1] = !guest && spec.primary.spawn == "party" ? spec.primary.supporter_id : 0;
     ids_to_load[2] = !guest && spec.group == "mixed" && spec.secondary.spawn == "party" ? spec.secondary.supporter_id : 0;
@@ -366,7 +366,9 @@ void encounter_input(AActor* pawn,bool press) {
     alignas(8) std::array<std::byte,8> args{};
     pawn->ProcessEvent(action,args.data());
     encounter_.held=press;
+    const unsigned focus=spec.arena()?arena_focus():0;
     record("attack_input","\"pressed\":"+std::string(press?"true":"false")+
+           ",\"focus_index\":"+to_string(focus)+",\"target_id\":"+jsonq(entity_id(encounter_subject(focus)))+
            ",\"handled\":"+(static_cast<FBoolProperty*>(field)->GetPropertyValueInContainer(args.data())?"true":"false"));
 }
 

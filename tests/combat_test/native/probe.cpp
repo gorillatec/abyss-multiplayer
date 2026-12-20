@@ -31,7 +31,7 @@ void report(const char* text){
     std::lock_guard guard(logMutex);
     if(output.is_open())output<<text<<std::endl;
 }
-enum class Step:std::uint32_t { prepared, request, approved, hosted, ready, start, finish, advance, ack, cancel };
+enum class Step:std::uint32_t { prepared, request, approved, hosted, ready, start, finish, advance, ack, cancel, staged, bound };
 struct Command {
     Step step{};
     std::uint32_t index{}, request{};
@@ -48,6 +48,7 @@ struct Drive {
     std::string seedHash, digest, reason, triggers;
     bool guest{},baseline{},joined{},done{},active{},busy{},observing{},announced{};
     bool peerPrepared{},asked{},approved{},hosted{},ready{},peerReady{},peerDone{},released{},acknowledged{};
+    bool peerStaged{};
     unsigned index{};
     DWORD thread{};
     std::vector<Case> plan;
@@ -78,7 +79,7 @@ struct Drive {
             <<",\"clock_ms\":"<<at<<",\"run_phase\":"<<jsonq(playing?(dt>=spec.duration_ms?"postcombat":"active"):startAt?"waiting":"setup");
         if(!fields.empty())file<<','<<fields;
         file<<"}\n";
-        if(image && observing && triggers.size()<520) {
+        if(image && observing && !spec.compact && triggers.size()<520) {
             if(!triggers.empty())triggers+=",";
             triggers+=kind;
         }
@@ -95,6 +96,8 @@ struct Drive {
 #include "stock.inc"
 #include "capture.inc"
 #include "encounter.inc"
+#include "arena_spawn.inc"
+#include "arena_actions.inc"
 #include "controls.inc"
 #include "observe.inc"
 #include "melee.inc"
@@ -129,6 +132,7 @@ struct Drive {
     }
     void begin_case(){
         spec=plan.at(index);
+        peerStaged=false;arena_reset();
         directory=profile/"evidence"/spec.key;
         if(!fs::create_directory(directory)||!fs::create_directory(directory/"frames")||
            !fs::create_directory(directory/"snapshots"))throw std::runtime_error("existing case");
@@ -169,6 +173,13 @@ struct Drive {
                 approved=true;record("spawn_approved",request_meta());break;
             case Step::hosted:if(!guest)throw std::runtime_error("guest cannot host");hosted=true;break;
             case Step::ready:peerReady=true;break;
+            case Step::staged:
+                if(!spec.arena()||!approved||peerStaged)throw std::runtime_error("invalid staging barrier");
+                peerStaged=true;break;
+            case Step::bound:
+                if(!guest||!spec.arena()||!peerStaged||arena_.ids||!std::uint32_t(c.at)||
+                   (bool(c.at>>32)!=(arena_count()==2)))throw std::runtime_error("invalid arena binding");
+                arena_.ids=c.at;break;
             case Step::start:
                 if(!guest||!ready||startAt||!c.at)throw std::runtime_error("bad encounter barrier");
                 startAt=c.at;break;
@@ -186,7 +197,7 @@ struct Drive {
     void end_case(){
         observing=false;effects_finish();
         for(const auto& file:images)if(capture_ready(file))++saved;
-        if(!requested||(spec.visual&&saved!=requested))reject("missing evidence");
+        if((!spec.compact&&!requested)||(spec.visual&&saved!=requested))reject("missing evidence");
         if(!safe_seed())throw std::runtime_error("original seed changed");
         events.flush();effectsLog.flush();
         if(!events||!effectsLog)throw std::runtime_error("write failure");
@@ -228,6 +239,7 @@ struct Drive {
     }
     void fail(const std::string& why){
         if(done)return;
+        if(spec.arena() && thread==GetCurrentThreadId())arena_release();
         done=true;observing=false;
         if(events.is_open()){reject(why);events.flush();effectsLog.flush();}
         report(("FAIL: "+why).c_str());
@@ -235,7 +247,7 @@ struct Drive {
     void event(UObject* o,UFunction* f,void* frame,bool after){
         if(!active||!observing||done||!f||!o||thread!=GetCurrentThreadId()||busy)return;
         busy=true;
-        try{melee_witness(o,f,frame,after);observe_event(o,f,frame,after);effects_event(o,f,frame,after);}
+        try{melee_witness(o,f,frame,after);observe_event(o,f,frame,after);if(!spec.compact)effects_event(o,f,frame,after);}
         catch(...){reject("event observation error");}
         busy=false;
     }
@@ -258,7 +270,7 @@ public:
             auto begin=Hook::RegisterBeginPlayPostCallback([td](auto&,AActor* actor){
                 if(!td->done&&td->approved&&td->thread==GetCurrentThreadId()&&!td->busy){
                     td->busy=true;
-                    try{td->encounter_begin(actor);if(td->observing)td->effects_begin(actor);}catch(...){td->reject("effect begin failure");}
+                    try{td->encounter_begin(actor);if(td->observing&&!td->spec.compact)td->effects_begin(actor);}catch(...){td->reject("effect begin failure");}
                     td->busy=false;
                 }
             },Hook::FCallbackOptions{false,false,L"CombatTest",L"Track native child actors"});

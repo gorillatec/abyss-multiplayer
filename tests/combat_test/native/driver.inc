@@ -31,7 +31,8 @@ void network(const LocalPlayer& here,ULONGLONG now) {
         const auto& n=bridge.impl_->pending_spawn_requests[i];
         record("spawn_received","\"map\":"+to_string(n.map)+",\"placement_key\":"+to_string(n.placement));
     }
-    for(auto hit:contacts)record("guest_attack_request","\"accepted\":"+std::string(session.submit_enemy_hit(hit)?"true":"false"));
+    for(auto hit:contacts)record("guest_attack_request","\"net_id\":"+to_string(hit.enemy)+
+        ",\"accepted\":"+std::string(session.submit_enemy_hit(hit)?"true":"false"));
     bridge.exchange_combat(session);
     bridge.exchange_loot(session);
     pump();
@@ -98,6 +99,7 @@ void tick(){
         next(Phase::advance,0,30000);return;
     }
     if(phase==Phase::advance){
+        if(spec.arena())arena_release();
         if(!baseline&&!peerDone)return;
         if(!baseline&&!released){
             if(guest)return;
@@ -141,6 +143,7 @@ void tick(){
         if(!approved||!safe_seed())return fail("unauthorized travel");
         previousPawn=enemy_identity(a);
         if(!baseline)bridge.set_spawn_role(guest?SessionRole::guest:SessionRole::host);
+        if(spec.arena()&&!arena_arm())return reject("arena spawn gate unavailable");
         if(!change_level(world,spec.level))return reject("native map travel refused");
         next(Phase::arrival,700,120000);return;
     }
@@ -169,7 +172,11 @@ void tick(){
     network(*here,now);
     const auto published=Clock::now();
     if(!reason.empty())return;
-    if(running()&&elapsed()>=spec.duration_ms)terminal_checks(a,world);
+    if(spec.arena()){
+        arena_tick(a,world,now);
+        if(reason.empty() && running() && arena_.started)arena_actions(a,now);
+    }
+    else if(running()&&elapsed()>=spec.duration_ms)terminal_checks(a,world);
     else encounter_tick(a,world,now);
     if(!ready&&encounter_ready()&&(baseline||(hosted&&session.visible_remotes().size()==1&&
         (guest?session.remote_enemy_owner()==Host:session.local_enemy_owner())))){
@@ -179,23 +186,23 @@ void tick(){
         startAt=now+500;send(Step::start,startAt);
     }
     if(running()&&!announced){announced=true;record("start","\"scheduled_ms\":"+to_string(startAt),true);}
-    const bool stop=running()&&elapsed()>=spec.duration_ms+8300;
+    const bool stop=running()&&elapsed()>=spec.duration_ms+(spec.arena()?0:8300);
     const auto before_watch=Clock::now();
     observe_tick(a,world,now);
     const auto before_fx=Clock::now();
-    effects_tick(a,world,now);
+    if(!spec.compact)effects_tick(a,world,now);
     const auto before_sample=Clock::now();
-    sample(a,world,now,stop);
+    if(!spec.compact)sample(a,world,now,stop);
     const auto finished=Clock::now();
     const auto us=[](auto d){return to_string(std::chrono::duration_cast<std::chrono::microseconds>(d).count());};
-    record("observation_cost","\"tick_ms\":"+to_string(now)+",\"network_us\":"+us(published-begun)+
+    if(!spec.compact)record("observation_cost","\"tick_ms\":"+to_string(now)+",\"network_us\":"+us(published-begun)+
            ",\"watch_us\":"+us(before_fx-before_watch)+",\"fx_us\":"+us(before_sample-before_fx)+
            ",\"sample_us\":"+us(finished-before_sample));
     protect_player(a,now);
     if(stop){
         observing=false;
         record("end","\"hp\":"+to_string(hp(a)));
-        if (observed_party && !baseline) {
+        if ((observed_party || spec.arena()) && !baseline) {
             bridge.publish_enemies(false,{},0,0,{},{});
             bridge.publish_remotes({},{},{},{},{});
             bridge.publish_pvp(0,0,false,{});

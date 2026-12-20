@@ -76,7 +76,9 @@ void melee_witness(UObject* o,UFunction* f,void* args,bool after) {
         }
     }
     auto* grip=object_field(object_field(owner,L"HoldingItemManagerComponent"),L"CurrentHoldingItem");
+    auto* attacker=obs_is(owner,L"/Script/MadeInAbyss.MIAHoldingItem_MeleeWeaponBase")?object_field(owner,L"Owner"):owner;
     record("melee_witness","\"focus_index\":"+std::to_string(focus)+",\"id\":"+jsonq(entity_id(actor))+
+          ",\"attacker_id\":"+obs_q(entity_id(attacker))+
           ",\"method\":"+jsonq(key(f))+",\"causer\":"+obs_q(entity_id(causer))+",\"owner\":"+obs_q(entity_id(owner))+
           ",\"equipped\":"+obs_q(entity_id(grip))+",\"collider\":"+obs_q(entity_id(collider))+
           ",\"tags\":"+tags+",\"received\":"+obs_n(received)+details);

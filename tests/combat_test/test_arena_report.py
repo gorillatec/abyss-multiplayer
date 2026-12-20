@@ -1,0 +1,257 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from arena_report import report, similarity
+
+
+class ArenaReportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for side in ("host", "client"):
+            (self.root / side).mkdir()
+
+    def add(self, event, t, role="host", phase="active", **fields):
+        self.rows[role].append(dict(event=event, role=role, t_ms=t, run_phase=phase, **fields))
+
+    def setup_arena(self, shared=False, party=False):
+        scenario = "arena_party" if party else "arena"
+        group = "solo" if shared else "mixed"
+        key = f"stub_{scenario}_{group}_host"
+        (self.root / "case.json").write_text(json.dumps(dict(key=key, scenario=scenario, group=group)))
+        count = 1 if shared else 2
+        self.rows = {"host": [], "client": []}
+        for side in self.rows:
+            self.add("case", 0, side, "setup", key=key)
+            self.add("start", 0, side, scheduled_ms=500)
+            self.add("arena_census", 1, side, selected=count if side == "host" else 0, unrelated=0)
+            self.add("end", 5000, side, "postcombat")
+            for i in range(count):
+                actor = f"mob{i}" if side == "host" else f"view{i}"
+                self.add("spawn_link", 0, side, index=i, enemy_id=5+i, actor_id=actor)
+                self.add("motion", 0, side, id=actor, team="enemy", focus_index=i, net_id=5+i, target="none")
+            self.add("motion", 0, id=side, team=side, source="native" if side == "host" else "proxy")
+            if party:
+                self.add("motion", 0, id=side+"_companion", team=side+"_companion", source="native")
+
+    def read(self):
+        for side, rows in self.rows.items():
+            lines = [json.dumps(r) for r in sorted(rows, key=lambda r: r["t_ms"])]
+            (self.root / side / "events.jsonl").write_text("\n".join(lines), encoding="utf-8")
+        return report(self.root)
+
+    def test_physiology_is_neither_an_attack_nor_a_crossed_fight(self):
+        self.setup_arena()
+        self.add("native_response", 230, id="host", team="host", method="BP_OnPostTakeDamage",
+                 damage_type="/Script/MadeInAbyss.MIADamageType_Physiology")
+        self.add("damage_callback", 230, id="host", team="host", victim_id="host",
+                 victim="host", causer="host", method="BP_OnPostTakeDamage", damage=6.88)
+        self.add("hit", 240, id="host", team="host", victim_id="host", before=688, after=681.12)
+        result=self.read()
+        self.assertFalse(result["contaminated"])
+        self.assertFalse(result["host"]["checks"]["enemy_damaged_player"])
+        self.assertIn("host.physiology",result["flags"])
+
+    def test_effect_already_present_at_start_invalidates_comparison(self):
+        self.setup_arena()
+        self.add("motion",0,id="host",type="player",team="host",source="native",statuses={"mask":2})
+        result=self.read()
+        self.assertTrue(result["contaminated"])
+        self.assertIn("host.condition_at_start",result["flags"])
+
+    def test_two_confirmed_losses_in_one_hp_sample(self):
+        self.setup_arena(shared=True)
+        for i, side in enumerate(("host","client")):
+            self.add("melee_witness",500+i*10,id="mob0",team="enemy",focus_index=0,
+                     attacker_id=side,method="ReceiveAnyDamage",received=1)
+        self.add("hit",560,id="mob0",team="enemy",focus_index=0,victim_id="mob0",before=800,after=798)
+        result=self.read()
+        for side in ("host","client"):
+            self.assertTrue(result[side]["checks"]["player_damaged_enemy"])
+            self.assertEqual(result[side]["metrics"]["player_enemy_damage"],1)
+        self.rows["host"][-1]["after"]=799
+        self.assertIsNone(self.read()["client"]["checks"]["player_damaged_enemy"])
+
+    def attack(self, i, t, target, damage=10):
+        mob = f"mob{i}"
+        args = dict(id=mob, focus_index=i, team="enemy", target=target, target_id=target)
+        self.add("aggro", t, **args)
+        self.add("motion", t+80, **args)
+        self.add("ai", t+100, id=mob, team="enemy", method="ReceiveExecuteAI", ai_state="BTTask_PlayAttackMontages_C")
+        self.add("attack", t+110, clip="Strike_Start", **args)
+        self.add("contact", t+150, id=mob, victim=target, victim_id=target, method="EventSendDamage")
+        self.add("damage_callback", t+155, id=target, victim_id=target, victim=target, causer=mob, damage=damage)
+        if target == "client":
+            self.add("damage_applied", t+200, "client", serial=t, net_id=5+i, applied=True, before=90,
+                     after=90-damage, amount=damage)
+        else:
+            self.add("hit", t+190, id=target, victim_id=target, victim=target, before=90, after=90-damage)
+
+    def test_distinct_attacks_durations_and_similarity(self):
+        self.setup_arena()
+        self.attack(0, 100, "host")
+        self.attack(0, 2100, "host")
+        self.attack(1, 400, "client")
+        result = self.read()
+        self.assertEqual(result["flags"], [])
+        self.assertTrue(result["complete"])
+        self.assertTrue(result["host"]["checks"]["enemy_attacked_player_more_than_once"])
+        self.assertFalse(result["client"]["checks"]["enemy_attacked_player_more_than_once"])
+        self.assertTrue(result["client"]["checks"]["enemy_damaged_player"])
+        self.assertEqual(result["host"]["metrics"]["enemy_player_target_duration_ms"], 220)
+        self.assertEqual(result["host"]["metrics"]["enemy_player_median_interval_ms"], 2000)
+        scores = result["similarity_10"]
+        self.assertEqual(scores["enemy_player_attack_count"], 5)
+        self.assertEqual(scores["enemy_player_first_target_ms"], 5)
+        self.assertIsNone(scores["enemy_player_median_interval_ms"])
+
+    def test_shared_target_switch_and_distinct_player_contacts(self):
+        self.setup_arena(shared=True)
+        self.attack(0, 100, "host")
+        self.attack(0, 900, "client")
+        for side, target_id, t in (("host", "mob0", 1400), ("client", "view0", 2100)):
+            self.add("attack_input", t, side, pressed=True, handled=True, focus_index=0, target_id=target_id)
+            self.add("melee_witness", t+100, id="mob0", method="ReceiveAnyDamage", attacker_id=side, received=5)
+            self.add("hit", t+130, id="mob0", victim_id="mob0", before=50, after=45)
+        result = self.read()
+        self.assertFalse(result["contaminated"])
+        self.assertTrue(result["complete"])
+        for side in self.rows:
+            checks = result[side]["checks"]
+            self.assertTrue(checks["enemy_targeted_player"])
+            self.assertTrue(checks["enemy_damaged_player"])
+            self.assertTrue(checks["player_attempted_hit"])
+            self.assertTrue(checks["player_damaged_enemy"])
+            self.assertEqual(result[side]["metrics"]["enemy_player_attack_count"], 1)
+            self.assertEqual(result[side]["metrics"]["player_enemy_damage"], 5)
+
+    def test_companion_directions_and_weapon_owner(self):
+        self.setup_arena(party=True)
+        self.attack(1, 500, "client_companion")
+        self.add("motion", 900, id="client_companion", target="enemy", target_id="mob1")
+        self.add("melee_witness", 950, id="mob1", method="ReceiveAnyDamage", owner="pick", received=7)
+        self.add("melee_witness", 950, id="mob1", method="BP_OnHit", owner="client_companion", causer="pick")
+        self.add("hit", 1010, id="mob1", victim_id="mob1", before=100, after=93)
+        result = self.read()
+        checks = result["client"]["checks"]
+        self.assertFalse(result["contaminated"])
+        self.assertTrue(checks["enemy_damaged_companion"])
+        self.assertTrue(checks["companion_attacked_enemy"])
+        self.assertTrue(checks["companion_damaged_enemy"])
+        self.assertFalse(checks["player_damaged_enemy"])
+        self.assertFalse(checks["enemy_attacked_player"])
+
+    def test_duplicate_callbacks_and_clip_phases(self):
+        self.setup_arena()
+        self.attack(1, 100, "client")
+        self.add("damage_applied", 350, "client", serial=100, net_id=6, applied=True, before=90, after=80, amount=10)
+        for t, clip in ((680, "Strike_Loop"), (1260, "Strike_End")):
+            self.add("attack", t, id="mob1", target_id="client", target="client", clip=clip)
+            self.add("damage_callback", t, id="client", victim_id="client", causer="mob1", damage=10)
+        metrics = self.read()["client"]["metrics"]
+        self.assertEqual(metrics["enemy_player_attack_count"], 1)
+        self.assertEqual(metrics["enemy_player_hit_count"], 1)
+        self.assertEqual(metrics["enemy_player_damage"], 10)
+
+    def test_no_credit_for_clips_receipt_alone_or_postcombat(self):
+        self.setup_arena()
+        self.add("attack", 100, id="mob0", target="host", target_id="host", clip="Attack")
+        self.add("attack_input", 120, pressed=True, handled=False, focus_index=0, target_id="mob0")
+        self.add("damage_applied", 200, "client", serial=1, net_id=6, applied=True, before=90, after=80, amount=10)
+        self.add("contact", 4900, phase="postcombat", id="mob0", victim_id="host")
+        self.add("hit", 4910, phase="postcombat", id="host", victim_id="host", before=100, after=90)
+        result = self.read()
+        self.assertTrue(result["host"]["checks"]["enemy_targeted_player"])
+        self.assertFalse(result["host"]["checks"]["enemy_attacked_player"])
+        self.assertFalse(result["host"]["checks"]["player_attempted_hit"])
+        self.assertIsNone(result["client"]["checks"]["enemy_damaged_player"])
+        self.assertIn("client.unmatched_receipt", result["flags"])
+        self.assertTrue(all(n is None for n in result["similarity_10"].values()))
+
+    def test_ambiguous_damage_is_unknown(self):
+        self.setup_arena(shared=True)
+        for side in self.rows:
+            self.add("damage_callback", 140, id="mob0", victim_id="mob0", causer=side, damage=3)
+        self.add("hit", 180, id="mob0", victim_id="mob0", before=100, after=97)
+        result = self.read()
+        self.assertIn("enemy0.unattributed_hp_loss", result["flags"])
+        for side in self.rows:
+            self.assertIsNone(result[side]["checks"]["player_damaged_enemy"])
+            self.assertIsNone(result[side]["metrics"]["player_enemy_hit_count"])
+
+    def test_wrong_lane_and_stray_enemy_invalidate_scores(self):
+        self.setup_arena()
+        self.attack(0, 100, "host")
+        self.attack(1, 200, "client")
+        self.add("aggro", 900, id="mob0", target="client", target_id="client")
+        self.add("arena_census", 1100, selected=2, unrelated=1)
+        result = self.read()
+        self.assertTrue(result["contaminated"])
+        self.assertIn("host.unrelated_enemies", result["flags"])
+        self.assertIn("enemy0->client", result["flags"])
+        self.assertTrue(all(n is None for n in result["similarity_10"].values()))
+
+    def test_input_requires_process_local_link_and_guest_request_is_only_attempt(self):
+        self.setup_arena(shared=True)
+        self.add("attack_input", 100, pressed=True, handled=True)
+        self.add("guest_attack_request", 180, "client", accepted=True, net_id=5)
+        result = self.read()
+        self.assertIn("host.missing_input_target", result["flags"])
+        self.assertIsNone(result["host"]["checks"]["player_attempted_hit"])
+        self.assertTrue(result["client"]["checks"]["player_attempted_hit"])
+        self.assertFalse(result["client"]["checks"]["player_damaged_enemy"])
+        self.add("attack_input", 210, "client", pressed=True, handled=True, focus_index=0, target_id="mob0")
+        self.assertTrue(self.read()["contaminated"])
+
+    def test_client_clip_and_proxy_hp_do_not_prove_applied_guest_damage(self):
+        self.setup_arena()
+        self.add("attack", 100, "client", id="view1", target_id="client", target="client")
+        self.add("damage_callback", 210, id="client", victim_id="client", causer="mob1", damage=10)
+        self.add("hit", 220, id="client", victim_id="client", before=100, after=90)
+        self.add("damage_applied", 300, "client", "postcombat", serial=1, net_id=6, applied=True, before=100, after=90, amount=10)
+        checks = self.read()["client"]["checks"]
+        self.assertFalse(checks["enemy_targeted_player"])
+        self.assertTrue(checks["enemy_attacked_player"])
+        self.assertFalse(checks["enemy_damaged_player"])
+
+    def test_source_identity_mismatch_and_no_motion(self):
+        self.setup_arena()
+        self.add("motion", 100, "client", id="view1", team="enemy", focus_index=1, net_id=5)
+        self.assertFalse(self.read()["complete"])
+        self.setup_arena(party=True)
+        self.rows["host"] = [r for r in self.rows["host"] if r.get("id") != "client_companion"]
+        result = self.read()
+        self.assertIn("client_companion.not_observed", result["flags"])
+        self.assertIsNone(result["client"]["checks"]["companion_attacked_enemy"])
+        self.assertIsNone(result["similarity_10"]["enemy_companion_attack_count"])
+
+    def test_guest_companion_targeting_parked_local_enemy(self):
+        self.setup_arena(shared=True, party=True)
+        self.add("aggro", 180, "client", id="guest_ally", team="client_companion", source="native",
+                 target="enemy", target_id="parked_native")
+        result = self.read()
+        self.assertTrue(result["contaminated"])
+        self.assertIn("client_companion->unlinked_client_enemy", result["flags"])
+        self.assertIsNone(result["client"]["checks"]["companion_targeted_enemy"])
+
+    def test_missing_evidence_and_authority_loss(self):
+        self.setup_arena()
+        self.add("host_authority_violation", 10)
+        self.rows["client"].clear()
+        result = self.read()
+        self.assertFalse(result["complete"])
+        self.assertIsNone(result["host"]["checks"]["enemy_targeted_player"])
+        self.assertTrue(all(n is None for n in result["similarity_10"].values()))
+
+    def test_similarity_distinguishes_real_zero_time_from_absence(self):
+        self.assertEqual(similarity("enemy_player_first_attack_ms", 0, 100), 10)
+        self.assertEqual(similarity("enemy_player_attack_count", 0, 1), 0)
+        self.assertIsNone(similarity("enemy_player_attack_count", 0, 0))
+        self.assertIsNone(similarity("enemy_player_target_duration_ms", 10, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

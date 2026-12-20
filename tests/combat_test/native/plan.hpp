@@ -15,7 +15,8 @@ struct Case {
     int level{};
     Site primary,secondary;
     std::uint32_t request{};
-    bool visual{};
+    bool visual{},compact{};
+    bool arena() const { return scenario=="arena" || scenario=="arena_party"; }
 };
 
 std::string jsonq(std::string_view v) {
@@ -71,9 +72,14 @@ std::vector<Case> read_plan(const fs::path& path) {
         c.seed=static_cast<unsigned>(number());c.duration_ms=static_cast<unsigned>(number());
         c.interval_ms=static_cast<unsigned>(number());c.request=static_cast<unsigned>(number());
         const auto policy=field();
-        if(policy!="telemetry" && policy!="visual")throw std::runtime_error("unknown evidence mode");
+        c.compact=c.arena() && policy=="summary";
+        if(!c.compact && policy!="telemetry" && policy!="visual")throw std::runtime_error("unknown evidence mode");
         c.visual=policy=="visual";
         c.primary=site();c.secondary=site();
+        if (c.arena() && (c.origin!="host" || c.primary.kind!="enemy_fauna" ||
+            (c.secondary.valid && (c.secondary.class_path!=c.primary.class_path ||
+              c.secondary.mesh!=c.primary.mesh || c.secondary.placement==c.primary.placement))))
+            throw std::runtime_error("invalid arena pair");
         if(c.key.empty()||c.key.size()>78||!names.insert(c.key).second||
            c.key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")!=c.key.npos||
            !c.primary.valid||c.mob!=c.primary.mob||!c.map||!c.request||c.level<1||c.level>80||c.level==27||c.level==36||

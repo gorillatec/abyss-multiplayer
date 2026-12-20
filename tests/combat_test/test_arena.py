@@ -1,0 +1,79 @@
+"""Offline checks for the arena command and its transport plan."""
+import unittest
+import tempfile
+import json
+from pathlib import Path
+from contextlib import ExitStack
+from unittest.mock import Mock
+from unittest.mock import patch
+import arena
+from plan import line
+
+
+class ArenaCommand(unittest.TestCase):
+    def cases(self, *args):
+        return arena.cases(arena.arguments(args), "20261220T073000Z")
+
+    def test_defaults(self):
+        rows = self.cases("--enemy", "1281")
+        self.assertEqual([(r["scenario"], r["group"]) for r in rows],
+                         [("arena", "mixed"), ("arena_party", "mixed")])
+        for r in rows:
+            self.assertEqual(r["duration_ms"],15000)
+            self.assertEqual(r["primary"]["class_path"], r["secondary"]["class_path"])
+            self.assertEqual(r["primary"]["map_key"], r["secondary"]["map_key"])
+            self.assertGreaterEqual(r["min_cross_cm"],4000)
+            self.assertEqual(r["evidence"],"summary")
+            self.assertEqual(len(line(r).split("\t")),48)
+        self.assertEqual(rows[0]["primary"], rows[1]["primary"])
+        self.assertEqual(rows[0]["secondary"], rows[1]["secondary"])
+
+    def test_manual(self):
+        rows=self.cases("-e","1281","-m","companian, join, seperate","-t","8")
+        self.assertEqual([r["mode"] for r in rows],["companion","join","separate"])
+        self.assertEqual(len({r["key"] for r in rows}),3)
+        self.assertTrue(all(r["duration_ms"]==8000 for r in rows))
+        self.assertFalse(rows[1]["secondary"])
+        self.assertEqual(rows[0]["primary"],rows[1]["primary"])
+        self.assertEqual(rows[2]["scenario"],"arena")
+
+    def test_draw(self):
+        rows=self.cases("--qty","10","--seed","216")
+        self.assertEqual(len(rows),20)
+        self.assertEqual(len({r["mob"] for r in rows}),10)
+        self.assertEqual(rows,self.cases("-q","10","--seed","216"))
+        for i in range(0,len(rows),2):
+            self.assertEqual(rows[i]["mob"],rows[i+1]["mob"])
+
+    def test_join_only(self):
+        row,=self.cases("--enemy","1280","-m","join","--full")
+        self.assertEqual(row["scenario"],"arena")
+        self.assertEqual(row["evidence"],"telemetry")
+        self.assertFalse(row["secondary"])
+
+    def test_invalid(self):
+        with patch("sys.stderr"):
+            for args in [("-q","-1"),("-e","1280","-q","1"),("-t","0"),("-t","181"),("-m","noise")]:
+                with self.subTest(args=args),self.assertRaises((SystemExit,ValueError)):
+                    self.cases(*args)
+
+    def test_no_duplicate_modes(self):
+        self.assertEqual(len(self.cases("-e","1281","-m"," separate, SEPARATE ")),1)
+
+    def test_clean_pair_per_case_and_readable_report(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            out=Path(tmp)
+            pair=Mock()
+            for key, value in (("OUTPUT",out),("config",lambda _:{}),("inventory",dict),
+                               ("compile_driver",lambda _:Path(__file__)),("launcher",lambda *a:pair)):
+                stack.enter_context(patch.object(arena.run,key,value))
+            stack.enter_context(patch("builtins.print"))
+            side=dict(checks={"enemy_targeted_player":True}, metrics={"enemy_player_attack_count":2})
+            row=dict(complete=True,contaminated=False,flags=[],group="mixed",scenario="arena",
+                     host=side,client=side,similarity_10={"enemy_player_attack_count":10})
+            stack.enter_context(patch.object(arena,"report",return_value=row))
+            self.assertEqual(arena.main(["--enemy","1281"]),0)
+            self.assertEqual([len(call.args[0]) for call in pair.call_args_list],[1,1])
+            self.assertTrue(all(call.args[1] is False for call in pair.call_args_list))
+            self.assertIn("| Yes | Yes |", next(out.glob("*/summary.md")).read_text(encoding="utf-8"))
+            self.assertEqual(len(json.loads(next(out.glob("*/index.json")).read_bytes())),2)

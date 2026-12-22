@@ -59,56 +59,49 @@ bool stock_ambient_guest_damage_source(AActor* enemy, UWorld* world) {
            (authoritative_spawn_source(enemy, world) || combat_ozen(enemy, world));
 }
 
-/// Finds the stock target key selected by a Party-aware native service.
-bool party_target_key(UObject* service, UClass* type, const wchar_t* selector_name) {
-    auto* field = service->GetPropertyByNameInChain(selector_name);
-    if (!field || field->GetOwnerVariant().ToUObject() != type ||
-        field->GetClass().GetFName().ToString() != L"StructProperty") return false;
+/// A selector is a name plus a resolved key ID. UE owns its type filters and arrays.
+struct ActorSelector {
+    FName* name{};
+    std::uint8_t* id{};
+    UClass** type{};
+    explicit operator bool() const { return name && id && type; }
+};
+
+ActorSelector actor_selector(UObject* node, const wchar_t* field_name, UClass* declared_on = nullptr) {
+    auto* field = node->GetPropertyByNameInChain(field_name);
+    if (!field || (declared_on && field->GetOwnerVariant().ToUObject() != declared_on) ||
+        field->GetClass().GetFName().ToString() != L"StructProperty") return {};
     auto* selector = static_cast<FStructProperty*>(field)->GetStruct().Get();
     if (!usable(selector) || selector->GetPathName() != L"/Script/AIModule.BlackboardKeySelector" ||
-        scalar(service, selector_name, L"StructProperty", selector->GetStructureSize(), type->GetPropertiesSize()) != field) return false;
-    const auto key = animation_field<FName>({selector, field->ContainerPtrToValuePtr<void>(service)},
-                                           L"SelectedKeyName", L"NameProperty");
-    static const FName target_actor(L"TargetActor", FNAME_Add);
-    return key && *key == target_actor;
+        scalar(node, field_name, L"StructProperty", selector->GetStructureSize(), node->GetClassPrivate()->GetPropertiesSize()) != field) return {};
+    const auto size = selector->GetStructureSize();
+    auto* name = scalar(selector, L"SelectedKeyName", L"NameProperty", sizeof(FName), size);
+    auto* id = scalar(selector, L"SelectedKeyID", L"ByteProperty", 1, size);
+    auto* type = scalar(selector, L"SelectedKeyType", L"ClassProperty", sizeof(UClass*), size);
+    if (!name || !id || !type) return {};
+    auto* data = field->ContainerPtrToValuePtr<void>(node);
+    return {name->ContainerPtrToValuePtr<FName>(data), id->ContainerPtrToValuePtr<std::uint8_t>(data),
+            type->ContainerPtrToValuePtr<UClass*>(data)};
 }
 
-/// Reads the stock tree without evaluating it or altering any AI state.
-bool reads_party_target(UObject* tree) {
+bool party_target_key(UObject* service, UClass* type, const wchar_t* selector_name) {
+    const auto key = actor_selector(service, selector_name, type);
+    static const FName target_actor(L"TargetActor", FNAME_Add);
+    return key && *key.name == target_actor;
+}
+
+/// Both the authored tree and the world's runtime duplicate have one outer per graph.
+template<class Visit>
+bool visit_composites(UObject* root, UObject* outer, Visit visit) {
     auto* composite = static_cast<UClass*>(find(L"/Script/AIModule.BTCompositeNode"));
-    auto* territory = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindTerritoryTarget"));
-    auto* multi_range = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindMultiRange"));
-    auto* root = object_field(tree, L"RootNode");
-    if (!usable(composite) || (!usable(territory) && !usable(multi_range)) || !root) return false;
-    std::array<UObject*, 128> pending{root}; // Caps the walk before examining any authored tree links.
+    if (!usable(composite) || !root || !outer) return false;
+    std::array<UObject*, 128> pending{root};
     std::size_t count = 1;
-    bool party_target{};
     for (std::size_t index = 0; index < count; ++index) {
         auto* node = pending[index];
-        if (!usable(node) || !node->IsA(composite) || node->GetOuterPrivate() != tree) return false;
-        auto* type = node->GetClassPrivate();
-        auto* field = scalar(node, L"Services", L"ArrayProperty", sizeof(FScriptArray), type->GetPropertiesSize());
-        auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
-        if (!inner || inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UObject*) ||
-            inner->GetClass().GetFName().ToString() != L"ObjectProperty") return false;
-        const auto* services = field->ContainerPtrToValuePtr<FScriptArray>(node);
-        auto* entries = static_cast<UObject* const*>(services->GetData());
-        if (services->Num() < 0 || services->Num() > 32 || (services->Num() && !entries)) return false;
-        for (int i = 0; i < services->Num(); ++i) {
-            auto* service = entries[i];
-            if (!usable(service) || service->GetOuterPrivate() != tree) continue;
-            auto* service_type = service->GetClassPrivate();
-            // Rock-walkers publish their matched actor separately from the observed range index.
-            if (service_type == territory && usable(territory)) {
-                if (!party_target_key(service, territory, L"Observed")) continue;
-            } else if (service_type == multi_range && usable(multi_range)) {
-                if (!enemy_flag(service, L"bUseTarget").value_or(false) ||
-                    !party_target_key(service, multi_range, L"MatchTarget")) continue;
-            } else continue;
-            if (enemy_flag(service, L"bPlayerOnly").value_or(true)) return false;
-            party_target = true;
-        }
-        const auto children = animation_rows({type, node}, L"Children", L"/Script/AIModule.BTCompositeChild", 64);
+        if (!usable(node) || !node->IsA(composite) || node->GetOuterPrivate() != outer) return false;
+        const auto children = animation_rows({node->GetClassPrivate(), node}, L"Children", L"/Script/AIModule.BTCompositeChild", 64);
+        if (!visit(node, children)) return false;
         for (int i = 0; i < children.count; ++i) {
             const auto child = animation_field<UObject*>(children.row(i), L"ChildComposite", L"ObjectProperty");
             if (!child) return false;
@@ -118,14 +111,43 @@ bool reads_party_target(UObject* tree) {
             }
         }
     }
-    return party_target;
+    return true;
+}
+
+/// Accept inherited stock Party services. An output index is never an actor selector.
+bool reads_party_target(UObject* tree) {
+    auto* territory = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindTerritoryTarget"));
+    auto* multi_range = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindMultiRange"));
+    bool party_target{};
+    const bool valid = visit_composites(object_field(tree, L"RootNode"), tree, [&](UObject* node, const AnimRows&) {
+        const auto* services = stock_array_view(node, L"Services", L"ObjectProperty", sizeof(UObject*), 32);
+        if (!services) return false;
+        auto* entries = static_cast<UObject* const*>(services->GetData());
+        for (int i = 0; i < services->Num(); ++i) {
+            auto* service = entries[i];
+            if (!usable(service) || service->GetOuterPrivate() != tree) continue;
+            UClass* service_type{};
+            if (usable(territory) && service->IsA(territory)) {
+                service_type = territory;
+                if (!party_target_key(service, service_type, L"Observed")) continue;
+            } else if (usable(multi_range) && service->IsA(multi_range)) {
+                service_type = multi_range;
+                if (!enemy_flag(service, L"bUseTarget").value_or(false) ||
+                    !party_target_key(service, service_type, L"MatchTarget")) continue;
+            } else continue;
+            if (enemy_flag(service, L"bPlayerOnly").value_or(true)) return false;
+            party_target = true;
+        }
+        return true;
+    });
+    return valid && party_target;
 }
 
 /// Caches the verified capability per loaded stock tree on the game thread.
 bool stock_party_target(UObject* enemy) {
     auto* tree = object_field(enemy, L"BTAsset");
     auto* tree_type = static_cast<UClass*>(find(L"/Script/AIModule.BehaviorTree"));
-    if (!tree || !usable(tree_type) || tree->GetClassPrivate() != tree_type) return false;
+    if (!tree || !usable(tree_type) || !tree->IsA(tree_type)) return false;
     /// Weak handles prevent a new tree from inheriting a previous world's decision.
     struct CacheEntry {
         FWeakObjectPtr tree;
@@ -134,8 +156,7 @@ bool stock_party_target(UObject* enemy) {
     static thread_local std::array<CacheEntry, 32> cache{};
     static thread_local std::size_t next{};
     for (auto& entry : cache) if (entry.tree.Get() == tree) return entry.targets_party;
-    const auto path = tree->GetPathName();
-    if (!path.starts_with(L"/Game/MadeInAbyss/Enemies/") || path.find(L"/AI/BT_") == std::wstring::npos) return false;
+    if (!tree->GetPathName().starts_with(L"/Game/")) return false;
     const auto targets_party = reads_party_target(tree);
     auto& entry = cache[next++ % cache.size()]; // Replace the oldest cached tree at capacity.
     entry.tree = tree;
@@ -246,6 +267,7 @@ class EnemyGuestTargetLease {
     ULONGLONG next_move_{};
     ULONGLONG next_census_{};
     ULONGLONG lease_until_{}; // Last valid nearby threat or authenticated melee request, plus grace.
+    ULONGLONG equip_until_{}; // One native hand change can finish asynchronously.
     ULONGLONG aim_until_{}; // A running task can retain the pawn after TargetActor changes.
     GameBridge::Log log_{};
 
@@ -660,7 +682,7 @@ class EnemyGuestTargetLease {
             };
             referenced = references(name);
             if (!referenced && (stock_strength_sucker_target_candidate(enemy) || stock_splitjaw_target_candidate(enemy))) {
-                // Both pursuit trees can retain PlayerActor until their independent lease is released.
+                // Older pursuit state may still reference a retiring proxy. Never write the synchronized key.
                 const FName player(L"PlayerActor", FNAME_Find);
                 referenced = !player.GetComparisonIndex() || references(player);
             }
@@ -781,6 +803,7 @@ class EnemyGuestTargetLease {
         slot_ = -1;
         movement_ignored_ = false;
         lease_until_ = 0;
+        equip_until_ = 0;
         aim_until_ = 0;
         state_ = State::empty;
     }
@@ -1081,6 +1104,8 @@ class EnemyGuestTargets {
     }
 
 public:
+    bool prepare_melee_hand(AActor* pawn, const GuestEnemyHit& strike, ULONGLONG now, ULONGLONG expires);
+
     /// Copies active, exact Party recipients without allocating.
     EnemyGuestTargetList active_targets() const {
         EnemyGuestTargetList result;
@@ -1189,6 +1214,7 @@ public:
             const RemotePlayer* peer{};
             bool retry{};
             AActor* threat{};
+            bool rider{};
         };
         std::vector<Candidate> waiting;
         waiting.reserve(peers.size());
@@ -1214,14 +1240,18 @@ public:
                 const auto pose = actor_pose(enemy);
                 float radius = -1.0f; // Only query the stock creature if someone is within the broad phase.
                 for (auto& row : waiting) {
-                    if (row.threat) continue;
+                    if (row.threat && (!row.peer->rope_anchor || row.rider)) continue;
                     const auto squared = Lease::threat_distance_squared(pose, row.peer->pose);
                     if (!std::isfinite(squared) || squared > GuestThreatRadius * GuestThreatRadius) continue;
                     if (radius < 0.0f) radius = Lease::threat_radius(enemy, world, true);
-                    if (radius > 0.0f && squared <= radius * radius) row.threat = enemy;
+                    if (!(radius > 0.0f && squared <= radius * radius)) continue;
+                    row.rider = row.peer->rope_anchor && rope_raids.rider(object_field(enemy, L"OwnerSpawner")) == row.peer->peer;
+                    if (!row.threat || row.rider) row.threat = enemy;
                 }
             });
-            chosen = std::find_if(waiting.begin(), waiting.end(), [](const Candidate& row) { return row.threat != nullptr; });
+            chosen = std::ranges::find(waiting, true, &Candidate::rider);
+            if (chosen == waiting.end())
+                chosen = std::find_if(waiting.begin(), waiting.end(), [](const Candidate& row) { return row.threat != nullptr; });
         }
         if (chosen == waiting.end()) return;
         if (needs_slot && !expand(mode, slots)) return;

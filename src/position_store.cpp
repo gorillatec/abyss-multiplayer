@@ -529,6 +529,35 @@ std::optional<PositionStore> PositionStore::activate_profile(std::string_view na
     return std::nullopt;
 }
 
+// Profile-local anchor records only. Never persist actor pointers or replay a paid setup.
+RopeRegistry PositionStore::load_ropes() const {
+    if (directory_.empty()) return {};
+    std::ifstream file(directory_ / L"ropes-v1.txt", std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() > 256 * 1024 || !file.seekg(0)) return {};
+    RopeRegistry result;
+    unsigned campaign{}, index{};
+    MapId map{};
+    PeerId installer{};
+    while (file >> std::ws && !file.eof()) {
+        if (!(file >> campaign >> map >> index >> installer) || campaign < 1 || campaign > 2 ||
+            !map || !index || index > 1024 || !installer) return {};
+        auto& anchors = result[{static_cast<Campaign>(campaign), map}];
+        if (anchors.size() >= MaxRouteStates || !anchors.emplace(static_cast<std::uint16_t>(index), installer).second)
+            return {};
+    }
+    return result;
+}
+
+bool PositionStore::save_ropes(const RopeRegistry& placements) const {
+    if (directory_.empty()) return false;
+    std::ostringstream data;
+    for (const auto& [key, anchors] : placements)
+        for (const auto& [index, installer] : anchors)
+            data << static_cast<unsigned>(key.first) << ' ' << key.second << ' ' << index << ' ' << installer << '\n';
+    fs::create_directories(directory_);
+    return commit(directory_ / L"ropes-v1.txt", data.str());
+}
+
 bool PositionStore::pvp_enabled() const noexcept {
     return host_rule_enabled(L"pvp-enabled.dat");
 }

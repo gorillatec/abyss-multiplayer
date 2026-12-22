@@ -194,9 +194,11 @@ class CompanionDisplay {
                     const auto length = action_length(clip);
                     if (body && skeleton && length && object_field(clip, L"Skeleton") == skeleton &&
                         action->clip_start < action_clip_end(*action, *length)) {
+                        // Preparing a clip can replace the animation instance even if seeking fails.
+                        replica.restore_blend = true;
+                        replica.retry_at = 0;
                         replica.playback = prepare_action(body, clip, *length, now);
                         if (replica.playback.length > 0.0f) {
-                            replica.restore_blend = true;
                             replica.playback.start_position = action_pose_time(*action, *length, 0);
                             read_action_sounds(replica.playback, clip, *action, nullptr, false);
                             for (auto& cue : replica.playback.sounds) {
@@ -335,7 +337,8 @@ class CompanionDisplay {
         const bool playing_action = show_action(replica, actor, sample.action_animation, now);
         sync_remote_effects(replica, sample.effects, now, true);
         if (playing_action || now < replica.retry_at) return;
-        const bool changed = replica.locomotion != sample.locomotion;
+        const bool changed = replica.locomotion != sample.locomotion &&
+            (!replica.locomotion || !sample.locomotion || *replica.locomotion != *sample.locomotion);
         if (!changed && !replica.restore_blend && movement_percent(replica, pose) == replica.blend_percent) return;
         auto* mesh = object_field(actor, L"SkeletalMeshComponent");
         if (changed || replica.restore_blend) {
@@ -420,7 +423,9 @@ public:
             for (std::size_t index = 0; index < owner.slots.size(); ++index) {
                 const auto& row = peer.companions[index];
                 auto& replica = owner.slots[index];
-                if (row.instance != replica.instance || row.stock_id != replica.stock_id || row.assets != replica.assets) {
+                const bool new_model = row.assets != replica.assets &&
+                    (!row.assets || !replica.assets || *row.assets != *replica.assets);
+                if (row.instance != replica.instance || row.stock_id != replica.stock_id || new_model) {
                     retire(replica);
                     replica.instance = row.instance;
                     replica.stock_id = row.stock_id;

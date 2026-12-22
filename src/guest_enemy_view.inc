@@ -23,33 +23,43 @@ bool ambient_raid_spawner(UObject* spawner) {
            std::wstring_view(path).starts_with(L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_");
 }
 
-/// Checks that the native SpawnEnemies array configures exactly one expected stock class.
-bool spawns_only(UObject* spawner, std::wstring_view enemy) {
+/// Borrow the authored class slots only until the next native call. Their order
+/// also determines which size record the stock activity check uses.
+std::span<UClass* const> spawn_classes(UObject* spawner) {
     auto* field = scalar(spawner, L"SpawnEnemies", L"ArrayProperty", sizeof(FScriptArray),
                          spawner->GetClassPrivate()->GetPropertiesSize());
     auto* inner = field ? static_cast<FArrayProperty*>(field)->GetInner() : nullptr;
     if (!inner || field->GetOwnerVariant().ToUObject() != find(L"/Script/MadeInAbyss.MIASpawnBase") ||
         inner->GetArrayDim() != 1 || inner->GetElementSize() != sizeof(UClass*) ||
-        inner->GetClass().GetFName().ToString() != L"ClassProperty") return false;
+        inner->GetClass().GetFName().ToString() != L"ClassProperty") return {};
     const auto* classes = field->ContainerPtrToValuePtr<FScriptArray>(spawner);
     auto* const* entries = static_cast<UClass* const*>(classes->GetData());
-    return entries && classes->Num() == 1 && classes->Max() >= classes->Num() &&
-           usable(entries[0]) && entries[0]->GetPathName() == enemy;
+    if (!entries || classes->Num() < 1 || classes->Num() > 64 || classes->Max() < classes->Num()) return {};
+    return {entries, static_cast<std::size_t>(classes->Num())};
 }
 
-/// Map08's authored plants use the stock pollen-counter subclass with a normal 1370 resident.
-bool map08_vine_stopper_spawner(UObject* spawner) {
-    constexpr std::wstring_view Placement =
-        L"/Game/MadeInAbyss/Maps/08/Enemies/M08_Enemies.M08_Enemies:PersistentLevel.Spawn_Houdai_";
-    constexpr std::wstring_view Enemy =
-        L"/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu/AI/BP_1370Houdai.BP_1370Houdai_C";
+/// Single-species encounters still require exactly one matching slot.
+bool spawns_only(UObject* spawner, std::wstring_view enemy) {
+    const auto classes = spawn_classes(spawner);
+    return classes.size() == 1 && usable(classes.front()) && classes.front()->GetPathName() == enemy;
+}
+
+std::wstring_view stock_blueprint_package(std::wstring_view path, std::wstring_view root);
+
+/// Reuse the resident catalogue for the stock pollen-counter subclass. Never
+/// execute an event placement, a random alternative or a mixed class list.
+bool ambient_plant(UObject* spawner) {
+    const auto* slots = stock_array_view(spawner, L"SpawnEnemies", L"ClassProperty", sizeof(UClass*), 1);
+    auto* enemy = slots && slots->Num() == 1 ? *static_cast<UClass* const*>(slots->GetData()) : nullptr;
+    if (!usable(enemy) || animation_field<std::int32_t>({spawner->GetClassPrivate(), spawner},
+            L"RandomGroup", L"IntProperty").value_or(0) >= 0) return false;
     const auto path = spawner->GetPathName();
-    return path.starts_with(Placement) && path.size() == Placement.size() + 1 &&
-        std::wstring_view(L"ABDEFG").find(path.back()) != std::wstring_view::npos && spawns_only(spawner, Enemy);
+    return path.starts_with(MapDirectory) && stock_resident_spawner(
+        std::wstring_view(path).substr(MapDirectory.size()), L"BP_SpawnBakuhaShokubutu",
+        stock_blueprint_package(enemy->GetPathName(), L"/Game/MadeInAbyss/Enemies/"), false) == ResidentSpawner::blueprint;
 }
 
-/// The two shipped butterfly schedules retire their residents when the native player leaves.
-/// A guest's presence alone cannot keep a manually dequeued pawn in combat.
+/// Butterfly schedules own their timers. Even near a guest, wait for stock readiness.
 bool butterfly_schedule(std::wstring_view table) {
     return table == L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawn.DT_ChouSpawn" ||
            table == L"/Game/MadeInAbyss/Core/AI/Spawner/DT_ChouSpawnForMap33.DT_ChouSpawnForMap33";
@@ -63,12 +73,12 @@ bool native_butterfly_population(AActor* spawner) {
     return table && butterfly_schedule(table->GetPathName());
 }
 
-/// The stock table Blueprint has an unconditional eligibility event. Its story subclasses do not.
-bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view path) {
-    constexpr auto Blueprint = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnFromTable.BP_SpawnFromTable_C";
-    if (path != Blueprint || !usable(native) || native != find(L"/Script/MadeInAbyss.MIASpawnFromTable")) {
-        return false;
-    }
+constexpr std::wstring_view SpawnTableBlueprint =
+    L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnFromTable.BP_SpawnFromTable_C";
+
+/// The DataTable field is declared by the native base even for a Blueprint subclass.
+bool stock_spawn_table(UObject* spawner, UClass* native, bool conditional) {
+    if (!usable(native) || native != find(L"/Script/MadeInAbyss.MIASpawnFromTable")) return false;
     auto* field = scalar(spawner, L"DataTable", L"ObjectProperty", sizeof(UObject*),
                          spawner->GetClassPrivate()->GetPropertiesSize());
     if (!field || field->GetOwnerVariant().ToUObject() != native) return false;
@@ -76,10 +86,33 @@ bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view p
     auto* table_class = static_cast<UClass*>(find(L"/Script/Engine.DataTable"));
     if (!usable(source) || !usable(table_class) || !source->IsA(table_class)) return false;
     const auto table = source->GetPathName();
-    if (!butterfly_schedule(table) &&
-        table != L"/Game/MadeInAbyss/Core/AI/Spawner/DT_FrogSpawn3.DT_FrogSpawn3") return false;
+    if (conditional) {
+        if (table != L"/Game/MadeInAbyss/Core/AI/Spawner/DT_FrogSpawn_Quest020.DT_FrogSpawn_Quest020") return false;
+    } else if (!butterfly_schedule(table) &&
+               table != L"/Game/MadeInAbyss/Core/AI/Spawner/DT_FrogSpawn3.DT_FrogSpawn3") return false;
     auto* rows = static_cast<UDataTable*>(source)->GetRowStruct().Get();
     return usable(rows) && rows == find(L"/Script/MadeInAbyss.SpawnTableData");
+}
+
+bool ambient_table_spawner(UObject* spawner, UClass* native, std::wstring_view path) {
+    return path == SpawnTableBlueprint && stock_spawn_table(spawner, native, false);
+}
+
+/// Only the map owner runs IsConditionMatch and the quest death callback. An
+/// event notification is not permission to create an enemy or advance a quest.
+bool conditional_table_spawner(UObject* spawner) {
+    static const FName gated(L"BP_SpawnFromTable_H100930_C", FNAME_Add);
+    auto* type = spawner->GetClassPrivate();
+    if (type->GetNamePrivate() != gated || !spawner->HasAnyFlags(RF_WasLoaded) ||
+        spawner->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) ||
+        enemy_flag(spawner, L"bInvokeEvent") != true || enemy_flag(spawner, L"bEventBattle") != false) return false;
+    auto* parent = type->GetSuperClass();
+    const auto path = spawner->GetPathName();
+    return usable(parent) && parent->GetPathName() == SpawnTableBlueprint &&
+           type->GetPathName() == L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnFromTable_H100930.BP_SpawnFromTable_H100930_C" &&
+           path.starts_with(MapDirectory) &&
+           stock_spawner_placement(std::wstring_view(path).substr(MapDirectory.size())) == StockSpawnerPlacement::ambient &&
+           stock_spawn_table(spawner, parent->GetSuperClass(), true);
 }
 
 /// A simple spawner reserves three null supporter slots even for ordinary encounters.
@@ -125,9 +158,9 @@ bool ordinary_spawner_definition(UObject* spawner) {
     constexpr auto Simple = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C";
     constexpr auto Plant = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnBakuhaShokubutu.BP_SpawnBakuhaShokubutu_C";
     const bool standard = path == Simple && usable(native_simple) && base == native_simple;
-    const bool map08_plant = path == Plant && usable(native_simple) && usable(base) &&
-        base->GetPathName() == Simple && base->GetSuperClass() == native_simple && map08_vine_stopper_spawner(spawner);
-    if (!standard && !map08_plant) {
+    const bool plant = path == Plant && usable(native_simple) && usable(base) &&
+        base->GetPathName() == Simple && base->GetSuperClass() == native_simple && ambient_plant(spawner);
+    if (!standard && !plant) {
         return ambient_raid_spawner(spawner);
     }
     return simple_spawner_without_qte(spawner, native_simple);
@@ -165,14 +198,22 @@ struct SilkfangPlacement {
     const wchar_t* spawner;
 };
 constexpr SilkfangPlacement SilkfangPlacements[] = {
+    {L"/Game/MadeInAbyss/Maps/01/Map01.Map01",
+     L"/Game/MadeInAbyss/Maps/01/Enemies/M01_Enemies.M01_Enemies:PersistentLevel.Spawn_Gokouge"},
+    {L"/Game/MadeInAbyss/Maps/02/Map02.Map02",
+     L"/Game/MadeInAbyss/Maps/02/Enemies/M02_Enemies.M02_Enemies:PersistentLevel.Spawn_Gokouge"},
     {L"/Game/MadeInAbyss/Maps/03/Map03.Map03",
      L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Gokouge_A"},
     {L"/Game/MadeInAbyss/Maps/03/Map03.Map03",
      L"/Game/MadeInAbyss/Maps/03/Enemies/M03_Enemies.M03_Enemies:PersistentLevel.Spawn_Gokouge_B"},
     {L"/Game/MadeInAbyss/Maps/04/Map04.Map04",
      L"/Game/MadeInAbyss/Maps/04/Enemies/M04_Enemies.M04_Enemies:PersistentLevel.Spawn_Gokouge"},
+    {L"/Game/MadeInAbyss/Maps/06/Map06.Map06",
+     L"/Game/MadeInAbyss/Maps/06/Enemies/M06_Enemies.M06_Enemies:PersistentLevel.Spawn_Gokouge"},
     {L"/Game/MadeInAbyss/Maps/07/Map07.Map07",
      L"/Game/MadeInAbyss/Maps/07/Enemies/M07_Enemies.M07_Enemies:PersistentLevel.BP_SpawnGokouge"},
+    {L"/Game/MadeInAbyss/Maps/09/Map09.Map09",
+     L"/Game/MadeInAbyss/Maps/09/Enemies/M09_Enemies.M09_Enemies:PersistentLevel.Spawn_Gokouge_A"},
 };
 
 /// Identifies the exact cooked single-species encounter without inspecting its mutable spawn conditions.
@@ -224,6 +265,61 @@ bool spawner_tracks_enemy(UObject* spawner, AActor* actor) {
 }
 
 #include "bird_handoff.inc"
+#include "rope_raid_site.inc"
+
+// A slot is reserved before BeginPlay. Only the map simulator can bind an actual
+// stock resident to it, and only its authored raid placement goes over the wire.
+class EnemyGuestTargets;
+class RopeRaids {
+    using Slot = std::pair<PeerId, std::uint8_t>;
+    struct Entry {
+        RopeRaidSite spawn;
+        FWeakObjectPtr raid;
+        ULONGLONG due{}, started{};
+        bool committed{}, present{}, tried_saved_pose{}, reported{};
+    };
+    std::map<Slot, Entry> slots_;
+    FWeakObjectPtr source_, paused_;
+    ULONGLONG next_lookup_{};
+    float last_clock_{-1.f};
+
+    void release_tick() {
+        auto* actor = static_cast<AActor*>(paused_.Get());
+        if (usable(actor)) actor->SetActorTickEnabled(true);
+        paused_ = FWeakObjectPtr{};
+    }
+
+public:
+    Slot slot(UObject* site) const {
+        if (!slots_.empty() && usable(site) && site->HasAnyFlags(RF_Transient))
+            for (const auto& [id, row] : slots_) if (row.spawn.site() == site) return id;
+        return {};
+    }
+    PeerId rider(UObject* site) const { return slot(site).first; }
+    bool owns(UObject* site) const { return rider(site) != 0; }
+    bool pending(AActor* site) const {
+        const auto it = slots_.find(slot(site));
+        return it != slots_.end() && !it->second.committed && it->second.spawn.pending();
+    }
+    std::wstring placement(UObject* site) const {
+        const auto it = slots_.find(slot(site));
+        if (it == slots_.end()) return forest_handoff.placement(site);
+        auto* raid = it->second.raid.Get();
+        return usable(raid) ? raid->GetPathName() : std::wstring{};
+    }
+    void clear() {
+        for (auto& [id, row] : slots_) row.spawn.clear();
+        slots_.clear();
+        release_tick();
+        source_ = FWeakObjectPtr{};
+        next_lookup_ = 0;
+        last_clock_ = -1.f;
+    }
+    void update(AActor* player, UWorld* world, const LocalPlayer& local, PeerId self, float elapsed,
+                const std::vector<RemotePlayer>& peers, const EnemyGuestTargets& targets,
+                std::vector<EnemyRetryRecord>& survivors, bool roster_full, ULONGLONG now, GameBridge::Log log);
+};
+thread_local RopeRaids rope_raids;
 
 /// Finds only the native world creature's owner, excluding stock story or sequence actors.
 AActor* silkfang_enemy_spawner(AActor* actor, UWorld* world) {
@@ -275,6 +371,11 @@ bool specialized_resident(UObject* spawner, AActor* resident, UWorld* world) {
     const auto invoke = enemy_flag(spawner, L"bInvokeEvent");
     auto* type = spawner->GetClassPrivate();
     if (!invoke || !usable(type)) return false;
+    if (*invoke && conditional_table_spawner(spawner)) {
+        if (!enemy_has_no_qte(resident) || !spawner_tracks_enemy(spawner, resident)) return false;
+        const auto classes = spawn_classes(spawner);
+        return std::ranges::find(classes, resident->GetClassPrivate()) != classes.end();
+    }
     const auto enemy = resident->GetClassPrivate()->GetPathName();
     const auto kind = stock_resident_spawner(std::wstring_view(path).substr(MapDirectory.size()),
         stock_blueprint_package(type->GetPathName(), L"/Game/MadeInAbyss/Core/AI/Spawner/"),
@@ -303,7 +404,8 @@ bool specialized_resident(UObject* spawner, AActor* resident, UWorld* world) {
 
 /// Resident admission is deliberately separate from permission to execute the spawner.
 bool shared_resident_source(UObject* spawner, AActor* resident, UWorld* world) {
-    return ordinary_spawner(spawner, world) ||
+    return (rope_raids.owns(spawner) && spawner->GetWorld() == world && spawner_tracks_enemy(spawner, resident)) ||
+        ordinary_spawner(spawner, world) ||
         (resident->GetClassPrivate()->GetPathName() == ForestCorpseWeeperClass &&
             (forest_handoff.owns(spawner) || forest_corpse_weeper_spawner(spawner, world))) ||
         specialized_resident(spawner, resident, world);
@@ -372,10 +474,37 @@ bool silkfang_qte_in_progress(UObject* spawner) {
     return false;
 }
 
-/// Lets the guest pause the exact shared spawn without interrupting an in-progress local stock QTE.
-bool guest_paused_spawner(AActor* spawner, UWorld* world) {
-    return ordinary_spawner(spawner, world) ||
-           (shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner));
+constexpr auto KuongatariSpawner =
+    L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnPlayerIsInside.BP_SpawnPlayerIsInside_C";
+
+/// The infinite 1130 wave checks the local player. A viewer must not build a
+/// second population for the next handoff. This never authorizes a spawn.
+bool kuongatari_wave(AActor* site) {
+    static const FName wave(L"BP_SpawnPlayerIsInside_C", FNAME_Add);
+    auto* type = usable(site) ? site->GetClassPrivate() : nullptr;
+    if (!usable(type) || type->GetNamePrivate() != wave || type->GetPathName() != KuongatariSpawner ||
+        !site->HasAnyFlags(RF_WasLoaded) || site->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)))
+        return false;
+    const auto path = site->GetPathName();
+    if (!path.starts_with(MapDirectory) ||
+        stock_spawner_placement(std::wstring_view(path).substr(MapDirectory.size())) != StockSpawnerPlacement::ambient ||
+        enemy_flag(site, L"bInfiniteSpawn") != true || enemy_flag(site, L"bInvokeEvent") != true ||
+        enemy_flag(site, L"bEventBattle") != false) return false;
+    auto* base = type->GetSuperClass();
+    auto* native = find(L"/Script/MadeInAbyss.MIASpawnSimple");
+    return usable(base) && usable(native) && base->GetSuperClass() == native &&
+        base->GetPathName() == L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnSimple.BP_SpawnSimple_C" &&
+        spawns_only(site, L"/Game/MadeInAbyss/Enemies/1130Kuongatari/AI/BP_1130Kuongatari.BP_1130Kuongatari_C") &&
+        simple_spawner_without_qte(site, native);
+}
+
+/// The gate needs ordinary ticks for guest notices. Resident-only waves have
+/// no guest spawn requests and resume their original tick on authority change.
+bool guest_paused_spawner(AActor* spawner, UWorld* world, bool intercepting = false) {
+    if (kuongatari_wave(spawner) && placement_world(spawner) == world) return true;
+    return !intercepting && (ordinary_spawner(spawner, world) ||
+           (conditional_table_spawner(spawner) && placement_world(spawner) == world) ||
+           (shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner)));
 }
 
 constexpr std::wstring_view VineBinderClass =
@@ -1023,13 +1152,13 @@ class GuestEnemyView {
         }
     }
 
-    /// Stops ordinary spawners before inspecting any local enemies they already created.
-    bool update_spawners(AActor* player, UWorld* world) {
+    /// Pause eligible local sources before inspecting any residents they already created.
+    bool update_spawners(AActor* player, UWorld* world, bool intercepting) {
         std::unordered_set<AActor*> retained; // Native pointers live only for this game-thread sweep.
         retained.reserve(spawners_.size());
         std::erase_if(spawners_, [&](const SavedSpawner& saved) {
             auto* actor = static_cast<AActor*>(saved.actor.Get());
-            if (usable(actor) && guest_paused_spawner(actor, world)) {
+            if (usable(actor) && guest_paused_spawner(actor, world, intercepting)) {
                 if (actor->IsActorTickEnabled()) {
                     actor->SetActorTickEnabled(false);
                 }
@@ -1039,8 +1168,10 @@ class GuestEnemyView {
             restore_spawner(saved);
             return true;
         });
-        return for_each_stock_actor(player, world, L"/Script/MadeInAbyss.MIASpawnBase", [&](AActor* actor) {
-            if (retained.contains(actor) || !guest_paused_spawner(actor, world)) return;
+        const auto* type = intercepting ? KuongatariSpawner : L"/Script/MadeInAbyss.MIASpawnBase";
+        if (intercepting && !usable(find(type))) return true;
+        return for_each_stock_actor(player, world, type, [&](AActor* actor) {
+            if (retained.contains(actor) || !guest_paused_spawner(actor, world, intercepting)) return;
             const auto identity = enemy_identity(actor); // Uses the stock weak reference allocator.
             if (identity.Get() == actor) {
                 retained.insert(actor);
@@ -1259,11 +1390,8 @@ public:
         const bool first_scan = next_scan_ == 0;
         world_ = world;
         next_scan_ = now + 250;
-        if (intercepting_spawns) {
-            // A live gate blocks creation but lets stock spawner logic decide when to request it.
-            for (const auto& saved : spawners_) restore_spawner(saved);
-            spawners_.clear();
-        } else if (!update_spawners(player, world)) {
+        // A missing optional wave class must not wake other parked enemies.
+        if (!update_spawners(player, world, intercepting_spawns) && !intercepting_spawns) {
             clear();
             return;
         }

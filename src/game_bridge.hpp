@@ -52,6 +52,7 @@ public:
     bool title_menu_ready() const;
     /// Reads native button commands on the session owner thread.
     std::vector<MenuCommand> take_menu_commands();
+    void cover_guest_join(bool waiting);
     /// Queues an operation on a dedicated native server save.
     bool request_server_save(ServerSaveCommand command);
     /// Drops a queued world transition if the player leaves before it starts.
@@ -80,9 +81,10 @@ public:
         bool capture{}; ///< Collects the local simulator's native enemy view.
         bool operator==(const EnemyAuthority&) const = default;
     };
-    /// Queues an authenticated owner assignment and view while retaining legacy host combat routing.
+    /// Queues this map's authority, viewer snapshot and optional native handoff data.
     void publish_enemies(bool connected, EnemyAuthority authority, PeerId host, MapId host_map,
-                         const EnemyView& view, const EnemyView& restore_seed = {});
+                         const EnemyView& view, const EnemyView& restore_seed = {}, RopeSeed ropes = {},
+                         float raid_seconds = 0.f);
     /// Exchanges real local bullet hits and victim interruptions with the current enemy simulator.
     std::optional<BirdShot> exchange_bird_shots(MapId map, std::uint32_t generation, std::vector<BirdShot> accepted);
     /// Drains genuine local player and Party deaths before the network pump changes their map presence.
@@ -92,7 +94,7 @@ public:
     /// Forward projectile events and natural spawn requests for this map.
     void exchange_encounters(Session& session, MapId map);
     /// Drains the local guest's newly observed weapon contacts.
-    std::vector<EnemyHit> take_local_enemy_hits();
+    std::vector<EnemyHit> take_local_enemy_hits(EnemyAuthority* source = nullptr);
     /// Exchange authenticated contacts and feedback without holding the mailbox during session calls.
     void exchange_combat(Session& session);
     /// Transfers the authenticated PvP rule and strikes to the game thread.

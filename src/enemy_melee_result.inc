@@ -52,7 +52,7 @@ struct MeleeWeakPoints {
 
 /// Sweep only host components. A failed query or a miss cannot establish body damage.
 UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike, UObject* item, StockHitPoint& contact,
-                       const MeleeWeakPoints& weak_points, FName& hit_group, GameBridge::Log log) {
+                       const MeleeWeakPoints& weak_points, FName& hit_group, const EnemyMirror& mirror, GameBridge::Log log) {
     const auto reject = [log](const char* why) -> UObject* { if (log) log(why); return nullptr; };
     using V = std::array<float, 3>;
     const auto& p = strike.attacker;
@@ -64,15 +64,18 @@ UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike,
     if (!(reach > 0.f && reach <= 275.f)) return reject("Host melee sample exceeds reach.");
     if (!forward_melee_sample(p, d))
         return reject("Host melee weapon sample is behind the attacker.");
-    if (!stock_visibility(pawn, from, to, std::array{pawn, enemy}))
-        return reject("Host melee weapon sample is occluded.");
-
+    // The sphere center can already be underground when its leading edge
+    // touches a low animal. Test visibility to the actual host impact instead.
+    const std::array ignored{pawn, enemy, static_cast<AActor*>(item)};
     V begin = to;
+    bool sweep = false;
     if (strike.hit.prior) {
         const auto& a = *strike.hit.prior;
         begin = {p.x + a[0], p.y + a[1], p.z + a[2]};
-        if (!stock_visibility(pawn, from, begin, std::array{pawn, enemy}) ||
-            !stock_visibility(pawn, begin, to, std::array{pawn, enemy})) return reject("Host melee sweep was obstructed.");
+        // Only the optional sweep needs a clear previous sample. A pick can
+        // leave terrain before its visible endpoint touches a low enemy.
+        sweep = stock_visibility(pawn, from, begin, ignored);
+        if (!sweep && log) log("Host discarded an obstructed melee sweep and checked the endpoint only.");
     }
     auto* mesh = object_field(enemy, L"Mesh");
     auto* prim = weak_points.primitive;
@@ -82,6 +85,10 @@ UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike,
     const auto radius = stock_attack_radius(sphere);
     auto* query = function(L"/Script/Engine.PrimitiveComponent:K2_SphereTraceComponent", 11, 512);
     if (!radius) return reject("Host melee attack sphere has no positive scaled radius.");
+    const auto visible = [&](const V& q) {
+        return std::hypot(q[0]-p.x,q[1]-p.y,q[2]-p.z) <= 275.f + *radius &&
+               stock_visibility(pawn, from, q, ignored);
+    };
     if (log) log(sphere == object_field(item, L"BoundingSphereComponent") ?
         "Host melee checked the general stock bound." : "Host melee checked the authored attack sphere.");
     if (!usable(prim) || !usable(hit) || !query || query->GetOuterPrivate() != prim || !weak_points.mode) return reject("Host melee component trace functions unavailable.");
@@ -122,7 +129,7 @@ UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike,
         alignas(16) std::array<std::byte, 512> frame{};
         if (!weak_points.query_enabled(body)) return;
         ++queried;
-        if (strike.hit.prior) {
+        if (sweep) {
             *start->ContainerPtrToValuePtr<V>(frame.data()) = begin;
             *end->ContainerPtrToValuePtr<V>(frame.data()) = to;
             *extent->ContainerPtrToValuePtr<float>(frame.data()) = *radius;
@@ -135,7 +142,7 @@ UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike,
                 const auto v = *normal->ContainerPtrToValuePtr<V>(fields);
                 const float length = std::hypot(v[0], v[1], v[2]);
                 if (t >= 0.f && t <= 1.f && t < first && length > .5f && length < 1.5f &&
-                    std::hypot(q[0]-p.x, q[1]-p.y, q[2]-p.z) <= 275.f + *radius) {
+                    visible(q) && stock_visibility(pawn, begin, q, ignored)) {
                     first = t;
                     contact = {q, v, *bone->ContainerPtrToValuePtr<FName>(frame.data()), body};
                     return;
@@ -149,6 +156,7 @@ UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike,
         V v{to[0]-q[0], to[1]-q[1], to[2]-q[2]};
         float length = std::hypot(v[0], v[1], v[2]);
         if (!(length <= *radius)) return;
+        if (!visible(q)) return;
         if (length < .01f) {
             v = {from[0]-q[0], from[1]-q[1], from[2]-q[2]};
             length = std::hypot(v[0], v[1], v[2]);
@@ -159,14 +167,36 @@ UObject* contact_shape(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike,
         contact = {q, v, measured->bone, body};
     };
     trace(mesh); // The ordinary body wins a tie.
-    if (first > 0.f && (strike.hit.prior || first > 1.f)) {
+    if (first > 0.f && (sweep || first > 1.f)) {
         weak_points.visit(enemy, nullptr, [&](UObject* part, FName group) {
             trace(part);
             if (contact.shape == part) hit_group = group;
-            return first <= 0.f || (!strike.hit.prior && first <= 1.f);
+            return first <= 0.f || (!sweep && first <= 1.f);
         });
     }
     if (first <= 1.f) return contact.shape;
+    // On a miss only, translate the sample by the host's measured displacement.
+    // Require an actual physics body at the original radius and a clear path at
+    // both positions. Never award a weak point or move the live enemy here.
+    if (mesh && mesh->GetOuterPrivate() == enemy && weak_points.query_enabled(mesh)) {
+        if (const auto prior = mirror.recent_melee_origin(enemy, strike.hit.enemy)) {
+            const auto at = actor_pose(enemy);
+            const V delta{at.x-prior->x, at.y-prior->y, at.z-prior->z};
+            const V adjusted{to[0]+delta[0], to[1]+delta[1], to[2]+delta[2]};
+            if (const auto body = nearest_stock_body(mesh, adjusted, *radius)) {
+                const auto& q = body->point;
+                const V old{q[0]-delta[0], q[1]-delta[1], q[2]-delta[2]};
+                const float length = std::hypot(from[0]-q[0],from[1]-q[1],from[2]-q[2]);
+                if (length > .01f && visible(old) && visible(q) && stock_visibility(pawn, old, q, ignored)) {
+                    contact = *body;
+                    contact.shape = mesh;
+                    for (unsigned axis=0; axis<3; ++axis) contact.normal[axis] = (from[axis]-q[axis])/length;
+                    if (log) log("Host confirmed a moving body against its recent position.");
+                    return mesh;
+                }
+            }
+        }
+    }
     if (!queried) return reject("Host melee found no query-enabled owned collision component.");
     return reject(returned ? "Host melee rejected a trace with invalid impact data." : "Host melee missed every eligible component.");
 }
@@ -240,13 +270,66 @@ AActor* guest_melee_causer(AActor* pawn, UObject* item, const StockHitPoint& con
     });
 }
 
+/// A sequence pawn starts with local equipment. The host has already identified
+/// the guest's stock weapon from their admitted mesh and matching attack clip.
+/// Change only the private pawn's hand. The real player's gear and bag stay intact.
+bool EnemyGuestTargets::prepare_melee_hand(AActor* pawn, const GuestEnemyHit& strike, ULONGLONG now, ULONGLONG expires) {
+    if (!usable(pawn) || !pawn->HasAnyFlags(RF_Transient) || now >= expires ||
+        (strike.machete ? strike.item < 4403 || strike.item > 4409 : !mining_pick(strike.item))) return false;
+    const auto it = std::ranges::find(leases_, strike.peer, &Lease::guest_);
+    if (it == leases_.end()) return false;
+    auto* host = static_cast<AActor*>(it->host_.Get());
+    auto* manager = holding_manager(pawn);
+    const auto owned = [&] {
+        const auto target = it->active_target();
+        return target && target->pawn == pawn && target->map == strike.map && target->appearance == strike.appearance &&
+               it->host_.Get() == host && host != pawn && usable(host) && usable(manager) &&
+               manager->GetOuterPrivate() == pawn && object_field(pawn, L"HoldingItemManagerComponent") == manager &&
+               Lease::hide_owned_items(pawn, host);
+    };
+    if (!owned()) return false;
+    const auto held = checkpoint_native::held_item_id(pawn);
+    if (!held) return false;
+    const auto correct_actor = [&] {
+        auto* item = object_field(manager, L"CurrentHoldingItem");
+        return item && object_field(item, L"Owner") == pawn &&
+               checkpoint_native::hand_id(item, L"/Script/MadeInAbyss.MIAHoldingItemBase:GetItemId") == strike.item;
+    };
+    if (*held != strike.item || !correct_actor()) {
+        if (now < it->equip_until_ || !Lease::independent_storage(pawn, host, true)) return false;
+        auto* mesh = object_field(manager, L"TargetSkeletalMeshComp");
+        // A sequence pawn may have a private manager but no attachment mesh.
+        // ChangeHoldingItem cannot create its first weapon until this is bound.
+        if (!mesh) {
+            mesh = object_field(pawn, L"Mesh");
+            if (!mesh || mesh->GetOuterPrivate() != pawn || !menu_ui::is_a(mesh, MeshComponentClass) ||
+                !menu_ui::set(manager, L"/Script/MadeInAbyss.MIAHoldingItemManagerComponent:SetTargetSkeletalMeshComponent",
+                              L"MeshComp", L"ObjectProperty", mesh) || !owned() ||
+                object_field(manager, L"TargetSkeletalMeshComp") != mesh) return false;
+            if (it->log_) it->log_("Host bound the guest combat pawn's private weapon mesh.");
+        }
+        if (mesh->GetOuterPrivate() != pawn) return false;
+        it->equip_until_ = expires;
+        if (it->log_) {
+            char line[128]{};
+            std::snprintf(line, sizeof(line), "Host syncing guest melee hand from %d to %u for enemy %u.",
+                          *held, static_cast<unsigned>(strike.item), strike.hit.enemy);
+            it->log_(line);
+        }
+        const bool changed = checkpoint_native::change_hand(pawn, strike.item);
+        // Attachment callbacks can retire the pawn or complete on a later tick.
+        if (!owned() || !changed || !correct_actor()) return false;
+    }
+    it->equip_until_ = 0;
+    return true;
+}
+
 /// The ordinary guest path uses one stock calculation and one point-damage call.
-bool apply_enemy_hit(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike, StockHitPoint& contact, GameBridge::Log log) {
+bool apply_enemy_hit(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike, StockHitPoint& contact, const EnemyMirror& mirror, GameBridge::Log log) {
     const auto reject = [log](const char* why) { if (log) log(why); return false; };
     if (!usable(enemy)) return false;
     const bool ordinary = ordinary_enemy_damage_target(enemy);
-    if (!pawn) return ordinary && stock_man_toyer(enemy) &&
-        apply_stock_point_damage(enemy, nullptr, nullptr, strike.attacker, strike.damage, &contact);
+    if (!pawn) return false;
     auto* world = enemy->GetWorld();
     if (!usable(world) || !usable(pawn) || enemy == pawn || pawn->GetWorld() != world ||
         pawn->GetClassPrivate()->GetPathName() != L"/Game/MadeInAbyss/Maps/Sequence/Common/BP_Player_Seq.BP_Player_Seq_C" ||
@@ -273,7 +356,7 @@ bool apply_enemy_hit(AActor* enemy, AActor* pawn, const GuestEnemyHit& strike, S
     if (!result) return reject("Host melee calculator result field unavailable.");
     const MeleeWeakPoints weak_points;
     FName hit_group{};
-    auto* shape = contact_shape(enemy, pawn, strike, item, contact, weak_points, hit_group, log);
+    auto* shape = contact_shape(enemy, pawn, strike, item, contact, weak_points, hit_group, mirror, log);
     if (!shape) return false;
     alignas(16) std::array<std::byte,128> args{};
     const auto put=[&](const wchar_t* name,UObject* obj){

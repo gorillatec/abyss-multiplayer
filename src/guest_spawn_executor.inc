@@ -172,7 +172,7 @@ std::atomic<bool> gate_installed{};
 std::mutex gate_install_mutex; // Coordinates original-byte and owned-patch checks with installation.
 std::atomic<std::uint64_t> notice_generation{}; // Invalidates game-thread notices on role changes.
 
-/// A suppressed queue stays in stock memory, so send its placement only once per world visit.
+/// A suppressed queue stays in stock memory. Latch it for the current territory visit.
 struct NoticeSlot {
     NativeGuestSpawnNotice notice{};
     FWeakObjectPtr source{}; // The exact authored placement until local territory confirms the encounter.
@@ -344,7 +344,7 @@ std::uint64_t placement_key(std::wstring_view path) {
 
 /// Queues the placement, never its actor pointer, class, or location.
 void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
-    if (!cooked_spawn_placement(spawner) || native_butterfly_population(spawner)) return;
+    if (!cooked_spawn_placement(spawner)) return;
     auto* world = placement_world(spawner);
     if (!usable(world)) return;
     const auto path = spawner->GetPathName();
@@ -364,7 +364,6 @@ void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
         slot = notices.begin() + notice_count++;
         *slot = NoticeSlot{{level, key}};
     }
-    if (slot->latched) return;
     if (slot->source.Get() == spawner) {
         if (!require_native_ready) slot->needs_ready = false; // Reconciliation saw a real stock creation.
         return;
@@ -377,6 +376,7 @@ void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
     }
     const auto identity = enemy_identity(spawner);
     if (identity.Get() != spawner) return;
+    slot->latched = false;
     slot->source = identity;
     slot->needs_ready = require_native_ready;
     slot->next_territory = 0;
@@ -410,12 +410,25 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
     const auto policy = gate_policy.load();
     const unsigned role = static_cast<unsigned>(policy & 3);
     if (!original) return false; // The native patch is never published before this pointer.
+    // Managed sites consume exactly one explicit host permit. BeginPlay and
+    // stock wake timers cannot spend a milestone or replay a retired resident.
+    if (spawner && rope_raids.owns(spawner) && (role != HostRole || (policy >> 2) != GetCurrentThreadId() ||
+        restore || running_spawner != spawner || !allow_one_spawn)) return false;
     if (role && (policy >> 2) == GetCurrentThreadId()) {
-        if (role == HostRole && !restore && spawner && running_spawner == spawner && allow_one_spawn) {
-            allow_one_spawn = false;
+        if (role == HostRole) {
+            // Ordinary owner ticks (including solo play) already passed stock admission.
+            // Restrict only a guest-requested replay, which consumes exactly one queue row.
+            if (running_spawner && running_spawner == spawner) {
+                if (restore || !allow_one_spawn) return false;
+                allow_one_spawn = false;
+            }
             return original(spawner, restore);
         }
         try {
+            // A pending timer can run even when the viewer paused this placement's
+            // tick. Keep the original queue intact for its next native owner.
+            if (role == GuestRole && cooked_spawn_placement(spawner) &&
+                (kuongatari_wave(spawner) || conditional_table_spawner(spawner))) return false;
             auto* world = usable(spawner) ? spawner->GetWorld() : nullptr;
             if (usable(world)) {
                 /// The exact Deep Silkfang remains a stock encounter on the host alone.
@@ -426,8 +439,6 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
                 if (package.starts_with(MapDirectory) && travel_level(package) && ordinary_spawner(spawner, world)) {
-                    // Let the map owner run its own table timers. Viewers still suppress duplicate AI.
-                    if (role == HostRole && native_butterfly_population(spawner)) return original(spawner, restore);
                     if (role == GuestRole && !restore) record_spawn_notice(spawner, /*require_native_ready=*/true);
                     return false;
                 }
@@ -544,17 +555,21 @@ public:
         call_ = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);
         if (!call_) return;
         const auto size = call_->GetParmsSize();
-        if (!scalar(call_, L"Offset", L"FloatProperty", sizeof(float), size)) return;
+        offset_ = scalar(call_, L"Offset", L"FloatProperty", sizeof(float), size);
+        if (!offset_) return;
         point_ = scalar(call_, L"TargetLocation", L"StructProperty", 3 * sizeof(float), size);
         result_ = static_cast<FBoolProperty*>(scalar(call_, L"ReturnValue", L"BoolProperty", 1, size));
     }
 
+    bool ready() const { return point_ && offset_ && result_; }
+
     /// The game's own territory shape and radius decide whether each position qualifies.
-    bool contains(AActor* spawner, const Pose& pose) const {
-        if (!point_ || !result_ || !finite(pose) || !spawner ||
+    bool contains(AActor* spawner, const Pose& pose, float offset = 0.f) const {
+        if (!ready() || !finite(pose) || !spawner ||
             !spawner->IsA(static_cast<UClass*>(call_->GetOuterPrivate()))) return false;
-        alignas(16) std::array<std::byte, 32> frame{}; // Keep the stock zero offset on each invocation.
+        alignas(16) std::array<std::byte, 32> frame{};
         *point_->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {pose.x, pose.y, pose.z};
+        *offset_->ContainerPtrToValuePtr<float>(frame.data()) = offset;
         spawner->ProcessEvent(call_, frame.data());
         return result_->GetPropertyValueInContainer(frame.data());
     }
@@ -562,6 +577,7 @@ public:
 private:
     UFunction* call_{};
     FProperty* point_{};
+    FProperty* offset_{};
     FBoolProperty* result_{};
 };
 
@@ -597,37 +613,38 @@ void notice_existing_guest_spawn(AActor* actor) {
     if (gate_policy.load() != guest_policy || !usable(actor)) return;
     auto* world = actor->GetWorld();
     auto* source = authoritative_spawn_source(actor, world);
-    if (source && !forest_corpse_weeper_spawner(source, world)) record_spawn_notice(source);
+    if (source && !kuongatari_wave(source) && !conditional_table_spawner(source) &&
+        !forest_corpse_weeper_spawner(source, world)) record_spawn_notice(source);
 }
 
 /// Reports a pending stock attempt once the possessed guest actually enters its native territory.
-std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices(const Pose& pose) {
+template<class Enqueue>
+void collect_guest_spawn_notices(const Pose& pose, Enqueue enqueue) {
     using namespace guest_spawn_native;
     refresh_notice_generation();
     const auto guest_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | GuestRole;
     const auto now = game_time_ms();
-    if (gate_policy.load() != guest_policy || !notice_count || now < next_notice_scan) return {};
+    if (gate_policy.load() != guest_policy || !notice_count || now < next_notice_scan) return;
     next_notice_scan = now + 50;
-    std::vector<NativeGuestSpawnNotice> pending;
-    std::optional<StockSpawnTerritory> territory; // Latched notices need no reflected call.
+    std::size_t accepted{};
+    std::optional<StockSpawnTerritory> territory;
     constexpr std::size_t DrainLimit = 4;
     constexpr std::size_t TerritoryBudget = 8;
     for (std::size_t scanned = 0, checked = 0;
-         scanned < notice_count && checked < TerritoryBudget && pending.size() < DrainLimit; ++scanned) {
+         scanned < notice_count && checked < TerritoryBudget && accepted < DrainLimit; ++scanned) {
         auto& entry = notices[notice_cursor++ % notice_count];
-        if (entry.latched || now < entry.next_territory) continue;
+        if (now < entry.next_territory) continue;
         auto* source = static_cast<AActor*>(entry.source.Get());
         if (!usable(source) || placement_world(source) != notice_world) continue;
         ++checked;
-        entry.next_territory = now + 200;
+        entry.next_territory = now + (entry.latched ? 500 : 200);
         if (!territory) territory.emplace();
-        if (!territory->contains(source, pose) ||
-            (entry.needs_ready && !natural_spawn_ready(source))) continue;
-        pending.push_back(entry.notice);
+        if (!territory->contains(source, pose)) { entry.latched = false; continue; }
+        if (entry.latched || (entry.needs_ready && !natural_spawn_ready(source))) continue;
+        if (!enqueue(entry.notice)) break; // A full mailbox leaves the notice eligible.
         entry.latched = true;
-        entry.source = FWeakObjectPtr{};
+        ++accepted;
     }
-    return pending;
 }
 
 /// Drops callbacks accumulated for a world the game thread has already left.
@@ -635,7 +652,7 @@ void discard_guest_spawn_notices() {
     guest_spawn_native::clear_notices();
 }
 
-/// May run on the network pump before enabling the stock host suppression policy.
+/// May run on the network pump before enabling map-owner execution.
 bool guest_spawn_executor_ready() {
     using namespace guest_spawn_native;
     if (!gate_installed.load()) return false;
@@ -644,6 +661,13 @@ bool guest_spawn_executor_ready() {
     gate_installed.store(false);
     gate_policy.store(0);
     return false;
+}
+
+/// Registration precedes FinishSpawningActor, which may immediately try a spawn.
+bool rope_raid_authorized(AActor* site) {
+    using namespace guest_spawn_native;
+    return gate_policy.load() == ((static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole) &&
+           rope_raids.owns(site) && guest_spawn_executor_ready();
 }
 
 /// Reads only a current stock queue on the game thread.
@@ -676,7 +700,7 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
     const auto& executor = verified_executor();
     const auto host_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole;
     const auto policy = gate_policy.load();
-    // A delegated owner can resume an existing exact-stock queue while its ordinary gate is inactive.
+    // Only an already validated retry may precede publication of the map role.
     if (running_spawner || (policy != host_policy && (retry_class.empty() || policy != 0)) ||
         !guest_spawn_executor_ready()) return false;
     const auto before = state(spawner);
@@ -686,7 +710,13 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
         selected = survivor_index(spawner, before, retry_class);
         if (!selected) return false;
     }
-    if (silkfang) {
+    const bool managed = rope_raids.owns(spawner);
+    if (managed) {
+        if (policy != host_policy || silkfang || !retry_class.empty() || !rope_raids.pending(spawner) ||
+            before.queue->Num() != 1 || before.spawned->Num() || !before.classes || before.classes->Num() != 1 ||
+            before.size_count != 1 || !RopeRaidSite::eligible(spawner, before.world,
+                *static_cast<UClass* const*>(before.classes->GetData()))) return false;
+    } else if (silkfang) {
         if (before.spawned->Num() != 0 || !shared_silkfang_spawner(spawner, before.world) ||
             silkfang_qte_in_progress(spawner)) return false;
     } else if (!ordinary_spawner(spawner, before.world) &&
@@ -701,19 +731,19 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
     auto* item = spawner->GetObjectItem();
     auto* readiness = reinterpret_cast<std::uint8_t*>(spawner) + ReadyOffset;
     MEMORY_BASIC_INFORMATION field_page{};
+    const bool stock_ready = silkfang || !retry_class.empty() || native_butterfly_population(spawner);
     if (identity.Get() != spawner || !item || placement_world(spawner) != before.world ||
         VirtualQuery(readiness, &field_page, sizeof(field_page)) != sizeof(field_page) ||
         field_page.State != MEM_COMMIT || (field_page.Protect & PAGE_GUARD) ||
         (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1 ||
-        ((silkfang || !retry_class.empty()) && !*readiness) || gate_policy.load() != policy) return false;
+        (stock_ready && !*readiness) || gate_policy.load() != policy) return false;
     const auto queued = before.queue->Num();
     const auto live = before.spawned->Num();
     {
-        const bool stock_ready = silkfang || !retry_class.empty();
         const ReadyLease restore{spawner, identity, item, stock_ready ? nullptr : readiness, *readiness};
         running_spawner = spawner;
         allow_one_spawn = true;
-        if (!stock_ready) *readiness = 1; // Handoffs and Silkfang keep the authored readiness checks.
+        if (!stock_ready) *readiness = 1; // Retain native readiness for handoffs, butterflies and Silkfang.
         const auto execute = reinterpret_cast<Execute>(executor.entry);
         // Only the rolled class can differ across machines. Keep the stock placement,
         // timers and population limit. Never create a queue record or change the class table.
@@ -727,6 +757,9 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
     }
     if (identity.Get() != spawner || !usable(spawner) || placement_world(spawner) != before.world ||
         before.queue->Num() != queued - 1 || before.spawned->Num() != live + 1 || !before.spawned->GetData()) return false;
+    // Observing the newly occupied slot latches it spent, even if later
+    // ownership validation fails or the stock game removes the actor.
+    if (managed && rope_raids.pending(spawner)) return false;
     auto* actor = static_cast<AActor**>(before.spawned->GetData())[live];
     return usable(actor) && actor->GetWorld() == before.world && authoritative_spawn_source(actor, before.world) == spawner &&
         (retry_class.empty() || actor->GetClassPrivate()->GetPathName() == retry_class);

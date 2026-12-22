@@ -21,6 +21,7 @@ bool prevent_character_base(UObject* component) {
 
 /// Keeps one query-only player capsule at the remote pawn's raw network position.
 struct RemotePlayerCollision {
+    friend class BambooTraps; // Check the authored pressure plate's query mode.
     friend class BirdRagdoll; // The cosmetic corpse uses the same checked native collision setters.
     friend class EnemyProjectileCapture;
 private:

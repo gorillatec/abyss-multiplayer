@@ -40,6 +40,8 @@ void Session::receive_scene_cue(PeerId sender, const std::uint8_t* bytes, std::s
     if (!reader.scalar(cue.position.x, CoordinateLimit) || !reader.scalar(cue.position.y, CoordinateLimit) ||
         !reader.scalar(cue.position.z, CoordinateLimit)) return;
     if (cue.kind == SceneCueKind::mine && (!reader.read(cue.node) || !reader.read(cue.stage))) return;
+    if (cue.kind == SceneCueKind::pollen && !reader.read(cue.stage)) return;
+    if (cue.kind == SceneCueKind::bamboo && (!reader.read(cue.placement) || !reader.read(cue.stage))) return;
     if (cue.kind == SceneCueKind::spinner && (!reader.read(cue.enemy) || !reader.read(cue.stage) ||
         (!cue.stage && !reader.scalar(cue.position.yaw, YawLimit)))) return;
     if (reader.empty()) route_scene_cue(*source, cue);
@@ -48,7 +50,10 @@ void Session::receive_scene_cue(PeerId sender, const std::uint8_t* bytes, std::s
 bool Session::route_scene_cue(Presence& source, const SceneCue& cue) {
     if (source.map != cue.map || !newer_epoch(cue.serial, source.last_cue) || !valid_sample(cue.position) ||
         (cue.kind != SceneCueKind::roar && cue.kind != SceneCueKind::blast &&
-         cue.kind != SceneCueKind::mine && cue.kind != SceneCueKind::spinner)) return false;
+         cue.kind != SceneCueKind::mine && cue.kind != SceneCueKind::spinner && cue.kind != SceneCueKind::pollen &&
+         cue.kind != SceneCueKind::bamboo)) return false;
+    if (cue.kind == SceneCueKind::bamboo && (!cue.placement || cue.stage > 2)) return false;
+    if (cue.kind == SceneCueKind::pollen && cue.stage >= 6) return false;
     const bool mining = cue.kind == SceneCueKind::mine;
     if (mining && (!cue.node || cue.node >= GlassRockIndexBit || !cue.stage || cue.stage > 8)) return false;
     const bool host = role_ == SessionRole::host;
@@ -97,6 +102,11 @@ bool Session::route_scene_cue(Presence& source, const SceneCue& cue) {
             append(bytes, cue.enemy);
             append(bytes, cue.stage);
             if (!cue.stage) append_scalar(bytes, cue.position.yaw);
+        } else if (cue.kind == SceneCueKind::pollen) {
+            append(bytes, cue.stage);
+        } else if (cue.kind == SceneCueKind::bamboo) {
+            append(bytes, cue.placement);
+            append(bytes, cue.stage);
         } else if (mining) {
             append(bytes, cue.node);
             append(bytes, cue.stage);

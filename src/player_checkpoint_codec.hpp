@@ -24,6 +24,7 @@ inline bool valid_player_details(const PlayerCheckpoint& point) {
         }
     }
     if (const auto& live = point.live) {
+        if (live->rope_anchor > 1024 || (live->rope_anchor && !(live->flags & PlayerLiveCheckpoint::Climbing))) return false;
         const auto poison = live->conditions & 7u; // Three exclusive stock poison tiers.
         if ((live->flags & ~3u) || (live->conditions & ~63u) || (poison && (poison & (poison - 1)))) return false;
         for (std::size_t index = 0; index < live->timers.size(); ++index) {
@@ -97,6 +98,7 @@ inline std::vector<std::uint8_t> encode_player_details(const PlayerCheckpoint& p
         bytes.push_back(live->flags);
         bytes.push_back(live->conditions);
         for (const auto time : live->timers) write(bytes, time);
+        if (live->rope_anchor) write(bytes, live->rope_anchor);
     }
     return bytes;
 }
@@ -131,6 +133,7 @@ inline bool decode_player_details(const std::uint8_t* bytes, std::size_t size, P
         live.conditions = *reader.current++;
         reader.remaining -= 2;
         for (auto& time : live.timers) if (!reader.read(time)) return false;
+        if (reader.remaining && (!reader.read(live.rope_anchor) || !live.rope_anchor)) return false;
         fields.live = live;
     }
     if (reader.remaining || !valid_player_details(fields)) return false;

@@ -11,7 +11,7 @@ struct EnemyRetryRecord {
     std::wstring placement; ///< Exact cooked spawner path, including its streamed level.
     std::wstring enemy_class; ///< Exact stock Blueprint, including variants sharing the same mesh.
     bool original_present{}; ///< A surviving native pawn keeps its claim even while hidden.
-    bool imported{}; ///< An incoming placement is a private binding candidate until a live pawn claims it.
+    bool imported{}; ///< The previous simulator supplied this living resident.
 };
 
 /// Only an exact, locally available class with a corresponding size row can replace a survivor.
@@ -31,14 +31,18 @@ std::optional<std::uint8_t> retry_spawn_index(int classes, int sizes, std::uint8
 /// A local death has a short display grace. Keep the saved records for later native binding.
 inline void retain_pending_enemies(EnemyView& view, EnemyView& pending,
                                    const std::vector<EnemyRetryRecord>& survivors, std::size_t reserved,
-                                   bool respawn_grace = true) {
+                                   bool respawn_grace = true, bool transfer_grace = false) {
     pending.map = view.map;
     pending.enemies.clear();
     if (!respawn_grace) return;
     for (const auto& row : survivors) {
         if (view.enemies.size() + reserved >= MaxSharedEnemies) break;
-        if (row.imported || row.original_present || !row.enemy.id || !(row.enemy.health.current > 0) ||
-            row.enemy.mesh == StockMothMesh) continue;
+        if (row.original_present || !row.enemy.id || !(row.enemy.health.current > 0)) continue;
+        // Bridge only the first streaming scans. Never invent a butterfly for a
+        // table roll, and never displace an already rebound native resident.
+        if (row.imported && (!transfer_grace || !row.enemy.spawn_anchor)) continue;
+        if (row.enemy.mesh == StockMothMesh && (!transfer_grace || !row.enemy.spawn_anchor ||
+            row.enemy.spawn_anchor->placement.find("SpawnRaid_Chou") == std::string::npos)) continue;
         view.enemies.push_back(row.enemy);
         pending.enemies.push_back(row.enemy);
     }
@@ -57,11 +61,13 @@ inline Pose enemy_retry_origin(const Pose& anchor, const Pose& anchor_mesh, cons
 /// Matches one replacement to an unclaimed survivor from the same placement and stock class.
 inline std::optional<std::size_t> nearest_retry_enemy(const std::vector<EnemyRetryRecord>& records,
     std::wstring_view placement, std::wstring_view enemy_class, const Pose& position,
-    std::string_view mesh = {}, MothVariant variant = {}) {
+    std::string_view mesh = {}, MothVariant variant = {}, PeerId rider = 0, std::uint8_t slot = 0) {
     std::optional<std::size_t> best;
     float nearest = std::numeric_limits<float>::infinity();
     for (std::size_t i = 0; i < records.size(); ++i) {
         const auto& row = records[i];
+        const auto* anchor = row.enemy.spawn_anchor.get();
+        if (rider != (anchor ? anchor->raid_rider : 0) || slot != (anchor ? anchor->raid_slot : 0)) continue;
         if (row.original_present || !row.enemy.id || !(row.enemy.health.current > 0) ||
             row.placement != placement || row.enemy_class != enemy_class ||
             (!mesh.empty() && (row.enemy.mesh != mesh || row.enemy.moth_variant != variant))) continue;

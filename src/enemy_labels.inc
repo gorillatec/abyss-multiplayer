@@ -67,15 +67,19 @@ struct BoxSite {
 
 /// MIASpawnBase territory fields from the random/exclusive M##_Enemies placements.
 constexpr RadialSite RandomSites[] = {
+    {0xb71916f2e59ca671ull, 1, 1070, {1783, 276, 1168.7198f}, 1000, 400}, // Spawn_Gokouge
+    {0x921481694d51d5e0ull, 2, 1070, {2195, -1075, -384.89966f}, 1000, 400}, // Spawn_Gokouge
     {0x7f03c6709eebe3dfull, 3, 1070, {-10, 0, 0.110260002f}, 1200, 200}, // Spawn_Gokouge_A
     {0x7f03c7709eebe592ull, 3, 1070, {-180, 2530, 15.5704956f}, 1100, 400}, // Spawn_Gokouge_B
     {0x5599c9e2a2df13caull, 4, 1070, {1775, 1410, 1217.2699f}, 1000, 400}, // Spawn_Gokouge
     {0x75b8d08676525f74ull, 6, 1020, {-280, -280, 329.59668f}, 1400, 500}, // Spawn_Zarigani_1
+    {0x1360d9b9c130664cull, 6, 1070, {4420, 2500, 808.8085f}, 1200, 400}, // Spawn_Gokouge
     {0x971325fd6673d939ull, 7, 1070, {4010, -410, -329.88974f}, 1100, 500}, // BP_SpawnGokouge
     {0x2202c37960576b01ull, 7, 1020, {667.268066f, 1.62804413f, 3309.59668f}, 2300, 500}, // Spawn_Zarigani_A
     {0x9b284ee1047b798aull, 8, 1110, {-8208.99023f, -1041.6853f, 3976.0459f}, 1600, 400}, // Spawn_Benikuchinawa_A
     {0x9b284de1047b77d7ull, 8, 1110, {-1789.13306f, 3284.51978f, -70}, 1600, 800}, // Spawn_Benikuchinawa_B
     {0x9b284ce1047b7624ull, 8, 1110, {-841.709839f, 195, -69.9997559f}, 1600, 800}, // Spawn_Benikuchinawa_C
+    {0xeefe8dec4a74a689ull, 9, 1070, {-2715, 1445, 1295.5706f}, 1000, 400}, // Spawn_Gokouge_A
     {0x0c3e65914697732dull, 10, 1100, {-1657.05273f, 1546.72681f, 45.0789185f}, 1200, 1000}, // Spawn_Nakikabane_A
     {0x0c3e629146976e14ull, 10, 1100, {-110.257256f, -2684.34912f, -98.7889404f}, 1700, 1200}, // Spawn_Nakikabane_B
     {0xf1615b604ff00b84ull, 11, 1100, {-1100.25732f, -4354.34912f, 90}, 1800, 1200}, // Spawn_Nakikabane_A

@@ -79,6 +79,8 @@ public:
 
     /// Loads the host's PvP preference across sessions and campaigns.
     bool pvp_enabled() const noexcept;
+    RopeRegistry load_ropes() const;
+    bool save_ropes(const RopeRegistry& placements) const;
 
     /// Stores the host preference before changing the running session.
     bool save_pvp(bool enabled) const noexcept;

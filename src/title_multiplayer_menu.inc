@@ -1,3 +1,47 @@
+namespace menu_ui {
+
+/// The opening animation can put a stock row beneath a stationary mouse. Let the
+/// first real pointer move, click or navigation key take over from the default.
+struct OpeningChoice {
+    std::optional<std::array<float, 2>> pointer;
+    bool pending{};
+
+    void start(UObject* player) {
+        pointer = pointer_position(player);
+        pending = true;
+    }
+
+    bool stationary(UObject* player) {
+        if (!pending && !pointer) return false;
+        const auto now = pointer_position(player);
+        if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && (pointer ? pointer == now : pending)) return true;
+        *this = {};
+        return false;
+    }
+
+    // Both cooked panels start at -1. SetListFocus resolves the physical plate after filtering.
+    static int stock_plate(UObject* panel) {
+        auto* index = panel ? scalar(panel, L"OldIndex", L"IntProperty", sizeof(int),
+                                     panel->GetClassPrivate()->GetPropertiesSize()) : nullptr;
+        return index ? *index->ContainerPtrToValuePtr<int>(panel) : -1;
+    }
+
+    bool take(UObject* player, UObject* layout, UObject* button) {
+        auto* cursor = object_field(layout, L"ListCursor");
+        const auto index = cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex");
+        if (index < 0 || index >= cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListSize")) return false;
+        pending = false;
+        if (!button_state(button, L"/Script/UMG.Widget:GetIsEnabled")) {
+            pointer.reset();
+            return false;
+        }
+        pointer = pointer_position(player);
+        return true;
+    }
+};
+
+} // namespace menu_ui
+
 /// Inserts the multiplayer choice into the stock title list without adding a native menu index.
 class TitleMultiplayerMenu {
     using Log = void (*)(const char*);
@@ -115,6 +159,10 @@ public:
         set_size(box_slot, {box_size_[0], box_size_[1] + extra_row});
         previous_cursor_ = menu_ui::cursor_visible(player);
         if (previous_cursor_) menu_ui::set_cursor_visible(player, true);
+        opening_.start(player);
+        // Paint the added first row during construction, before the stock fade.
+        select(true);
+        choose_first();
         last_failure_ = nullptr;
         if (log) log("Multiplayer entry attached to the stock title screen.");
         return true;
@@ -171,7 +219,11 @@ public:
     }
     /// A suspended title must still pump the overlay through its last fade frame.
     bool available() const { return suspended() || interactive(); }
-    void animate() { if (added_.Get()) motion_.update(); }
+    void animate() {
+        if (!added_.Get()) return;
+        motion_.update();
+        if (opening_.pending) choose_first();
+    }
     bool suspended() const { return panel_visibility_.has_value(); }
 
     /// Hide only the panel polled by PCControls while the multiplayer overlay owns input.
@@ -184,6 +236,7 @@ public:
             if (usable(panel)) set_visibility(panel, previous);
             return;
         }
+        opening_ = {};
         auto* panel = object_field(root(), L"WBP_TitleMenuPanel");
         if (!usable(panel)) return;
         auto* field = scalar(panel, L"Visibility", L"EnumProperty", 1,
@@ -198,11 +251,16 @@ public:
     /// Routes the click and hover of the extra row without touching the stock save cursor.
     bool button_event(UObject* receiver, UFunction* event) {
         static const FName changed(L"SetListFocus", FNAME_Add);
-        if (selected_ && event && event->GetNamePrivate() == changed &&
-            receiver == object_field(root(), L"WBP_TitleMenuPanel")) select(false, false);
+        if ((selected_ || opening_.pending) && event && event->GetNamePrivate() == changed &&
+            receiver == object_field(root(), L"WBP_TitleMenuPanel")) {
+            if (opening_.pending) { choose_first(); return false; }
+            if (!opening_.stationary(owner())) select(false, false);
+            else if (selected_) sync_stock(false);
+        }
         if (!receiver || receiver != button_.Get() || panel_visibility_) return false;
-        if (event == menu_ui::click_method()) return interactive();
+        if (event == menu_ui::click_method()) { opening_ = {}; return interactive(); }
         if (event == menu_ui::highlight_method() && interactive()) {
+            if (opening_.stationary(owner())) return false;
             const bool hovered = menu_ui::button_state(receiver, L"/Script/UMG.Widget:IsHovered");
             if (hovered && !selected_) play_sound(TitleSound::cursor_move);
             select(hovered);
@@ -215,6 +273,8 @@ public:
         if (!title_key(receiver, event) || !button_.Get()) return false;
         before_ = -1;
         if (!interactive()) return false;
+        if (opening_.pending) choose_first();
+        opening_ = {};
         if (selected_ && stock_index() != parked_index_) select(false, false);
         const auto direction = key_assignment(receiver, event, frame, true);
         if (direction == 1 || direction == 2) { // EDPadAssign::PAD_LU / PAD_LD.
@@ -272,6 +332,13 @@ public:
     static void play_confirm_sound() { play_sound(TitleSound::ok); }
 
 private:
+    void choose_first() {
+        if (stock_index() >= 0 && opening_.take(owner(), root(), button_.Get())) {
+            if (selected_) sync_stock(false);
+            else select(true);
+        }
+    }
+
     /// Plays the game's native cue only for input handled by the injected row.
     static void play_sound(TitleSound sound) {
         play_menu_sound(static_cast<std::uint8_t>(sound));
@@ -420,21 +487,22 @@ private:
     }
 
     int stock_index() const {
-        auto* panel = object_field(root(), L"WBP_TitleMenuPanel");
-        auto* index = panel ? scalar(panel, L"OldIndex", L"IntProperty", sizeof(int),
-                                     panel->GetClassPrivate()->GetPropertiesSize()) : nullptr;
-        return index ? *index->ContainerPtrToValuePtr<int>(panel) : -1;
+        return menu_ui::OpeningChoice::stock_plate(object_field(root(), L"WBP_TitleMenuPanel"));
+    }
+
+    void sync_stock(bool restore_stock) {
+        const int index = stock_index();
+        parked_index_ = selected_ ? index : -1;
+        if ((selected_ || restore_stock) && index >= 0 && index < static_cast<int>(stock_plates_.size())) {
+            set_focus(stock_plates_[static_cast<std::size_t>(index)].Get(), !selected_);
+        }
     }
 
     /// Plays the title plate's own focus animations when focus crosses the new row.
     void select(bool selected, bool restore_stock = true) {
         if (selected_ == selected) return;
         selected_ = selected;
-        const int index = stock_index();
-        parked_index_ = selected ? index : -1;
-        if ((selected || restore_stock) && index >= 0 && index < static_cast<int>(stock_plates_.size())) {
-            set_focus(stock_plates_[static_cast<std::size_t>(index)].Get(), !selected);
-        }
+        sync_stock(restore_stock);
         menu_ui::show(highlight_.Get(), selected);
         menu_ui::show(selection_cursor_.Get(), selected);
         menu_ui::ink(label_.Get(), selected ? std::array<float, 4>{0, 0, 0, 1}
@@ -496,6 +564,7 @@ private:
     FWeakObjectPtr panel_slot_, box_slot_;
     std::array<FWeakObjectPtr, 4> stock_plates_{};
     menu_ui::PlateMotion motion_; ///< Follow Start New Game throughout the title animation.
+    menu_ui::OpeningChoice opening_;
     std::array<FWeakObjectPtr, 5> hit_test_changed_{};
     std::array<float, 2> panel_size_{}, panel_position_{}, box_size_{};
     std::optional<bool> previous_cursor_;

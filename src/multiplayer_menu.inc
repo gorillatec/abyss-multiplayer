@@ -371,6 +371,7 @@ public:
         }
     }
     bool on_landing_page() const { return visible() && page_ == Page::home && view_ && !view_->connected; }
+    bool take_settings_exit() { return std::exchange(exit_settings_, false); }
     std::vector<MenuCommand> take_commands() { return std::exchange(commands_, {}); }
 
     /// The Settings tab owns input while displaying the same host controls.
@@ -423,7 +424,7 @@ public:
             const auto choice = std::exchange(click_, std::nullopt);
             const auto direction = std::exchange(direction_, std::uint8_t{});
             const auto cancel = std::exchange(back_requested_, false);
-            if (page_ == Page::home && (direction || choice || hover_)) manual_home_focus_ = true;
+            if (on_landing_page() && (choice || direction || hover_)) home_navigated_ = true;
             if (view_ != view && (!popup_ || deferred_ != view)) sync(view);
             if (!visible() || leaving()) return;
             auto* hovered = std::exchange(hover_, nullptr);
@@ -712,6 +713,7 @@ private:
         place(page_panel_, label(name, 26), Left, 102, 696, 52);
         back_button_ = action(embedded_ && page_ == Page::options ? Control::close : Control::back,
                               embedded_ && page_ == Page::options ? L"Close" : L"Back", 834, 101, 156);
+        default_focus_ = nullptr; // Prefer the first enabled content action. The header is the fallback.
         fill(page_panel_, Left, 163, Body, 2);
     }
 
@@ -720,8 +722,7 @@ private:
         const auto& worlds = view_->server_list();
         if (worlds.empty()) {
             place(page_panel_, label(L"No saved servers yet", 20, Ivory, 1), Left, 269, Body, 43);
-            auto* create = action(Control::show_new, L"New Server", 402, 342, 276, view_->can_create);
-            if (view_->can_create) default_focus_ = create;
+            action(Control::show_new, L"New Server", 402, 342, 276, view_->can_create);
             return;
         }
         place(page_panel_, label(L"Server", 14), 110, 182, 432, 30);
@@ -733,7 +734,6 @@ private:
                                (hundredths < 10 ? L".0" : L".") + std::to_wstring(hundredths) + L" h";
             row(Control::pick_server, world.id, world.name, hours);
         }
-        default_focus_ = first_row_;
     }
 
     /// The game places controls directly on the right side of each parchment strip.
@@ -752,8 +752,7 @@ private:
         editor(L"Enter a name", 433, 212, 505);
         option_label(L"Who can join", 314);
         visibility_button_ = action(Control::new_visibility, new_public_ ? L"Public" : L"Invite-only", 660, 314, 278);
-        auto* start = action(Control::new_server, L"Start Server", 660, 485, 278, view_->can_create);
-        default_focus_ = view_->can_create ? start : visibility_button_;
+        action(Control::new_server, L"Start Server", 660, 485, 278, view_->can_create);
     }
 
     /// Use the same two settings for a saved world and the running host.
@@ -877,6 +876,7 @@ private:
     /// A modal disables the page underneath and holds its own focus scope.
     void begin_popup(Choice source, float x, float y, float w, float h) {
         if (popup_) remove_popup();
+        keyboard_pointer_ = menu_ui::pointer_position(controller_.Get());
         return_to_ = source;
         popup_ = create(L"/Script/UMG.CanvasPanel");
         menu_ui::enable(page_panel_, false);
@@ -902,10 +902,9 @@ private:
         focus(source ? source : page_focus_);
     }
 
-    /// The safe choice is Back for data changes. A public join defaults to Join.
+    /// Keep the leftmost button selected on every confirmation.
     void confirm(Choice source, MenuAction operation, const wchar_t* question, const std::wstring& detail,
                  const wchar_t* verb, std::wstring name = {}) {
-        const bool joining = operation == MenuAction::join_public;
         const bool role = operation == MenuAction::grant_admin || operation == MenuAction::revoke_admin;
         const float extra = role ? 58.0f : 0.0f; // Room for the permission summary below the player's name.
         const auto origin = popup_ ? return_to_ : source;
@@ -921,16 +920,15 @@ private:
                 : L"They will lose access to healing,\nteleporting, kicking and banning.";
             place(popup_, label(summary, 15, Ink, 1), 322, 327, 436, 62);
         }
-        auto* cancel = action(Control::cancel, L"Back", 331, 370 + extra / 2, 185, true, joining ? Style::normal : Style::primary);
-        auto* accept = action(Control::confirm, verb, 550, 370 + extra / 2, 194, true,
-                              joining ? Style::primary : action_style(source.control));
-        focus(joining ? accept : cancel);
+        auto* cancel = action(Control::cancel, L"Back", 331, 370 + extra / 2, 185, true, Style::primary);
+        action(Control::confirm, verb, 550, 370 + extra / 2, 194, true, action_style(source.control));
+        focus(cancel);
     }
 
     void activate(Choice choice) {
         const auto id = choice.id;
         switch (choice.control) {
-        case Control::close: shell_fade_.leave(); return;
+        case Control::close:
         case Control::back:
         case Control::cancel: back(); return;
         case Control::confirm:
@@ -1198,6 +1196,10 @@ private:
 
     void back() {
         if (popup_) { dismiss(); return; }
+        if (embedded_ && history_.empty()) {
+            exit_settings_ = true; // The original Options layout owns saving and its exit animation.
+            return;
+        }
         if (history_.empty()) { shell_fade_.leave(); return; }
         switch_page(history_.back());
         history_.pop_back();
@@ -1268,7 +1270,6 @@ private:
         if (snapshot->public_join_failed) joining_ = false;
         if (old->connected != snapshot->connected || old->hosting != snapshot->hosting) {
             page_ = embedded_ ? Page::options : Page::home;
-            manual_home_focus_ = false;
             history_.clear();
             draft_.clear();
             rebuild();
@@ -1284,10 +1285,13 @@ private:
             const auto selected = buttons_.find(page_ == Page::home && hover_ ? hover_ : cursor_);
             if (!popup_) saved = selected != buttons_.end()
                 ? Choice{selected->second.control, selected->second.id} : Choice{Control::back};
+            // Steam may publish its first result after opening. Never steal a deliberate selection.
+            const bool prefer_join = on_landing_page() && !home_navigated_ && !popup_ &&
+                saved.control == Control::show_load && (can_join(*view_) || view_->pending_invite);
             const bool was_editing = editing();
             rebuild();
-            if (page_ == Page::home && !manual_home_focus_) focus(page_focus_);
-            else if (was_editing && entry_) focus(entry_);
+            if (was_editing && entry_) focus(entry_);
+            else if (prefer_join) focus(page_focus_);
             else restore_selection(saved, scroll);
         } else if (page_ == Page::options && rule_button_ && view_->pvp_enabled != old->pvp_enabled) {
             update_rule(view_->pvp_enabled, true);
@@ -1320,6 +1324,7 @@ private:
         case Page::checkpoints: checkpoints(); break;
         }
         page_focus_ = default_focus_ ? default_focus_ : back_button_;
+        if (auto* owner = controller_.Get()) keyboard_pointer_ = menu_ui::pointer_position(owner);
         if (!page_focus_ || !place(canvas_, page_panel_, 0, 0, Width, Height))
             throw std::runtime_error("Missing server menu controls.");
         if (page_fade_.moving) Fade::paint(page_panel_, page_fade_.eased());
@@ -1374,7 +1379,9 @@ private:
                 close();
                 return false;
             }
-            if (page_ == Page::home) keyboard_pointer_ = menu_ui::pointer_position(controller);
+            hover_ = nullptr;
+            home_navigated_ = false;
+            keyboard_pointer_ = menu_ui::pointer_position(controller);
             focus(page_focus_);
             if (on_landing_page()) search();
             return true;
@@ -1430,8 +1437,9 @@ private:
     UObject* visibility_button_{};
     UObject* back_button_{};
     UObject* default_focus_{};
+    bool home_navigated_{};
     UObject* page_focus_{};
-    bool manual_home_focus_{}; ///< Follow the first enabled rail action until the player takes control.
+    bool exit_settings_{};
     UObject* cursor_{}; ///< Current keyboard or pointer selection on the active page.
     UObject* hover_{}; ///< Pending hover on this page, processed after Slate dispatch.
     UObject* flower_{}; ///< One decorative marker owned by the visible list.

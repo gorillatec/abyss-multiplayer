@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -721,8 +722,11 @@ struct EnemySpawnAnchor {
     std::string enemy_class; ///< Exact cooked Blueprint class, including its variant.
     Pose actor_pose; ///< Native pawn origin at the anchor sample.
     Pose mesh_pose; ///< Visible mesh at the same sample.
+    PeerId raid_rider{}; ///< A managed raid slot follows its climber across simulator changes.
+    std::uint8_t raid_slot{}; ///< One-based index into this placement's SpawnStartTimes.
     bool operator==(const EnemySpawnAnchor& other) const {
         return placement == other.placement && enemy_class == other.enemy_class &&
+               raid_rider == other.raid_rider && raid_slot == other.raid_slot &&
                actor_pose == other.actor_pose && mesh_pose == other.mesh_pose;
     }
 };
@@ -878,20 +882,27 @@ struct HostSilkfangTrap {
     SilkfangTrap trap;
 };
 
-inline constexpr std::size_t MaxStockProjectiles = 16; ///< Active stock effects in one host world.
+inline constexpr std::size_t MaxStockProjectiles = 24; ///< A Light-eater wing fires 20 shots in one frame.
 inline constexpr std::uint16_t MaxStockProjectileLifetimeMs = 3000; ///< Native Vine-stopper seed lifetime.
 inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Silkfang ground strand lifetime.
 
 /// Identifies an approved stock visual without a network-provided asset or class path.
 enum class StockProjectileKind : std::uint8_t {
     vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3, akatsutsuso_seed = 4, aotsutsuso_seed = 5, inbyo_throw = 6,
-    tidal_ice = 7
+    tidal_ice = 7, light_eater_spread = 8, light_eater_homing = 9, light_eater_ring = 10,
+    light_eater_guidance = 11 ///< Pose correction for an existing homing shot only.
 };
-/// Both use BP_ProjectileBase movement and disable collision before delayed cleanup.
+inline constexpr bool stock_projectile_arc(StockProjectileKind kind) {
+    return kind == StockProjectileKind::inbyo_throw || kind == StockProjectileKind::light_eater_spread;
+}
+
+/// Native flight deadlines, including the final one-second delay after the last ring timeline.
 inline constexpr std::uint16_t stock_flight_limit(StockProjectileKind kind) {
     if (kind == StockProjectileKind::croaker_bubble) return 1000;
     if (kind == StockProjectileKind::tidal_ice) return 3330;
     if (kind == StockProjectileKind::silkfang_strand) return MaxStockStrandLifetimeMs;
+    if (kind == StockProjectileKind::light_eater_ring) return 6000;
+    if (kind == StockProjectileKind::light_eater_homing || kind == StockProjectileKind::light_eater_guidance) return 12000;
     return MaxStockProjectileLifetimeMs;
 }
 enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
@@ -943,17 +954,18 @@ struct StockProjectileEvent {
 };
 
 /// Cosmetic evidence from a stock actor or a verified mining interaction.
-enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine, spinner };
+enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine, spinner, pollen, bamboo };
 inline constexpr std::size_t MaxSceneCues = 32;
 struct SceneCue {
     SceneCueKind kind{};
     MapId map{};
     Pose position{}; // Detached rings also carry the stock world-space yaw.
     std::uint16_t node{};
-    std::uint8_t stage{};
+    std::uint8_t stage{}; // Pollen 0..2 warn, 3..5 explode. No gameplay asset is sent.
     PeerId peer{}; // The host binds the following values to the sender's current visit.
     std::uint32_t appearance{}, generation{}, serial{};
     std::uint32_t enemy{}; // Spinner roster ID. Stage selects regular, ice or fire (0..2).
+    std::uint64_t placement{}; // Cooked spike bed identity, resolved against this map only.
 };
 
 /// One native throw. Only its launch carries the observed mesh and motion. Bounces carry only a corrected pose.
@@ -1216,15 +1228,25 @@ inline std::string harvest_material_path(std::string_view mesh, std::string_view
     return path.append(leaf).append(".").append(leaf);
 }
 
-/// Authored mechanisms with a stock MIAGimmickState slot and an InitializeOnLoaded endpoint.
-enum class RouteKind : std::uint8_t { door = 1, domino, block, seesaw, mirror };
-inline constexpr std::size_t MaxRouteStates = 16; // At most thirteen candidate placements on one retail map.
+/// Authored, map-local mechanisms. Rope ownership uses the stock setup manager.
+enum class RouteKind : std::uint8_t { door = 1, domino, block, seesaw, mirror, rope };
+inline constexpr std::size_t MaxRouteStates = 24; // Map 30 has 19 rope anchors across its streamed sectors.
+struct RopeSpan { Pose top{}, bottom{}; };
+struct RopeInstallation { std::uint16_t index{}; PeerId installer{}; };
+using RopeRegistry = std::map<std::pair<Campaign, MapId>, std::map<std::uint16_t, PeerId>>;
+
+struct RopeSeed {
+    MapId map{}; ///< Zero means no pending assignment. Only stock map-local indices cross a handoff.
+    std::vector<RopeInstallation> installed;
+};
 struct RouteState {
     std::uint16_t index{}; ///< Map-local GimmickIndex.
     RouteKind kind{};
     std::uint8_t value{}; ///< PickelCount, direction, or a one-based MovableLocations cell.
     std::uint8_t phase{}; ///< Movable rock physics phase.
     std::array<std::int16_t, 6> mesh{}; ///< Relative centimeters and tenths of a degree, only for physics.
+    std::optional<RopeSpan> rope_span{}; ///< Authority-only stock endpoints, never serialized or compared for wire changes.
+    PeerId rope_installer{}; ///< Local observation of a borrowed rope's original payer. Zero denotes a local installation.
 
     bool operator==(const RouteState& other) const {
         return index == other.index && kind == other.kind && value == other.value &&
@@ -1243,6 +1265,7 @@ inline bool valid_route(const RouteState& row) {
     case RouteKind::door: return !row.value || row.value == 4; // The stock loader treats every positive count as open.
     case RouteKind::domino: return row.value <= 2;
     case RouteKind::seesaw: return !row.value;
+    case RouteKind::rope: return row.value <= 1;
     case RouteKind::block: case RouteKind::mirror: return row.value && row.value <= 64;
     default: return false;
     }
@@ -1612,11 +1635,16 @@ struct PlayerStockCheckpoint {
 
 /// Stock condition state and observations of transient gameplay abilities.
 struct PlayerLiveCheckpoint {
-    static constexpr std::uint8_t Climbing = 1; ///< Last observed stock wall-climb state.
+    static constexpr std::uint8_t Climbing = 1; ///< Suspended on a wall or rope. Keep the stock spawn on restore.
     static constexpr std::uint8_t AbyssCurse = 2; ///< Last observed active Abyss Curse ability.
     std::uint8_t flags{}, conditions{};
     std::array<float, 6> timers{};
-    bool operator==(const PlayerLiveCheckpoint& other) const { return flags == other.flags && conditions == other.conditions && timers == other.timers; }
+    std::uint32_t rope_anchor{}; // Map-local anchor. The checkpoint pose supplies height and swing.
+    void clear_blue_poison() {
+        conditions = static_cast<std::uint8_t>(conditions & ~1u);
+        timers[0] = 0.f;
+    }
+    bool operator==(const PlayerLiveCheckpoint& other) const { return flags == other.flags && conditions == other.conditions && rope_anchor == other.rope_anchor && timers == other.timers; }
     bool operator!=(const PlayerLiveCheckpoint& other) const { return !(*this == other); }
 };
 
@@ -1648,6 +1676,8 @@ struct LocalPlayer {
     std::shared_ptr<const PlayerStockCheckpoint> stock{}; ///< Latest native persistent player data.
     std::optional<PlayerLiveCheckpoint> live{}; ///< Live conditions and movement observations.
     bool crawl_at_middle_waist{}; ///< The stock crawl retained the low-walk capsule.
+    std::uint16_t rope_anchor{}; ///< GimmickIndex of the gripped stock rope, or zero when released.
+    float raid_clock{-1.f}; ///< Stock SpawnManager.MapStayTime, negative when unavailable.
 };
 
 /// Durable player location and optional native stats. Resuming clears velocity.
@@ -1677,6 +1707,8 @@ struct RemotePlayer {
     CompanionRoster companions{}; ///< Stock supporters from this exact authenticated appearance.
     bool crawl_at_middle_waist{}; ///< The stock crawl retained the low-walk capsule.
     float combat_maximum{}; ///< Latest authenticated health cap. Zero means unavailable.
+    std::uint16_t rope_anchor{}; ///< Map-authorized grip for this appearance, or zero when released.
+    float raid_seconds{}; ///< This player's living time in the current occupied map.
 };
 
 } // namespace abyss

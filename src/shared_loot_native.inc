@@ -734,6 +734,10 @@ public:
     bool observe_fade(AActor* enemy, std::uint32_t enemy_id, ULONGLONG now) {
         auto* world = static_cast<UWorld*>(host_world_.Get());
         if (!world || !map_ || !usable(enemy) || pickup_world(enemy) != world) return false;
+        // OnActivityEnd shares this timeline with death. Never turn a living
+        // retirement into a reliable corpse fade on the other machines.
+        if (PeerHealthHud::living(enemy) &&
+            native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.f) > 0.f) return false;
         const auto published = std::find_if(sources_.begin(), sources_.end(), [&](const auto& entry) {
             return entry.second.kind == SourceKind::corpse && entry.second.corpse.Get() == enemy;
         });
@@ -993,7 +997,7 @@ public:
             return left.distance < right.distance;
         });
         LootView view{map, {}};
-        capture_routes(routes, view);
+        capture_routes(player, routes, view);
         view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
         view.depleted_gathers.reserve(spent_gathers_.size());
         for (const auto& entry : spent_gathers_) {
@@ -1319,6 +1323,7 @@ public:
 
     /// Restores all temporarily hidden stock loot and clears retained host state.
     void clear() {
+        clear_ropes();
         clear_impacts();
         clear_guest();
         range_.restore();

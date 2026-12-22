@@ -671,14 +671,16 @@ class LiveSupport {
     CompanionDisplay display_;
     std::uint32_t serial_{};
     std::array<ULONGLONG, MaxStockCompanions> retry_{};
-    static constexpr ULONGLONG Lease = 1800, Heartbeat = 500;
+    static constexpr ULONGLONG Lease = SupportLeaseMs, Heartbeat = 500;
 
 public:
     struct Binding {
         SupportMessage key;
-        FWeakObjectPtr pawn;
+        FWeakObjectPtr pawn, follow; // Host pins the authenticated owner for this visit.
+        FWeakObjectPtr combat_target; // Last verified resident, scoped to this loan.
         GuestEnemyView parked;
-        ULONGLONG expires{}, next{}, heartbeat{}, show_deadline{};
+        ULONGLONG expires{}, next{}, heartbeat{}, show_deadline{}, next_recall{};
+        bool owner_on_rope{};
         float hp{};
     };
     std::array<Binding, MaxStockCompanions> links{};
@@ -720,26 +722,316 @@ public:
             if (!suspended[i].Get() || key.phase != SupportPhase::state ||
                 row.stock_id != key.id || row.instance != key.instance) continue;
             row.pose = key.pose;
+            row.sequence = key.sequence;
+            if (key.presentation) {
+                row.held_item = key.held_item;
+                row.attachment = key.attachment;
+                row.locomotion = key.locomotion;
+            }
             row.action_animation = key.action;
             row.effects.reset();
         }
     }
 
+    /// The host's Party leader is still slot zero. Only a living guest's loan
+    /// can follow its authenticated combat pawn, never an unrelated visual.
+    static AActor* visit_owner(const SupportMessage& key, UWorld* world, const EnemyGuestTargets& targets) {
+        const auto owner = targets.active_target(key.peer);
+        return owner && owner->map == key.map && owner->appearance == key.appearance && usable(owner->pawn) &&
+               owner->pawn->GetWorld() == world && PeerHealthHud::living(owner->pawn) ? owner->pawn : nullptr;
+    }
+
+    AActor* guest_leader(AActor* supporter, AActor* player, UWorld* world, MapId map,
+                         const EnemyGuestTargets& targets) const {
+        if (!usable(supporter) || !usable(player) || !usable(world) || !map ||
+            supporter->GetWorld() != world || player->GetWorld() != world) return nullptr;
+        for (std::size_t i = 0; i < links.size(); ++i) {
+            const auto& link = links[i];
+            const auto& key = link.key;
+            if (!key.token || !key.peer || !key.instance || !key.id || key.slot >= MaxStockCompanions ||
+                key.phase != SupportPhase::state || key.map != map || link.pawn.Get() != supporter) continue;
+            const auto& loan = native_.borrowed_[i];
+            if (game_time_ms() >= link.expires || link.parked.count() ||
+                enemy_flag(supporter, L"bIsDisabled") != false || enemy_flag(supporter, L"bHidden") != false ||
+                !supporter->GetActorEnableCollision() || loan.peer != key.peer || loan.appearance != key.appearance || loan.instance != key.instance ||
+                loan.remote_slot != key.slot || loan.id != key.id || loan.capture.actor.Get() != supporter ||
+                !CompanionGuards::loan_valid(loan, i, player, world) || !PeerHealthHud::living(supporter)) return nullptr;
+            const AnimRow row{supporter->GetClassPrivate(), supporter};
+            if (animation_field<int>(row, L"SupporterID", L"IntProperty") != key.id ||
+                animation_field<int>(row, L"Index", L"IntProperty") != static_cast<int>(i)) return nullptr;
+            auto* owner = visit_owner(key, world, targets);
+            return owner && owner != player && link.follow.Get() == owner && owner->GetActorEnableCollision() ? owner : nullptr;
+        }
+        return nullptr;
+    }
+
+    // The native service writes a null TargetActor directly between roster scans
+    // when player zero is far away. Only revisit a known target on that edge.
+    void refresh_targets(AActor* player, UWorld* world, MapId map, const EnemyGuestTargets& targets,
+                         const EnemyMirror& enemies, bool scan) {
+        if (!map || enemies.roster().map != map) return;
+        for (auto& link : links) {
+            if (link.key.phase != SupportPhase::state) continue;
+            auto* ally = static_cast<AActor*>(link.pawn.Get());
+            auto* prior = static_cast<AActor*>(link.combat_target.Get());
+            if (!usable(ally) || (!scan && !prior)) continue;
+            const auto token = link.key.token;
+            const auto same_loan = [&] {
+                return link.key.token == token && link.key.phase == SupportPhase::state && link.pawn.Get() == ally;
+            };
+            if (!scan) {
+                const auto current = PlayerZeroEnemyTargets::blackboard_target(object_field(ally, L"Controller"));
+                if (!same_loan()) continue;
+                if (current != nullptr) {
+                    // Respect a stock switch. A subsequent clear must not resurrect its predecessor.
+                    if (current != prior) link.combat_target = FWeakObjectPtr{};
+                    continue;
+                }
+            }
+            auto* leader = guest_leader(ally, player, world, map, targets);
+            auto* selected = leader ? PlayerZeroEnemyTargets::reconcile_supporter(
+                ally, leader, player, world, enemies, false, scan ? nullptr : prior) : nullptr;
+            if (selected == prior) continue;
+            const auto identity = usable(selected) ? enemy_identity(selected) : FWeakObjectPtr{};
+            if (same_loan()) link.combat_target = identity;
+        }
+    }
+
+    // The controller reports whether it actually accepted the request. This
+    // is not a claim that the supporter has already reached its owner.
+    static bool follow_owner(UObject* controller, AActor* leader) {
+        auto* move = function(L"/Script/AIModule.AIController:MoveToActor", 8, 32);
+        if (!move || !controller->IsA(static_cast<UClass*>(move->GetOuterPrivate()))) return false;
+        const auto size = move->GetParmsSize();
+        auto* goal = scalar(move, L"Goal", L"ObjectProperty", sizeof(AActor*), size);
+        auto* radius = scalar(move, L"AcceptanceRadius", L"FloatProperty", sizeof(float), size);
+        auto* result = scalar(move, L"ReturnValue", L"ByteProperty", 1, size);
+        if (!goal || !radius || !result) return false;
+        alignas(16) std::array<std::byte, 32> args{};
+        *goal->ContainerPtrToValuePtr<AActor*>(args.data()) = leader;
+        *radius->ContainerPtrToValuePtr<float>(args.data()) = -1.f; // Use the controller's default.
+        for (auto* key : {L"bStopOnOverlap", L"bUsePathfinding", L"bCanStrafe", L"bAllowPartialPath"}) {
+            auto* flag = scalar(move, key, L"BoolProperty", 1, size);
+            if (!flag) return false;
+            static_cast<FBoolProperty*>(flag)->SetPropertyValueInContainer(args.data(), true);
+        }
+        controller->ProcessEvent(move, args.data());
+        const auto status = *result->ContainerPtrToValuePtr<std::uint8_t>(args.data());
+        return status == 1 || status == 2; // AlreadyAtGoal or RequestSuccessful.
+    }
+
+    static float recall_clearance(AActor* pawn, AActor* leader) {
+        const auto radius = [](AActor* actor) {
+            return native_float(object_field(actor, L"CapsuleComponent"),
+                                L"/Script/Engine.CapsuleComponent:GetScaledCapsuleRadius").value_or(0.f);
+        };
+        const float a = radius(pawn), b = radius(leader);
+        return a > 0 && b > 0 ? a + b : 0.f;
+    }
+
+    /// FindTeleportableLocation looks up player zero. Use its 300 cm reachable
+    /// search around this visit's pawn, then dispatch the supporter's own event.
+    static bool recall(AActor* pawn, AActor* leader, AActor* player) {
+        using Point = std::array<float, 3>;
+        // The native event returns without moving if the local player has died.
+        if (!PeerHealthHud::living(player)) return false;
+        auto* capsule = object_field(pawn, L"CapsuleComponent");
+        const auto half = native_float(capsule, L"/Script/Engine.CapsuleComponent:GetUnscaledCapsuleHalfHeight");
+        if (!half || *half <= 0.f || capsule->GetOuterPrivate() != pawn) return false;
+        const auto follower = enemy_identity(pawn), owner = enemy_identity(leader);
+        auto* world = pawn->GetWorld();
+        auto* controller = object_field(pawn, L"Controller");
+        const auto valid = [&] {
+            return follower.Get() == pawn && owner.Get() == leader && pawn->GetWorld() == world &&
+                   leader->GetWorld() == world && object_field(pawn, L"CapsuleComponent") == capsule &&
+                   controller && object_field(pawn, L"Controller") == controller && object_field(controller, L"Pawn") == pawn;
+        };
+        if (!valid()) return false;
+        auto* nav = find(L"/Script/NavigationSystem.Default__NavigationSystemV1");
+        auto* pick = function(L"/Script/NavigationSystem.NavigationSystemV1:K2_GetRandomReachablePointInRadius", 7, 96, true);
+        auto* move = pawn->GetFunctionByNameInChain(L"OnSupporterTeleport");
+        if (!usable(nav) || !pick || pick->GetOuterPrivate() != nav->GetClassPrivate() ||
+            !usable(move) || move->GetNumParms() != 1 || move->GetParmsSize() != sizeof(Point) ||
+            !scalar(move, L"Location", L"StructProperty", sizeof(Point), sizeof(Point))) return false;
+        const auto n = pick->GetParmsSize();
+        auto* context = scalar(pick, L"WorldContextObject", L"ObjectProperty", sizeof(UObject*), n);
+        auto* origin = scalar(pick, L"Origin", L"StructProperty", sizeof(Point), n);
+        auto* radius = scalar(pick, L"Radius", L"FloatProperty", sizeof(float), n);
+        auto* dest = scalar(pick, L"RandomLocation", L"StructProperty", sizeof(Point), n);
+        auto* ok = scalar(pick, L"ReturnValue", L"BoolProperty", 1, n);
+        const auto center = actor_pose(leader);
+        if (!context || !origin || !radius || !dest || !ok || !finite(center)) return false;
+        alignas(16) std::array<std::byte,96> args{};
+        *context->ContainerPtrToValuePtr<UObject*>(args.data()) = pawn;
+        *origin->ContainerPtrToValuePtr<Point>(args.data()) = {center.x,center.y,center.z};
+        *radius->ContainerPtrToValuePtr<float>(args.data()) = 300.f;
+        const float clearance = recall_clearance(pawn, leader);
+        Point point{};
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            nav->ProcessEvent(pick,args.data());
+            if (!static_cast<FBoolProperty*>(ok)->GetPropertyValueInContainer(args.data()) || !valid()) return false;
+            point = *dest->ContainerPtrToValuePtr<Point>(args.data());
+            if (!(std::hypot(point[0]-center.x,point[1]-center.y,point[2]-center.z) <= 450.f)) return false;
+            if (std::hypot(point[0]-center.x,point[1]-center.y) >= clearance) break;
+            if (attempt == 2) return false;
+        }
+        const auto before = actor_pose(pawn);
+        if (!finite(before)) return false;
+        // OnSupporterTeleport adds the unscaled half-height to the ground point once.
+        const Pose expected{point[0], point[1], point[2] + *half};
+        pawn->ProcessEvent(move,&point);
+        if (!valid()) return false;
+        const auto landed = actor_pose(pawn);
+        if (!finite(landed) || loot_distance_squared(landed,expected) > 1.f ||
+            loot_distance_squared(before,landed) < 1.f) return false;
+        // The stock teleport uses player zero for facing even with a supplied destination.
+        const auto goal = actor_pose(leader);
+        if (!finite(goal) || loot_distance_squared(landed,goal) > 450.f*450.f) return false;
+        const float dx = goal.x - landed.x, dy = goal.y - landed.y;
+        if (dx*dx + dy*dy <= 1.f) return true;
+        const float yaw = std::atan2(dy, dx) / DegreesToRadians;
+        pawn->K2_SetActorRotation({0.f, yaw, 0.f}, false);
+        return valid() && std::abs(std::remainder(actor_pose(pawn).yaw - yaw, 360.f)) <= 1.f;
+    }
+
+    /// The stock search can lose a distant guest's enemy when it checks player zero.
+    /// Recheck before the idle sequence puts the weapon away or clears TargetActor.
+    /// Leave the shared PlayerActor and all combat tasks to the game.
+    bool before_task(UObject* task, UFunction* event, void* frame, AActor* player, UWorld* world,
+                     MapId map, const EnemyGuestTargets& targets, const EnemyMirror& enemies) noexcept {
+        try {
+            static const FName execute(L"ReceiveExecuteAI", FNAME_Add);
+            if (!event || event->GetNamePrivate() != execute || !frame || !map || !usable(task) ||
+                event->GetNumParms() != 2 || !event->HasAnyFunctionFlags(FUNC_BlueprintEvent) ||
+                task->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject))) return false;
+            const auto n = event->GetParmsSize();
+            auto* controlled = scalar(event,L"ControlledPawn",L"ObjectProperty",sizeof(AActor*),n);
+            auto* owner = scalar(event,L"OwnerController",L"ObjectProperty",sizeof(UObject*),n);
+            if (!controlled || !owner) return false;
+            auto* pawn = *controlled->ContainerPtrToValuePtr<AActor*>(frame);
+            if (!usable(pawn)) return false;
+            const auto binding=std::ranges::find_if(links,[pawn](const Binding& link) {
+                return link.key.phase==SupportPhase::state && link.pawn.Get()==pawn;
+            });
+            const bool local=binding==links.end();
+            if (local) {
+                if (task->GetClassPrivate()->GetPathName()!=L"/Game/MadeInAbyss/Core/AI/Tasks/BTTask_Teleport.BTTask_Teleport_C" ||
+                    !usable(player) || !SharedLootNative::gripped_rope(player) || CompanionCapture::borrowed(pawn)) return false;
+                auto* seats=stock_party_slots(stock_party_mode(player,world));
+                if (!seats) return false;
+                auto** party=static_cast<UObject**>(seats->GetData());
+                if (party[0]!=player || std::find(party+1,party+seats->Num(),pawn)==party+seats->Num()) return false;
+            }
+            auto* controller = *owner->ContainerPtrToValuePtr<UObject*>(frame);
+            auto* tree = object_field(task,L"TreeAsset");
+            auto* outer = task->GetOuterPrivate();
+            auto* behavior = static_cast<UClass*>(find(L"/Script/AIModule.BehaviorTreeComponent"));
+            if (!usable(pawn) || !usable(controller) || !tree || !usable(outer) || !usable(behavior) ||
+                !outer->IsA(behavior) || object_field(task, L"AIOwner") != controller ||
+                object_field(pawn,L"Controller") != controller || object_field(controller,L"Pawn") != pawn ||
+                (outer != object_field(controller,L"BrainComponent") &&
+                 outer != object_field(controller,L"BehaviorTreeComponent"))) return false;
+            const auto path = task->GetClassPrivate()->GetPathName();
+            const bool idle = tree == object_field(pawn, L"BTAsset") &&
+                tree->GetPathName() == L"/Game/MadeInAbyss/Characters/Supporter/AI/BT_AISupporter.BT_AISupporter";
+            const bool away = path == L"/Game/MadeInAbyss/Characters/Supporter/AI/BTTask_FindAttackLocation.BTTask_FindAttackLocation_C";
+            const bool teleport = path == L"/Game/MadeInAbyss/Core/AI/Tasks/BTTask_Teleport.BTTask_Teleport_C";
+            const bool combo = path == L"/Game/MadeInAbyss/Core/AI/Tasks/BTTask_ComboBase.BTTask_ComboBase_C";
+            const bool aim = path == L"/Game/MadeInAbyss/Core/AI/Tasks/BTTask_AttackWithAiming.BTTask_AttackWithAiming_C";
+            const bool attack = combo || aim || (away && tree->GetPathName() !=
+                L"/Game/MadeInAbyss/Characters/Supporter/AI/BT_AISupporterPursuit.BT_AISupporterPursuit");
+            if (local && (idle || !teleport)) return false;
+            if (attack) {
+                const auto branch = tree->GetPathName();
+                if ((branch != L"/Game/MadeInAbyss/Characters/Supporter/AI/BT_AISupporterMelee.BT_AISupporterMelee" &&
+                     branch != L"/Game/MadeInAbyss/Characters/Supporter/AI/BT_AISupporterRanged.BT_AISupporterRanged") ||
+                    !party_target_key(task, task->GetClassPrivate(), combo ? L"TargetKey" : L"TargetActorKey")) return false;
+            } else if (idle) {
+                if (path == L"/Game/MadeInAbyss/Core/AI/Tasks/BTTask_EquipWeapon.BTTask_EquipWeapon_C") {
+                    if (enemy_flag(task, L"bEquip") != false) return false;
+                } else if (path != L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BTTask_ClearBlackboardValue.BTTask_ClearBlackboardValue_C" ||
+                           !party_target_key(task, task->GetClassPrivate(), L"Key")) return false;
+            } else if (tree->GetPathName() != L"/Game/MadeInAbyss/Characters/Supporter/AI/BT_AISupporterPursuit.BT_AISupporterPursuit" ||
+                       (!away && !teleport && path != L"/Game/MadeInAbyss/Core/AI/Tasks/BTTask_SmoothWalkMovement.BTTask_SmoothWalkMovement_C")) return false;
+            auto* finish = function(L"/Script/AIModule.BTTask_BlueprintBase:FinishExecute",1,8);
+            auto* result = finish ? scalar(finish,L"bSuccess",L"BoolProperty",1,finish->GetParmsSize()) : nullptr;
+            if (!result || !task->IsA(static_cast<UClass*>(finish->GetOuterPrivate()))) return false;
+            auto* leader = guest_leader(pawn, player, world, map, targets);
+            const EffectIdentity task_id(task); // A Blueprint task may not have a weak serial yet.
+            const auto executing = [&] {
+                return usable(task) && task_id.matches(task) && task->GetOuterPrivate() == outer && usable(outer) &&
+                       object_field(task,L"AIOwner") == controller && object_field(controller,L"Pawn") == pawn &&
+                       object_field(pawn,L"Controller") == controller &&
+                       native_bool(task,L"/Script/AIModule.BTTask_BlueprintBase:IsTaskExecuting");
+            };
+            if (!executing()) return false;
+            if (teleport && (local || binding->owner_on_rope)) {
+                alignas(8) std::array<std::byte,8> args{};
+                static_cast<FBoolProperty*>(result)->SetPropertyValueInContainer(args.data(),true);
+                task->ProcessEvent(finish,args.data());
+                return true;
+            }
+            if (attack && PlayerZeroEnemyTargets::blackboard_target(controller) != nullptr) return false;
+            auto* choice = leader && enemies.roster().map == map && guest_combat_world(player, world)
+                ? PlayerZeroEnemyTargets::reconcile_supporter(pawn, leader, player, world, enemies, combo) : nullptr;
+            if (!executing()) return true;
+            if (attack) return false; // Stock tasks consume their own target, timing and cooldowns.
+            const auto target = PlayerZeroEnemyTargets::blackboard_target(controller);
+            if (leader && guest_leader(pawn, player, world, map, targets) != leader) leader = nullptr;
+            // Abort the idle sequence, or finish its pending teleport without
+            // falling through to SmoothWalk and another wait at player zero.
+            const bool fighting = leader && choice && target == choice && usable(choice) && PeerHealthHud::living(choice);
+            if (idle && !fighting) return false;
+            bool success = teleport && fighting;
+            if (leader && target == nullptr) {
+                const auto distance = loot_distance_squared(actor_pose(pawn), actor_pose(leader));
+                // A suspended player is not a navigation destination.
+                if (binding->owner_on_rope) success = true;
+                else if (!std::isfinite(distance)) success = false;
+                else if (distance <= 400.f*400.f) success = true;
+                else if (distance >= 1500.f*1500.f) success = recall(pawn, leader, player);
+                else success = follow_owner(controller, leader);
+                if (success && guest_leader(pawn, player, world, map, targets) != leader) success = false;
+            }
+            if (!executing()) return true;
+            alignas(8) std::array<std::byte,8> args{};
+            static_cast<FBoolProperty*>(result)->SetPropertyValueInContainer(args.data(),success && !away);
+            task->ProcessEvent(finish,args.data());
+            return true;
+        } catch (...) { return false; }
+    }
+
     // A restored AI brain alone does not mean the game has shown its supporter.
     // Give the stock reveal one attempt, scoped to the owner's exact map visit.
-    static bool show_loan(AActor* pawn, const SupportMessage& key, const EnemyGuestTargets& targets) {
-        const auto owner = targets.active_target(key.peer);
-        if (!owner || owner->map != key.map || owner->appearance != key.appearance ||
-            !usable(owner->pawn) || owner->pawn->GetWorld() != pawn->GetWorld() ||
-            enemy_flag(pawn,L"bIsDisabled") != false) return false;
+    static bool show_loan(AActor* pawn, AActor* player, const Binding& link, const EnemyGuestTargets& targets) {
+        auto* world = usable(pawn) ? pawn->GetWorld() : nullptr;
+        auto* owner = static_cast<AActor*>(link.follow.Get());
+        if (!usable(world) || !usable(owner) || enemy_flag(pawn,L"bIsDisabled") != false) return false;
+        // StopAI can leave the supporter's cached AIController out of sync with possession.
+        const auto token = link.key.token;
+        auto* controller = object_field(pawn, L"Controller");
+        const auto possessed = [&] {
+            return link.key.token == token && link.key.phase == SupportPhase::state &&
+                   link.follow.Get() == owner && visit_owner(link.key, world, targets) == owner &&
+                   link.pawn.Get() == pawn && usable(pawn) && pawn->GetWorld() == world && controller &&
+                   object_field(pawn, L"Controller") == controller && object_field(pawn, L"AIController") == controller &&
+                   controller->GetWorld() == world && object_field(controller, L"Pawn") == pawn;
+        };
+        if (!possessed()) return false;
         auto* show = function(L"/Script/MadeInAbyss.MIAAISupporterBase:ShowAndTeleport", 1, 8);
         if (!show || !pawn->IsA(static_cast<UClass*>(show->GetOuterPrivate()))) return false;
         auto* target = scalar(show,L"Target",L"ObjectProperty",sizeof(AActor*),show->GetParmsSize());
         if (!target) return false;
         alignas(8) std::array<std::byte,8> args{};
-        *target->ContainerPtrToValuePtr<AActor*>(args.data()) = owner->pawn;
+        *target->ContainerPtrToValuePtr<AActor*>(args.data()) = owner;
         pawn->ProcessEvent(show,args.data());
-        return true;
+        // ShowAndTeleport can put the returning ally directly inside the
+        // guest's capsule. Move apart before stock movement ejects the ally.
+        if (!possessed()) return false;
+        const auto a = actor_pose(pawn), b = actor_pose(owner);
+        if (finite(a) && finite(b) && std::hypot(a.x-b.x,a.y-b.y) < recall_clearance(pawn,owner))
+            recall(pawn, owner, player);
+        return possessed();
     }
 
     template<class Send>
@@ -783,12 +1075,15 @@ public:
                        !CompanionGuards::seat_matches(world, i, link.key.id)) {
                 if (log) log("Live supporter lost its original Party seat or reservation.");
                 release(i);
+            } else if (hosting && (!link.follow.Get() || link.follow.Get() != visit_owner(link.key, world, targets))) {
+                // The guest's own AI resumes while there is no authenticated native leader.
+                release(i);
             } else if (link.parked.count() && !link.parked.holds_supporter(pawn, *parked_api)) {
                 if (log) log("Live supporter lost its actor or AI hold.");
                 release(i);
             }
         }
-        for (const auto& m : inbox) {
+        for (auto m : inbox) {
             auto* peer = peer_for(m);
             if (!peer) continue;
             auto it = std::ranges::find_if(links, [&](const auto& entry) {
@@ -798,7 +1093,9 @@ public:
             if (hosting && m.phase == SupportPhase::request) {
                 if (it != links.end()) continue;
                 if (now < native_.next_admission_ && log) log("Live supporter admission is cooling down.");
-                auto* loan = now >= native_.next_admission_ ?
+                auto* leader = visit_owner(m, world, targets);
+                const auto owner_key = leader ? enemy_identity(leader) : FWeakObjectPtr{};
+                auto* loan = !peer->rope_anchor && leader && owner_key.Get() == leader && now >= native_.next_admission_ ?
                     native_.admit(player, world, *peer, m.slot, now, budget, log, true) : nullptr;
                 if (!loan) {
                     auto rejected = m;
@@ -810,6 +1107,7 @@ public:
                 auto& link = links[seat];
                 link.key = m;
                 link.pawn = loan->capture.actor;
+                link.follow = owner_key;
                 link.expires = now + Lease;
                 if (!link.parked.hold_supporter(static_cast<AActor*>(link.pawn.Get()), log)) { release(seat); continue; }
                 link.key.phase = SupportPhase::offer;
@@ -825,12 +1123,13 @@ public:
                 release(seat);
             } else if (hosting && m.phase == SupportPhase::ack) {
                 if (it->key.phase == SupportPhase::offer) {
+                    // Restart can immediately dispatch the first Blueprint pursuit task.
+                    it->key.phase = SupportPhase::state;
                     if (!it->parked.resume_supporter(static_cast<AActor*>(it->pawn.Get()))) {
                         if (log) log("Host supporter activation readback failed.");
                         release(seat);
                         continue;
                     }
-                    it->key.phase = SupportPhase::state;
                     if (log) log("Host activated one acknowledged native guest supporter.");
                 }
                 it->expires = now + Lease;
@@ -839,6 +1138,14 @@ public:
                 if (log && capture.roster()[seat].action_animation) log("Guest is waiting for the current supporter montage.");
             } else if (!hosting && m.phase == SupportPhase::state && suspended[seat].Get()) {
                 if (log && it->key.phase == SupportPhase::ack) log("Guest received the first live supporter state.");
+                // Keep stable asset identities between motion updates and across heartbeats.
+                const auto retain = [&](auto& next, const auto& prior) {
+                    if (!m.presentation || (next && prior && *next == *prior)) next = prior;
+                };
+                retain(m.held_item, it->key.held_item);
+                retain(m.attachment, it->key.attachment);
+                retain(m.locomotion, it->key.locomotion);
+                m.presentation = m.presentation || it->key.presentation;
                 it->key = m;
                 it->hp = m.hp;
                 it->expires = now + Lease;
@@ -851,14 +1158,23 @@ public:
                 auto* peer = peer_for(link.key);
                 auto* pawn = static_cast<AActor*>(link.pawn.Get());
                 if (!peer || !usable(pawn)) { release(i); continue; }
-                auto& row = peer->companions[link.key.slot];
+                // The native pawn owns this slot even while reappearing or awaiting recall.
+                link.owner_on_rope = peer->rope_anchor != 0;
+                auto row = std::exchange(peer->companions[link.key.slot], CompanionSample{});
                 if (now >= link.next) {
-                    const auto hp = native_float(pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
-                    if (!hp || !(*hp >= 0)) { release(i); continue; }
-                    if (*hp > 0 && (enemy_flag(pawn,L"bHidden") != false || !pawn->GetActorEnableCollision())) {
+                    const auto health = native_float(pawn, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
+                    const auto hidden = enemy_flag(pawn, L"bHidden");
+                    if (!health || !std::isfinite(*health) || !hidden) { release(i); continue; }
+                    // Overkill can leave negative health. Keep the native death and resurrection timer.
+                    const float hp = std::max(0.f, *health);
+                    const bool visibility_changed = link.key.hidden != *hidden;
+                    if (hp > 0 && (*hidden || !pawn->GetActorEnableCollision()) && (!link.heartbeat || !visibility_changed)) {
+                        if (link.owner_on_rope) { link.show_deadline = 0; continue; }
+                        // Let a jump or weapon transition restore visibility before interrupting its montage.
+                        if (link.heartbeat && now < link.next + Heartbeat) continue;
                         if (!link.show_deadline) {
                             if (!CompanionGuards::owns_native_seat(native_.borrowed_[i],i) ||
-                                !show_loan(pawn, link.key, targets)) { release(i); continue; }
+                                !show_loan(pawn, player, link, targets)) { release(i); continue; }
                             link.show_deadline = now + Heartbeat;
                         } else if (now >= link.show_deadline) {
                             if (log) log("Stock supporter stayed hidden after recall. Returning its original seat.");
@@ -866,18 +1182,58 @@ public:
                         }
                         continue; // Recheck ownership, collision and life before advertising the pawn.
                     }
-                    CompanionGuards::publish(native_.borrowed_[i], row, now);
-                    if (now >= link.heartbeat || !(link.key.pose == row.pose) || link.key.action != row.action_animation ||
-                        link.hp != *hp) {
+                    link.show_deadline = 0;
+                    // A native recall can jump straight from the guest to player zero
+                    // during a combo, outside the pursuit task. Ignore ordinary travel.
+                    constexpr float leash = 1500.f * 1500.f;
+                    const auto here = actor_pose(pawn);
+                    if (!link.owner_on_rope && hp > 0 && !*hidden && link.heartbeat && loot_distance_squared(link.key.pose, here) >= leash &&
+                        loot_distance_squared(here, actor_pose(player)) < leash) {
+                        if (auto* owner = guest_leader(pawn, player, world, map, targets)) {
+                            const auto goal = actor_pose(owner);
+                            if (loot_distance_squared(link.key.pose, goal) < leash &&
+                                loot_distance_squared(here, goal) >= leash) {
+                                // A stock jump can overwrite the first teleport. Let the
+                                // native reveal finish before publishing a wrong-side pose.
+                                if (now < link.next_recall) continue;
+                                link.next_recall = now + Heartbeat;
+                                if (!recall(pawn, owner, player) &&
+                                    guest_leader(pawn, player, world, map, targets) == owner)
+                                    show_loan(pawn, player, link, targets);
+                                continue;
+                            }
+                        }
+                    }
+                    auto& loan = native_.borrowed_[i];
+                    if (*hidden) {
+                        // A hidden mesh can keep the last frame of the death animation until resurrection.
+                        row.pose = loan.pose;
+                        row.action_animation.reset();
+                        loan.action.reset();
+                    } else {
+                        CompanionGuards::publish(loan, row, now);
+                        row.held_item = link.key.held_item;
+                        row.attachment = link.key.attachment;
+                        row.locomotion = link.key.locomotion;
+                        CompanionCapture::sample_tool(pawn, loan.capture, row, now);
+                    }
+                    const bool equipment = row.held_item != link.key.held_item || row.attachment != link.key.attachment ||
+                                           row.locomotion != link.key.locomotion;
+                    if (equipment || visibility_changed || now >= link.heartbeat || !(link.key.pose == row.pose) || link.key.action != row.action_animation ||
+                        link.hp != hp) {
+                        link.key.presentation = equipment || visibility_changed || now >= link.heartbeat;
+                        link.key.held_item = row.held_item;
+                        link.key.attachment = row.attachment;
+                        link.key.locomotion = row.locomotion;
                         link.key.pose = row.pose;
                         link.key.action = row.action_animation;
-                        link.hp = link.key.hp = *hp;
-                        link.heartbeat = now + Heartbeat;
+                        link.key.hidden = *hidden;
+                        link.hp = link.key.hp = hp;
+                        if (now >= link.heartbeat) link.heartbeat = now + Heartbeat;
                         send(link.key);
                     }
                     link.next = now + 67;
                 }
-                row = {}; // Only this display snapshot loses the inert double.
             }
             return;
         }
@@ -933,6 +1289,8 @@ public:
                 send(ack);
                 link.next = now + Heartbeat;
             }
+            // Keep acknowledging the parked original. Only retire the guest's display copy.
+            if (link.key.phase != SupportPhase::state || link.key.hidden) continue;
             visible.companions[i] = row;
             has_body = true;
         }

@@ -118,14 +118,18 @@ std::optional<std::vector<PlayerSavedItem>> copy_items(Record bag) {
     return result;
 }
 
-/// Reads the actual held item before consulting the ring menu's weapon selection.
-std::optional<std::int32_t> held_item_id(AActor* actor) {
-    auto* held = function(L"/Script/MadeInAbyss.MIASeekerBase:GetCurrentHoldingItemId", 1, 8);
+/// The equipment row and its spawned item have independent native getters.
+std::optional<std::int32_t> hand_id(UObject* actor, const wchar_t* getter) {
+    auto* held = function(getter, 1, 8);
     auto* id = held ? scalar(held, L"ReturnValue", IntType, 4, held->GetParmsSize()) : nullptr;
-    if (!id || !actor->IsA(static_cast<UClass*>(held->GetOuterPrivate()))) return std::nullopt;
+    if (!id || !usable(actor) || !actor->IsA(static_cast<UClass*>(held->GetOuterPrivate()))) return std::nullopt;
     alignas(16) std::array<std::byte, 8> frame{};
     actor->ProcessEvent(held, frame.data());
     return std::max(*id->ContainerPtrToValuePtr<std::int32_t>(frame.data()), 0);
+}
+
+std::optional<std::int32_t> held_item_id(AActor* actor) {
+    return hand_id(actor, L"/Script/MadeInAbyss.MIASeekerBase:GetCurrentHoldingItemId");
 }
 
 /// Read the ring weapon independently of a consumable temporarily held in the other slot.
@@ -246,15 +250,6 @@ bool select_item(AActor* actor, UObject* status, std::int32_t item) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-/// Refreshes cached stock bag weight when the live component provides the native interface event.
-void refresh_backpack(UObject* backpack) {
-    auto* refresh = backpack ? backpack->GetFunctionByNameInChain(L"UpdateBackpackWeight") : nullptr;
-    if (usable(refresh) && refresh->HasAnyFunctionFlags(FUNC_Native) && !refresh->GetNumParms() &&
-        !refresh->GetParmsSize() && backpack->IsA(static_cast<UClass*>(refresh->GetOuterPrivate()))) {
-        backpack->ProcessEvent(refresh, nullptr);
-    }
-}
-
 /// Restores the stock hired roster. The game's next level preload owns spawning its actors.
 bool set_companions(UObject* instance, FScriptArray* roster, const std::vector<std::int32_t>& saved) {
     const auto existing = ids(roster);
@@ -319,7 +314,8 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
     std::array<FScriptArray, 4> incoming{};
     const std::array<FScriptArray*, 4> clothes{apparel(state.attribute, true), apparel(state.attribute, false),
         apparel(state.saved_attribute, true), apparel(state.saved_attribute, false)};
-    if (!money || !backpack_id || !backpack_mirror || !supporters || saved.money < 0 || saved.backpack_id < -1 ||
+    if (!money || !backpack_id || !backpack_mirror || !supporters ||
+        saved.money < 0 || saved.money > 9'999'999 || saved.backpack_id < -1 ||
         saved.selected_item < -1 ||
         static_cast<std::size_t>(supporters->Num()) != saved.companions.size()) return false;
     std::set<std::int32_t> verified_ids;
@@ -349,12 +345,26 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
     if (saved.selected_item > 0 && saved.selected_item != previous_selected &&
         !known_item(verified_ids, saved.selected_item)) return false;
     const auto saved_roster = ids(supporters);
+    // Both commit and rollback require the stock weight cache. Resolve it before the first write.
+    auto* refresh = stock_backpack_method(actor, state.backpack_component,
+        L"/Script/MadeInAbyss.MIABagInterface:UpdateBackpackWeight", 0, 0);
+    if (!refresh) return false;
+    // Stock selection and party callbacks can replace the pawn or its components.
+    // Never write through the old bag and apparel views on a different visit.
+    auto* world = actor->GetWorld();
+    const auto same_player = [&] {
+        return usable(actor) && actor->GetWorld() == world && object_field(world, L"OwningGameInstance") == state.instance &&
+               object_field(actor, L"BackpackComponent") == state.backpack_component && status_manager(actor) == state.status;
+    };
     const auto previous_money = *money;
-    if (!set_money(state.instance, money, saved.money) || !set_companions(state.instance, supporters, saved.companions)) {
+    if (!set_money(state.instance, money, saved.money) || !same_player() ||
+        !set_companions(state.instance, supporters, saved.companions)) {
+        if (!same_player()) return false;
         set_money(state.instance, money, previous_money);
-        set_companions(state.instance, supporters, saved_roster);
+        if (same_player()) set_companions(state.instance, supporters, saved_roster);
         return false;
     }
+    if (!same_player()) return false;
     std::array<FScriptArray, 4> previous_items;
     const auto previous_backpack = *backpack_id;
     const auto previous_mirror = *backpack_mirror;
@@ -368,8 +378,11 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
         const auto& parts = i % 2 ? saved.costume : saved.equipped_items;
         if (!parts.empty()) std::ranges::copy(parts, static_cast<std::int32_t*>(clothes[i]->GetData()));
     }
-    refresh_backpack(state.backpack_component);
-    if (select_item(actor, state.status, saved.selected_item)) return true;
+    state.backpack_component->ProcessEvent(refresh, nullptr);
+    if (!same_player()) return false;
+    const bool selected = select_item(actor, state.status, saved.selected_item);
+    if (!same_player()) return false;
+    if (selected) return true;
     /// A rejected inventory selection leaves the existing player-owned data available.
     for (std::size_t i = 0; i < bags.size(); ++i) {
         bags[i]->MoveAssign(previous_items[i], ItemStride, alignof(std::int32_t));
@@ -381,9 +394,9 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
             std::ranges::copy(previous_parts[i], static_cast<std::int32_t*>(clothes[i]->GetData()));
         }
     }
-    refresh_backpack(state.backpack_component);
-    set_money(state.instance, money, previous_money);
-    set_companions(state.instance, supporters, saved_roster);
-    select_item(actor, state.status, previous_selected);
+    state.backpack_component->ProcessEvent(refresh, nullptr);
+    if (same_player()) set_money(state.instance, money, previous_money);
+    if (same_player()) set_companions(state.instance, supporters, saved_roster);
+    if (same_player()) select_item(actor, state.status, previous_selected);
     return false;
 }

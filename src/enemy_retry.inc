@@ -24,7 +24,7 @@ public:
             auto paused = row;
             paused.carry = {};
             paused.carry_visit = 0;
-            paused.animation.reset();
+            if (paused.animation && !paused.animation->looping) paused.animation.reset();
             paused.pose.velocity = {};
             survivors_.push_back({std::move(paused), position,
                 std::wstring(anchor->placement.begin(), anchor->placement.end()),
@@ -63,14 +63,14 @@ public:
                 const auto hp = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth");
                 if (!spawner || !hp || *hp <= 0 || enemy_leaving_play(actor)) continue;
                 position = actor_pose(actor);
-                placement = forest_handoff.placement(spawner);
+                placement = rope_raids.placement(spawner);
                 row.health.current = std::min(*hp, row.health.maximum);
             } else if (now - source->last_living_at > 1000) continue; // Cleanup can precede the local death callback.
             if (placement.empty() || source->last_class.empty() || !finite(position)) continue;
             row.pose.velocity = {};
             row.carry = {};
             row.carry_visit = 0;
-            row.animation.reset(); // An interrupted attack must not restart on retry.
+            if (row.animation && !row.animation->looping) row.animation.reset();
             if (row.presentation && row.presentation->gauge_id) {
                 auto paused = std::make_shared<EnemyPresentation>(*row.presentation);
                 paused->gauge_id = paused->gauge_z = 0;
@@ -178,11 +178,13 @@ private:
         }
         if (!spawner) return true;
         const auto type = actor->GetClassPrivate()->GetPathName();
-        const auto placement = forest_handoff.placement(spawner);
+        const auto placement = rope_raids.placement(spawner);
+        const auto [rider, slot] = rope_raids.slot(spawner);
         auto index = nearest_retry_enemy(survivors_, placement, type, position,
-            imported_retry_ ? mesh : std::string_view{}, imported_retry_ ? capture_moth_variant(actor, mesh) : MothVariant{});
+            imported_retry_ ? mesh : std::string_view{}, imported_retry_ ? capture_moth_variant(actor, mesh) : MothVariant{},
+            rider, slot);
         if (!index && imported_retry_) index = man_toyer_reroll(actor, spawner, world, placement, type, mesh, position);
-        bool move = true;
+        bool move = !rider; // The managed raid site already checked the saved pose or selected a clear replacement.
         float limit = health.maximum;
         if (!index && imported_retry_) {
             const auto sibling = resident_lottery_retry(survivors_, placement, type, mesh);
@@ -278,6 +280,7 @@ private:
         next_retry_spawn_ = now + 1000;
         for (std::size_t n = 0; n < survivors_.size(); ++n) {
             const auto& saved = survivors_[retry_cursor_++ % survivors_.size()];
+            if (saved.enemy.spawn_anchor && saved.enemy.spawn_anchor->raid_rider) continue; // Owned by its rider's slot.
             if (saved.original_present) continue;
             auto* source = find(saved.placement.c_str());
             if (imported_retry_) {

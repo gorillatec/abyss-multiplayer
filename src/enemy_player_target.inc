@@ -14,7 +14,7 @@ bool stock_talon_bird_target_candidate(UObject* enemy) {
     return tree && tree == find(Behavior);
 }
 
-/// Identifies the stock Strength-sucker whose approach and attack start from player zero.
+/// The raid owns its ground/air admission and lure rules, even when no Party service runs.
 bool stock_strength_sucker_target_candidate(UObject* enemy) {
     constexpr auto Type = L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BP_1202Chou.BP_1202Chou_C";
     constexpr auto Behavior = L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BT_1202Chou.BT_1202Chou";
@@ -55,10 +55,13 @@ struct RockSector {
 };
 
 bool party_target_key(UObject* service, UClass* type, const wchar_t* selector_name);
+bool controller_combat_keys(UObject* tree);
 
-/// Lends audited player-zero enemies the authenticated stock guest pawn as an attack target.
+/// Handles exceptional acquisition mechanics. Ordinary enemies keep their native Party services.
 class PlayerZeroEnemyTargets {
+    friend class EnemyCombatTargets;
     friend class PvpSupporters; // Share the checked, per-controller TargetActor accessors.
+    friend class LiveSupport; // Read the loan's combat target before redirecting a follow task.
     friend class CompanionCapture; // Release a stale local supporter key using the same checked accessor.
     static constexpr auto Board = L"/Script/MadeInAbyss.MIAAIBlackboard";
     static constexpr float CandidateRadius = 2000.0f; // Broad phase only. Stock attack rules still apply.
@@ -74,7 +77,7 @@ class PlayerZeroEnemyTargets {
         PeerId peer{};
         MapId map{};
         std::uint32_t appearance{};
-        bool strength_sucker{}; // This tree also approaches PlayerActor before combat.
+        bool moth{}; // Raid territory instead of spline attack points.
         bool superseded{}; // Keep stock's new target for the rest of this guest admission.
     };
 
@@ -110,27 +113,15 @@ class PlayerZeroEnemyTargets {
         return *target->ContainerPtrToValuePtr<AActor*>(frame.data());
     }
 
-    /// Uses the actual ordinary raid's stock territory calculation, including its vertical and box rules.
-    static bool within_strength_sucker_territory(AActor* enemy, AActor* target, UWorld* world) {
+    /// Both authored raids and verified one-shot rider sites use the stock territory shape.
+    static bool within_moth_territory(AActor* enemy, AActor* target, UWorld* world) {
         constexpr auto Low = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_ChouW.BP_SpawnRaid_ChouW_C";
         constexpr auto Ground = L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnRaid_ChouGW.BP_SpawnRaid_ChouGW_C";
         auto* owner = authoritative_spawn_source(enemy, world);
         if (!usable(owner)) return false;
         const auto type = owner->GetClassPrivate()->GetPathName();
-        if (type != Low && type != Ground) return false;
-        auto* call = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 24);
-        if (!call || !owner->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
-        const auto size = call->GetParmsSize();
-        using Point = std::array<float, 3>; // UE4.25 FVector.
-        auto* location = scalar(call, L"TargetLocation", L"StructProperty", sizeof(Point), size);
-        auto* offset = scalar(call, L"Offset", L"FloatProperty", sizeof(float), size);
-        auto* result = static_cast<FBoolProperty*>(scalar(call, L"ReturnValue", L"BoolProperty", 1, size));
-        const auto pose = actor_pose(target);
-        if (!location || !offset || !result || !finite(pose)) return false;
-        alignas(16) std::array<std::byte, 24> frame{}; // Stock TargetActor decorator's RadiusOffset is zero.
-        *location->ContainerPtrToValuePtr<Point>(frame.data()) = {pose.x, pose.y, pose.z};
-        owner->ProcessEvent(call, frame.data());
-        return result->GetPropertyValueInContainer(frame.data());
+        if (type != Low && type != Ground && !rope_raids.owns(owner)) return false;
+        return StockSpawnTerritory{}.contains(owner, actor_pose(target));
     }
 
     /// Reads one checked actor input / bool output query without triggering an attack or notify.
@@ -182,12 +173,12 @@ class PlayerZeroEnemyTargets {
 
     /// Accepts a living victim under the enemy's authored approach and attack rules.
     static bool eligible(AActor* bird, UObject* controller, AActor* target, UWorld* world, bool starting,
-                         bool strength_sucker) {
+                         bool moth) {
         constexpr auto health = L"/Script/MadeInAbyss.MIACharacterBase:GetHealth";
         if (!usable(bird) || !usable(controller) || !usable(target) || target->GetWorld() != world ||
             bird->GetWorld() != world || enemy_flag(target, L"bHidden").value_or(true) ||
             native_float(bird, health).value_or(0.0f) <= 0.0f || native_float(target, health).value_or(0.0f) <= 0.0f) return false;
-        if (strength_sucker) return within_strength_sucker_territory(bird, target, world);
+        if (moth) return within_moth_territory(bird, target, world);
         if (!within_attack_point(bird, target, world, starting)) return false;
         auto* sneak = function(L"/Script/MadeInAbyss.MIAEnemyBase:IsSneaking", 2, 24);
         auto* sight = function(L"/Script/Engine.Controller:LineOfSightTo", 4, 48);
@@ -219,9 +210,6 @@ class PlayerZeroEnemyTargets {
         auto* prior = static_cast<AActor*>(lease.prior.Get());
         auto* target = usable(prior) && prior->GetWorld() == bird->GetWorld() ? prior : nullptr;
         if (blackboard_target(controller) == guest) blackboard_target(controller, target, true);
-        if (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") == guest) {
-            blackboard_target(controller, target, true, L"PlayerActor");
-        }
     }
 
     /// Measures proximity without running native queries for distant players.
@@ -230,21 +218,29 @@ class PlayerZeroEnemyTargets {
     }
 
     /// Compares the host with the closest eligible guest under the exact stock attack conditions.
-    static const Candidate* nearest_guest(AActor* bird, UObject* controller, UWorld* world, bool strength_sucker,
+    static const Candidate* nearest_guest(AActor* bird, UObject* controller, UWorld* world, bool moth,
                                            AActor* host, Pose host_pose, Pose position,
                                            std::span<const Candidate> guests, const Candidate* current = nullptr) {
+        if (const auto rider = moth ? rope_raids.rider(object_field(bird, L"OwnerSpawner")) : 0) {
+            // BT_1200Chou (also used by 1201) limits FindTerritoryTarget to 600 cm.
+            const float radius = stock_strength_sucker_target_candidate(bird) ? CandidateRadius : 600.f;
+            for (const auto& guest : guests)
+                if (guest.peer == rider && distance(position, guest.pose) <= radius &&
+                    eligible(bird, controller, guest.pawn, world, true, true)) return &guest;
+            return nullptr; // A local or unavailable rider leaves this site to stock AI.
+        }
         float nearest = current ? distance(position, current->pose) : CandidateRadius;
         const Candidate* selected = current;
         for (const auto& guest : guests) {
             const auto range = distance(position, guest.pose);
             if (range < nearest && range < CandidateRadius &&
-                eligible(bird, controller, guest.pawn, world, true, strength_sucker)) {
+                eligible(bird, controller, guest.pawn, world, true, moth)) {
                 nearest = range;
                 selected = &guest;
             }
         }
         if (selected && distance(position, host_pose) <= nearest &&
-            eligible(bird, controller, host, world, true, strength_sucker)) return nullptr;
+            eligible(bird, controller, host, world, true, moth)) return nullptr;
         return selected;
     }
 
@@ -329,6 +325,118 @@ class PlayerZeroEnemyTargets {
     }
 
 public:
+    /// Apply FindNearbyEnemy's player tests to this loan's leader. Only real host residents
+    /// can fill a missed search. Keep scripted targets and an eligible ongoing fight intact.
+    template<class Mirror>
+    static std::optional<AActor*> supporter_enemy(AActor* ally, AActor* leader, AActor* host, UWorld* world,
+                                                  const Mirror& enemies, AActor* current, AActor* prior = nullptr) {
+        if (!usable(world) || !usable(leader) || !usable(ally) || !usable(host) ||
+            leader == host || leader == ally || ally == host || !ally->HasAnyFlags(RF_Transient) ||
+            leader->GetWorld() != world || ally->GetWorld() != world || host->GetWorld() != world ||
+            (current && (!usable(current) || !enemies.live_enemy_id(current)))) return std::nullopt;
+        const auto origin = actor_pose(ally), guest = actor_pose(leader), local = actor_pose(host);
+        if (!finite(origin) || !finite(guest) || !finite(local)) return std::nullopt;
+        constexpr float leash = 1500.f * 1500.f;
+        if (loot_distance_squared(origin, guest) >= leash) return nullptr;
+        const bool host_near = loot_distance_squared(origin, local) < leash;
+        auto* simple = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIASpawnSimple"));
+        const StockSpawnTerritory territory;
+        if (!usable(simple) || !territory.ready()) return std::nullopt;
+        const auto allowed = [&](AActor* source, const Pose& player) {
+            if (territory.contains(source, player)) return true;
+            if (source->IsA(simple) && animation_field<std::int32_t>(
+                {source->GetClassPrivate(), source}, L"RandomGroup", L"IntProperty").value_or(0) >= 0) return false;
+            return territory.contains(source, origin, 500.f);
+        };
+        constexpr float limit = 10000.f * 10000.f;
+        AActor *best{}, *spawner{};
+        float nearest = limit;
+        const auto consider = [&](AActor* enemy) {
+            if (best && best == current) return;
+            const float range = loot_distance_squared(origin, actor_pose(enemy));
+            if (!(range < limit) || (enemy != current && range >= nearest)) return;
+            const auto id = animation_field<std::int32_t>({enemy->GetClassPrivate(), enemy}, L"EnemyId", L"IntProperty");
+            if (!id || *id == 1080 || enemy_flag(enemy, L"bIsDisabled") != false || !PeerHealthHud::living(enemy)) return;
+            auto* source = authoritative_spawn_source(enemy, world);
+            if (!source || !enemy_has_no_qte(enemy) || !spawner_tracks_enemy(source, enemy) || !allowed(source, guest)) return;
+            best = enemy;
+            spawner = source;
+            nearest = range;
+        };
+        if (prior) {
+            const auto id = enemies.live_enemy_id(prior);
+            if (id && enemies.live_enemy(world, id) == prior && enemy_flag(prior, L"bHidden") == false &&
+                prior->GetActorEnableCollision()) consider(prior);
+        } else enemies.visit_living(world, consider);
+        // If player zero would have qualified too, respect the stock service's empty key.
+        if (!current && host_near && usable(spawner) && allowed(spawner, local)) return nullptr;
+        return best;
+    }
+
+    /// The native BT service can bypass the reflected spawn-manager hook. Reconcile only
+    /// its authored TargetActor key, leaving the shared PlayerActor and attack tasks alone.
+    template<class Mirror>
+    static AActor* reconcile_supporter(AActor* ally, AActor* leader, AActor* host, UWorld* world,
+                                       const Mirror& enemies, bool melee_entry = false, AActor* prior = nullptr) {
+        auto* controller = object_field(ally, L"Controller");
+        auto* tree = object_field(ally, L"BTAsset");
+        const auto live_board = [&] {
+            auto* board = object_field(controller, L"BlackboardComponent");
+            return board ? board : object_field(controller, L"Blackboard");
+        };
+        auto* board = live_board();
+        if (!tree || tree->GetPathName() != L"/Game/MadeInAbyss/Characters/Supporter/AI/BT_AISupporter.BT_AISupporter" ||
+            !controller || controller->GetWorld() != world || object_field(controller, L"Pawn") != ally || !board) return nullptr;
+        const auto current = blackboard_target(controller);
+        if (!current || ((melee_entry || prior) && *current)) return nullptr;
+        const auto choice = supporter_enemy(ally, leader, host, world, enemies, *current, prior);
+        if (!choice) return nullptr; // Unverified search. Preserve the stock key.
+        auto* target = *choice;
+        if (target == *current) return target;
+        // BT_AISupporterMelee approaches within 300 cm before ComboBase reads its key.
+        // Only refill an empty key for a nearby combatant. The task owns reach and damage.
+        if (melee_entry && (!usable(target) || enemy_flag(target, L"bHidden") != false ||
+            !target->GetActorEnableCollision() ||
+            !(loot_distance_squared(actor_pose(ally), actor_pose(target)) <= 300.f * 300.f))) return nullptr;
+
+        // Verify the service and the actual controller's non-synchronized destination.
+        auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIABTS_FindNearbyEnemy"));
+        auto* services = stock_array_view(object_field(tree, L"RootNode"), L"Services", L"ObjectProperty", sizeof(UObject*), 32);
+        if (!usable(type) || !services) return nullptr;
+        auto* const* nodes = static_cast<UObject* const*>(services->GetData());
+        bool observed = false;
+        for (int i = 0; i < services->Num(); ++i) {
+            auto* service = nodes[i];
+            if (!usable(service) || !service->IsA(type)) continue;
+            if (observed || (service->GetOuterPrivate() != tree && object_field(service, L"TreeAsset") != tree) ||
+                !party_target_key(service, type, L"Observed")) return nullptr;
+            observed = true;
+        }
+        auto* data = object_field(board, L"BlackboardAsset");
+        if (!observed || !data || data != object_field(tree, L"BlackboardAsset") || !controller_combat_keys(tree)) return nullptr;
+        static const FName name(L"TargetActor", FNAME_Add);
+        const auto unchanged = [&] {
+            return object_field(ally, L"Controller") == controller && object_field(controller, L"Pawn") == ally &&
+                   live_board() == board && blackboard_target(controller) == current;
+        };
+        if (!unchanged()) return nullptr;
+        // Use UE's setter on this instance. Fall back to the game wrapper only
+        // if the key still has exactly its original value after dispatch.
+        auto* set = function(L"/Script/AIModule.BlackboardComponent:SetValueAsObject", 2, 16);
+        const auto size = set ? set->GetParmsSize() : 0;
+        auto* field = set ? scalar(set, L"KeyName", L"NameProperty", sizeof(FName), size) : nullptr;
+        auto* value = set ? scalar(set, L"ObjectValue", L"ObjectProperty", sizeof(UObject*), size) : nullptr;
+        if (field && value && board->IsA(static_cast<UClass*>(set->GetOuterPrivate()))) {
+            alignas(16) std::array<std::byte, 16> frame{};
+            *field->ContainerPtrToValuePtr<FName>(frame.data()) = name;
+            *value->ContainerPtrToValuePtr<UObject*>(frame.data()) = target;
+            board->ProcessEvent(set, frame.data());
+            if (!unchanged()) return live_board() == board && blackboard_target(controller) == target ? target : nullptr;
+        }
+        if (!target || (usable(target) && enemies.live_enemy_id(target))) blackboard_target(controller, target, true);
+        return live_board() == board && blackboard_target(controller) == target ? target : nullptr;
+    }
+
     /// The stock sleeping task waits on a player-zero query before its Party service can run.
     /// Admit a live visitor to that query only. The Blueprint owns Loop_Out and attack selection.
     template<class Targets>
@@ -353,6 +461,7 @@ public:
         }
         return false;
     }
+
 
     /// The pursuit task reads TargetActor at NavSetup and the service can replace it during a turn.
     /// Attacks cache their own target, and the rear task initially copies the shared PlayerActor.
@@ -502,18 +611,20 @@ public:
             if (lease.superseded) continue;
             auto* controller = lease.controller.Get();
             if (!usable(controller) || object_field(bird, L"Controller") != controller ||
-                object_field(controller, L"Pawn") != bird || blackboard_target(controller) != guest->pawn ||
-                (lease.strength_sucker && blackboard_target(controller, nullptr, false, L"PlayerActor") != guest->pawn)) {
+                object_field(controller, L"Pawn") != bird || blackboard_target(controller) != guest->pawn) {
                 release(lease);
-                lease.superseded = true;
+                // The 1200/1201 territory service can clear its own key. Recheck that
+                // rider between attacks, never over a lure or scripted selection.
+                if (lease.moth && rope_raids.owns(object_field(bird, L"OwnerSpawner"))) lease.enemy = FWeakObjectPtr{};
+                else lease.superseded = true;
                 continue;
             }
             if (ordinary_enemy(bird, world)) {
                 const bool ready = between_attacks(bird);
-                if (lease.strength_sucker && !ready) continue;
-                if (eligible(bird, controller, guest->pawn, world, false, lease.strength_sucker) &&
-                    (!lease.strength_sucker || blackboard_target(controller, nullptr, false, L"TargetFood") == nullptr)) {
-                    if (!ready || nearest_guest(bird, controller, world, lease.strength_sucker, host, host_pose,
+                if (lease.moth && !ready) continue;
+                if (eligible(bird, controller, guest->pawn, world, false, lease.moth) &&
+                    (!lease.moth || blackboard_target(controller, nullptr, false, L"TargetFood") == nullptr)) {
+                    if (!ready || nearest_guest(bird, controller, world, lease.moth, host, host_pose,
                                                  actor_pose(bird), guests, &*guest) == &*guest) continue;
                 }
             }
@@ -523,12 +634,18 @@ public:
         std::erase_if(leases_, [](const Lease& lease) { return !lease.enemy.Get(); });
         if (leases_.size() >= MaxSharedEnemies) return;
 
-        const auto prior = enemy_identity(host);
-        if (prior.Get() != host) return;
         visit([&](AActor* bird) {
             const bool strength_sucker = stock_strength_sucker_target_candidate(bird);
-            if (leases_.size() >= MaxSharedEnemies || (!strength_sucker && !stock_talon_bird_target_candidate(bird)) ||
+            const bool managed = rope_raids.owns(object_field(bird, L"OwnerSpawner"));
+            const bool moth = strength_sucker || managed;
+            if (leases_.size() >= MaxSharedEnemies || (!moth && !stock_talon_bird_target_candidate(bird)) ||
                 std::any_of(leases_.begin(), leases_.end(), [&](const Lease& lease) { return lease.enemy.Get() == bird; })) return;
+            if (managed) {
+                auto* tree = object_field(bird, L"BTAsset");
+                if (!tree || !controller_combat_keys(tree) || !enemy_has_no_qte(bird) ||
+                    (!strength_sucker &&
+                     tree->GetPathName() != L"/Game/MadeInAbyss/Enemies/1200Chou/AI/BT_1200Chou.BT_1200Chou")) return;
+            }
             const auto position = actor_pose(bird);
             // The broad phase only avoids querying stock attack points on distant birds.
             if (!finite(position) || std::none_of(guests.begin(), guests.end(), [&](const Candidate& guest) {
@@ -536,25 +653,27 @@ public:
             }) || !ordinary_enemy(bird, world)) return;
             auto* controller = object_field(bird, L"Controller");
             if (!controller || object_field(controller, L"Pawn") != bird) return;
-            if (blackboard_target(controller) != host ||
-                (strength_sucker && (blackboard_target(controller, nullptr, false, L"PlayerActor") != host ||
-                                     blackboard_target(controller, nullptr, false, L"TargetFood") != nullptr)) ||
+            const auto current = blackboard_target(controller);
+            if (!current || (*current != host && !managed)) return;
+            // A managed site may switch from a different admitted player, never a scripted target.
+            if (*current && *current != host && std::ranges::find(guests, *current, &Candidate::pawn) == guests.end()) return;
+            if ((moth && (blackboard_target(controller, nullptr, false, L"PlayerActor") != host ||
+                          blackboard_target(controller, nullptr, false, L"TargetFood") != nullptr)) ||
                 !between_attacks(bird)) return;
-            const auto* guest = nearest_guest(bird, controller, world, strength_sucker, host, host_pose, position, guests);
-            if (!guest) return;
+            const auto* guest = nearest_guest(bird, controller, world, moth, host, host_pose, position, guests);
+            if (!guest || *current == guest->pawn) return;
+            const auto prior = *current ? enemy_identity(*current) : FWeakObjectPtr{};
             const auto enemy = enemy_identity(bird);
             const auto owner = enemy_identity(static_cast<AActor*>(controller));
             const auto victim = enemy_identity(guest->pawn);
-            if (enemy.Get() != bird || owner.Get() != controller || victim.Get() != guest->pawn) return;
-            leases_.push_back({enemy, owner, prior, victim, guest->peer, guest->map, guest->appearance, strength_sucker});
-            if (!blackboard_target(controller, guest->pawn, true) || blackboard_target(controller) != guest->pawn ||
-                (strength_sucker && (!blackboard_target(controller, guest->pawn, true, L"PlayerActor") ||
-                                     blackboard_target(controller, nullptr, false, L"PlayerActor") != guest->pawn))) {
+            if (prior.Get() != *current || enemy.Get() != bird || owner.Get() != controller || victim.Get() != guest->pawn) return;
+            leases_.push_back({enemy, owner, prior, victim, guest->peer, guest->map, guest->appearance, moth});
+            if (!blackboard_target(controller, guest->pawn, true) || blackboard_target(controller) != guest->pawn) {
                 release(leases_.back());
                 leases_.pop_back();
                 return;
             }
-            if (log) log(strength_sucker ? "Host assigned a stock Strength-sucker attack target to the guest companion." :
+            if (log && !managed) log(moth ? "Host assigned a stock Strength-sucker attack target to the guest companion." :
                                           "Host assigned a stock bird attack target to the guest companion.");
         });
     }

@@ -1,6 +1,7 @@
 /// DeepEvent10 suppresses the Forest lottery for early characters. Only an imported
 /// live survivor can use this one-shot site. It never changes the player's scenario.
 class ForestBirdHandoff {
+    friend class RopeRaidSite; // Shares only the transient setup and cleanup helpers.
     FWeakObjectPtr site_;
     std::array<FWeakObjectPtr, 4> points_{};
     std::wstring placement_;

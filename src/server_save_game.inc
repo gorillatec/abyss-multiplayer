@@ -40,9 +40,10 @@ public:
     }
 
     /// Stamp this visit on the game thread. Capture only once the save pump sees a stable pawn.
-    void observe_entry(UWorld* world, MapId map, std::uint32_t level, Campaign campaign, bool retry) {
+    bool observe_entry(UWorld* world, MapId map, std::uint32_t level, Campaign campaign, bool retry) {
         if (!active() || loading() || !map || !supported_level(level) || campaign != campaign_ ||
-            (recovery_world_.matches(world) && recovery_map_ == map) || game_instance(world) != instance()) return;
+            (recovery_world_.matches(world) && recovery_map_ == map) || game_instance(world) != instance()) return false;
+        const bool loaded_save = resuming_ && !retry;
         const bool resume = (retry || resuming_) && recovery_store().latest(map, level, campaign).has_value();
         recovery_.enter(resume);
         recovery_world_ = EffectIdentity(world);
@@ -52,6 +53,7 @@ public:
         resuming_ = false;
         balloon_player_ = {};
         balloon_screen_ = {};
+        return loaded_save;
     }
 
     /// Ordinary saves may satisfy the autosave schedule without creating a usable Retry snapshot.
@@ -284,6 +286,7 @@ public:
         const auto old_thread = owner_thread_;
         const auto previous_lots = ServerRoutes::capture(event_values(game));
         if (!was_active) {
+            system_progress_ = system_progress(game);
             old_lots_ = previous_lots;
             old_title_index_ = *index->ContainerPtrToValuePtr<std::int32_t>(game);
             old_have_save_ = have_save->GetPropertyValueInContainer(game);
@@ -462,6 +465,8 @@ public:
         // that initiated them has returned.
         if (live_world && !title_world) {
             for (const auto& completion : std::exchange(completions_, {})) {
+                if (log && completion.success && std::wstring_view(completion.event) == L"OnSystemSaveCompleted")
+                    log("Settings applied for this session only. Could not isolate campaign progress for a system save.");
                 if (auto* game = instance_.Get()) complete(game, completion.event, completion.success);
             }
         }
@@ -549,6 +554,50 @@ private:
 
     static FBoolProperty* game_bool(UObject* game, const wchar_t* name) {
         return static_cast<FBoolProperty*>(game_property(game, name, L"BoolProperty", 1));
+    }
+
+    // System.sav includes the campaign unlocks and tutorial history as well as
+    // the local options. Keep those fields as they were before entering co-op.
+    struct SystemProgress {
+        bool cleared{}, released{};
+        std::vector<std::uint8_t> tutorials;
+    };
+
+    static std::optional<SystemProgress> system_progress(UObject* game) {
+        auto* cleared = game_bool(game, L"bClearedHello");
+        auto* released = game_bool(game, L"bReleasedDeep");
+        auto* flags = stock_array_view(game, L"MergedTutorialFlags", L"ByteProperty", 1, 4096);
+        if (!cleared || !released || !flags) return {};
+        SystemProgress state{cleared->GetPropertyValueInContainer(game), released->GetPropertyValueInContainer(game)};
+        const auto* bytes = static_cast<const std::uint8_t*>(flags->GetData());
+        if (flags->Num()) state.tutorials.assign(bytes, bytes + flags->Num());
+        return state;
+    }
+
+    // UE serializes the system slot on the game thread before dispatching the
+    // asynchronous disk write. The game owns its one real completion callback.
+    bool save_options(UObject* game, FFrame& stack, void* result, UnrealScriptFunction original) {
+        auto* cleared = game_bool(game, L"bClearedHello");
+        auto* released = game_bool(game, L"bReleasedDeep");
+        auto* flags = stock_array_view(game, L"MergedTutorialFlags", L"ByteProperty", 1, 4096);
+        if (!system_progress_ || !cleared || !released || !flags ||
+            flags->Num() != static_cast<int>(system_progress_->tutorials.size())) return false;
+        const auto exchange = [&] {
+            auto& prior = *system_progress_;
+            const bool hello = cleared->GetPropertyValueInContainer(game);
+            const bool deep = released->GetPropertyValueInContainer(game);
+            cleared->SetPropertyValueInContainer(game, std::exchange(prior.cleared, hello));
+            released->SetPropertyValueInContainer(game, std::exchange(prior.released, deep));
+            if (flags->Num()) std::swap_ranges(prior.tutorials.begin(), prior.tutorials.end(),
+                                               static_cast<std::uint8_t*>(flags->GetData()));
+        };
+        exchange();
+        struct Restore {
+            const decltype(exchange)& swap_back;
+            ~Restore() { swap_back(); }
+        } restore{exchange};
+        original(game, stack, result);
+        return true;
     }
 
     /// GetEvVal and SetEvVal in ASEventUtils.as use the game instance's reflected int32 array.
@@ -751,6 +800,7 @@ private:
             ServerRoutes::restore(old_lots_, event_values(game));
         }
         active_.store(false);
+        system_progress_.reset();
         old_lots_.reset();
         defeated_ = {};
         visit_ = {};
@@ -780,6 +830,15 @@ private:
             original(receiver, stack, result);
             return;
         }
+        bool options = false;
+        if constexpr (operation == Guard::system) {
+            auto* caller = stack.Object();
+            if (caller == receiver && stack.PreviousFrame()) caller = stack.PreviousFrame()->Object();
+            options = !self->loading() && usable(caller) && caller->GetClassPrivate() ==
+                find(L"/Game/MadeInAbyss/UI/Option/WBP_OptionLayout.WBP_OptionLayout_C") &&
+                locally_controlled(SettingsMultiplayerTab::owning_player(caller));
+            if (options && self->save_options(receiver, stack, result, original)) return;
+        }
         std::int32_t slot{-1};
         std::uint32_t hello{};
         if (stack.Code()) {
@@ -790,7 +849,9 @@ private:
             ++stack.Code(); // Same end-of-parameters advance as the native UE4 function thunk.
         }
         if constexpr (operation == Guard::system) {
-            self->completions_.push_back({L"OnSystemSaveCompleted", false});
+            // If progress could not be isolated, accept the settings already
+            // applied to the local game instance for this session only.
+            self->completions_.push_back({L"OnSystemSaveCompleted", options});
         } else if constexpr (operation == Guard::erase) {
             self->completions_.push_back({L"OnSaveCompleted", false});
         } else {
@@ -870,6 +931,7 @@ private:
     CharacterCreation creator_; ///< Only the current local character can supply editable defaults.
     ULONGLONG intro_until_{}; ///< Short wait for the stock opening movie, zero outside a fresh Deep arrival.
     std::vector<StockCompletion> completions_;
+    std::optional<SystemProgress> system_progress_;
     std::int32_t old_title_index_{};
     bool old_have_save_{};
     bool old_hello_mode_{};

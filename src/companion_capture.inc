@@ -75,6 +75,7 @@ bool stock_companion_action_particle(std::string_view path) {
 /// Samples visible stock supporters without taking ownership of their actors.
 class CompanionCapture {
     friend class CompanionGuards;
+    friend class LiveSupport;
 
     /// Mark only our temporary actors before the stock Blueprint registers them with the local Party.
     /// The mark lives on the transient actor, never on a save, class default or global actor list.

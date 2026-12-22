@@ -23,6 +23,9 @@
     std::map<std::uint16_t, RouteWitness> guest_routes_;
     std::vector<RouteRequest> route_changes_;
 
+#include "shared_ropes.inc"
+#include "rope_grips.inc"
+
     static UObject* route_state(UWorld* world) {
         if (!native_server_save.active() || native_server_save.loading() || !usable(world)) return nullptr;
         auto* game = object_field(world, L"OwningGameInstance");
@@ -38,6 +41,10 @@
     /// Only stock Blueprint loaders with audited map-state reads are eligible.
     static RouteKind route_kind(AActor* actor) {
         const auto type = actor->GetClassPrivate()->GetPathName();
+        if (type == L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Kaginematsu.BP_GM_Kaginematsu_C" ||
+            type == L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Kaginematsu1.BP_GM_Kaginematsu1_C" ||
+            type == L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_HakenFoundation.BP_GM_HakenFoundation_C")
+            return RouteKind::rope;
         if (!type.starts_with(L"/Game/MadeInAbyss/Maps/Gimmicks/") &&
             !type.starts_with(L"/Game/MadeInAbyss/Placeables/Gimmicks/")) return {};
         auto* load = actor->GetFunctionByNameInChain(L"InitializeOnLoaded");
@@ -356,13 +363,43 @@ public:
 
 private:
 
-    void capture_routes(RouteScan& scan, LootView& view) {
-        host_routes_.clear();
+    void capture_routes(AActor* player, RouteScan& scan, LootView& view, bool ropes_only=false) {
+        if (!ropes_only) host_routes_.clear();
         if (!scan.state || scan.sites.size() > MaxRouteStates) return;
-        host_routes_ = std::move(scan.sites);
-        for (const auto& [index, site] : host_routes_) {
+        reconcile_ropes(scan,true);
+        if (!ropes_only) host_routes_ = std::move(scan.sites);
+        const auto& sites = ropes_only ? scan.sites : host_routes_;
+        for (const auto& [index, site] : sites) {
+            if (ropes_only && site.kind != RouteKind::rope) continue;
             auto* actor = static_cast<AActor*>(site.actor.Get());
             if (!usable(actor)) continue;
+            if (site.kind == RouteKind::rope) {
+                if (auto placed = installed_rope(player, actor)) {
+                    auto loan = borrowed_at(index,*placed);
+                    const auto prior = pending_ropes_.find(index);
+                    if (loan != borrowed_ropes_.end() && loan->second.pending_removal) {
+                        *placed = false;
+                        if (!using_rope(player)) {
+                            withdraw_rope(loan->second,true);
+                            borrowed_ropes_.erase(loan);
+                        }
+                    } else if (!*placed && (loan != borrowed_ropes_.end() || prior != pending_ropes_.end())) {
+                        const auto owner = loan != borrowed_ropes_.end() ? loan->second.owner : prior->second;
+                        // A busy hook or unloaded helper is not evidence that someone removed the rope.
+                        if (!borrow_rope(player, actor, index, owner)) continue;
+                        loan = borrowed_ropes_.find(index);
+                        *placed = true;
+                    }
+                    pending_ropes_.erase(index);
+                    view.routes.push_back({index, site.kind, static_cast<std::uint8_t>(*placed)});
+                    if (*placed) {
+                        saw_ropes_=true;
+                        if (!ropes_only) view.routes.back().rope_span = rope_span(actor);
+                        if (loan != borrowed_ropes_.end()) view.routes.back().rope_installer = loan->second.owner;
+                    }
+                }
+                continue;
+            }
             if (const auto row = read_route(scan.state, actor, site.kind, index)) view.routes.push_back(*row);
         }
     }
@@ -371,11 +408,16 @@ private:
     /// different save or streaming a new actor into the scene must never count as an interaction.
     void mirror_routes(AActor* player, const RouteScan& scan, const LootView& view, ULONGLONG now) {
         if (!scan.state || scan.sites.size() > MaxRouteStates) return;
+        reconcile_ropes(scan);
         for (const auto& remote : view.routes) {
             const auto it = scan.sites.find(remote.index);
             if (it == scan.sites.end() || remote.kind != it->second.kind) continue;
             auto* actor = static_cast<AActor*>(it->second.actor.Get());
             if (!usable(actor)) continue;
+            if (remote.kind == RouteKind::rope) {
+                mirror_rope(player, actor, remote, view.map, now);
+                continue;
+            }
             if (remote.kind == RouteKind::seesaw && supported_board(player, actor)) {
                 if (route_changes_.size() < MaxRouteStates) route_changes_.push_back({view.map, remote.index, 0, 1});
                 continue; // Never reposition a body supporting the local pawn.
@@ -408,7 +450,7 @@ private:
 public:
     std::vector<RouteRequest> take_route_changes() { return std::exchange(route_changes_, {}); }
 
-    bool finish_route(const GuestRouteRequest& event, UWorld* world) {
+    bool finish_route(AActor* player, const GuestRouteRequest& event, UWorld* world) {
         const auto& request = event.request;
         if (!tracking(world, request.map) || !event.peer || !event.appearance) return false;
         const auto it = host_routes_.find(request.index);
@@ -416,6 +458,11 @@ public:
         auto* actor = static_cast<AActor*>(it->second.actor.Get());
         auto* state = route_state(world);
         if (!state || !usable(actor) || pickup_world(actor) != world || stock_number(actor, L"GimmickIndex") != request.index) return false;
+        if (event.kind == RouteKind::rope) {
+            if (!accept_rope(player, actor, event)) return false;
+            next_host_sample_ = 0;
+            return true;
+        }
         if (event.kind == RouteKind::seesaw) {
             if (request.from || request.to != 1 || !finite(event.claimant) ||
                 loot_distance_squared(actor_pose(actor), event.claimant) > 1400.f * 1400.f ||

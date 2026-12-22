@@ -1,12 +1,13 @@
 /// Draws stock projectiles from the host's launch and stop without creating damage actors on guests.
 class EnemyProjectileDisplay {
+    friend class EncounterEffects; // Share cleanup for looping stock particle components.
     static constexpr ULONGLONG StopGrace = 500; // Retain the launch ID for a late terminal event.
 
     /// A local stock emitter follows one host projectile's flight.
     struct Shot {
         std::uint32_t id{};
         StockProjectileKind kind{}; ///< Determines whether to move the emitter or animate a fixed strand.
-        FWeakObjectPtr emitter;
+        std::array<FWeakObjectPtr, std::size(LightEaterRing)> emitters{}; // Only the ring uses multiple layers.
         Pose launch;
         ULONGLONG started{};
         ULONGLONG expires{};
@@ -20,8 +21,9 @@ class EnemyProjectileDisplay {
                 started = now;
                 return {launch.x, launch.y, launch.z};
             }
+            // The Light-eater spread has gravity but no speed cap. Linear shots have zero gravity.
             return {launch.x + elapsed * launch.velocity.x, launch.y + elapsed * launch.velocity.y,
-                    launch.z + elapsed * launch.velocity.z};
+                    launch.z + elapsed * (launch.velocity.z + 0.5f * gravity_z * elapsed)};
         }
     };
 
@@ -82,27 +84,30 @@ class EnemyProjectileDisplay {
         emitter->ProcessEvent(destroy, frame.data());
     }
 
+    static void retire(Shot& shot) {
+        for (auto& emitter : shot.emitters) {
+            retire(emitter.Get());
+            emitter = FWeakObjectPtr{};
+        }
+    }
+
     std::vector<Shot> shots_; // Bounded independently of the enemy roster and gameplay actors.
     PeerId host_{};
     MapId map_{};
     std::uint32_t appearance_{}; // The host's current map appearance, including re-entry into the same map.
     ULONGLONG next_tangent_{}; // Samples the local strand curve at 20 Hz.
-    bool reported_seed_{}; // One successful stock launch diagnostic per kind and appearance.
-    bool reported_strand_{};
-    bool reported_bubble_{};
-    bool reported_throw_{};
-    bool reported_ice_{};
+    std::array<bool, std::size(StockProjectileVisuals)> reported_{}; // Once per visual and map appearance.
 
 public:
     /// Removes the module's detached effects on map change or loss of host authority.
     void clear() {
-        for (const auto& shot : shots_) retire(shot.emitter.Get());
+        for (auto& shot : shots_) retire(shot);
         shots_.clear();
         host_ = 0;
         map_ = 0;
         appearance_ = 0;
         next_tangent_ = 0;
-        reported_seed_ = reported_strand_ = reported_bubble_ = reported_throw_ = reported_ice_ = false;
+        reported_.fill(false);
     }
 
     /// Presents new launches and moves their stock emitters until a verified stop or expiry.
@@ -119,32 +124,54 @@ public:
         for (const auto& row : events) {
             if (row.map != map) continue;
             if (const auto* launch = std::get_if<StockProjectileSpawn>(&row.event)) {
+                const auto active = std::ranges::find(shots_, launch->id, &Shot::id);
+                if (launch->kind == StockProjectileKind::light_eater_guidance) {
+                    if (active != shots_.end() && active->kind == StockProjectileKind::light_eater_homing) {
+                        active->launch = launch->pose;
+                        active->started = now;
+                    }
+                    continue;
+                }
                 const bool strand = launch->kind == StockProjectileKind::silkfang_strand;
                 const bool bubble = launch->kind == StockProjectileKind::croaker_bubble;
+                const bool ring = launch->kind == StockProjectileKind::light_eater_ring;
                 const auto* visual = projectile_visual(launch->kind);
-                if (!visual || shots_.size() >= MaxStockProjectiles * 2 ||
-                    std::any_of(shots_.begin(), shots_.end(), [&](const Shot& shot) { return shot.id == launch->id; })) continue;
+                if (!visual || shots_.size() >= MaxStockProjectiles * 2 || active != shots_.end()) continue;
                 const auto& pose = launch->pose;
                 const auto horizontal = std::hypot(pose.velocity.x, pose.velocity.y);
                 const auto pitch = strand ? launch->strand_pitch : std::atan2(pose.velocity.z, horizontal) / DegreesToRadians;
-                auto* emitter = spawn_stock_particle(player, visual->flight,
-                                                     {pose.x, pose.y, pose.z}, {pitch, pose.yaw, 0.0f});
-                if (!emitter) continue;
-                FWeakObjectPtr identity;
-                identity = emitter;
-                if (identity.Get() != emitter) {
-                    retire(emitter);
+                Shot shot{launch->id, launch->kind, {}, pose, now, now + launch->lifetime_ms, launch->gravity_z};
+                for (std::size_t i = 0; i < (ring ? std::size(LightEaterRing) : 1); ++i) {
+                    const auto asset = ring ? LightEaterRing[i].asset : visual->flight;
+                    const auto z = pose.z + (ring ? LightEaterRing[i].height : 0.f);
+                    auto* emitter = spawn_stock_particle(player, asset, {pose.x, pose.y, z}, {pitch, pose.yaw, 0.f});
+                    if (emitter) shot.emitters[i] = emitter;
+                    if (!emitter || shot.emitters[i].Get() != emitter) {
+                        shot.emitters[i] = FWeakObjectPtr{};
+                        retire(emitter);
+                        retire(shot);
+                        break;
+                    }
+                }
+                if (!shot.emitters.front().Get()) {
+                    retire(shot);
                     continue;
                 }
-                shots_.push_back({launch->id, launch->kind, identity, pose, now, now + launch->lifetime_ms, launch->gravity_z});
-                if (strand) bend_strand(emitter, 0);
+                shots_.push_back(shot);
+                if (strand) bend_strand(shot.emitters.front().Get(), 0);
+                const bool spread = launch->kind == StockProjectileKind::light_eater_spread;
+                if (spread) spawn_stock_particle(player,
+                    "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Attack_5_6_ShotMark.PS_Ene1290_Attack_5_6_ShotMark",
+                    {pose.x, pose.y, pose.z}, {pitch, pose.yaw, 0.f});
                 const bool arc = launch->kind == StockProjectileKind::inbyo_throw;
                 const bool ice = launch->kind == StockProjectileKind::tidal_ice;
-                auto& reported = strand ? reported_strand_ : bubble ? reported_bubble_ : arc ? reported_throw_ :
-                                 ice ? reported_ice_ : reported_seed_;
+                auto& reported = reported_[visual - StockProjectileVisuals];
                 if (log && !reported) {
                     reported = true;
-                    log(strand ? "Guest displayed an authoritative Silkfang strand." :
+                    log(ring ? "Guest displayed a Light-eater ring." :
+                        spread ? "Guest displayed a Light-eater spread shot." :
+                        launch->kind == StockProjectileKind::light_eater_homing ? "Guest displayed a Light-eater homing shot." :
+                        strand ? "Guest displayed an authoritative Silkfang strand." :
                         bubble ? "Guest displayed a Valley Croaker bubble." :
                         arc ? "Guest displayed an Inbyo throw." :
                         ice ? "Guest displayed a Tidal-freezer ice block." :
@@ -153,7 +180,7 @@ public:
             } else if (const auto* stop = std::get_if<StockProjectileStop>(&row.event)) {
                 const auto shot = std::find_if(shots_.begin(), shots_.end(), [&](const Shot& active) { return active.id == stop->id; });
                 if (shot == shots_.end()) continue;
-                retire(shot->emitter.Get());
+                retire(*shot);
                 const auto* visual = projectile_visual(shot->kind);
                 if (visual && stop->kind != StockProjectileEnd::remove) {
                     const auto effect = stop->kind == StockProjectileEnd::impact ? visual->impact : visual->vanish;
@@ -166,15 +193,13 @@ public:
         const bool update_tangents = now >= next_tangent_;
         if (update_tangents) next_tangent_ = now + 50;
         for (auto shot = shots_.begin(); shot != shots_.end();) {
-            if (auto* emitter = shot->emitter.Get(); usable(emitter)) {
-                if (now >= shot->expires) {
-                    retire(emitter);
-                    shot->emitter = FWeakObjectPtr{};
-                } else if (shot->kind == StockProjectileKind::silkfang_strand) {
+            if (now >= shot->expires) {
+                retire(*shot);
+            } else if (auto* emitter = shot->emitters.front().Get(); usable(emitter)) {
+                if (shot->kind == StockProjectileKind::silkfang_strand) {
                     if (update_tangents) bend_strand(emitter, now - shot->started);
-                } else if (!move.to(emitter, shot->point_at(now))) {
-                    retire(emitter);
-                    shot->emitter = FWeakObjectPtr{};
+                } else if (shot->kind != StockProjectileKind::light_eater_ring && !move.to(emitter, shot->point_at(now))) {
+                    retire(*shot);
                 }
             }
             if (now >= shot->expires + StopGrace) shot = shots_.erase(shot);

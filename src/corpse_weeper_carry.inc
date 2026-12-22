@@ -1,4 +1,25 @@
 /// Drives one ordinary Corpse-Weeper and the locally possessed captive using their stock components.
+/// Uses the native UE movement-mode argument and verifies the mode on the same component.
+static std::optional<std::uint8_t> movement_mode(UObject* movement, std::optional<std::uint8_t> wanted = {}) {
+    if (!usable(movement)) return {};
+    const auto field = [](UObject* object, const wchar_t* name, std::size_t extent) {
+        auto* value = scalar(object, name, L"ByteProperty", 1, extent);
+        return value ? value : scalar(object, name, L"EnumProperty", 1, extent);
+    };
+    auto* current = field(movement, L"MovementMode", movement->GetClassPrivate()->GetPropertiesSize());
+    if (!current) return {};
+    if (wanted) {
+        auto* call = function(L"/Script/Engine.CharacterMovementComponent:SetMovementMode", 2, 8);
+        if (!call || !movement->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return {};
+        auto* mode = field(call, L"NewMovementMode", call->GetParmsSize());
+        if (!mode || !field(call, L"NewCustomMode", call->GetParmsSize())) return {};
+        alignas(8) std::array<std::byte, 8> frame{};
+        *mode->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = *wanted;
+        movement->ProcessEvent(call, frame.data());
+    }
+    return *current->ContainerPtrToValuePtr<std::uint8_t>(movement);
+}
+
 class CorpseWeeperCarry {
     friend class BirdRagdoll; // The cosmetic constraint uses the same two stock talon bones.
 public:
@@ -172,27 +193,6 @@ private:
             if (!finite(feet[i])) return false;
         }
         return true;
-    }
-
-    /// Uses the native UE movement-mode argument and verifies the mode on the same component.
-    static std::optional<std::uint8_t> movement_mode(UObject* movement, std::optional<std::uint8_t> wanted = {}) {
-        if (!usable(movement)) return {};
-        const auto field = [](UObject* object, const wchar_t* name, std::size_t extent) {
-            auto* value = scalar(object, name, L"ByteProperty", 1, extent);
-            return value ? value : scalar(object, name, L"EnumProperty", 1, extent);
-        };
-        auto* current = field(movement, L"MovementMode", movement->GetClassPrivate()->GetPropertiesSize());
-        if (!current) return {};
-        if (wanted) {
-            auto* call = function(L"/Script/Engine.CharacterMovementComponent:SetMovementMode", 2, 8);
-            if (!call || !movement->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return {};
-            auto* mode = field(call, L"NewMovementMode", call->GetParmsSize());
-            if (!mode || !field(call, L"NewCustomMode", call->GetParmsSize())) return {};
-            alignas(8) std::array<std::byte, 8> frame{};
-            *mode->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = *wanted;
-            movement->ProcessEvent(call, frame.data());
-        }
-        return *current->ContainerPtrToValuePtr<std::uint8_t>(movement);
     }
 
     /// Captures the real patrol point and pose before taking movement control from the behavior tree.

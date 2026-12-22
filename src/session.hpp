@@ -50,6 +50,7 @@ enum class CompanionDetail : std::size_t { action, effects, held_item, locomotio
 using CompanionDetailRevisions = std::array<std::array<std::uint32_t, static_cast<std::size_t>(CompanionDetail::count)>, MaxStockCompanions>;
 
 /// The guest can request or acknowledge a supporter, only the host supplies combat state.
+inline constexpr std::uint64_t SupportLeaseMs = 1800;
 enum class SupportPhase : std::uint8_t { request, offer, ack, state, release };
 struct SupportMessage {
     PeerId peer{};
@@ -61,6 +62,11 @@ struct SupportMessage {
     Pose pose{};
     float hp{};
     std::shared_ptr<const ActionAnimation> action;
+    bool hidden{}; ///< The host's native supporter can disappear after its death montage.
+    std::uint16_t sequence{}; // Derived from the accepted host serial.
+    bool presentation{};
+    std::shared_ptr<const HeldItemAppearance> held_item, attachment;
+    std::shared_ptr<const std::string> locomotion;
 };
 
 /// Routes presence and movement through the host. All methods run on the session pump.
@@ -133,6 +139,7 @@ public:
     /// Reports motion freshness independently of reliable enemy lifetime.
     bool enemy_motion_fresh() const;
     /// Exposes the authenticated host for guest-side world presentation.
+    bool guest_admitted() const { return role_ == SessionRole::guest && admitted_; }
     PeerId host_id() const { return host_peer_; }
     /// The host owns the rule. Guests receive the current setting with their admission.
     void set_pvp_enabled(bool enabled);
@@ -201,6 +208,11 @@ public:
     /// Request a locally observed route change and consume authenticated requests on the map owner.
     bool submit_route(const RouteRequest& request);
     std::vector<GuestRouteRequest> take_routes();
+    RopeSeed take_rope_seed();
+    void load_ropes(RopeRegistry saved) { stored_ropes_ = std::move(saved); }
+    const RopeRegistry& saved_ropes() const { return stored_ropes_; }
+    void observe_installations(const LootView& view);
+    float local_raid_seconds() const;
 
     /// Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
@@ -268,6 +280,16 @@ private:
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
         CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
+        // The host may withdraw a spectator's visual without changing the owner's slot or revision.
+        struct SupportDisplay {
+            std::uint32_t revision{}, hidden_token{}, instance{}, host_visit{};
+            std::uint64_t expires{};
+            std::uint16_t stock_id{};
+        };
+        std::array<SupportDisplay, MaxStockCompanions> support_display{};
+        std::uint32_t display_revision(std::size_t slot) const {
+            return support_display[slot].revision ? support_display[slot].revision : companion_revisions[slot];
+        }
         std::uint32_t last_cue{}, cue_count{};
         std::uint64_t next_mine_cue{}, cue_window{};
         struct Flights {
@@ -328,6 +350,12 @@ private:
         std::uint32_t loot_revision{}; // Latest reliable loot baseline or delta queued for this map visit.
         std::uint32_t route_request{};
         std::uint64_t next_route_request{};
+        std::uint32_t grip_serial{};
+        std::uint16_t declared_grip{}; // The lobby witnesses the viewer's own request before relaying any grip.
+        std::uint64_t next_grip{};
+        RouteRequest rope_intent{}; // A delegated owner can only confirm this viewer's own witnessed change.
+        std::uint64_t rope_intent_until{};
+        std::uint64_t raid_joined_at{}; // A new visit or revival never earns an earlier clock interval.
         LootView sent_loot; // The bounded view this guest uses as its reliable delta base.
         std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
         SpawnBudget spawn_budget; // Incoming natural detection limit for the authenticated guest.
@@ -346,6 +374,14 @@ private:
         std::uint64_t received_at{}; // Local time of the latest accepted batch.
     };
 
+    using RaidTimes = std::map<PeerId, std::uint32_t>; // Milliseconds by player, independent of combat slots.
+    struct Raid {
+        RaidTimes times;
+        std::uint64_t budget_at{}; // The lobby bounds the elected simulator's elapsed time.
+        std::uint32_t serial{};
+        bool inherit_stock{}; // Only the first host on a fresh map inherits the stock clock.
+    };
+
     /// One active map's owner and the relay's cached roster when a guest simulates it.
     struct EnemyMap {
         PeerId owner{};
@@ -357,7 +393,13 @@ private:
         bool retrying{}; // The authenticated owner has lost its pawn during a stock death retry.
         bool handoff{}; // The frozen roster remains authoritative until the successor publishes its first roster.
         PeerId retry_origin{}; // Retains a pending handoff while the original owner is still retrying.
-        std::uint64_t host_claim_at{}; // Bounded wait for a delegated world's reliable stock placement data.
+        std::uint64_t host_claim_at{}; // Fail over only if the simulator stops publishing.
+        std::uint32_t host_view{}; // Public host appearance admitted to this generation.
+        RouteRequest host_rope_intent{};
+        std::uint64_t host_rope_until{};
+        std::map<std::uint16_t, PeerId> ropes{}; // Lives with the occupied campaign/map, across owner changes.
+        std::uint32_t rope_serial{};
+        Raid raid{};
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -488,14 +530,17 @@ private:
     void clear_enemies(bool keep_roster = false);
     /// Refreshes assignments when an authenticated presence or map visit changes.
     void reconcile_enemy_maps();
-    /// Checks the living lobby host and the completeness of a delegated map's stock restore data.
-    bool can_reclaim_enemy_map(const EnemyMapKey& key, const EnemyMap& map) const;
-    /// Reuses the same frozen roster and fresh lease for a death or the host's arrival.
+    /// Returns only a live assignment for the host's current visit.
+    const EnemyMap* visiting_map() const;
+    /// Keep anchored residents only when another living player stays in this exact world.
+    void handoff_departing_owner(PeerId peer, const Presence& visit, std::uint32_t generation);
+    /// Reuses the same frozen roster and fresh lease for travel, death or the host's arrival.
     void begin_enemy_handoff(const EnemyMapKey& key, EnemyMap& map, const EnemyFeed& source,
-                             PeerId successor, std::uint32_t successor_epoch);
+                             PeerId successor, std::uint32_t successor_epoch, bool anchored_only = false);
     /// Reserves or releases an existing assignment on the lobby host when its owner's presence changes.
     void update_retry_owner(PeerId peer, const Presence& after, bool hold);
     /// Host-owned body announcement, expiry and release handling.
+    void player_body(PeerId peer, const Presence& source, std::uint32_t appearance, bool dead);
     bool record_bird_body(BirdBody body, const Presence& source, std::uint32_t appearance);
     void send_bird_body(PeerId peer, std::uint32_t epoch, const BirdBody& body, std::uint32_t remaining_ms);
     void receive_bird_body(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
@@ -564,6 +609,18 @@ private:
     void send_routes(PeerId peer, Guest& guest);
     void receive_routes(const std::uint8_t* bytes, std::size_t size);
     void receive_route_request(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    bool receive_rope_grip(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size, bool relay = false);
+    bool relay_routes(std::vector<std::uint8_t>& out, const std::uint8_t* data, std::size_t size, const Guest& owner, Guest& viewer);
+    void receive_installations(PeerId peer, Guest& owner, const std::uint8_t* bytes, std::size_t size);
+    void stage_ropes(const EnemyMap& map);
+    float raid_seconds(PeerId peer) const;
+    void update_raid_clock(float sample);
+    void advance_raid(RaidTimes& times, const Presence& visit, std::uint32_t generation, std::uint32_t elapsed);
+    void send_raid_time();
+    void receive_raid_time(PeerId peer, const Guest& owner, const std::uint8_t* bytes, std::size_t size);
+    void update_rope_grips(std::uint16_t anchor);
+    void release_grip(PeerId peer);
+    void clear_grips();
     /// Applies a host grant or decline for a pending guest loot claim.
     void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
 
@@ -578,6 +635,7 @@ private:
 
     /// Validates the host's visibility and movement messages for the active local map.
     void receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable);
+    void receive_map_result(const std::uint8_t* bytes, std::size_t size, bool reliable);
 
     /// Session identity and the one host connection on guests.
     SessionRole role_{SessionRole::idle};
@@ -612,6 +670,7 @@ private:
     std::map<PeerId, std::uint32_t> support_seen_;
     std::uint32_t support_serial_{};
     bool support_scope(SupportMessage& message, bool receiving) const;
+    void show_support_to_viewers(PeerId peer, Guest& guest, std::size_t slot, std::uint32_t hidden_token);
     void receive_support(PeerId sender, const std::uint8_t* bytes, std::size_t size);
     void begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance);
     void end_guard(PeerId peer);
@@ -623,6 +682,8 @@ private:
     // Only the active delegated owner tracks per-viewer combat cooldowns and reliable loot delta bases.
     std::map<PeerId, Guest> map_viewers_;
     bool runs_map() const;
+    bool map_viewer_ready() const;
+    std::uint32_t map_appearance(PeerId peer) const;
     std::uint32_t map_appearance() const {
         return role_ == SessionRole::guest ? assigned_enemy_generation_ : local_appearance_;
     }
@@ -672,7 +733,11 @@ private:
     std::uint32_t submitted_enemy_attack_{}; // Prevents multiple local intents for one swing.
     std::uint32_t submitted_bird_shot_{}; // Deduplicates local stock projectile contacts.
     std::vector<BirdShot> bird_shots_; // Bounded owner inbox for the active grab.
-    struct BodyRecord { BirdBody body; std::uint64_t expires{}; };
+    struct BodyRecord {
+        BirdBody body;
+        std::uint64_t expires{};
+        bool expired(std::uint64_t now) const { return body.companion_slot && expires <= now; }
+    };
     std::vector<BodyRecord> bodies_; // Host tracks occupied maps; guests retain only their own map.
     bool carry_dead_{}; // Defaults off and follows the host's setting.
     std::uint32_t body_rule_revision_{}, local_body_serial_{};
@@ -693,10 +758,11 @@ private:
     std::vector<SharedHitEffect> shared_hit_effects_; // Bounded guest inbox awaiting the game thread.
 
     std::vector<PlayerThrowEvent> throw_events_; // Reliable arrival order, independent of enemy ownership.
-    /// Remembers a launch long enough to match its stop without a continuous feed.
+    /// Match native stops and any homing corrections to the original launch.
     struct ProjectileLife {
         std::uint64_t expires{}; ///< Local monotonic deadline including brief stop grace.
         std::vector<std::pair<PeerId, std::uint32_t>> viewers{}; ///< Host-only viewer IDs and appearances at launch.
+        std::uint16_t homing_ms{}; ///< Decreasing stock time remaining, zero for every other shot.
     };
     std::map<std::uint32_t, ProjectileLife> projectiles_; // Active launches on this side of the session.
     std::uint32_t last_projectile_spawn_{}; // Monotone ID rejects replays after stop or expiry.
@@ -720,6 +786,18 @@ private:
     std::vector<GuestMiningCompletion> mining_completions_; // Native host validations still pending.
     std::vector<GuestRouteRequest> route_requests_;
     std::uint32_t route_serial_{}, route_received_{};
+    RopeRegistry stored_ropes_; // Server placements survive the last player leaving a map.
+    RopeSeed rope_seed_;
+    RaidTimes delegated_raid_;
+    float last_raid_clock_{-1.f};
+    std::uint32_t raid_pending_{}, raid_serial_{};
+    std::uint64_t next_raid_report_{};
+    std::map<std::uint16_t, PeerId> observed_ropes_; // Never infer removal from an unseeded or unloaded anchor.
+    struct RopeGrip { std::uint32_t appearance{}; std::uint16_t anchor{}; };
+    std::map<PeerId, RopeGrip> rope_grips_; // Current authority's validated riders, including the local acknowledgment.
+    std::uint16_t requested_grip_{};
+    std::uint64_t retry_grip_{};
+    bool grips_changed_{};
     std::vector<LootGrant> loot_grants_; // Verified results awaiting the guest game thread.
 
     /// Steam appearance and add-on registration lifetime of one negotiated endpoint.

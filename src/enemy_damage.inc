@@ -85,15 +85,20 @@ constexpr std::wstring_view ImpactPrefix = L"/Script/MadeInAbyss.MIADamageType_"
 EnemyImpact stock_enemy_impact(UFunction* event, void* frame) {
     EnemyImpact impact;
     const auto size = event->GetParmsSize();
+    UClass* type{};
     if (auto* field = scalar(event, L"DamageTypeClass", L"ClassProperty", sizeof(UClass*), size)) {
-        auto* type = *field->ContainerPtrToValuePtr<UClass*>(frame);
-        if (usable(type)) {
-            const auto full = type->GetPathName();
-            const std::wstring_view name{full};
-            if (name.starts_with(ImpactPrefix)) {
-                const auto found = std::ranges::find(ImpactKinds, name.substr(ImpactPrefix.size()));
-                if (found != std::end(ImpactKinds)) impact.kind = static_cast<std::uint8_t>(found - ImpactKinds);
-            }
+        type = *field->ContainerPtrToValuePtr<UClass*>(frame);
+    } else if (auto* object = scalar(event, L"DamageType", L"ObjectProperty", sizeof(UObject*), size)) {
+        // BP_OnPostTakeDamage carries the actual damage object, including projectile and area hits.
+        auto* damage = *object->ContainerPtrToValuePtr<UObject*>(frame);
+        if (usable(damage)) type = damage->GetClassPrivate();
+    }
+    if (usable(type)) {
+        const auto full = type->GetPathName();
+        const std::wstring_view name{full};
+        if (name.starts_with(ImpactPrefix)) {
+            const auto found = std::ranges::find(ImpactKinds, name.substr(ImpactPrefix.size()));
+            if (found != std::end(ImpactKinds)) impact.kind = static_cast<std::uint8_t>(found - ImpactKinds);
         }
     }
     auto* field = scalar(event, L"HitFromDirection", L"StructProperty", 3 * sizeof(float), size);

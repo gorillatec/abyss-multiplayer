@@ -6,7 +6,11 @@ class PauseMultiplayerMenu {
 
 public:
     UObject* root() const { return layout_.Get(); }
-    void animate() { if (row_.Get()) motion_.update(); }
+    void animate() {
+        if (!row_.Get()) return;
+        motion_.update();
+        if (opening_.pending) choose_first();
+    }
     UObject* owner() const {
         auto* player = owner_.Get();
         return player && root() && player->GetWorld() == root()->GetWorld() ? player : nullptr;
@@ -15,6 +19,8 @@ public:
     /// Park the native cursor on the adjoining plate until the player exits the extra row.
     bool before_key(UObject* receiver, UFunction* event, void* frame, bool& activate) {
         if (receiver != root() || !interactive()) return false;
+        if (opening_.pending) choose_first();
+        opening_ = {};
         auto* cursor = object_field(receiver, L"ListCursor");
         const auto current = menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex");
         if (selected_ && current != parked_index_) select(false, false);
@@ -54,13 +60,16 @@ public:
             const bool attached = attach(receiver);
             if (!attached) clear();
             if (log) log(attached ? "Multiplayer attached to the system menu." : "Could not attach the system menu row.");
-        } else if (name == changed && selected_ && receiver == root()) {
-            select(false, false);
+        } else if (name == changed && (selected_ || opening_.pending) && receiver == root()) {
+            if (opening_.pending) { choose_first(); return false; }
+            if (!opening_.stationary(owner())) select(false, false);
+            else if (selected_) sync_stock(false);
         } else if (name == destruct && receiver == root()) {
             clear();
         } else if ((name == click || name == hover) && receiver == button_.Get() && interactive()) {
-            if (notify == menu_ui::click_method()) return true;
+            if (notify == menu_ui::click_method()) { opening_ = {}; return true; }
             if (notify == menu_ui::highlight_method()) {
+                if (opening_.stationary(owner())) return false;
                 const bool hovered = menu_ui::button_state(receiver, L"/Script/UMG.Widget:IsHovered");
                 if (hovered && !selected_) play_menu_sound(2);
                 select(hovered);
@@ -77,6 +86,7 @@ public:
             visibility(box, *suspended_);
             suspended_.reset();
         } else if (auto prior = visibility_of(box); prior && visibility(box, 2)) {
+            opening_ = {};
             suspended_ = prior;
         }
     }
@@ -145,6 +155,10 @@ private:
         for (auto* widget : {box, animation_object(box, L"/Script/UMG.Widget:GetParent"), layout}) {
             if (visibility_of(widget) == 3 && visibility(widget, 4)) hit_tests_[index++] = widget;
         }
+        opening_.start(player);
+        // Paint the added first row during construction, before the stock fade.
+        select(true);
+        choose_first();
         return true;
     }
 
@@ -172,18 +186,27 @@ private:
         plate->ProcessEvent(call, &args);
     }
 
+    void choose_first() {
+        if (opening_.stock_plate(root()) >= 0 && opening_.take(owner(), root(), button_.Get())) {
+            if (selected_) sync_stock(false);
+            else select(true);
+        }
+    }
+
+    void sync_stock(bool restore_stock) {
+        auto* layout = root();
+        parked_index_ = selected_ ? menu_ui::cursor_value(object_field(layout, L"ListCursor"),
+                                                        L"/Script/MadeInAbyss.ListCursor:GetListIndex") : -1;
+        const int index = opening_.stock_plate(layout);
+        if ((selected_ || restore_stock) && index >= 0 && index < static_cast<int>(stock_plates_.size())) {
+            focus(stock_plates_[static_cast<std::size_t>(index)].Get(), !selected_);
+        }
+    }
+
     void select(bool selected, bool restore_stock = true) {
         if (selected_ == selected) return;
         selected_ = selected;
-        auto* layout = root();
-        parked_index_ = selected ? menu_ui::cursor_value(object_field(layout, L"ListCursor"),
-                                                        L"/Script/MadeInAbyss.ListCursor:GetListIndex") : -1;
-        auto* field = layout ? scalar(layout, L"OldIndex", L"IntProperty", sizeof(int),
-                                     layout->GetClassPrivate()->GetPropertiesSize()) : nullptr;
-        const int index = field ? *field->ContainerPtrToValuePtr<int>(layout) : -1;
-        if ((selected || restore_stock) && index >= 0 && index < static_cast<int>(stock_plates_.size())) {
-            focus(stock_plates_[static_cast<std::size_t>(index)].Get(), !selected);
-        }
+        sync_stock(restore_stock);
         focus(plate_.Get(), selected);
     }
 
@@ -203,6 +226,7 @@ private:
     FWeakObjectPtr layout_, owner_, box_, slot_, row_, plate_, button_; ///< Owned by the widget tree.
     std::array<FWeakObjectPtr, 6> stock_plates_{}; ///< OldIndex uses physical plates even when actions are hidden.
     menu_ui::PlateMotion motion_; ///< Follow Options even when the native submenu animates locally.
+    menu_ui::OpeningChoice opening_;
     std::array<FWeakObjectPtr, 3> hit_tests_{}; ///< Containers changed to SelfHitTestInvisible.
     std::array<float, 4> offsets_{}; ///< Original system-list position and size.
     std::optional<std::uint8_t> suspended_; ///< Visibility before the server overlay opened.

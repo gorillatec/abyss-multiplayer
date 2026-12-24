@@ -31,3 +31,4 @@ __pycache__/
 CMakeUserPresets.json
 CMakeCache.txt
 CMakeFiles/
+/docs/

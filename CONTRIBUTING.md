@@ -6,8 +6,6 @@ In your pull request, explain what changed and how you tested it. For gameplay c
 
 ## Build the mod
 
-See the [SDK implementation guide](docs/SDK.md) for checking native calls, measuring frame and network costs, and deciding which gameplay logic belongs in the game.
-
 Use Visual Studio 2022 17.13 or later with x64 MSVC, CMake 3.22 or later, and the Made in Abyss Modding Kit. You’ll need the UE4SS 4.0.0 source with its pinned submodules and matching `UE4SS.lib`, fmt 11.2.0, Zydis 4.1.1 with Zycore, and the Steamworks SDK. The Steamworks import library and `steam_api64.dll` should come from the same SDK version.
 
 ```powershell

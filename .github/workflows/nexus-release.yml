@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    if: github.repository == 'gorillatec/abyss-multiplayer' && !github.event.release.prerelease && vars.NEXUS_PUBLISH_ENABLED == 'true' && vars.NEXUS_FILE_ID == '8693682'
+    if: github.repository == 'gorillatec/abyss-multiplayer' && !github.event.release.prerelease
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -42,11 +42,16 @@ jobs:
               return data
 
           prefix = "Mods/AbyssMultiplayer/"
-          files = [prefix + f for f in ("dlls/main.dll", "dlls/steam_api64.dll", "enabled.txt")]
+          files = [prefix + f for f in ("dlls/main.dll", "dlls/steam_api64.dll", "enabled.txt", "LICENSE")]
           with zipfile.ZipFile(io.BytesIO(download("AbyssMultiplayer-" + tag + ".zip"))) as src:
-              if sorted(src.namelist()) != sorted(files) or sum(f.file_size for f in src.infolist()) > 64000000:
+              if sorted(n for n in src.namelist() if not n.endswith("/")) != sorted(files) or sum(f.file_size for f in src.infolist()) > 64000000:
                   raise SystemExit("Review the new package layout")
               payload = {f:src.read(f) for f in files}
+          license_url = f"https://raw.githubusercontent.com/gorillatec/abyss-multiplayer/{tag}/LICENSE"
+          with urllib.request.urlopen(license_url, timeout=30) as res:
+              expected = res.read(65537)
+          if not 0 < len(expected) <= 65536 or payload[prefix + "LICENSE"].replace(b"\r\n", b"\n") != expected:
+              raise SystemExit("Release license missing or different from tagged LICENSE")
           payload["Setup/MemberVariableLayout.ini"] = download("MemberVariableLayout.ini")
           with zipfile.ZipFile("AbyssMultiplayer-" + tag + ".zip", "x") as dest:
               for path,data in payload.items():
@@ -55,6 +60,7 @@ jobs:
               print("version=" + tag[1:],file=outputs)
               print("filename=AbyssMultiplayer-" + tag + ".zip",file=outputs)
       - name: Upload a new version of the existing main file
+        if: vars.NEXUS_PUBLISH_ENABLED == 'true' && vars.NEXUS_FILE_ID == '8693682'
         uses: Nexus-Mods/upload-action@63b8e77630af2d367f4c5bb27a5f5f926485d427
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
@@ -62,7 +68,7 @@ jobs:
           filename: ${{ steps.package.outputs.filename }}
           version: ${{ steps.package.outputs.version }}
           display_name: Abyss Multiplayer
-          description: 'Install with UE4SS 4.0.0. See the mod page for layout setup. Everyone in the lobby needs the same version.'
+          description: 'Install with UE4SS 4.0.0. See the mod page for layout setup. Everyone needs the same version. See the included LICENSE for credit and reuse terms.'
           category: main
           archive_existing_version: 'true'
           update_mod_version: 'true'

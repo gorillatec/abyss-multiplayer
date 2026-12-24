@@ -1,0 +1,42 @@
+Abyss Multiplayer License
+Copyright (c) 2026 GorillaTec
+
+This license covers code and materials that GorillaTec owns or is authorized
+to license and makes publicly available under these terms through the
+official Abyss Multiplayer repository or an official release. Access to
+unreleased private work grants no permission to redistribute that work.
+
+You may use, copy, study, build, modify and distribute the covered software
+in source or compiled form, including in other projects, subject to the
+following conditions.
+
+1. Give credit. When you distribute the software or a substantial portion
+   of it, include this license, preserve existing copyright and attribution
+   notices, and display the following credit and link in the README,
+   accompanying documentation or download description.
+
+   Abyss Multiplayer by GorillaTec
+   https://github.com/gorillatec/abyss-multiplayer
+
+2. Be clear about authorship. Do not claim that you wrote someone else's
+   code, present the original project as your own, or imply official
+   endorsement without permission. If you distribute a modified version,
+   label it as modified and briefly describe your changes. You may take
+   credit for your own contributions.
+
+3. Get prior written approval from GorillaTec to omit or change the required
+   project credit or link. You can request approval through the official
+   repository above. Approval applies only to the stated use. It does not
+   authorize false claims of authorship or waive anyone else's rights.
+
+Players can install the mod, play and host sessions without displaying a
+credit or requesting permission. Sharing a link to the official project
+does not require approval.
+
+Other contributors retain their rights. The game, third-party libraries,
+SDKs and separately licensed materials remain subject to their own terms.
+Nothing here restricts rights granted by applicable law or GitHub's terms
+for public repositories, or revokes permissions previously granted.
+
+The software is provided as is, without warranty to the extent permitted
+by law.

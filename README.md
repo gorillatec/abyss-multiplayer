@@ -35,3 +35,7 @@ If the game crashes on startup, check that `UE4SS.log` shows `MemberVariableLayo
 Pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions. A maintainer reviews and approves changes before merging them into `main`.
 
 Note: AI has been used to help develop this project.
+
+## License
+
+You can reuse, modify and redistribute the public code and builds under the [Abyss Multiplayer License](LICENSE). Credit **Abyss Multiplayer by GorillaTec**, link to [the original project](https://github.com/gorillatec/abyss-multiplayer) and identify your changes. Get GorillaTec’s written approval first if you want to change or omit the credit or link. Never claim someone else’s work as your own.

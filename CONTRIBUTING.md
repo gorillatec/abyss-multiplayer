@@ -60,3 +60,10 @@ Use copied saves for in-game testing. Follow the [manual playtest checklist](tes
 Review `git diff --cached` and run `python -B tests/check_public.py` to screen the Git index. Add `--since origin/main` before pushing to check new commits and their email metadata too. Check your Git author name separately. GitHub offers a [no-reply address](https://docs.github.com/en/account-and-profile/reference/email-addresses-reference) for public commits.
 
 Keep personal details, local paths, credentials, copied saves and raw test results private. Use relative paths or configuration placeholders in examples. The check covers common patterns only. Review release archives, crash reports and screenshots separately before sharing.
+
+## Release ZIP
+
+Build the Release configuration, then run `cmake --build build --config Release --target PACKAGE`.
+Use the generated ZIP as the release asset. It includes the project license under
+`Mods/AbyssMultiplayer/LICENSE`. Upload `extras/MemberVariableLayout.ini` separately.
+The Nexus workflow checks the packaged license against the release tag before upload.

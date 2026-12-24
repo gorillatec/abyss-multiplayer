@@ -1,0 +1,68 @@
+name: Publish stable releases to Nexus Mods
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: nexus-abyss-multiplayer
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'gorillatec/abyss-multiplayer' && !github.event.release.prerelease && vars.NEXUS_PUBLISH_ENABLED == 'true' && vars.NEXUS_FILE_ID == '8693682'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify and package the public GitHub assets
+        id: package
+        shell: python
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          import hashlib, io, json, os, re, urllib.request, zipfile
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise SystemExit("Expected vMAJOR.MINOR.PATCH")
+          if tuple(map(int, tag[1:].split("."))) <= (0, 1, 167):
+              raise SystemExit("The initial Nexus file already exists")
+          url = "https://api.github.com/repos/gorillatec/abyss-multiplayer/releases/latest"
+          with urllib.request.urlopen(url, timeout=30) as res:
+              release = json.load(res)
+          if release["tag_name"] != tag or release["prerelease"] or release["draft"]:
+              raise SystemExit("Only the latest published stable release is eligible")
+
+          def download(name):
+              asset, = [a for a in release["assets"] if a["name"] == name]
+              if asset["state"] != "uploaded" or not 0 < asset["size"] <= 32000000:
+                  raise SystemExit("Invalid release asset")
+              with urllib.request.urlopen(asset["browser_download_url"], timeout=60) as res:
+                  data = res.read(32000001)
+              if len(data) != asset["size"] or asset["digest"] != "sha256:" + hashlib.sha256(data).hexdigest():
+                  raise SystemExit("Release asset integrity check failed")
+              return data
+
+          prefix = "Mods/AbyssMultiplayer/"
+          files = [prefix + f for f in ("dlls/main.dll", "dlls/steam_api64.dll", "enabled.txt")]
+          with zipfile.ZipFile(io.BytesIO(download("AbyssMultiplayer-" + tag + ".zip"))) as src:
+              if sorted(src.namelist()) != sorted(files) or sum(f.file_size for f in src.infolist()) > 64000000:
+                  raise SystemExit("Review the new package layout")
+              payload = {f:src.read(f) for f in files}
+          payload["Setup/MemberVariableLayout.ini"] = download("MemberVariableLayout.ini")
+          with zipfile.ZipFile("AbyssMultiplayer-" + tag + ".zip", "x") as dest:
+              for path,data in payload.items():
+                  dest.writestr(zipfile.ZipInfo(path),data,compress_type=zipfile.ZIP_DEFLATED)
+          with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf8") as outputs:
+              print("version=" + tag[1:],file=outputs)
+              print("filename=AbyssMultiplayer-" + tag + ".zip",file=outputs)
+      - name: Upload a new version of the existing main file
+        uses: Nexus-Mods/upload-action@63b8e77630af2d367f4c5bb27a5f5f926485d427
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars.NEXUS_FILE_ID }}
+          filename: ${{ steps.package.outputs.filename }}
+          version: ${{ steps.package.outputs.version }}
+          display_name: Abyss Multiplayer
+          description: 'Install with UE4SS 4.0.0. See the mod page for layout setup. Everyone in the lobby needs the same version.'
+          category: main
+          archive_existing_version: 'true'
+          update_mod_version: 'true'

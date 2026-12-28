@@ -11,7 +11,7 @@ GAME = "MadeInAbyss-BSFD/"
 BIN = GAME + "Binaries/Win64/"
 MOD = "Mods/AbyssMultiplayer/"
 PAK = "Content/Paks/~mods/AbyssMultiplayerEmotes_P.pak"
-ASSET = "AbyssMultiplayer-Drag-and-Drop.zip"
+ASSET = "AbyssMultiplayer.zip"
 RUNTIME = {
     "dwmapi.dll": "dwmapi.dll",
     "ue4ss/UE4SS.dll": "UE4SS.dll",

@@ -6,11 +6,25 @@ Back up your saves before playing. The mod is still in testing, and story events
 
 ## Install
 
-1. Download the mod ZIP from [Releases](https://github.com/gorillatec/abyss-multiplayer/releases). Everyone needs the same version.
-2. Install [UE4SS 4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) unless your release specifies another version.
-3. In Steam, right-click the game and choose **Manage → Browse local files**. Open `MadeInAbyss-BSFD\Binaries\Win64`.
-4. Extract the ZIP where you see `UE4SS.dll`. This may be in `Win64` or `Win64\ue4ss`.
-5. Put [MemberVariableLayout.ini](extras/MemberVariableLayout.ini) beside `UE4SS.dll`. If the file already exists, merge the three `[UClass]` entries.
+**First time on Steam?** Close the game. Everyone in the lobby needs the same mod version.
+
+1. [Download the v0.2.0 Drag-and-Drop ZIP](https://github.com/gorillatec/abyss-multiplayer/releases/download/v0.2.0/AbyssMultiplayer-v0.2.0-Drag-and-Drop.zip) and extract it. UE4SS and emotes are included.
+2. In Steam, right-click the game → **Manage → Browse local files**.
+3. Drag the extracted **`MadeInAbyss-BSFD`** folder into the **`MadeInAbyss-BSFD`** folder Steam opened. Drop it beside `MadeInAbyss.exe` and merge the folders.
+
+Launch through Steam and press **F6** to open Multiplayer.
+
+<details>
+<summary>Already using UE4SS or Vortex?</summary>
+
+**UE4SS 4.0.0** · Keep your loader and settings. Inside the extracted `MadeInAbyss-BSFD` folder, copy these parts only.
+
+- Copy `Content` into the game’s inner `MadeInAbyss-BSFD` folder, beside `Binaries`. The emote file goes in `Content\Paks\~mods\AbyssMultiplayerEmotes_P.pak`.
+- From `Binaries\Win64`, copy `Mods` and `MemberVariableLayout.ini` beside your active `UE4SS.dll` in `Win64` or `Win64\ue4ss`. If you use a custom layout, merge the three `[UClass]` entries.
+
+**Vortex** · Add the [Vortex installer](https://github.com/gorillatec/abyss-multiplayer/releases/download/v0.2.0/Abyss-Multiplayer-Vortex-Installer-1.1.0.zip) under **Extensions**, restart Vortex, then install and deploy UE4SS and the main mod through Vortex. [Vortex setup guide](https://github.com/gorillatec/abyss-multiplayer/blob/v0.2.0/extras/vortex/README.txt)
+
+</details>
 
 ## Play
 

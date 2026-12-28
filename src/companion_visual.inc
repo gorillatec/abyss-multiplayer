@@ -138,14 +138,6 @@ class CompanionDisplay {
         return authored;
     }
 
-    /// Uses the buffered movement speed for the companion's native idle/walk/run blend.
-    static std::uint8_t movement_percent(const Replica& replica, const Pose& pose) {
-        if (!replica.moving_blend) return 0;
-        constexpr float StockSpeed = 420.0f; // DefaultWalkSpeed on the cooked stock AI supporter base.
-        const auto speed = std::hypot(pose.velocity.x, pose.velocity.y);
-        return static_cast<std::uint8_t>(std::lround(100.0f * std::clamp(speed / StockSpeed, 0.0f, 1.0f)));
-    }
-
     /// Reads Reg's exact stock swing SFX selectors without dispatching the animation notify.
     static void read_reg_sounds(Replica& replica, UObject* clip, const ActionAnimation& action) {
         constexpr std::string_view RegActions = "/Game/MadeInAbyss/Characters/0025Reg/Animations/";
@@ -174,7 +166,8 @@ class CompanionDisplay {
     }
 
     /// Replays local stock clip samples without firing any gameplay animation notifies on a replica.
-    static bool show_action(Replica& replica, AActor* actor, const std::shared_ptr<const ActionAnimation>& action, ULONGLONG now) {
+    static bool show_action(Replica& replica, AActor* actor, const std::shared_ptr<const ActionAnimation>& action,
+                            ULONGLONG now, bool moving) {
         const auto phase = [&] {
             return action_pose_time(presentation_timing(replica.playback, *replica.action), replica.playback.length,
                                     now - replica.playback.started_at);
@@ -194,9 +187,11 @@ class CompanionDisplay {
                     const auto length = action_length(clip);
                     if (body && skeleton && length && object_field(clip, L"Skeleton") == skeleton &&
                         action->clip_start < action_clip_end(*action, *length)) {
+                        // Preparing a clip can replace the animation instance even if seeking fails.
+                        replica.restore_blend = true;
+                        replica.retry_at = 0;
                         replica.playback = prepare_action(body, clip, *length, now);
                         if (replica.playback.length > 0.0f) {
-                            replica.restore_blend = true;
                             replica.playback.start_position = action_pose_time(*action, *length, 0);
                             read_action_sounds(replica.playback, clip, *action, nullptr, false);
                             for (auto& cue : replica.playback.sounds) {
@@ -214,6 +209,15 @@ class CompanionDisplay {
         }
         if (!replica.action || replica.playback.length <= 0.0f) return false;
         const auto shown = phase();
+        // A completed strike can remain selected until the next weapon change.
+        // Release the stopped single-node player once locomotion actually resumes.
+        if (moving && !replica.action->looping && replica.action->play_rate > 0.f &&
+            shown >= action_clip_end(*replica.action, replica.playback.length) &&
+            replica.action->asset.find("_Die_") == std::string::npos) {
+            replica.playback = {};
+            replica.restore_blend = true;
+            return false;
+        }
         if (!seek_sequence(replica.playback, shown)) {
             replica.playback = {};
             return false;
@@ -279,7 +283,9 @@ class CompanionDisplay {
             child->K2_DestroyActor();
         }
         replica.pose = sample.pose;
-        replica.buffer.reset(RemotePlayer{0, 0, sample.pose, sample.instance, sample.sequence}, now);
+        auto initial = sample.pose;
+        initial.velocity.z = 0.f;
+        replica.buffer.reset(RemotePlayer{0, 0, initial, sample.instance, sample.sequence}, now);
         replica.renew_at = now + 3000;
         replica.retry_at = 0;
         replica.blend_percent = 0;
@@ -305,7 +311,10 @@ class CompanionDisplay {
             replica.collision.refresh();
             replica.renew_at = now + 3000;
         }
-        replica.buffer.push(RemotePlayer{0, 0, sample.pose, sample.instance, sample.sequence}, now);
+        // Interpolate measured height without predicting through a floor or over a cliff.
+        auto observed = sample.pose;
+        observed.velocity.z = 0.f;
+        replica.buffer.push(RemotePlayer{0, 0, observed, sample.instance, sample.sequence}, now);
         const auto pose = replica.buffer.sample(now);
         const auto dx = pose.x - replica.pose.x;
         const auto dy = pose.y - replica.pose.y;
@@ -332,11 +341,14 @@ class CompanionDisplay {
         sync_tool(replica, world, actor, sample, now);
         fade_party_member(replica, camera, local_pose, center, now,
                           tool != replica.held_actor.Get() || attachment != replica.attachment.held_actor.Get());
-        const bool playing_action = show_action(replica, actor, sample.action_animation, now);
+        const bool playing_action = show_action(replica, actor, sample.action_animation, now,
+            pose.stride.speed > .02f || std::hypot(pose.velocity.x, pose.velocity.y) > 5.f);
         sync_remote_effects(replica, sample.effects, now, true);
         if (playing_action || now < replica.retry_at) return;
-        const bool changed = replica.locomotion != sample.locomotion;
-        if (!changed && !replica.restore_blend && movement_percent(replica, pose) == replica.blend_percent) return;
+        const bool changed = replica.locomotion != sample.locomotion &&
+            (!replica.locomotion || !sample.locomotion || *replica.locomotion != *sample.locomotion);
+        const auto percent = static_cast<std::uint8_t>(std::lround(100.f * pose.stride.speed));
+        if (!changed && !replica.restore_blend && (!replica.moving_blend || percent == replica.blend_percent)) return;
         auto* mesh = object_field(actor, L"SkeletalMeshComponent");
         if (changed || replica.restore_blend) {
             auto* asset = changed ? nullptr : replica.blend_asset.Get();
@@ -350,8 +362,8 @@ class CompanionDisplay {
             replica.blend_asset = asset;
             replica.locomotion = sample.locomotion;
         }
-        const auto percent = movement_percent(replica, pose);
-        if (mesh && set_blend_input(mesh, percent * 0.01f)) {
+        if (mesh && set_blend_input(mesh, replica.moving_blend ? percent * 0.01f : 0.f,
+                                    replica.restore_blend ? std::optional<float>{1.f} : std::nullopt)) {
             replica.restore_blend = false;
             replica.blend_percent = percent;
         } else {
@@ -369,6 +381,14 @@ public:
         const auto& replica = owner->second.slots[slot];
         if (replica.instance != peer.companions[slot].instance) return {};
         return {static_cast<AActor*>(replica.actor.Get()), replica.collision.actor()};
+    }
+
+    /// Only actual party bodies, excluding held items, modular clothing and enemy replicas.
+    template <typename Visit>
+    void visit_bodies(Visit visit) const {
+        for (const auto& [peer, owner] : owners_)
+            for (const auto& replica : owner.slots)
+                if (auto* body = static_cast<AActor*>(replica.actor.Get()); usable(body)) visit(body, replica.fade.alpha);
     }
 
     /// Exposes the transient mesh owners for scene captures that already show the local player.
@@ -420,7 +440,9 @@ public:
             for (std::size_t index = 0; index < owner.slots.size(); ++index) {
                 const auto& row = peer.companions[index];
                 auto& replica = owner.slots[index];
-                if (row.instance != replica.instance || row.stock_id != replica.stock_id || row.assets != replica.assets) {
+                const bool new_model = row.assets != replica.assets &&
+                    (!row.assets || !replica.assets || *row.assets != *replica.assets);
+                if (row.instance != replica.instance || row.stock_id != replica.stock_id || new_model) {
                     retire(replica);
                     replica.instance = row.instance;
                     replica.stock_id = row.stock_id;

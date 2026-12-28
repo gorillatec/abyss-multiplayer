@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "types.hpp"
+#include "chat.hpp"
 #include "multiplayer_menu.hpp"
 #include "server_save_game.hpp"
 
@@ -37,13 +38,22 @@ public:
     /// Reads the pawn and its retry hold from the same game-thread snapshot.
     std::optional<LocalPlayer> local_player(RetryHold* retry = nullptr) const;
     /// Queues an authoritative checkpoint to apply to the local pawn on the game thread.
-    void request_restore(PlayerCheckpoint checkpoint, bool same_map_only = false);
+    void request_restore(PlayerCheckpoint checkpoint, bool same_map_only = false, bool joining = false,
+                         bool reload_world = false, bool guest_character = false);
     /// Queues an authenticated host heal or the host's own heal in its current map.
     void request_heal(MapId map, bool self = false);
     /// Queues F6, an explicit close, or Escape for the locally owned widget.
     void request_menu(bool toggle, bool close, bool escape = false);
     /// Shares a changed menu snapshot without any native calls from the networking thread.
     void publish_menu(MenuView view);
+    /// Title-only text, independent of Steam menu snapshots and saved games.
+    void publish_title_version(std::wstring text);
+    /// Only the local input owner can compose a line. The session supplies the confirmed echo.
+    SocialInput social_input() const;
+    void request_chat(ChatKey key);
+    void publish_chat(ChatLine line);
+    std::wstring take_chat_entry();
+    void reset_chat();
     /// Reports whether the game thread has taken input for the menu.
     bool menu_open() const;
     /// True only while the standalone F6 browser page is visible.
@@ -52,6 +62,8 @@ public:
     bool title_menu_ready() const;
     /// Reads native button commands on the session owner thread.
     std::vector<MenuCommand> take_menu_commands();
+    void cover_guest_join(bool waiting);
+    void request_checkpoint_retry();
     /// Queues an operation on a dedicated native server save.
     bool request_server_save(ServerSaveCommand command);
     /// Drops a queued world transition if the player leaves before it starts.
@@ -80,19 +92,21 @@ public:
         bool capture{}; ///< Collects the local simulator's native enemy view.
         bool operator==(const EnemyAuthority&) const = default;
     };
-    /// Queues an authenticated owner assignment and view while retaining legacy host combat routing.
+    /// Queues this map's authority, viewer snapshot and optional native handoff data.
     void publish_enemies(bool connected, EnemyAuthority authority, PeerId host, MapId host_map,
-                         const EnemyView& view, const EnemyView& restore_seed = {});
+                         const EnemyView& view, const EnemyView& restore_seed = {}, RopeSeed ropes = {},
+                         float raid_seconds = 0.f);
     /// Exchanges real local bullet hits and victim interruptions with the current enemy simulator.
     std::optional<BirdShot> exchange_bird_shots(MapId map, std::uint32_t generation, std::vector<BirdShot> accepted);
     /// Drains genuine local player and Party deaths before the network pump changes their map presence.
     std::vector<BirdBody> take_bird_bodies();
+    void publish_festive_hats(bool active);
     /// Supplies only bodies accepted by the lobby host for this client's current map.
     void publish_bird_bodies(bool enabled, std::vector<BirdBody> bodies);
     /// Forward projectile events and natural spawn requests for this map.
     void exchange_encounters(Session& session, MapId map);
     /// Drains the local guest's newly observed weapon contacts.
-    std::vector<EnemyHit> take_local_enemy_hits();
+    std::vector<EnemyHit> take_local_enemy_hits(EnemyAuthority* source = nullptr);
     /// Exchange authenticated contacts and feedback without holding the mailbox during session calls.
     void exchange_combat(Session& session);
     /// Transfers the authenticated PvP rule and strikes to the game thread.

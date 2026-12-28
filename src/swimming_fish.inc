@@ -30,9 +30,13 @@ public:
         std::erase_if(swimming_, [](const Swimmer& s) { return !usable(s.actor.Get()); });
         visit(player, world, [&](AActor* actor, UObject* body, std::string mesh) {
             if (view.enemies.size() >= MaxSharedEnemies || enemy_flag(actor, L"bHidden") != false || !visible_part(body)) return;
-            std::array<float, 3> p{}, r{};
+            std::array<float, 3> p{}, r{}, scale{};
             if (!components(body, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", p) ||
-                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", r)) return;
+                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", r) ||
+                !components(body, L"/Script/Engine.SceneComponent:K2_GetComponentScale", scale) ||
+                !std::ranges::all_of(scale, [&](float s) {
+                    return s >= .01f && s <= 2.5f && std::abs(s - scale[0]) < .001f;
+                })) return;
             const Pose pose{p[0], p[1], p[2], r[1]};
             if (!finite(pose) || std::ranges::none_of(observers, [&](const RemotePlayer& peer) {
                 return peer.map == view.map && loot_distance_squared(pose, peer.pose) < LootViewRangeCm * LootViewRangeCm;
@@ -46,6 +50,7 @@ public:
             }
             // The existing pose feed uses 1/1 as an alive flag. There is no gauge or hit target.
             view.enemies.push_back({found->id, std::move(mesh), pose, {1.f, 1.f}});
+            view.enemies.back().swim_scale = static_cast<std::uint8_t>(std::lround(scale[0] * 100.f));
         });
         if (view.enemies.size() == first) next_search_ = now + 1000;
         std::erase_if(swimming_, [&](const Swimmer& s) {

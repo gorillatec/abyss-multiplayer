@@ -2,6 +2,9 @@
 class NativeServerSave {
 public:
     bool active() const noexcept { return active_.load(); }
+    // A local F8 or stock exit may write before the host receives the guest's save.
+    void protect_guest(bool protect) { guest_protected_.store(protect); }
+    bool guest_protected() const { return guest_protected_.load(); }
     bool loading() const { return launch_.has_value(); }
     /// A stock autosave can arrive after the session closes but before the defeated pawn leaves.
     void block_defeat(UWorld* world) { defeated_ = world ? EffectIdentity(world) : EffectIdentity{}; }
@@ -34,30 +37,43 @@ public:
     ServerSaveSchedule& schedule(UWorld* world) {
         if (!visit_.matches(world)) {
             visit_ = EffectIdentity(world);
-            schedule_.enter(game_time_ms());
+            schedule_ = {}; // Only a settled, observed visit may arm a new entrance.
         }
         return schedule_;
     }
 
     /// Stamp this visit on the game thread. Capture only once the save pump sees a stable pawn.
-    void observe_entry(UWorld* world, MapId map, std::uint32_t level, Campaign campaign, bool retry) {
+    bool observe_entry(UWorld* world, MapId map, std::uint32_t level, Campaign campaign, bool retry) {
         if (!active() || loading() || !map || !supported_level(level) || campaign != campaign_ ||
-            (recovery_world_.matches(world) && recovery_map_ == map) || game_instance(world) != instance()) return;
-        const bool resume = (retry || resuming_) && recovery_store().latest(map, level, campaign).has_value();
+            (recovery_world_.matches(world) && recovery_map_ == map) || game_instance(world) != instance()) return false;
+        const bool loaded_save = resuming_ && !retry;
+        const bool resume = retry || resuming_;
         recovery_.enter(resume);
+        schedule(world).enter(game_time_ms(), resume);
         recovery_world_ = EffectIdentity(world);
         recovery_map_ = map;
         recovery_level_ = level;
         recovery_retry_ = 0;
         resuming_ = false;
         balloon_player_ = {};
-        balloon_screen_ = {};
+        save_screen_ = {};
+        return loaded_save;
     }
 
-    /// Ordinary saves may satisfy the autosave schedule without creating a usable Retry snapshot.
+    bool current_visit(UWorld* world, MapId map, std::wstring_view expected = {}) const {
+        return active() && !loading() && map && recovery_world_.matches(world) && recovery_map_ == map &&
+               (expected.empty() || expected == slot_);
+    }
+
+    /// Capture the new entrance as soon as its pawn is stable, independently of movement.
     bool entry_due(UWorld* world, MapId map, ULONGLONG now) const {
         return recovery_.pending() == 0 && now >= recovery_retry_ && map == recovery_map_ &&
                recovery_world_.matches(world);
+    }
+
+    std::optional<Pose> saved_landing(MapId map, std::uint32_t level, Campaign campaign) const {
+        if (!active() || loading() || campaign != campaign_) return {};
+        return recovery_store().landing(map, level, campaign);
     }
 
     /// A death never consumes another player's save or the latest reconnect position.
@@ -87,14 +103,24 @@ public:
         return true;
     }
 
-    /// WBP_SaveLayout stores four rows per campaign. Its save cursor normally masks off
-    /// the first row. Only a locally owned balloon gets all four selectable rows.
-    void after_balloon_list(UObject* layout, UFunction* event, GameBridge::Log log) {
+    // The ordinary save menu and Mail Balloon share WBP_SaveLayout. Both are local
+    // to a possessed pawn, but only a real balloon can ask the rest of the party to save.
+    AActor* save_owner(UObject* layout) const {
+        if (!usable(layout) || !stock_menu_flag(layout, L"bSaveFlag") ||
+            !current_visit(layout->GetWorld(), recovery_map_) || defeated(layout->GetWorld())) return nullptr;
+        auto* controller = SettingsMultiplayerTab::owning_player(layout);
+        if (!usable(controller) || !locally_controlled(controller) || controller->GetWorld() != layout->GetWorld()) return nullptr;
+        auto* pawn = static_cast<AActor*>(object_field(controller, L"Pawn"));
+        if (!usable(pawn) || pawn->GetWorld() != layout->GetWorld() || object_field(pawn, L"Controller") != controller ||
+            (recovery_.choosing() && !balloon_player_.matches(pawn))) return nullptr;
+        return pawn;
+    }
+
+    void after_slot_list(UObject* layout, UFunction* event, GameBridge::Log log) {
         static const FName listed(L"OnListupCompleted", FNAME_Add);
-        if (!event || event->GetNamePrivate() != listed || !recovery_.choosing() ||
-            !usable(layout) || !usable(layout->GetWorld()) || !recovery_world_.matches(layout->GetWorld()) ||
+        if (!event || event->GetNamePrivate() != listed || !usable(layout) ||
             layout->GetClassPrivate() != find(L"/Game/MadeInAbyss/UI/Save/WBP_SaveLayout.WBP_SaveLayout_C") ||
-            !stock_menu_flag(layout, L"bSaveFlag")) return;
+            !save_owner(layout)) return;
         auto* panel = object_field(layout, L"WBP_SaveSlotPanel");
         auto* cursor = object_field(layout, L"CurrentCursor");
         auto* init = function(L"/Script/MadeInAbyss.MenuCursor:InitMenuCursor", 4, 16);
@@ -119,7 +145,7 @@ public:
         if (!state || !number || !hello || !index || !focus_index || rows->Num() != 8 || rows->Max() < 8 || !rows->GetData() ||
             !scalar(enable, L"bFlag", L"BoolProperty", 1, enable->GetParmsSize())) return;
         // Start at the top on a new screen. A list refresh after Save keeps its current selection.
-        const auto selected = balloon_screen_.matches(layout) ?
+        const auto selected = save_screen_.matches(layout) ?
             std::clamp(menu_ui::cursor_value(cursor, L"/Script/MadeInAbyss.ListCursor:GetListIndex"), 0, 3) : 0;
         const auto history = recovery_store().history();
         // The widget owns this copy. Leave the game's single-player SlotInfos untouched.
@@ -156,10 +182,16 @@ public:
         layout->ProcessEvent(focus, args.data());
         const bool numbered = label_balloon_rows(panel);
         menu_ui::set_text(object_field(layout, L"TextBlock_HelpMessage"), L"/Script/UMG.TextBlock:SetText",
-                          L"InText", numbered ? L"Choose a balloon save slot." :
-                                                L"Choose a balloon save. The top row is separate from map entry.");
-        balloon_screen_ = EffectIdentity(layout);
-        if (log) log("Opened four private multiplayer balloon slots.");
+                          L"InText", numbered ? L"Choose a multiplayer save slot." :
+                                                L"Choose a save. The top row is separate from map entry.");
+        save_screen_ = EffectIdentity(layout);
+        if (log) log("Opened four private multiplayer save slots.");
+    }
+
+    // This local ability owns the save plate even when the game pauses the pawn tick.
+    bool balloon_hud_hidden(UObject* player) const {
+        return recovery_.choosing() && usable(player) && balloon_player_.matches(player) &&
+               usable(player->GetWorld()) && recovery_world_.matches(player->GetWorld());
     }
 
     /// The stock Mail Balloon ability consumes the item, then opens the save screen.
@@ -185,14 +217,15 @@ public:
             schedule(world).begin_balloon();
             if (recovery_world_.matches(world) && !defeated(world)) {
                 balloon_player_ = EffectIdentity(player);
-                balloon_screen_ = {};
+                save_screen_ = {};
                 recovery_.begin_balloon();
             }
-        } else if (frame && event->GetNumParms() == 1) {
+        } else if (frame && event->GetNumParms() == 1 && recovery_.choosing() &&
+                   balloon_player_.matches(player) && recovery_world_.matches(world)) {
             auto* flag = scalar(event, L"bWasCancelled", L"BoolProperty", 1, event->GetParmsSize());
             recovery_.end_balloon();
             balloon_player_ = {};
-            balloon_screen_ = {};
+            save_screen_ = {};
             if (flag) schedule(world).end_balloon(game_time_ms(),
                 static_cast<FBoolProperty*>(flag)->GetPropertyValueInContainer(frame));
         }
@@ -224,17 +257,24 @@ public:
         const bool title_world = title(world);
         if (!title_world && !playable && !active())
             return fail("Server save launch: wait for the title screen or a playable world.");
-        if (active() && command.slot == slot_ && !title_world &&
+        const bool restoring_world=command.world_revision!=0;
+        const auto source=restoring_world ? checkpoint_world_slot(command.slot,command.world_revision) : command.slot;
+        if (restoring_world && (!active() || title_world || !playable || command.slot!=slot_ ||
+            !command.hosting || !command.world_player || source.empty() || command.create_only ||
+            command.world_player->campaign!=campaign_ || command.campaign!=campaign_))
+            return fail("Checkpoint load refused outside the original host campaign.");
+        if (!restoring_world && active() && command.slot == slot_ && !title_world &&
             (command.hosting || command.routes == routes_)) {
             if (command.create_only) return fail("Server save launch: this server is already open.");
             if (campaign_ != command.campaign || player_campaign(world) != campaign_)
                 return fail("Server save launch: the loaded campaign differs from the lobby campaign.");
             return true;
         }
-        const auto exists = slot_exists(command.slot);
+        const auto exists = slot_exists(source);
         if (!exists) return fail("Server save launch: native save-slot lookup was unavailable.");
+        if (restoring_world && !*exists) return fail("The selected checkpoint world is missing. Kept the current session.");
         if (*exists && command.create_only) return fail("Server save launch: the new server already has a native save.");
-        auto* loaded = *exists ? read_slot(command.slot) : nullptr;
+        auto* loaded = *exists ? read_slot(source) : nullptr;
         if (*exists && !loaded) return fail("Server save launch: the dedicated slot could not be read as a stock save.");
         if (loaded && !save_matches(loaded, command.campaign))
             return fail("Server save launch: the dedicated save header differs from the lobby campaign.");
@@ -270,6 +310,8 @@ public:
         // The retail title starts both campaigns at Belchero. Orth is only a saved destination.
         const std::int32_t target = fresh ? 80 : (header->map ? header->map : 60);
         if (!supported_level(target)) return fail("Server save launch: unsupported destination.");
+        if (restoring_world && command.world_player->level!=static_cast<std::uint32_t>(target))
+            return fail("The saved world and the host checkpoint are on different maps.");
         auto* travel = instance_event(game, L"ChangeLevel", 1, 8);
         auto* destination = travel ? scalar(travel, L"MapNo", L"IntProperty", sizeof(std::int32_t),
                                             travel->GetParmsSize()) : nullptr;
@@ -284,6 +326,7 @@ public:
         const auto old_thread = owner_thread_;
         const auto previous_lots = ServerRoutes::capture(event_values(game));
         if (!was_active) {
+            system_progress_ = system_progress(game);
             old_lots_ = previous_lots;
             old_title_index_ = *index->ContainerPtrToValuePtr<std::int32_t>(game);
             old_have_save_ = have_save->GetPropertyValueInContainer(game);
@@ -308,7 +351,8 @@ public:
         };
         // Arm the guard before the title's initializer can issue any nested save calls.
         launch_ = PendingLaunch{command.request, FWeakObjectPtr{world}, game_time_ms() + 30000,
-                                static_cast<std::uint32_t>(target), fresh, title_world};
+                                static_cast<std::uint32_t>(target), fresh, title_world,
+                                command.world_revision,command.world_player};
         mode->SetPropertyValueInContainer(game, hello);
         alignas(16) std::array<std::byte, 8> frame{};
         if (fresh) {
@@ -364,15 +408,18 @@ public:
 
     /// Saves complete native state into the active server profile on the game thread.
     bool persist(UWorld* world, GameBridge::Log log = nullptr, std::wstring_view expected = {},
-                 AActor* entrance = nullptr) {
-        if (defeated(world)) return false;
+                 AActor* entrance = nullptr, SaveReason reason = SaveReason::none,
+                 std::uint64_t revision = 0) {
+        if (guest_protected() || defeated(world)) return false;
         if (!expected.empty() && slot_ != expected) {
             if (log) log("Server save cancelled because the active multiplayer slot changed.");
             return false;
         }
+        const auto archive=checkpoint_world_slot(slot_,revision);
+        if (revision && (archive.empty() || slot_exists(archive)!=false || entrance)) return false;
         if (active() && !launch_ && in_opening(true)) {
             if (log) log("No snapshot taken before the first campaign save point.");
-            return true;
+            return !revision;
         }
         auto* game = instance_.Get();
         auto* make = function(L"/Script/MadeInAbyss.MIAGameInstance:MakeSaveData", 1, 8);
@@ -405,11 +452,19 @@ public:
         const bool valid = save_matches(save, campaign_); // write_slot also verifies the location header.
         // Both the native map header and the live fields must be from this visit. Commit
         // the active marker last so a failed arrival cannot select the previous map's save.
-        const bool saved = valid && (point ? write_recovery(save, 0, *point) : write_slot(save, slot_));
+        bool saved = valid && (point ? write_recovery(save, 0, *point, reason, entrance) : write_slot(save, slot_));
+        // An overwrite publishes the new world reference only after this
+        // independently readable archive and the player records both exist.
+        if (saved && revision) {
+            saved=write_slot(save,archive);
+            auto* check=saved ? read_slot(archive) : nullptr;
+            const auto location=save_matches(check,campaign_) ? save_location(check) : std::nullopt;
+            saved=location && static_cast<std::uint32_t>(location->map ? location->map : 60)==recovery_level_;
+        }
         game->ProcessEvent(cleanup, nullptr);
         if (saved) {
-            schedule(world).written(game_time_ms());
-            if (point && log) log("Saved the local multiplayer entrance checkpoint.");
+            schedule(world).written();
+            if (point && reason == SaveReason::arrival && log) log("Saved the local multiplayer entrance checkpoint.");
         }
         if (!saved && log) log(valid ? "Server save copy: invalid destination or failed native slot write."
                                     : "Server save copy: the stock snapshot was unavailable or had the wrong campaign.");
@@ -422,8 +477,8 @@ public:
             !valid_server_save_slot(command.destination)) return false;
         const auto target = slot_exists(command.destination);
         if (!target || *target) return false;
-        // Capture the live pawn before reading this slot. A failed capture must never copy an older file.
-        if (active() && command.slot == slot_ && !persist(world, log, command.slot)) return false;
+        // Duplication copies the last committed snapshot. It never moves the active player's checkpoint.
+        (void)world;
         if (!slot_exists(command.slot).value_or(false)) {
             if (log) log("Cannot duplicate this server because its native save is missing.");
             return false;
@@ -462,9 +517,13 @@ public:
         // that initiated them has returned.
         if (live_world && !title_world) {
             for (const auto& completion : std::exchange(completions_, {})) {
+                if (log && completion.success && std::wstring_view(completion.event) == L"OnSystemSaveCompleted")
+                    log("Settings applied for this session only. Could not isolate campaign progress for a system save.");
                 if (auto* game = instance_.Get()) complete(game, completion.event, completion.success);
             }
         }
+        if (saved_player_) return ServerSaveResult{ServerSaveOperation::persist, 0, true, {},
+                                                     std::exchange(saved_player_, std::nullopt)};
         if (launch_) {
             const auto elapsed = game_time_ms() >= launch_->deadline;
             const bool destination_world = live_world && world != launch_->source.Get() && !title_world &&
@@ -478,8 +537,21 @@ public:
             if (!arrived && !elapsed) return std::nullopt;
             const auto request = launch_->request;
             const bool fresh = launch_->fresh;
+            const auto revision=launch_->world_revision;
+            const auto host_point=launch_->world_player;
             launch_.reset();
             if (arrived) {
+                if (revision && host_point) {
+                    // Never change the reconnect or Retry source until the
+                    // new world has consumed the full native archive.
+                    auto* restored=read_slot(checkpoint_world_slot(slot_,revision));
+                    const auto location=save_matches(restored,campaign_) ? save_location(restored) : std::nullopt;
+                    const bool committed=location &&
+                        static_cast<std::uint32_t>(location->map ? location->map : 60)==host_point->level &&
+                        write_slot(restored,slot_) && write_slot(restored,recovery_slot(0)) &&
+                        recovery_store().save(0,*host_point);
+                    if (!committed && log) log("World restored, but the active Retry copy could not be refreshed.");
+                }
                 // Map 80 starts its sequence after travel. Only fresh Deep profiles have a creator.
                 recovery_world_ = {};
                 recovery_ = {};
@@ -487,7 +559,14 @@ public:
                 if (fresh && campaign_ == Campaign::deep) intro_until_ = game_time_ms() + 15000;
                 // Character creation may take as long as the player needs. Let the game save after setup.
                 if (log) log(fresh ? "Multiplayer opening loaded at Belchero." : "Multiplayer save destination reached.");
-                return ServerSaveResult{ServerSaveOperation::launch, request, true, routes_};
+                ServerSaveResult result{ServerSaveOperation::launch, request, true, routes_};
+                if (campaign_ == Campaign::deep && travel_level(package) == DeepOzen.level) {
+                    // DeepEvent19.OnLevelLoaded starts 402411 even on a full save load.
+                    const auto* flags = stock_array_view(instance_.Get(), L"EventValues", L"IntProperty", 4, 4096);
+                    if (flags && flags->GetData()) result.scripted_arrival = starts_ozen_fight(
+                        {static_cast<const std::int32_t*>(flags->GetData()), static_cast<std::size_t>(flags->Num())});
+                }
+                return result;
             }
             if (log) log(matched ? "Server save launch timed out waiting for the saved player to finish loading." :
                          destination_world ? "Server save launch timed out: the destination map or campaign did not match."
@@ -513,6 +592,8 @@ private:
         std::uint32_t target{}; ///< Exact map expected from the dedicated profile or the Orth default.
         bool fresh{}; ///< The stock introduction initializes this character.
         bool from_title{}; ///< The stock title menu must not start another save in parallel.
+        std::uint64_t world_revision{};
+        std::shared_ptr<const PlayerCheckpoint> world_player;
     };
 
     struct SaveLocation {
@@ -549,6 +630,50 @@ private:
 
     static FBoolProperty* game_bool(UObject* game, const wchar_t* name) {
         return static_cast<FBoolProperty*>(game_property(game, name, L"BoolProperty", 1));
+    }
+
+    // System.sav includes the campaign unlocks and tutorial history as well as
+    // the local options. Keep those fields as they were before entering co-op.
+    struct SystemProgress {
+        bool cleared{}, released{};
+        std::vector<std::uint8_t> tutorials;
+    };
+
+    static std::optional<SystemProgress> system_progress(UObject* game) {
+        auto* cleared = game_bool(game, L"bClearedHello");
+        auto* released = game_bool(game, L"bReleasedDeep");
+        auto* flags = stock_array_view(game, L"MergedTutorialFlags", L"ByteProperty", 1, 4096);
+        if (!cleared || !released || !flags) return {};
+        SystemProgress state{cleared->GetPropertyValueInContainer(game), released->GetPropertyValueInContainer(game)};
+        const auto* bytes = static_cast<const std::uint8_t*>(flags->GetData());
+        if (flags->Num()) state.tutorials.assign(bytes, bytes + flags->Num());
+        return state;
+    }
+
+    // UE serializes the system slot on the game thread before dispatching the
+    // asynchronous disk write. The game owns its one real completion callback.
+    bool save_options(UObject* game, FFrame& stack, void* result, UnrealScriptFunction original) {
+        auto* cleared = game_bool(game, L"bClearedHello");
+        auto* released = game_bool(game, L"bReleasedDeep");
+        auto* flags = stock_array_view(game, L"MergedTutorialFlags", L"ByteProperty", 1, 4096);
+        if (!system_progress_ || !cleared || !released || !flags ||
+            flags->Num() != static_cast<int>(system_progress_->tutorials.size())) return false;
+        const auto exchange = [&] {
+            auto& prior = *system_progress_;
+            const bool hello = cleared->GetPropertyValueInContainer(game);
+            const bool deep = released->GetPropertyValueInContainer(game);
+            cleared->SetPropertyValueInContainer(game, std::exchange(prior.cleared, hello));
+            released->SetPropertyValueInContainer(game, std::exchange(prior.released, deep));
+            if (flags->Num()) std::swap_ranges(prior.tutorials.begin(), prior.tutorials.end(),
+                                               static_cast<std::uint8_t*>(flags->GetData()));
+        };
+        exchange();
+        struct Restore {
+            const decltype(exchange)& swap_back;
+            ~Restore() { swap_back(); }
+        } restore{exchange};
+        original(game, stack, result);
+        return true;
     }
 
     /// GetEvVal and SetEvVal in ASEventUtils.as use the game instance's reflected int32 array.
@@ -597,7 +722,7 @@ private:
         const auto start = name_view.rfind(suffix);
         const bool personal = start != name_view.npos && start + suffix.size() + 1 == name_view.size() &&
             name_view.back() >= L'0' && name_view.back() <= L'4' && valid_server_save_slot(name_view.substr(0, start));
-        if (!call || (!personal && !valid_server_save_slot(slot))) return false;
+        if (!call || (!personal && !valid_server_save_slot(slot) && !valid_checkpoint_world(slot))) return false;
         auto* name = scalar(call, L"SlotName", L"StrProperty", sizeof(FString), call->GetParmsSize());
         auto* user = scalar(call, L"UserIndex", L"IntProperty", sizeof(std::int32_t), call->GetParmsSize());
         auto* library = find(L"/Script/Engine.Default__GameplayStatics");
@@ -685,16 +810,31 @@ private:
     /// Index zero is reserved for the automatic entrance. Balloon rows use indices one through four.
     std::wstring recovery_slot(int index) const { return slot_ + L"_Point_" + std::to_wstring(index); }
 
-    bool write_recovery(UObject* save, int index, const PlayerCheckpoint& point) {
+    bool write_recovery(UObject* save, int index, const PlayerCheckpoint& point, SaveReason reason, AActor* player) {
         const auto header = save_location(save);
         if (!header || static_cast<std::uint32_t>(header->map ? header->map : 60) != point.level ||
-            !write_slot(save, recovery_slot(index)) || !write_slot(save, slot_) ||
-            !recovery_store().save(index, point)) return false;
+            !usable(player) || !point.live || !current_visit(player->GetWorld(),point.map)) return false;
+        const auto store = recovery_store();
+        // A party balloon may replace row zero while this player is on a wall.
+        // Preserve only their safe position, never an older bag or condition set.
+        if (!(point.live->flags & PlayerLiveCheckpoint::Climbing) && recovery_floor(player, point.pose)) {
+            if (!store.remember_landing(point)) return false;
+        } else if (const auto prior = store.landing(point.map, point.level, point.campaign);
+                   !prior || !recovery_floor(player,*prior)) {
+            const auto previous = store.history();
+            const auto old = previous.find(index);
+            if (old != previous.end() && old->second.map == point.map && old->second.level == point.level &&
+                old->second.campaign == point.campaign && old->second.live &&
+                !(old->second.live->flags & PlayerLiveCheckpoint::Climbing) && recovery_floor(player,old->second.pose) &&
+                !store.remember_landing(old->second)) return false;
+        }
+        if (!write_slot(save, recovery_slot(index)) || !write_slot(save, slot_) || !store.save(index, point)) return false;
         recovery_.completed();
+        saved_player_ = PlayerSave{reason, point, reason == SaveReason::party ? schedule_.serial() : 0};
         return true;
     }
 
-    /// Use the selected native entrance or balloon snapshot on Retry. A periodic save
+    /// Use the selected native entrance or balloon snapshot on Retry. A shutdown save
     /// or a clean exit updates only the separate primary file used when reconnecting.
     /// The matching live record supplies exact coordinates, vitals and timed conditions.
     UObject* retry_save(UObject* game) const {
@@ -713,19 +853,23 @@ private:
     bool save_current(UObject* game, int row, bool hello, UObject* caller) {
         // A late callback from the outgoing pawn must never write to the next server's file.
         auto* world = game->GetWorld();
-        if (!usable(world) || defeated(world) || (launch_ && world == launch_->source.Get())) return false;
+        if (guest_protected() || !usable(world) || defeated(world) || (launch_ && world == launch_->source.Get())) return false;
         auto* save = object_field(game, L"CurrentSaveGame");
         if (!save_matches(save, campaign_)) return false;
-        if (recovery_.choosing() && usable(caller) &&
+        if (usable(caller) &&
             caller->GetClassPrivate() == find(L"/Game/MadeInAbyss/UI/Save/WBP_SaveLayout.WBP_SaveLayout_C")) {
-            if (!balloon_screen_.matches(caller)) return false;
-            auto* player = static_cast<AActor*>(balloon_player_.weak.Get());
-            if (!usable(player) || player->GetWorld() != world || !recovery_world_.matches(world) ||
-                hello != (campaign_ == Campaign::hello) || !recovery_.choose(row)) return false;
+            auto* player = save_owner(caller);
+            const bool balloon = recovery_.choosing();
+            if (!player || !save_screen_.matches(caller) || player->GetWorld() != world ||
+                hello != (campaign_ == Campaign::hello) || row < 0 || row >= 4 ||
+                (balloon && !recovery_.choose(row))) return false;
             const auto point = capture_recovery(player, recovery_map_, recovery_level_, campaign_);
-            if (!point || !write_recovery(save, row + 1, *point)) return false;
-        } else if (!write_slot(save, slot_)) return false;
-        schedule(world).written(game_time_ms());
+            const auto reason = balloon ? SaveReason::balloon : SaveReason::manual;
+            if (!point || !write_recovery(save, row + 1, *point, reason, player)) return false;
+            schedule(world).written();
+        }
+        // Acknowledge incidental stock autosaves without replacing a personal checkpoint.
+        // Entry, teleport and balloon writes use the same settled-pawn path above.
         return true;
     }
 
@@ -751,11 +895,14 @@ private:
             ServerRoutes::restore(old_lots_, event_values(game));
         }
         active_.store(false);
+        protect_guest(false);
+        system_progress_.reset();
         old_lots_.reset();
         defeated_ = {};
         visit_ = {};
         recovery_ = {};
-        recovery_world_ = balloon_player_ = balloon_screen_ = {};
+        saved_player_.reset();
+        recovery_world_ = balloon_player_ = save_screen_ = {};
         resuming_ = false;
         intro_until_ = 0;
         creator_ = {};
@@ -780,6 +927,15 @@ private:
             original(receiver, stack, result);
             return;
         }
+        bool options = false;
+        if constexpr (operation == Guard::system) {
+            auto* caller = stack.Object();
+            if (caller == receiver && stack.PreviousFrame()) caller = stack.PreviousFrame()->Object();
+            options = !self->loading() && usable(caller) && caller->GetClassPrivate() ==
+                find(L"/Game/MadeInAbyss/UI/Option/WBP_OptionLayout.WBP_OptionLayout_C") &&
+                locally_controlled(SettingsMultiplayerTab::owning_player(caller));
+            if (options && self->save_options(receiver, stack, result, original)) return;
+        }
         std::int32_t slot{-1};
         std::uint32_t hello{};
         if (stack.Code()) {
@@ -790,13 +946,17 @@ private:
             ++stack.Code(); // Same end-of-parameters advance as the native UE4 function thunk.
         }
         if constexpr (operation == Guard::system) {
-            self->completions_.push_back({L"OnSystemSaveCompleted", false});
+            // If progress could not be isolated, accept the settings already
+            // applied to the local game instance for this session only.
+            self->completions_.push_back({L"OnSystemSaveCompleted", options});
         } else if constexpr (operation == Guard::erase) {
             self->completions_.push_back({L"OnSaveCompleted", false});
         } else {
             bool success = false;
             if constexpr (operation == Guard::save) {
-                success = self->save_current(receiver, slot, hello != 0, stack.Object());
+                auto* caller = stack.Object();
+                if (caller == receiver && stack.PreviousFrame()) caller = stack.PreviousFrame()->Object();
+                success = self->save_current(receiver, slot, hello != 0, caller);
             } else {
                 auto* save = self->retry_save(receiver);
                 const auto location = save_matches(save, self->campaign_) ? save_location(save) : std::nullopt;
@@ -852,12 +1012,14 @@ private:
     static inline std::atomic<NativeServerSave*> guarded_{};
     static inline std::array<GuardedFunction, 4> guarded_functions_{};
     std::atomic<bool> active_{};
+    std::atomic<bool> guest_protected_{};
     DWORD owner_thread_{};
     FWeakObjectPtr instance_;
     EffectIdentity visit_, defeated_;
     ServerSaveSchedule schedule_;
+    std::optional<PlayerSave> saved_player_;
     RecoveryVisit recovery_;
-    EffectIdentity recovery_world_, balloon_player_, balloon_screen_;
+    EffectIdentity recovery_world_, balloon_player_, save_screen_;
     MapId recovery_map_{};
     std::uint32_t recovery_level_{};
     ULONGLONG recovery_retry_{};
@@ -870,6 +1032,7 @@ private:
     CharacterCreation creator_; ///< Only the current local character can supply editable defaults.
     ULONGLONG intro_until_{}; ///< Short wait for the stock opening movie, zero outside a fresh Deep arrival.
     std::vector<StockCompletion> completions_;
+    std::optional<SystemProgress> system_progress_;
     std::int32_t old_title_index_{};
     bool old_have_save_{};
     bool old_hello_mode_{};

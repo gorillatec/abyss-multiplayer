@@ -17,6 +17,7 @@ struct CheckpointSlot {
     std::uint64_t id{}; ///< Zero is reserved for creating a new snapshot.
     std::string name; ///< UTF-8 name displayed to the host.
     std::uint32_t level{}; ///< Map the host occupied when this snapshot was taken.
+    std::uint64_t world{}; ///< Immutable native snapshot, zero for older player-only saves.
 };
 
 /// Player state keyed by authenticated Steam account.
@@ -31,6 +32,9 @@ public:
     static RecoveryStore local(std::wstring_view slot);
     bool save(int index, const PlayerCheckpoint& point) const noexcept;
     Slots history() const;
+    // Ground is a fallback location only, never a source of inventory or a selectable slot.
+    bool remember_landing(const PlayerCheckpoint& point) const noexcept;
+    std::optional<Pose> landing(MapId map, std::uint32_t level, Campaign campaign) const noexcept;
     std::optional<PlayerCheckpoint> latest(MapId map, std::uint32_t level, Campaign campaign,
                                            int* selected = nullptr) const;
 
@@ -62,10 +66,11 @@ public:
 
     /// Captures current locations and existing offline checkpoints in one atomic file.
     std::optional<std::uint64_t> save_slot(std::uint64_t id, std::string_view name, PeerId host,
-                                          const CheckpointRecords& current) const noexcept;
+                                          const CheckpointRecords& current, const CheckpointWorld& world = {}) const noexcept;
 
     /// Validates the complete snapshot before returning the records for a restore.
-    std::optional<CheckpointRecords> load_slot(std::uint64_t id) const noexcept;
+    std::optional<CheckpointRecords> load_slot(std::uint64_t id, CheckpointWorld* world = nullptr,
+                                                PeerId owner = 0) const noexcept;
 
     /// Copies the selected snapshot to a new slot without sampling the current session.
     std::optional<std::uint64_t> duplicate_slot(std::uint64_t id, PeerId host) const noexcept;
@@ -75,10 +80,13 @@ public:
 
     /// Switches autosave only after the new profile has all of its starting records.
     std::optional<PositionStore> activate_profile(std::string_view name,
-                                                  const CheckpointRecords& records = {}) const noexcept;
+                                                  const CheckpointRecords& records = {},
+                                                  const RopeRegistry& ropes = {}) const noexcept;
 
     /// Loads the host's PvP preference across sessions and campaigns.
     bool pvp_enabled() const noexcept;
+    RopeRegistry load_ropes() const;
+    bool save_ropes(const RopeRegistry& placements) const;
 
     /// Stores the host preference before changing the running session.
     bool save_pvp(bool enabled) const noexcept;
@@ -88,6 +96,8 @@ public:
 
     /// Persists the Corpse-Weeper rule independently of PvP and the selected autosave.
     bool save_carry_dead(bool enabled) const noexcept;
+    bool festive_hats() const noexcept { return !host_rule_enabled(L"festive-hats-disabled.dat"); }
+    bool save_festive_hats(bool enabled) const noexcept { return save_host_rule(L"festive-hats-disabled.dat", !enabled); }
 
 private:
     friend class HostedServerStore; // A duplicate includes the checkpoint profile the source actually uses.
@@ -113,6 +123,7 @@ struct HostedServer {
     bool public_lobby{};
     bool pvp{};
     bool carry_dead{};
+    bool festive_hats{true};
 };
 
 /// Lists only the multiplayer worlds owned by one local authenticated Steam account.

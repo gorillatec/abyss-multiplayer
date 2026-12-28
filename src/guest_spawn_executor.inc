@@ -10,6 +10,9 @@ namespace guest_spawn_native {
 
 using Execute = bool (*)(AActor*, bool); // Win64 this pointer, restore flag, and bool result.
 constexpr std::size_t ExecutorRva = 0xD8C3C0;
+// MIABTD_PlayerIsInsideTerritory's condition and observer share this
+// evaluator in 10136809. Both consume its result before any inversion.
+constexpr std::size_t TerritoryRva = 0xC75E60;
 constexpr std::size_t ExecutorBytes = 0x4EC; // One complete retail routine, through its final ret.
 constexpr std::size_t ImageBytes = 0x4DD1000;
 constexpr std::size_t FileBytes = 0x4AAEB18;
@@ -98,7 +101,7 @@ struct Executor {
 };
 
 /// Verifies the PE layout independently of ASLR and reads the exact executor bytes from disk.
-Executor verify_executor() {
+Executor verify_executor(Executor& territory) {
     Executor result{};
     const auto image = GetModuleHandleW(nullptr);
     MEMORY_BASIC_INFORMATION headers{};
@@ -121,15 +124,18 @@ Executor verify_executor() {
     const auto section_offset = reinterpret_cast<const std::byte*>(section) - base;
     if (static_cast<std::size_t>(section_offset) + sizeof(*section) * nt->FileHeader.NumberOfSections >
         headers.RegionSize) return {};
-    std::size_t file_offset{};
+    std::size_t file_offset{}, territory_offset{};
     for (unsigned index = 0; index < nt->FileHeader.NumberOfSections; ++index, ++section) {
         if (std::memcmp(section->Name, ".text\0\0\0", IMAGE_SIZEOF_SHORT_NAME) != 0 ||
             !(section->Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
-            ExecutorRva < section->VirtualAddress) continue;
+            ExecutorRva < section->VirtualAddress || TerritoryRva < section->VirtualAddress) continue;
         const auto relative = ExecutorRva - section->VirtualAddress;
         if (relative + ExecutorBytes <= section->Misc.VirtualSize && relative + ExecutorBytes <= section->SizeOfRawData) {
             file_offset = section->PointerToRawData + relative;
         }
+        const auto decision = TerritoryRva - section->VirtualAddress;
+        if (decision + ExecutorBytes <= std::min(section->Misc.VirtualSize, section->SizeOfRawData))
+            territory_offset = section->PointerToRawData + decision;
         break;
     }
     if (!file_offset || file_offset + ExecutorBytes > FileBytes) return {};
@@ -145,17 +151,28 @@ Executor verify_executor() {
     if (!SetFilePointerEx(file.handle, position, nullptr, FILE_BEGIN) ||
         !ReadFile(file.handle, result.original.data(), static_cast<DWORD>(result.original.size()), &count, nullptr) ||
         count != result.original.size()) return {};
+    // Read both known call sites from the same verified handle. A first
+    // visit to a distant encounter should never rehash the game on a tick.
+    position.QuadPart = static_cast<LONGLONG>(territory_offset);
+    if (territory_offset && territory_offset + ExecutorBytes <= FileBytes &&
+        SetFilePointerEx(file.handle, position, nullptr, FILE_BEGIN) &&
+        ReadFile(file.handle, territory.original.data(), static_cast<DWORD>(territory.original.size()), &count, nullptr) &&
+        count == territory.original.size()) {
+        territory.image = image;
+        territory.entry = base + TerritoryRva;
+    }
     result.image = image;
     result.entry = base + ExecutorRva;
     return result.unchanged() ? result : Executor{};
 }
 
-const Executor& verified_executor() {
+const Executor& verified_executor(bool territory = false) {
     /// Run the Win32-only verification once, even if the local provider is unavailable.
+    static Executor condition{};
     static const Executor executor = [] {
-        try { return verify_executor(); } catch (...) { return Executor{}; }
+        try { return verify_executor(condition); } catch (...) { return Executor{}; }
     }();
-    return executor;
+    return territory && executor.entry ? condition : executor;
 }
 
 /// Exact complete position-independent instructions before this retail routine's first RIP-relative load.
@@ -164,6 +181,12 @@ constexpr std::array<std::uint8_t, 18> EntryPrefix{
     0x48, 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00
 };
 constexpr std::size_t AbsoluteJumpBytes = 14;
+constexpr std::array<std::uint8_t,15> TerritoryPrefix{
+    0x48,0x89,0x74,0x24,0x20,0x41,0x54,0x41,0x56,0x41,0x57,0x48,0x83,0xEC,0x60
+};
+using TerritoryTest = bool (*)(UObject*, UObject*, std::uint8_t*);
+std::atomic<TerritoryTest> territory_original{};
+std::atomic<bool (*)(UObject*, UObject*)> has_visitor{};
 constexpr unsigned HostRole = 1;
 constexpr unsigned GuestRole = 2;
 std::atomic<std::uint64_t> gate_policy{}; // Thread id and role in one network-pump publication.
@@ -172,7 +195,7 @@ std::atomic<bool> gate_installed{};
 std::mutex gate_install_mutex; // Coordinates original-byte and owned-patch checks with installation.
 std::atomic<std::uint64_t> notice_generation{}; // Invalidates game-thread notices on role changes.
 
-/// A suppressed queue stays in stock memory, so send its placement only once per world visit.
+/// A suppressed queue stays in stock memory. Latch it for the current territory visit.
 struct NoticeSlot {
     NativeGuestSpawnNotice notice{};
     FWeakObjectPtr source{}; // The exact authored placement until local territory confirms the encounter.
@@ -207,6 +230,21 @@ void refresh_notice_generation() {
 bool intercept_spawn(AActor* spawner, bool restore) noexcept;
 bool natural_spawn_ready(AActor* spawner);
 
+bool occupied_territory(UObject* node, UObject* behavior, std::uint8_t* memory) noexcept {
+    const auto original = territory_original.load();
+    if (!original) return false;
+    const bool inside = original(node, behavior, memory);
+    if (inside || !memory || *memory ||
+        gate_policy.load() != ((static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole)) return inside;
+    try {
+        if (const auto eligible = has_visitor.load(); eligible && eligible(node, behavior)) {
+            *memory = 1; // The observer compares this byte to its last search.
+            return true;
+        }
+    } catch (...) { /* Keep the stock result during actor or world teardown. */ }
+    return inside;
+}
+
 /// An indirect RIP-relative jump preserves the original argument and scratch registers.
 void absolute_jump(std::uint8_t* destination, std::uintptr_t address) {
     static_assert(sizeof(address) == 8);
@@ -227,7 +265,7 @@ bool owned_gate(const Executor& executor) {
                        executor.original.size() - patch.size()) == 0;
 }
 
-/// Describes only the four register pushes and stack allocation performed in the trampoline.
+/// Both prologues fit this allocation. Publish the exact Win64 unwind record for each.
 struct Trampoline {
     std::array<std::uint8_t, EntryPrefix.size() + AbsoluteJumpBytes> code{};
     std::array<std::uint8_t, 16> unwind{
@@ -238,15 +276,18 @@ struct Trampoline {
 };
 
 /// Publishes executable trampoline memory only after it can also be unwound by Win64.
-Trampoline* create_trampoline(const Executor& executor) {
+Trampoline* create_trampoline(const Executor& executor, bool territory) {
     auto* page = VirtualAlloc(nullptr, sizeof(Trampoline), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!page) return nullptr;
     const auto base = reinterpret_cast<std::uintptr_t>(page);
     auto* thunk = ::new (page) Trampoline{};
-    std::memcpy(thunk->code.data(), EntryPrefix.data(), EntryPrefix.size());
-    auto* tail = thunk->code.data() + EntryPrefix.size();
-    const auto resume = reinterpret_cast<std::uintptr_t>(executor.entry + EntryPrefix.size());
-    /// The original resume instruction reloads RAX. A register jump avoids a false
+    const auto count = territory ? TerritoryPrefix.size() : EntryPrefix.size();
+    if (territory) thunk->unwind = {0x01,0x0F,0x06,0x00,0x0F,0x64,0x13,0x00,
+                                    0x0F,0xB2,0x0B,0xF0,0x09,0xE0,0x07,0xC0};
+    std::memcpy(thunk->code.data(), executor.original.data(), count);
+    auto* tail = thunk->code.data() + count;
+    const auto resume = reinterpret_cast<std::uintptr_t>(executor.entry + count);
+    /// Both continuations discard RAX. A register jump avoids a false
     /// x64 unwind epilog at this point, where the copied prologue still owns the stack.
     tail[0] = 0x48;
     tail[1] = 0xB8;
@@ -255,7 +296,7 @@ Trampoline* create_trampoline(const Executor& executor) {
     tail[11] = 0xE0;
     tail[12] = tail[13] = 0x90;
     thunk->function.BeginAddress = 0;
-    thunk->function.EndAddress = static_cast<DWORD>(thunk->code.size());
+    thunk->function.EndAddress = static_cast<DWORD>(count + AbsoluteJumpBytes);
     thunk->function.UnwindData = static_cast<DWORD>(offsetof(Trampoline, unwind));
     DWORD old{};
     if (!VirtualProtect(thunk, sizeof(*thunk), PAGE_EXECUTE_READ, &old) ||
@@ -268,44 +309,53 @@ Trampoline* create_trampoline(const Executor& executor) {
 }
 
 /// Installs once from the verified game thread, when it cannot be inside the native spawn body.
-bool install_gate() {
-    const auto& executor = verified_executor();
+bool install_gate(bool territory = false) {
+    const auto& executor = verified_executor(territory);
     constexpr std::array<std::uint8_t, 3> ReloadRax{0x48, 0x8B, 0x05};
-    if (!executor.unchanged() ||
-        std::memcmp(executor.original.data(), EntryPrefix.data(), EntryPrefix.size()) != 0 ||
-        std::memcmp(executor.original.data() + EntryPrefix.size(), ReloadRax.data(), ReloadRax.size()) != 0) return false;
-    auto* thunk = create_trampoline(executor);
+    constexpr std::array<std::uint8_t, 4> ClearCondition{0x41,0xC6,0x00,0x00};
+    if (!executor.unchanged()) return false;
+    const auto count = territory ? TerritoryPrefix.size() : EntryPrefix.size();
+    if (territory) {
+        if (std::memcmp(executor.original.data(), TerritoryPrefix.data(), count) ||
+            std::memcmp(executor.original.data() + count, ClearCondition.data(), ClearCondition.size())) return false;
+    } else if (std::memcmp(executor.original.data(), EntryPrefix.data(), count) ||
+               std::memcmp(executor.original.data() + count, ReloadRax.data(), ReloadRax.size())) return false;
+    auto* thunk = create_trampoline(executor, territory);
     if (!thunk) return false;
     auto* entry = const_cast<std::byte*>(executor.entry);
     DWORD old{};
-    if (!VirtualProtect(entry, EntryPrefix.size(), PAGE_READWRITE, &old)) {
+    if (!VirtualProtect(entry, count, PAGE_READWRITE, &old)) {
         RtlDeleteFunctionTable(&thunk->function);
         VirtualFree(thunk, 0, MEM_RELEASE);
         return false;
     }
     if (old != PAGE_EXECUTE_READ) {
         DWORD ignored{};
-        VirtualProtect(entry, EntryPrefix.size(), old, &ignored);
+        VirtualProtect(entry, count, old, &ignored);
         RtlDeleteFunctionTable(&thunk->function);
         VirtualFree(thunk, 0, MEM_RELEASE);
         return false;
     }
     std::array<std::uint8_t, EntryPrefix.size()> patch{};
     patch.fill(0x90);
-    absolute_jump(patch.data(), reinterpret_cast<std::uintptr_t>(&intercept_spawn));
-    gate_original.store(reinterpret_cast<Execute>(thunk->code.data()));
-    std::memcpy(entry, patch.data(), patch.size());
+    absolute_jump(patch.data(), territory ? reinterpret_cast<std::uintptr_t>(&occupied_territory) :
+                                            reinterpret_cast<std::uintptr_t>(&intercept_spawn));
+    if (territory) territory_original.store(reinterpret_cast<TerritoryTest>(thunk->code.data()));
+    else gate_original.store(reinterpret_cast<Execute>(thunk->code.data()));
+    std::memcpy(entry, patch.data(), count);
     DWORD ignored{};
-    if (!FlushInstructionCache(GetCurrentProcess(), entry, patch.size()) ||
-        !VirtualProtect(entry, patch.size(), old, &ignored)) {
-        std::memcpy(entry, executor.original.data(), patch.size());
-        FlushInstructionCache(GetCurrentProcess(), entry, patch.size());
-        VirtualProtect(entry, patch.size(), old, &ignored);
-        gate_original.store(nullptr);
+    if (!FlushInstructionCache(GetCurrentProcess(), entry, count) ||
+        !VirtualProtect(entry, count, old, &ignored)) {
+        std::memcpy(entry, executor.original.data(), count);
+        FlushInstructionCache(GetCurrentProcess(), entry, count);
+        VirtualProtect(entry, count, old, &ignored);
+        if (territory) territory_original.store(nullptr);
+        else gate_original.store(nullptr);
         RtlDeleteFunctionTable(&thunk->function);
         VirtualFree(thunk, 0, MEM_RELEASE);
         return false;
     }
+    if (territory) return std::memcmp(entry, patch.data(), count) == 0;
     const bool installed = owned_gate(executor);
     gate_installed.store(installed);
     return installed;
@@ -344,7 +394,7 @@ std::uint64_t placement_key(std::wstring_view path) {
 
 /// Queues the placement, never its actor pointer, class, or location.
 void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
-    if (!cooked_spawn_placement(spawner) || native_butterfly_population(spawner)) return;
+    if (!cooked_spawn_placement(spawner)) return;
     auto* world = placement_world(spawner);
     if (!usable(world)) return;
     const auto path = spawner->GetPathName();
@@ -364,7 +414,6 @@ void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
         slot = notices.begin() + notice_count++;
         *slot = NoticeSlot{{level, key}};
     }
-    if (slot->latched) return;
     if (slot->source.Get() == spawner) {
         if (!require_native_ready) slot->needs_ready = false; // Reconciliation saw a real stock creation.
         return;
@@ -377,6 +426,7 @@ void record_spawn_notice(AActor* spawner, bool require_native_ready = false) {
     }
     const auto identity = enemy_identity(spawner);
     if (identity.Get() != spawner) return;
+    slot->latched = false;
     slot->source = identity;
     slot->needs_ready = require_native_ready;
     slot->next_territory = 0;
@@ -410,13 +460,26 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
     const auto policy = gate_policy.load();
     const unsigned role = static_cast<unsigned>(policy & 3);
     if (!original) return false; // The native patch is never published before this pointer.
+    // Managed sites consume exactly one explicit host permit. BeginPlay and
+    // stock wake timers cannot spend a milestone or replay a retired resident.
+    if (spawner && rope_raids.owns(spawner) && (role != HostRole || (policy >> 2) != GetCurrentThreadId() ||
+        restore || running_spawner != spawner || !allow_one_spawn)) return false;
     if (role && (policy >> 2) == GetCurrentThreadId()) {
-        if (role == HostRole && !restore && spawner && running_spawner == spawner && allow_one_spawn) {
-            allow_one_spawn = false;
+        if (role == HostRole) {
+            // Ordinary owner ticks (including solo play) already passed stock admission.
+            // Restrict only a guest-requested replay, which consumes exactly one queue row.
+            if (running_spawner && running_spawner == spawner) {
+                if (restore || !allow_one_spawn) return false;
+                allow_one_spawn = false;
+            }
             return original(spawner, restore);
         }
         try {
-            auto* world = usable(spawner) ? spawner->GetWorld() : nullptr;
+            // A pending timer can run even when the viewer paused this placement's
+            // tick. Keep the original queue intact for its next native owner.
+            if (role == GuestRole && cooked_spawn_placement(spawner) &&
+                (kuongatari_wave(spawner) || conditional_table_spawner(spawner))) return false;
+            auto* world = usable(spawner) ? placement_world(spawner) : nullptr;
             if (usable(world)) {
                 /// The exact Deep Silkfang remains a stock encounter on the host alone.
                 if (role == GuestRole && shared_silkfang_spawner(spawner, world) && !silkfang_qte_in_progress(spawner)) {
@@ -426,8 +489,6 @@ bool intercept_spawn(AActor* spawner, bool restore) noexcept {
                 const auto name = world->GetPathName();
                 const auto package = std::wstring_view(name).substr(0, name.find(L'.'));
                 if (package.starts_with(MapDirectory) && travel_level(package) && ordinary_spawner(spawner, world)) {
-                    // Let the map owner run its own table timers. Viewers still suppress duplicate AI.
-                    if (role == HostRole && native_butterfly_population(spawner)) return original(spawner, restore);
                     if (role == GuestRole && !restore) record_spawn_notice(spawner, /*require_native_ready=*/true);
                     return false;
                 }
@@ -540,28 +601,61 @@ struct ReadyLease {
 /// Validates the stock territory call once for one game-thread scan.
 class StockSpawnTerritory {
 public:
-    StockSpawnTerritory() {
-        call_ = function(L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);
+    enum class Receiver { spawner, controller };
+    explicit StockSpawnTerritory(Receiver receiver = Receiver::spawner) {
+        const bool ai = receiver == Receiver::controller;
+        call_ = function(ai ? L"/Script/MadeInAbyss.MIAEnemyAIController:IsTerritoryInside"
+                            : L"/Script/MadeInAbyss.MIASpawnBase:IsTerritoryInside", 3, 32);
         if (!call_) return;
         const auto size = call_->GetParmsSize();
-        if (!scalar(call_, L"Offset", L"FloatProperty", sizeof(float), size)) return;
-        point_ = scalar(call_, L"TargetLocation", L"StructProperty", 3 * sizeof(float), size);
+        offset_ = scalar(call_, L"Offset", L"FloatProperty", sizeof(float), size);
+        if (!offset_) return;
+        point_ = scalar(call_, ai ? L"Target" : L"TargetLocation", L"StructProperty", 3 * sizeof(float), size);
         result_ = static_cast<FBoolProperty*>(scalar(call_, L"ReturnValue", L"BoolProperty", 1, size));
     }
 
+    bool ready() const { return point_ && offset_ && result_; }
+
+    // BP_SpawnWallCrawler gives each new resident a separate, rotated
+    // WallTerritory. Its own one-centimetre cylinder is not the player
+    // trigger. Resolve the loaded box, including authored scale, in place.
+    bool occupant(AActor* site, const Pose& point) const {
+        if (!usable(site) || !finite(point)) return false;
+        static const FName crawler(L"BP_SpawnWallCrawler_C", FNAME_Add);
+        if (site->GetClassPrivate()->GetNamePrivate() != crawler) return contains(site,point);
+        auto* area = object_field(site, L"TerritoryBox");
+        auto* volume = object_field(area, L"CollisionComponent");
+        if (!area || !volume || area->GetWorld() != placement_world(site) ||
+            volume->GetOuterPrivate() != area || !area->HasAnyFlags(RF_WasLoaded) ||
+            site->GetClassPrivate()->GetPathName() != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnWallCrawler.BP_SpawnWallCrawler_C" ||
+            area->GetClassPrivate()->GetPathName() != L"/Game/MadeInAbyss/Core/AI/Spawner/BP_TerritoryWallCrawler.BP_TerritoryWallCrawler_C" ||
+            !menu_ui::is_a(volume,L"/Script/Engine.BoxComponent")) return false;
+        ItemTransform frame{};
+        std::array<float,3> extent{};
+        if (!item_world_transform(volume, {}, frame) ||
+            !components(volume,L"/Script/Engine.BoxComponent:GetScaledBoxExtent",extent)) return false;
+        const auto q = head_rotation(frame);
+        if (!(std::abs(q.dot(q)-1.f)<.001f)) return false;
+        const auto& origin = frame.Translation;
+        const auto local = q.inverse() * HeadRotation{point.x-origin.X,point.y-origin.Y,point.z-origin.Z,0} * q;
+        return std::abs(local.x)<=extent[0] && std::abs(local.y)<=extent[1] && std::abs(local.z)<=extent[2];
+    }
+
     /// The game's own territory shape and radius decide whether each position qualifies.
-    bool contains(AActor* spawner, const Pose& pose) const {
-        if (!point_ || !result_ || !finite(pose) || !spawner ||
-            !spawner->IsA(static_cast<UClass*>(call_->GetOuterPrivate()))) return false;
-        alignas(16) std::array<std::byte, 32> frame{}; // Keep the stock zero offset on each invocation.
+    bool contains(UObject* receiver, const Pose& pose, float offset = 0.f) const {
+        if (!ready() || !finite(pose) || !usable(receiver) ||
+            !receiver->IsA(static_cast<UClass*>(call_->GetOuterPrivate()))) return false;
+        alignas(16) std::array<std::byte, 32> frame{};
         *point_->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {pose.x, pose.y, pose.z};
-        spawner->ProcessEvent(call_, frame.data());
+        *offset_->ContainerPtrToValuePtr<float>(frame.data()) = offset;
+        receiver->ProcessEvent(call_, frame.data());
         return result_->GetPropertyValueInContainer(frame.data());
     }
 
 private:
     UFunction* call_{};
     FProperty* point_{};
+    FProperty* offset_{};
     FBoolProperty* result_{};
 };
 
@@ -597,37 +691,38 @@ void notice_existing_guest_spawn(AActor* actor) {
     if (gate_policy.load() != guest_policy || !usable(actor)) return;
     auto* world = actor->GetWorld();
     auto* source = authoritative_spawn_source(actor, world);
-    if (source && !forest_corpse_weeper_spawner(source, world)) record_spawn_notice(source);
+    if (source && !kuongatari_wave(source) && !conditional_table_spawner(source) &&
+        !forest_corpse_weeper_spawner(source, world)) record_spawn_notice(source);
 }
 
 /// Reports a pending stock attempt once the possessed guest actually enters its native territory.
-std::vector<NativeGuestSpawnNotice> take_guest_spawn_notices(const Pose& pose) {
+template<class Enqueue>
+void collect_guest_spawn_notices(const Pose& pose, Enqueue enqueue) {
     using namespace guest_spawn_native;
     refresh_notice_generation();
     const auto guest_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | GuestRole;
     const auto now = game_time_ms();
-    if (gate_policy.load() != guest_policy || !notice_count || now < next_notice_scan) return {};
+    if (gate_policy.load() != guest_policy || !notice_count || now < next_notice_scan) return;
     next_notice_scan = now + 50;
-    std::vector<NativeGuestSpawnNotice> pending;
-    std::optional<StockSpawnTerritory> territory; // Latched notices need no reflected call.
+    std::size_t accepted{};
+    std::optional<StockSpawnTerritory> territory;
     constexpr std::size_t DrainLimit = 4;
     constexpr std::size_t TerritoryBudget = 8;
     for (std::size_t scanned = 0, checked = 0;
-         scanned < notice_count && checked < TerritoryBudget && pending.size() < DrainLimit; ++scanned) {
+         scanned < notice_count && checked < TerritoryBudget && accepted < DrainLimit; ++scanned) {
         auto& entry = notices[notice_cursor++ % notice_count];
-        if (entry.latched || now < entry.next_territory) continue;
+        if (now < entry.next_territory) continue;
         auto* source = static_cast<AActor*>(entry.source.Get());
         if (!usable(source) || placement_world(source) != notice_world) continue;
         ++checked;
-        entry.next_territory = now + 200;
+        entry.next_territory = now + (entry.latched ? 500 : 200);
         if (!territory) territory.emplace();
-        if (!territory->contains(source, pose) ||
-            (entry.needs_ready && !natural_spawn_ready(source))) continue;
-        pending.push_back(entry.notice);
+        if (!territory->contains(source, pose)) { entry.latched = false; continue; }
+        if (entry.latched || (entry.needs_ready && !natural_spawn_ready(source))) continue;
+        if (!enqueue(entry.notice)) break; // A full mailbox leaves the notice eligible.
         entry.latched = true;
-        entry.source = FWeakObjectPtr{};
+        ++accepted;
     }
-    return pending;
 }
 
 /// Drops callbacks accumulated for a world the game thread has already left.
@@ -635,7 +730,7 @@ void discard_guest_spawn_notices() {
     guest_spawn_native::clear_notices();
 }
 
-/// May run on the network pump before enabling the stock host suppression policy.
+/// May run on the network pump before enabling map-owner execution.
 bool guest_spawn_executor_ready() {
     using namespace guest_spawn_native;
     if (!gate_installed.load()) return false;
@@ -644,6 +739,13 @@ bool guest_spawn_executor_ready() {
     gate_installed.store(false);
     gate_policy.store(0);
     return false;
+}
+
+/// Registration precedes FinishSpawningActor, which may immediately try a spawn.
+bool rope_raid_authorized(AActor* site) {
+    using namespace guest_spawn_native;
+    return gate_policy.load() == ((static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole) &&
+           rope_raids.owns(site) && guest_spawn_executor_ready();
 }
 
 /// Reads only a current stock queue on the game thread.
@@ -676,7 +778,7 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
     const auto& executor = verified_executor();
     const auto host_policy = (static_cast<std::uint64_t>(GetCurrentThreadId()) << 2) | HostRole;
     const auto policy = gate_policy.load();
-    // A delegated owner can resume an existing exact-stock queue while its ordinary gate is inactive.
+    // Only an already validated retry may precede publication of the map role.
     if (running_spawner || (policy != host_policy && (retry_class.empty() || policy != 0)) ||
         !guest_spawn_executor_ready()) return false;
     const auto before = state(spawner);
@@ -686,7 +788,13 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
         selected = survivor_index(spawner, before, retry_class);
         if (!selected) return false;
     }
-    if (silkfang) {
+    const bool managed = rope_raids.owns(spawner);
+    if (managed) {
+        if (policy != host_policy || silkfang || !retry_class.empty() || !rope_raids.pending(spawner) ||
+            before.queue->Num() != 1 || before.spawned->Num() || !before.classes || before.classes->Num() != 1 ||
+            before.size_count != 1 || !RopeRaidSite::eligible(spawner, before.world,
+                *static_cast<UClass* const*>(before.classes->GetData()))) return false;
+    } else if (silkfang) {
         if (before.spawned->Num() != 0 || !shared_silkfang_spawner(spawner, before.world) ||
             silkfang_qte_in_progress(spawner)) return false;
     } else if (!ordinary_spawner(spawner, before.world) &&
@@ -701,19 +809,19 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
     auto* item = spawner->GetObjectItem();
     auto* readiness = reinterpret_cast<std::uint8_t*>(spawner) + ReadyOffset;
     MEMORY_BASIC_INFORMATION field_page{};
+    const bool stock_ready = silkfang || !retry_class.empty() || native_butterfly_population(spawner);
     if (identity.Get() != spawner || !item || placement_world(spawner) != before.world ||
         VirtualQuery(readiness, &field_page, sizeof(field_page)) != sizeof(field_page) ||
         field_page.State != MEM_COMMIT || (field_page.Protect & PAGE_GUARD) ||
         (field_page.Protect & 0xff) != PAGE_READWRITE || *readiness > 1 ||
-        ((silkfang || !retry_class.empty()) && !*readiness) || gate_policy.load() != policy) return false;
+        (stock_ready && !*readiness) || gate_policy.load() != policy) return false;
     const auto queued = before.queue->Num();
     const auto live = before.spawned->Num();
     {
-        const bool stock_ready = silkfang || !retry_class.empty();
         const ReadyLease restore{spawner, identity, item, stock_ready ? nullptr : readiness, *readiness};
         running_spawner = spawner;
         allow_one_spawn = true;
-        if (!stock_ready) *readiness = 1; // Handoffs and Silkfang keep the authored readiness checks.
+        if (!stock_ready) *readiness = 1; // Retain native readiness for handoffs, butterflies and Silkfang.
         const auto execute = reinterpret_cast<Execute>(executor.entry);
         // Only the rolled class can differ across machines. Keep the stock placement,
         // timers and population limit. Never create a queue record or change the class table.
@@ -727,6 +835,9 @@ bool activate_guest_spawn(AActor* spawner, bool silkfang = false, std::wstring_v
     }
     if (identity.Get() != spawner || !usable(spawner) || placement_world(spawner) != before.world ||
         before.queue->Num() != queued - 1 || before.spawned->Num() != live + 1 || !before.spawned->GetData()) return false;
+    // Observing the newly occupied slot latches it spent, even if later
+    // ownership validation fails or the stock game removes the actor.
+    if (managed && rope_raids.pending(spawner)) return false;
     auto* actor = static_cast<AActor**>(before.spawned->GetData())[live];
     return usable(actor) && actor->GetWorld() == before.world && authoritative_spawn_source(actor, before.world) == spawner &&
         (retry_class.empty() || actor->GetClassPrivate()->GetPathName() == retry_class);

@@ -1,6 +1,9 @@
 #include "mod_channel_mailbox.hpp"
 #include "enemy_retry.hpp"
+#include "enemy_materials.hpp"
 #include "session.hpp"
+#include "emote_assets.hpp"
+#include "festive_hat.hpp"
 #include "pvp_threats.hpp"
 
 #include <algorithm>
@@ -85,6 +88,12 @@ public:
         } while (sent);
     }
 
+    // Interaction requests need a confirmed map owner even in an empty test world.
+    void seed_loot_owner(std::uint64_t now = 0) {
+        sessions.at(Host).update_enemies({First, {}}, now);
+        flush();
+    }
+
     // One endpoint per synthetic Steam identity.
     std::map<PeerId, Session> sessions;
 };
@@ -116,6 +125,180 @@ std::optional<PlayerHealth> health_of(const Session& session, PeerId peer) {
 }
 
 // Exercises matching maps, bandwidth, repair, unreliable ordering, and travel.
+void stationary_head_turns() {
+    Network net{A,B,C};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& peer = net.sessions[B];
+    auto& away = net.sessions[C];
+    for (auto& [id, session] : net.sessions) session.update(sample(id == C ? Second : First), 0);
+    net.flush();
+    auto player = sample(First);
+    const auto left = HeadRotation{0,0,0.5f,0.8660254f}.pack();
+    const auto right = HeadRotation{0,0,-0.5f,0.8660254f}.pack();
+    const auto stock = visible(peer,A)->pose;
+    const auto serial = visible(peer,A)->sequence;
+    player.head = left;
+    host.update(sample(First),100);
+    guest.update(player,100);
+    const auto first = take(guest);
+    require(!first.reliable && first.bytes.size()==11 && !guest.next_packet(), "a head turn needs no body packet or sender id");
+    auto invalid = first;
+    std::fill(invalid.bytes.end()-4, invalid.bytes.end(), std::uint8_t{127});
+    deliver(host,A,invalid);
+    require(visible(host,A)->head == HeadSample{}, "reject invalid rotations before updating sequence");
+    deliver(host,A,first);
+    net.flush();
+    require(visible(host,A)->head==left && visible(peer,A)->head==left && !visible(away,A) &&
+            visible(guest,Host)->head==HeadSample{} && visible(peer,A)->pose==stock && visible(peer,A)->sequence==serial,
+            "only the originating head turns, even at rest");
+    player.head = right;
+    guest.update(player,110);
+    require(!guest.next_packet(), "coalesce rapid samples");
+    player.pose.x += 10;
+    host.update(sample(First),180);
+    guest.update(player,180);
+    net.flush();
+    require(visible(peer,A)->head==right && visible(peer,A)->pose.x==10, "walking never supersedes the head or vice versa");
+    host.update(sample(First),260);
+    deliver(host,A,first);
+    net.flush();
+    require(visible(peer,A)->head==right && visible(host,A)->head==right, "delayed samples cannot turn a head back");
+    auto local = sample(First);
+    local.head = left;
+    host.update(local,350);
+    net.flush();
+    require(visible(guest,Host)->head==left && visible(guest,B)->head==HeadSample{}, "host look reaches guests independently");
+    guest.update(sample(Second),420);
+    net.flush();
+    guest.update(sample(First),500);
+    net.flush();
+    deliver(host,A,first);
+    require(visible(host,A)->head==HeadSample{}, "a previous map visit cannot turn a new character");
+    guest.update(sample(First),2500);
+    require(visible(guest,Host)->head==HeadSample{}, "lost updates yield back to local animation");
+}
+
+void shared_headlamps() {
+    Network net{A,B,C};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto& peer = net.sessions[B];
+    auto& late = net.sessions[C];
+    for (auto& [id, endpoint] : net.sessions) endpoint.update(sample(id == C ? Second : First), 0);
+    net.flush();
+    auto local = sample(First), other = local;
+    local.lamp[0] = {{9,1,22}, -1750, 2300, 35, 20, 20, 30};
+    local.lamp[2] = {{30,6,3}, 0, 0, 10, 6};
+    other.lamp[0] = {{8,-3,20}, 1250, -3200, 100, 40, 35, 45};
+    host.update(local,100);
+    guest.update(other,100);
+    const auto first = take(guest);
+    require(!first.reliable && first.bytes.size()==24, "one spot adds 13 bytes to the stationary head sample");
+    auto invalid = first;
+    invalid.bytes[12] = 255;
+    deliver(host,A,invalid);
+    invalid = first;
+    invalid.bytes.pop_back();
+    deliver(host,A,invalid);
+    require(visible(host,A)->lamp==Headlamp{}, "out-of-range or incomplete lamp data cannot commit");
+    deliver(host,A,first);
+    net.flush();
+    require(visible(host,A)->lamp==other.lamp && visible(guest,Host)->lamp==local.lamp &&
+            visible(peer,A)->lamp==other.lamp && visible(peer,Host)->lamp==local.lamp &&
+            !visible(late,A) && !visible(late,Host), "each lit helmet reaches only same-map viewers");
+    late.update(sample(First),175);
+    net.flush();
+    host.update(local,900);
+    guest.update(other,900);
+    net.flush();
+    require(visible(late,A)->lamp==other.lamp && visible(late,Host)->lamp==local.lamp,
+            "late arrivals receive stationary lights on refresh");
+    other.lamp[0].yaw = 800;
+    other.lamp[1] = {{11,3,12}, 4400, 800, 200, 8, 70, 85};
+    host.update(sample(First),1000);
+    guest.update(other,1000);
+    net.flush();
+    require(visible(peer,Host)->lamp==Headlamp{} && visible(peer,A)->lamp==other.lamp,
+            "an off toggle clears only its own beam while climbing updates the other");
+    host.update(sample(First),1100);
+    guest.update(sample(First),1100);
+    net.flush();
+    host.update(sample(First),1200);
+    deliver(host,A,first);
+    net.flush();
+    require(visible(host,A)->lamp==Headlamp{} && visible(peer,A)->lamp==Headlamp{},
+            "reordered aim cannot relight a switched-off helmet");
+    host.update(local,1300);
+    net.flush();
+    peer.update(sample(First),3300);
+    require(visible(peer,Host)->lamp==Headlamp{}, "a lost light-off packet cannot strand a beam");
+    host.update(sample(Second),3500);
+    net.flush();
+    guest.update(other,3550);
+    net.flush();
+    require(!visible(host,A) && visible(peer,A)->lamp==other.lamp && visible(late,A)->lamp==other.lamp,
+            "a host on another map still relays lights between same-map guests");
+    guest.update(sample(Second),3650);
+    net.flush();
+    require(!visible(peer,A) && !visible(late,A) && visible(host,A)->lamp==Headlamp{},
+            "travel clears both the old replica and the new visit's beam");
+}
+
+void simulator_camera_offsets() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& a = net.sessions[A];
+    auto& b = net.sessions[B];
+    auto player = sample(First);
+    for (auto& [id, endpoint] : net.sessions) endpoint.update(player, 0);
+    net.flush();
+    host.update_enemies({First, {}}, 10);
+    net.flush();
+    using Offset = std::array<std::int8_t, 3>;
+    const Offset eye{-40, 15, 10};
+    player.camera_offset = eye;
+    host.update(sample(First), 250);
+    a.update(player, 250);
+    const auto camera = take(a);
+    require(!camera.reliable && camera.bytes.size() == 8, "camera sample has no sender or world position");
+    auto invalid = camera;
+    invalid.bytes.back() = 127;
+    deliver(host, A, invalid);
+    require(visible(host, A)->camera_offset == Offset{}, "reject a viewpoint outside the camera boom");
+    deliver(host, A, camera);
+    net.flush();
+    require(visible(host, A)->camera_offset == eye && visible(b, A)->camera_offset == Offset{} &&
+            visible(host, A)->pose == player.pose, "only the simulator needs an offset, never a movement correction");
+    a.update(player, 300);
+    require(!a.next_packet(), "stationary cameras do not flood movement");
+    host.update(sample(First), 2300);
+    require(visible(host, A)->camera_offset == Offset{}, "stale camera falls back to the peer position");
+    a.update(sample(Second), 2400);
+    net.flush();
+    a.update(player, 2500);
+    net.flush();
+    deliver(host, A, camera);
+    require(visible(host, A) && visible(host, A)->camera_offset == Offset{}, "ignore the preceding visit's camera");
+
+    Network away{A, B};
+    auto& relay = away.sessions[Host];
+    auto& owner = away.sessions[A];
+    auto& guest = away.sessions[B];
+    relay.update(sample(Second), 0);
+    owner.update(sample(First), 0);
+    guest.update(sample(First), 1);
+    away.flush();
+    owner.update_enemies({First, {}}, 10);
+    away.flush();
+    guest.update(player, 250);
+    owner.update(sample(First), 250);
+    relay.update(sample(Second), 250);
+    away.flush();
+    require(owner.local_enemy_owner() && visible(owner, B) && visible(owner, B)->camera_offset == eye &&
+            !visible(relay, B), "the off-map host forwards an authenticated camera to the guest simulator");
+}
+
 void visibility_and_movement() {
     Network net{A, B, C};
     net.sessions[Host].update(sample(First), 0);
@@ -211,7 +394,7 @@ void shares_stock_companions() {
             *remote->companions[0].assets == *joined.companions[0].assets && visible(host, A)->companions[3].stock_id == 150,
             "admission publishes the stationary stock occupants and their exact appearance");
     require(visible(owner, Host)->companions[1].stock_id == 2 && !visible(owner, A) &&
-            visible(other, A)->companions[0].stock_id == 0 && visible(other, Host)->companions[1].stock_id == 0,
+            !visible(other, A) && !visible(other, Host),
             "the host owns its supporters and relays without echo or cross-campaign publication");
 
     joined.companions[0] = companion(1, 3, 150);
@@ -241,10 +424,10 @@ void shares_stock_companions() {
     joined.campaign = Campaign::hello;
     owner.update(joined, 30);
     net.flush();
-    require(!visible(observer, A)->companions[0].stock_id && visible(other, A)->companions[0].instance == 3 &&
-            !visible(host, A)->companions[0].stock_id, "campaign-only travel clears old viewers and baselines new viewers");
+    require(!visible(observer, A) && !visible(host, A) && visible(other, A) &&
+            visible(other, A)->companions[0].instance == 3, "campaign-only travel clears old viewers and baselines new viewers");
     deliver(observer, Host, forwarded);
-    require(!visible(observer, A)->companions[0].stock_id, "a retired player's appearance cannot bring back old slots");
+    require(!visible(observer, A), "a retired player's appearance cannot bring back old slots");
 
     joined.map = Second;
     owner.update(joined, 40);
@@ -541,7 +724,7 @@ void shares_stock_companion_tools() {
     outsider.update(hello, 0);
     net.flush();
     require(visible(host, A)->companions[0].held_item && visible(viewer, A)->companions[0].held_item &&
-            *visible(viewer, A)->companions[0].held_item == *pick && !visible(outsider, A)->companions[0].held_item,
+            *visible(viewer, A)->companions[0].held_item == *pick && !visible(outsider, A),
             "an equipped companion is visible on first admission only in the owner's campaign");
 
     auto sword = std::make_shared<HeldItemAppearance>(*pick);
@@ -751,6 +934,52 @@ void replicates_player_stride() {
     }
 }
 
+// A wall climber or vine rider does not need an installed rope or a locomotion clip.
+void shares_raid_traversal() {
+    Network net{A, B};
+    auto& host = net.sessions.at(Host);
+    auto& rider = net.sessions.at(A);
+    auto& viewer = net.sessions.at(B);
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    here.level = 5;
+    here.health = PlayerHealth{50, 100};
+    here.raid_clock = 300.f;
+    for (auto& entry : net.sessions) entry.second.update(here, 0);
+    net.flush();
+    host.update_enemies({First, {}}, 0);
+    net.flush();
+    auto climb = here;
+    climb.raid_traversal = true;
+    rider.update(climb, 1);
+    const auto claim = take(rider);
+    auto malformed = claim;
+    malformed.bytes.push_back(1);
+    deliver(host, A, malformed);
+    require(claim.reliable && !visible(host, A)->raid_traversal, "malformed traversal detail rejected");
+    deliver(host, A, claim);
+    net.flush();
+    const auto at = visible(host, A);
+    require(at && at->raid_traversal && !at->rope_anchor && !at->locomotion_animation &&
+            visible(viewer, A)->raid_traversal && !visible(viewer, Host)->raid_traversal,
+            "climbing is local to one rider and cannot create a rope grip");
+    viewer.update(sample(Second), 20);
+    net.flush();
+    viewer.update(here, 40);
+    net.flush();
+    require(visible(viewer, A)->raid_traversal, "late viewer receives a clipless climbing state");
+    host.update(here, 1000);
+    require(visible(host, A)->raid_seconds == 0.f, "a paused raid clock gives no time to the rider");
+    here.raid_clock += 1.f;
+    host.update(here, 2000);
+    net.flush();
+    require(visible(host, A)->raid_seconds == 1.f, "only enabled map time counts for the living rider");
+    rider.update(here, 2001);
+    net.flush();
+    require(!visible(host, A)->raid_traversal && !visible(viewer, A)->raid_traversal,
+            "ending a climb clears the state even when both clips are empty");
+}
+
 // Tunnel clips can keep the native low-walk capsule. Only the reliable loop may select this offset.
 void replicates_retained_crawl_height() {
     const auto loop = [](const std::string& name) {
@@ -904,6 +1133,105 @@ void restores_last_playable_location() {
 }
 
 /// Party controls send reliable destinations only to authenticated guests in the right context.
+void checkpoint_during_defeat() {
+    for (const bool race : {false,true}) {
+        Network net{A, B};
+        auto& host = net.sessions[Host];
+        auto& guest = net.sessions[A];
+        auto& witness = net.sessions[B];
+        auto here = sample(First, -12);
+        here.campaign = Campaign::deep;
+        here.level = 19;
+        here.health = PlayerHealth{76,100};
+        host.update(here, 0);
+        guest.update(here, 0);
+        witness.update(here, 0);
+        net.flush();
+        const PlayerCheckpoint dest{Second, 8, Campaign::deep, sample(Second, 128).pose, PlayerVitals{72,70,15}};
+        if (race) require(host.restore_peer(A, dest, true), "restore can race a lethal hit");
+        guest.update(std::nullopt, 10, false, false, true);
+        net.flush();
+        if (!race) {
+            auto older = dest;
+            older.pose.x = 2;
+            require(host.restore_peer(A, older, true) && host.restore_peer(A, dest, true),
+                    "a newer selection replaces an older one during defeat");
+        }
+        host.update(here, 20);
+        net.flush();
+        require(!guest.take_peer_restore() && guest.take_checkpoint_retry() && !guest.take_checkpoint_retry() &&
+                !witness.take_checkpoint_retry(), "only the defeated guest is asked to retry once");
+        host.update(here, 42000);
+        net.flush();
+        require(host.take_peer_restore_results().empty() && !guest.take_checkpoint_retry(),
+                "death movie time is outside the checkpoint reply deadline");
+        guest.update(here, 42100);
+        net.flush();
+        const auto pending = guest.take_peer_restore();
+        require(pending && pending->reload_world && !pending->teleport && pending->checkpoint.map == Second &&
+                pending->checkpoint.level == 8 && pending->checkpoint.pose.x == 128 && pending->checkpoint.vitals &&
+                pending->checkpoint.vitals->health == 72, "new living visit receives the selected map and saved character");
+        auto there = here;
+        there.map = Second;
+        there.level = 8;
+        there.pose = dest.pose;
+        guest.complete_peer_restore(true);
+        guest.update(there, 42300);
+        net.flush();
+        const auto ack = host.take_peer_restore_results();
+        require(ack.size()==1 && ack[0].peer==A && ack[0].restored && !guest.take_peer_restore(),
+                "defeat recovery ends in one acknowledged restore");
+    }
+}
+
+void checkpoint_replaces_delegated_world() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto current = sample(First);
+    current.level = 19;
+    current.campaign = Campaign::deep;
+    auto other = current;
+    other.map = Second;
+    other.level = 11;
+    host.update(other, 0);
+    owner.update(current, 0);
+    viewer.update(current, 0);
+    net.flush();
+    EnemyView old{First, {{7, std::string(ZariganiBody), current.pose, {831,1200}}}};
+    owner.update_enemies(old, 20);
+    net.flush();
+    require(owner.local_enemy_owner() && viewer.visible_enemies().enemies.size() == 1,
+            "a guest has a live world before loading a named checkpoint");
+    const PlayerCheckpoint slot{First, current.level, Campaign::deep, current.pose, PlayerVitals{64,25,16}};
+    host.replace_world(slot);
+    require(host.restore_peer(A, slot, true) && host.restore_peer(B, slot, true), "same-map visitors receive world reloads");
+    net.flush();
+    for (auto* guest : {&owner,&viewer}) {
+        const auto restore = guest->take_peer_restore();
+        require(restore && restore->reload_world && !restore->teleport && !restore->same_map_only,
+                "a native checkpoint must reload an already occupied map");
+        guest->update(current, 40);
+    }
+    net.flush();
+    host.update(current, 55);
+    net.flush();
+    require(host.local_enemy_owner() && host.visible_enemies().enemies.empty() &&
+            host.enemy_restore_seed().enemies.empty(), "old simulator cannot reseed the restored host");
+    for (auto* guest : {&owner,&viewer}) {
+        guest->complete_peer_restore(true);
+        guest->update(current, 70);
+    }
+    net.flush();
+    old.enemies[0].health.current = 1127;
+    host.update_enemies(old, 90);
+    net.flush();
+    for (auto* guest : {&owner,&viewer})
+        require(guest->remote_enemy_owner() == Host && guest->visible_enemies().enemies.size() == 1 &&
+                guest->visible_enemies().enemies[0].health.current == 1127, "both guests see the restored world roster");
+}
+
 void routes_party_teleports_and_slot_restores() {
     constexpr PeerId different_campaign = 5;
     Network net{A, B, C, different_campaign};
@@ -991,7 +1319,7 @@ void routes_party_teleports_and_slot_restores() {
     require(!first.take_peer_restore(), "an incomplete slot restore is rejected");
     deliver(first, Host, load);
     const auto restore = first.take_peer_restore();
-    require(restore && !restore->same_map_only && restore->checkpoint.map == Second &&
+    require(restore && !restore->reload_world && !restore->same_map_only && restore->checkpoint.map == Second &&
             restore->checkpoint.vitals == saved.vitals && !first.take_restore(),
             "a valid slot restores both saved destination and gauges without touching admission");
     first.complete_peer_restore(true);
@@ -1385,11 +1713,133 @@ void restores_guest_vitals() {
     net.sessions[A].complete_restore(false);
     net.sessions[A].update(arrived, 1200);
     net.flush();
-    require(net.sessions[Host].checkpoints().front().second.vitals == checkpoint.vitals,
-            "a failed restore does not overwrite saved vitals with the initial gauges");
+    const auto retained = net.sessions[Host].take_saved_players(true);
+    require(retained.contains(A) && retained.at(A).vitals == checkpoint.vitals &&
+            net.sessions[Host].checkpoints().empty(),
+            "a failed restore keeps the last saved vitals and excludes the fallback pawn from shutdown");
 }
 
 // Rich checkpoints cross the reliable channel once and stay private to their owner and host.
+// A native save receipt carries the actual pose and inventory, independent of motion thresholds.
+void personal_and_party_save_events() {
+    Network net{A, B, C};
+    auto& host = net.sessions[Host];
+    auto& a = net.sessions[A];
+    auto& b = net.sessions[B];
+    const auto point = [](MapId map, float x, int money) {
+        auto stock = std::make_shared<PlayerStockCheckpoint>();
+        stock->money = money;
+        stock->bags[0].resize(510, PlayerSavedItem{4302, 1, 0});
+        return PlayerCheckpoint{map, map == First ? 1u : 2u, Campaign::deep,
+            {x, 12, -47, 90}, PlayerVitals{70, 40, 10}, stock, PlayerLiveCheckpoint{}};
+    };
+    const auto visit = [&](Session& session, MapId map, std::uint64_t now) {
+        auto player = sample(map, 10);
+        player.level = map == First ? 1 : 2;
+        player.campaign = Campaign::deep;
+        session.update(player, now);
+    };
+    visit(host,First,0); visit(a,First,0); visit(b,Second,0);
+    net.flush();
+    visit(host,First,60000);
+    net.flush();
+    require(host.take_saved_players().empty(), "idle time and networking never commit a player");
+    require(a.publish_save({SaveReason::arrival, point(First,11,4)}), "guest arrival receipt");
+    auto arrival = take(a);
+    require(arrival.reliable && arrival.bytes.size() > MaxSessionPayload, "a complete save fits the reliable checkpoint envelope");
+    auto partial = arrival;
+    partial.bytes.pop_back();
+    deliver(host,A,partial);
+    partial = arrival;
+    partial.reliable = false;
+    deliver(host,A,partial);
+    deliver(host,B,arrival);
+    require(host.take_saved_players().empty(), "wrong world, truncated and unreliable saves are rejected");
+    deliver(host,A,arrival);
+    auto saved = host.take_saved_players();
+    require(saved.size()==1 && saved.at(A).pose.x==11 && saved.at(A).stock->money==4 &&
+            !host.take_party_save(), "only the arriving player saves, including sub-threshold movement");
+    deliver(host,A,arrival);
+    require(host.take_saved_players().empty(), "no replayed save");
+    require(host.publish_save({SaveReason::teleport,point(First,27,5)}), "host teleport");
+    saved = host.take_saved_players();
+    require(saved.size()==1 && saved.at(Host).pose.x==27 && !host.next_packet(), "teleport saves only the moved player");
+    require(a.publish_save({SaveReason::balloon, point(First,12,8)}), "guest balloon receipt");
+    const auto balloon = take(a);
+    deliver(host,A,balloon);
+    const auto other = take(host);
+    require(other.peer==B && !host.next_packet(), "request each other playable guest once across maps");
+    deliver(b,A,other);
+    require(!b.take_party_save(), "a guest cannot command another guest to save");
+    deliver(b,Host,other);
+    auto for_b = b.take_party_save();
+    auto for_host = host.take_party_save();
+    require(for_b && for_host && for_b->map==Second && for_host->map==First && !a.take_party_save(),
+            "the user keeps their chosen row and each recipient gets their own map");
+    deliver(host,A,balloon);
+    deliver(b,Host,other);
+    require(!b.take_party_save() && !host.take_party_save() && !host.next_packet(), "no duplicate party work");
+    require(host.publish_save({SaveReason::party,point(First,10,100),for_host->serial}) &&
+            b.publish_save({SaveReason::party,point(Second,10,200),for_b->serial}), "recipient native writes");
+    const auto response = take(b);
+    deliver(host,B,response);
+    saved = host.take_saved_players();
+    require(saved.size()==3 && saved.at(A).stock->money==8 && saved.at(Host).stock->money==100 &&
+            saved.at(B).stock->money==200 && saved.at(B).map==Second && !host.next_packet(),
+            "guest balloon saves distinct personal snapshots without recursively triggering another balloon");
+    deliver(host,B,response);
+    require(host.take_saved_players().empty(), "late party receipt rejected");
+    visit(host,First,70000);
+    require(host.publish_save({SaveReason::balloon,point(First,20,300)}), "host balloon receipt");
+    net.flush();
+    require(a.take_party_save() && b.take_party_save() && !host.take_party_save(), "host balloon addresses all active guests");
+    host.take_saved_players();
+    require(a.publish_save({SaveReason::balloon, point(First,13,86)}), "commit the balloon before travel");
+    visit(a,Second,71000);
+    require(a.publish_save({SaveReason::arrival, point(Second,21,87)}), "new world commits an independent receipt");
+    net.flush();
+    saved = host.take_saved_players();
+    require(host.take_party_save() && b.take_party_save() && saved.at(A).map == Second && saved.at(A).stock->money == 87,
+            "the following entrance never cancels a balloon in transit or copies the sender's location to others");
+    deliver(host,A,balloon);
+    require(host.take_saved_players().empty() && !host.take_party_save(), "old visit cannot trigger another party save");
+    host.on_peer_left(A);
+    saved = host.take_saved_players();
+    require(saved.size()==1 && saved.at(A).map==Second && saved.at(A).stock->money==87,
+            "a dropped connection freezes only that guest before the roster is purged");
+    host.on_peer_left(A);
+    require(host.take_saved_players().empty(), "a repeated departure cannot overwrite anybody");
+    net.flush();
+    auto manual = point(First, 460, 900);
+    manual.live->flags = PlayerLiveCheckpoint::Climbing | PlayerLiveCheckpoint::Wall;
+    require(host.publish_save({SaveReason::manual, manual}), "host saves after moving away");
+    saved = host.take_saved_players();
+    require(saved.size()==1 && saved.at(Host).pose.x==460 && saved.at(Host).stock->money==900 &&
+            saved.at(Host).live->wall() && !host.next_packet(), "a host slot uses the new pawn and never broadcasts a balloon");
+    require(b.take_saved_players(true).empty(), "a guest cannot flush party locations by leaving");
+    const auto shutdown = host.take_saved_players(true);
+    require(shutdown.size()==2 && shutdown.count(Host) && shutdown.at(B).stock->money==200 &&
+            !shutdown.count(A) && !shutdown.count(C), "shutdown flushes only active players, including a pending balloon reply");
+    const auto loading = host.take_saved_players(true, true);
+    require(loading.size()==1 && loading.count(B), "a restoring host keeps its disk seed and saves the remaining guest");
+
+    auto leaving = point(Second, 182, 207);
+    leaving.live->flags = PlayerLiveCheckpoint::Climbing | PlayerLiveCheckpoint::Rope;
+    leaving.live->rope_anchor = 21;
+    require(b.publish_save({SaveReason::departure, leaving}) && b.departure_pending(), "clean guest exit sends a terminal capture");
+    deliver(host, B, take(b));
+    const auto receipt = take(host);
+    deliver(b, C, receipt);
+    require(b.departure_pending(), "only the host can acknowledge the final sample");
+    deliver(b, Host, receipt);
+    require(!b.departure_pending() && !b.take_party_save(), "a receipt never triggers party-wide saves");
+    host.on_peer_left(B);
+    saved = host.take_saved_players();
+    require(saved.size()==1 && saved.at(B).pose.x==182 && saved.at(B).stock->money==207 &&
+            saved.at(B).live->rope_anchor==21 && saved.at(B).vitals==leaving.vitals,
+            "closing guest retains fresh inventory, gauges and rope data");
+}
+
 void persists_player_checkpoint_details() {
     Network net{A, B};
     auto& host = net.sessions[Host];
@@ -1405,12 +1855,19 @@ void persists_player_checkpoint_details() {
     stock->money = 1725;
     stock->backpack_id = 4820;
     stock->selected_item = 4396;
-    stock->bags[0] = {{4396, 1, 23}, {3801, 4, 0}};
+    stock->bags[0] = {{4396, 1, 23}, {3801, 4, 0}, {3102, 5, 0}, {3201, 5, 0}, {4374, 1, 0}};
+    stock->setting_items = PlayerStockCheckpoint::Settings{3102, 3201, 4374};
     stock->bags[1].resize(450, PlayerSavedItem{4400, 1, 17}); // Exceeds the ordinary 4 KiB motion envelope.
     stock->bags[2] = {{3222, 1, 0}};
     stock->companions = {7, 0, -1};
     stock->equipped_items = {4396, 0};
-    stock->costume = {100, 102};
+    stock->costume = {3322, 0};
+    stock->bags[0].insert(stock->bags[0].end(), {{3322, 1, 0}, {4610, 1, 0}});
+    auto& gear = stock->equipment.emplace();
+    gear.accessories = {{0, 4610, 1}};
+    gear.reservations[0] = {0, 0, 0, 0, 0, 1, 11};
+    gear.reservations[1].resize(stock->bags[1].size());
+    gear.reservations[2] = {0};
     player.stock = stock;
     player.live = PlayerLiveCheckpoint{PlayerLiveCheckpoint::Climbing, 8, {0, 0, 0, 120.0f, 0, 0}};
     guest.update(player, 100);
@@ -1443,6 +1900,17 @@ void persists_player_checkpoint_details() {
     guest.update(player, 2500);
     require(!guest.next_packet(), "identical persistent state is not sent again");
 
+    auto changed = std::make_shared<PlayerStockCheckpoint>(*stock);
+    (*changed->setting_items)[0] = 0;
+    player.stock = changed;
+    guest.update(player, 3600);
+    const auto choice = take(guest);
+    require(choice.reliable && choice.bytes.front() == PlayerDetailsOpcode, "a selection-only change must reach the host");
+    deliver(host, A, choice);
+    stored = host.checkpoints().front().second;
+    require(same_stock_checkpoint(stored.stock, player.stock) && stored.live == player.live,
+            "clearing a choice preserves the bag and live status");
+
     require(host.restore_peer(A, stored), "the host can request a full named-slot restore");
     const auto restore = take(host);
     require(restore.reliable && restore.bytes.front() == PlayerRestoreOpcode &&
@@ -1459,17 +1927,48 @@ void persists_player_checkpoint_details() {
     guest.on_peer_left(Host);
     net.flush();
     guest.on_peer_joined(Host);
+    stored.vitals = PlayerVitals{210, 75, 45};
     host.on_peer_joined(A, stored);
     const auto join = take(host);
     deliver(guest, Host, join);
     const auto reconnect = guest.take_restore();
     require(reconnect && same_stock_checkpoint(reconnect->stock, player.stock) && reconnect->live == player.live,
             "rejoin restores the saved inventory and conditions to the owning player");
+    auto fallback = stored;
+    auto initial = std::make_shared<PlayerStockCheckpoint>();
+    initial->money = 17;
+    fallback.stock = initial;
+    player.stock = initial;
+    player.vitals = fallback.vitals;
     guest.complete_restore(false);
     guest.update(player, 3700);
     net.flush();
-    require(!host.checkpoints().front().second.stock && !host.checkpoints().front().second.live,
-            "failed admission does not send replacement stock or conditions over the saved record");
+    for (const auto reason : {SaveReason::arrival, SaveReason::manual, SaveReason::balloon,
+                              SaveReason::teleport, SaveReason::departure})
+        require(!guest.publish_save({reason, fallback}), "a failed admission cannot publish the fallback character");
+    require(!guest.departure_pending() && host.checkpoints().empty() && !host.take_saved_players(true).contains(A),
+            "failed admission excludes the fallback pawn from the host shutdown snapshot");
+    host.on_peer_left(A);
+    guest.on_peer_left(Host);
+    net.flush();
+    require(!host.take_saved_players().contains(A), "disconnect after a failed restore must keep the previous record");
+    guest.on_peer_joined(Host);
+    host.on_peer_joined(A, stored);
+    net.flush();
+    const auto retry = guest.take_restore();
+    require(retry && retry->stock && retry->stock->money == 1725 && retry->vitals == stored.vitals,
+            "the next rejoin still receives the original character");
+    guest.complete_restore(true);
+    player.stock = stored.stock;
+    guest.update(player, 3900);
+    net.flush();
+    require(guest.publish_save({SaveReason::departure, stored}), "a successful rejoin enables F8 again");
+    net.flush();
+    require(!guest.departure_pending(), "the host accepted the restored departure");
+    host.on_peer_left(A);
+    const auto writes = host.take_saved_players();
+    require(writes.contains(A) && same_stock_checkpoint(writes.at(A).stock, stored.stock),
+            "departing after a verified rejoin preserves inventory");
 }
 
 // Stock outfit paths follow one reliable presence and survive unreliable pose updates.
@@ -2378,6 +2877,7 @@ void isolates_reliable_backpressure() {
     net.flush();
     const std::string mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
     const LootView loot{First, {{9, LootKind::ground, 0, mesh, sample(First).pose, {}, 0, TestPickupReach}}};
+    net.seed_loot_owner(4000);
     host.update_loot(loot);
     net.flush();
     require(net.sessions.at(B).submit_loot_claim(9), "the blocked guest starts with a valid claim");
@@ -2735,11 +3235,140 @@ void shared_enemies() {
     view.map = Second;
     other_map.update_enemies(view, 900);
     net.flush();
+    host.update(sample(Second), 5899);
+    net.flush();
+    require(other_map.local_enemy_owner() && host.remote_enemy_owner() == C &&
+            host.visible_enemies().enemies.size() == 1 && host.visible_enemies().enemies.front().health.current == 0,
+            "a dead-only roster belongs to the active simulator until its five-second timeout");
+    host.update(sample(Second), 5900);
+    net.flush();
     require(host.local_enemy_owner() && !other_map.local_enemy_owner() && first.visible_enemies().map == Second &&
             host.enemy_restore_seed().map == Second && host.enemy_restore_seed().enemies.empty(),
-            "a dead-only delegated roster lets the arriving host publish a fresh world revision");
+            "a silent simulator yields an empty seed without resurrecting dead enemies");
     first.on_peer_left(Host);
     require(!first.visible_enemies().map, "disconnect clears authoritative enemy state");
+}
+
+// A living retirement is a display transition, not a death or loot grant.
+void guest_swing_steering() {
+    const auto pawn = sample(First).pose;
+    const auto yaw = guest_swing_yaw(pawn, {50,112,-47});
+    require(yaw && std::abs(*yaw - 63.435f) < .01f, "a nearby off-axis creature provides a ground turn");
+    require(!guest_swing_yaw(pawn, {0,12,-47}) && !guest_swing_yaw(pawn, {0,-40,-47}) &&
+            !guest_swing_yaw(pawn, {120,28,-47}) && !guest_swing_yaw(pawn, {0,163,-47}) &&
+            !guest_swing_yaw(pawn, {0,75,55}), "overlap, rear, sideways, distant and high points cannot steer the swing");
+    auto seam = pawn;
+    seam.yaw = 179;
+    require(guest_swing_yaw(seam, {-100,7,-47}).has_value(), "angles wrap across the signed yaw seam");
+}
+
+void shares_enemy_bursts(bool delegated) {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[delegated ? A : Host];
+    auto& guest = net.sessions[B];
+    host.update(sample(delegated ? Second : First), 0);
+    if (delegated) net.sessions[A].update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    EnemyView view{First, {{7, std::string(ZariganiBody), sample(First, 30).pose, {831, 1200}},
+                           {8, std::string(KameBody), sample(First, 60).pose, {55, 100}},
+                           {9, std::string(KujakuBody), sample(First, 20).pose, {70, 100}}}};
+    for (const auto& effect : StockBursts) {
+        if (story_fight(effect.mesh) || std::ranges::find(view.enemies, effect.mesh, &EnemyVisual::mesh) != view.enemies.end()) continue;
+        view.enemies.push_back({static_cast<std::uint32_t>(7 + view.enemies.size()), std::string(effect.mesh),
+                                sample(First, 24).pose, {70,100}});
+    }
+    owner.update_enemies(view, 20);
+    net.flush();
+    SceneCue cue{SceneCueKind::enemy_burst, First, sample(First, 24).pose};
+    cue.enemy = 7;
+    cue.stage = 4;
+    cue.pitch = -31;
+    cue.roll = 9;
+    require(!guest.publish_scene_cue(cue), "an observer cannot simulate an enemy attack");
+    require(StockBursts[4].particle.ends_with("PS_Ene1020_Shock_Wave_Ring") &&
+            StockBursts[4].scale == std::array<float,3>{1.5f,1.5f,2} && StockBursts[5].offset_z == -200.f,
+            "double and single hand use their separate SDK transforms");
+    for (std::size_t i = 0; i < std::size(StockBursts); ++i) {
+        cue.stage = static_cast<std::uint8_t>(i);
+        if (story_fight(StockBursts[i].mesh)) continue;
+        cue.enemy = std::ranges::find(view.enemies, StockBursts[i].mesh, &EnemyVisual::mesh)->id;
+        require(owner.publish_scene_cue(cue), "map simulator can report a validated stock emitter");
+        net.flush();
+        const auto received = guest.take_scene_cues();
+        require(received.size() == 1 && received[0].stage == i && received[0].enemy == cue.enemy &&
+                received[0].position == cue.position && received[0].pitch == -31 && received[0].roll == 9 &&
+                owner.take_scene_cues().empty() && host.take_scene_cues().empty(),
+                "exactly one cosmetic burst reaches the matching viewer without echo or cross-map leakage");
+    }
+    cue.stage = 4;
+    cue.enemy = 8;
+    require(!owner.publish_scene_cue(cue), "an attack cannot borrow a different family's particle");
+    cue.enemy = 7;
+    cue.stage = 255;
+    require(!owner.publish_scene_cue(cue), "unknown burst IDs cannot request arbitrary assets");
+    cue.stage = 4;
+    cue.position.x += 10000;
+    require(!owner.publish_scene_cue(cue), "an unrelated location cannot receive the attack");
+}
+
+void living_enemy_fades(bool delegated) {
+    enemy_materials::LivingFade fade;
+    require(fade.alpha(100, 100) == 0.f && std::abs(fade.alpha(100, 600) - .5f) < .001f &&
+            fade.alpha(50, 1100) == 1.f, "an entrance advances between packets and never restarts on a late sample");
+    require(std::abs(fade.alpha(-60, 1300) - .6f) < .001f && fade.leaving(1899) && !fade.leaving(1900) &&
+            fade.alpha(-60, 1900) == 0.f && fade.alpha(0, 1910) == 1.f, "a departure finishes and resets independently of death");
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[delegated ? A : Host];
+    auto& guest = net.sessions[B];
+    host.update(sample(delegated ? Second : First), 0);
+    if (delegated) net.sessions[A].update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    EnemyView view{First, {{7, std::string(StockMothMesh), sample(First, 30).pose, {55, 100}},
+                           {8, "/Game/MadeInAbyss/Enemies/1210Hachidori/Meshes/SK_1210_Body.SK_1210_Body",
+                            sample(First, 60).pose, {42, 80}}}};
+    auto& moth = view.enemies.front();
+    moth.fade = 85;
+    owner.update_enemies(view, 20);
+    net.flush();
+    const auto& rows = guest.visible_enemies().enemies;
+    require(rows.size() == 2 && rows[0].fade == 85 && !rows[1].fade,
+            "baseline includes the current living appearance phase without changing other enemies");
+    moth.fade = 0;
+    view.enemies.back().fade = -72;
+    owner.update_enemies(view, 240);
+    const auto motion = take(owner);
+    auto& receiver = delegated ? host : guest;
+    const auto sender = delegated ? A : Host;
+    auto malformed = motion;
+    malformed.bytes.back() = 127;
+    deliver(receiver, sender, malformed);
+    malformed = motion;
+    malformed.bytes.pop_back();
+    deliver(receiver, sender, malformed);
+    net.flush();
+    require(rows[0].fade == 85 && !rows[1].fade, "invalid or truncated phases cannot partially clear the roster");
+    deliver(receiver, sender, motion);
+    net.flush();
+    require(!rows[0].fade && rows[1].fade == -72 && rows[1].health.current == 42,
+            "stationary fade changes arrive without health, movement or a fake corpse");
+    view.enemies.back().fade = -40;
+    owner.update_enemies(view, 540);
+    net.flush();
+    deliver(receiver, sender, motion);
+    net.flush();
+    require(rows[1].fade == -40 && rows[1].id == 8, "late phases cannot rewind an ongoing fade");
+    view.enemies.back().fade = 64;
+    owner.update_enemies(view, 780);
+    net.flush();
+    require(rows[1].fade == 64 && rows[1].health.current == 42, "a living reappearance reverses retirement");
+    view.enemies.back().health.current = 0;
+    owner.update_enemies(view, 880);
+    net.flush();
+    require(!rows[1].fade && !rows[1].health.current, "death takes priority over a stale living fade");
 }
 
 // Exercises loss repair and out-of-order sparse batches independently of the reliable roster.
@@ -2841,6 +3470,38 @@ void vine_stopper_aim() {
     require(aim() == std::array<std::int8_t, 2>{-90, 45}, "a stale aim row cannot rewind a newer aim");
 }
 
+void shared_swimmer_scale() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    host.update(sample(First), 0);
+    guest.update(sample(First), 0);
+    net.flush();
+    EnemyView view{First, {{9, "/Game/MadeInAbyss/Fishes/2120Zarigani/Meshes/SK_2120_Body.SK_2120_Body",
+                              sample(First, 30).pose, {1, 1}}}};
+    view.enemies[0].swim_scale = 15;
+    host.update_enemies(view, 0);
+    const auto roster = take(host);
+    require(roster.reliable && roster.bytes.back() == 15, "swimmer size is part of its reliable roster");
+    for (std::uint8_t scale : std::array<std::uint8_t, 2>{0, 251}) {
+        auto invalid = roster;
+        invalid.bytes.back() = scale;
+        deliver(guest, Host, invalid);
+        require(guest.visible_enemies().enemies.empty(), "invalid swimmer sizes cannot seed the roster");
+    }
+    deliver(guest, Host, roster);
+    require(guest.visible_enemies().enemies.size() == 1 && guest.visible_enemies().enemies[0].swim_scale == 15,
+            "young Tachikanata retains its authored 15 percent size");
+    view.enemies[0].pose.x += 25;
+    host.update_enemies(view, 17);
+    net.flush();
+    require(guest.visible_enemies().enemies[0].swim_scale == 15, "motion keeps the same size");
+    view.enemies[0].swim_scale = 8;
+    host.update_enemies(view, 34);
+    net.flush();
+    require(guest.visible_enemies().enemies[0].swim_scale == 8, "same-mesh swimmers can change size");
+}
+
 // The stock moth variants share geometry and only need their material in a reliable roster.
 void stock_moth_material_variant() {
     Network net{A};
@@ -2876,6 +3537,26 @@ void stock_moth_material_variant() {
     deliver(guest, Host, changed);
     require(guest.visible_enemies().enemies[0].moth_variant == MothVariant::stock_1201,
             "a same-mesh roster refresh installs the new stock variant");
+
+    view.enemies.push_back({13, std::string(StockMothMesh), sample(First, 40).pose, {40,40}});
+    view.enemies[1].moth_variant=MothVariant::strength_sucker;
+    view.enemies[1].flight_angles={4,250};
+    host.update_enemies(view,51);
+    net.flush();
+    require(guest.visible_enemies().enemies.size()==2 &&
+            guest.visible_enemies().enemies[1].flight_angles==view.enemies[1].flight_angles &&
+            guest.visible_enemies().enemies[0].flight_angles==view.enemies[0].flight_angles,
+            "the secondary moth's banking angle survives the roster");
+    view.enemies[1].flight_angles={9,240};
+    host.update_enemies(view,68);
+    net.flush();
+    require(guest.visible_enemies().enemies[1].flight_angles==view.enemies[1].flight_angles,
+            "a bank-only change moves the wing collision pose without a new roster");
+    view.enemies[1].flight_angles={};
+    host.update_enemies(view,85);
+    net.flush();
+    require(guest.visible_enemies().enemies[1].flight_angles==view.enemies[1].flight_angles,
+            "returning to level clears both axes");
 }
 
 // Provides a decoded stock normal melee state without accessing Unreal.
@@ -3145,6 +3826,166 @@ void routes_party_pvp(PeerId attacker, PeerId defender, bool pickax) {
     require(victim.take_pvp_strikes().empty() && !host.send_pvp_damage(strike), "PvP off discards queued party damage");
 }
 
+void story_encounter_scope() {
+    for (const auto& fight : StoryFights) {
+        require(story_fight(fight.id) == &fight && story_fight(fight.mesh) == &fight,
+                "challenge mesh and stock id select the same authored encounter");
+        for (auto allowed : {true, false}) {
+            Network net{A, B};
+            auto& host = net.sessions[Host];
+            auto& viewer = net.sessions[A];
+            LocalPlayer local{First, {}, allowed ? fight.level : 1u, Campaign::deep};
+            host.update(local, 0);
+            viewer.update(local, 0);
+            net.sessions[B].update(LocalPlayer{Second, {}, fight.level, Campaign::deep}, 0);
+            net.flush();
+            EnemyView view{First, {{7, std::string(fight.mesh), {}, {500, 500}},
+                                   {8, std::string(fight.mesh), {}, {0, 500}}}};
+            host.update_enemies(view, 20);
+            net.flush();
+            const auto& roster = viewer.visible_enemies().enemies;
+            require((allowed ? roster.size() == 1 && roster.front().id == 7 : roster.empty()) &&
+                    net.sessions[B].visible_enemies().enemies.empty(),
+                    "one battle per matching Deep map, never a second victory actor or wrong level");
+        }
+    }
+}
+
+void ozen_invitation() {
+    std::array<std::int32_t, 64> flags{};
+    flags[35] = -1;
+    flags[36] = 1;
+    require(starts_ozen_fight(flags) && !starts_ozen_fight(std::span(flags).first(42)),
+            "the exact stock quest phase owns the initial arena warp");
+    flags[42] = 1;
+    require(!starts_ozen_fight(flags), "the Laffi prerequisite excludes the challenge");
+    flags[42] = 0;
+    flags[36] = 2;
+    require(!starts_ozen_fight(flags), "a finished Ozen attempt does not own the next resume");
+    require(in_ozen_arena({-304,-6913,3585}) && in_ozen_arena({-1110,-6150,3445}) &&
+            !in_ozen_arena({3001,8970,521}) && !in_ozen_arena({-300,-6860,1420}),
+            "arena players are distinct from visitors at the gate and below the ledge");
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& far = net.sessions[A];
+    auto& nearby = net.sessions[B];
+    auto owner = sample(First, 15);
+    owner.campaign = Campaign::deep;
+    owner.level = 19;
+    auto elsewhere = owner;
+    elsewhere.level = 11;
+    elsewhere.map = Second;
+    host.update(owner, 0);
+    far.update(elsewhere, 0);
+    nearby.update(owner, 0);
+    net.flush();
+    EnemyView fight{First, {{7, std::string(DeepOzenMesh), sample(First, 100).pose, {500, 500}}}};
+    host.update_enemies(fight, 20);
+    host.update(owner, 180);
+    net.flush();
+    const auto offer = far.fight_offer();
+    for (std::size_t i = 0; i < std::size(StockBursts); ++i) if (StockBursts[i].mesh == DeepOzenMesh) {
+        SceneCue burst{SceneCueKind::enemy_burst, First, fight.enemies[0].pose};
+        burst.stage = static_cast<std::uint8_t>(i);
+        burst.enemy = 7;
+        require(host.publish_scene_cue(burst), "Ozen can send a confirmed rock impact");
+        net.flush();
+        require(nearby.take_scene_cues().size() == 1 && far.take_scene_cues().empty(),
+                "Ozen's stone impact reaches only guests inside this map");
+    }
+    require(offer && !nearby.fight_offer() && !far.take_peer_restore() &&
+            !far.join_fight(offer+1), "a real boss offers travel only to guests outside combat and never forces it");
+    require(far.join_fight(offer), "guest accepts a specific current fight");
+    net.flush();
+    const auto warp = far.take_peer_restore();
+    require(warp && warp->teleport && !warp->same_map_only && warp->checkpoint.map == First &&
+            warp->checkpoint.level == 19 && !warp->checkpoint.stock && !warp->checkpoint.vitals,
+            "acceptance travels to the live host without inheriting quest or inventory");
+    fight.enemies[0].health.current = 0;
+    host.update_enemies(fight, 230);
+    host.update(owner, 390);
+    net.flush();
+    require(!far.fight_offer() && !far.join_fight(offer), "a finished encounter retires its invitation");
+
+    Network late{A};
+    auto& leader = late.sessions[Host];
+    auto& visitor = late.sessions[A];
+    leader.update(elsewhere, 0);
+    visitor.update(owner, 0);
+    late.flush();
+    visitor.update_enemies({First, {{12, std::string(ZariganiBody), owner.pose, {831,1200}}}}, 20);
+    late.flush();
+    leader.update(owner, 40);
+    late.flush();
+    require(leader.remote_enemy_owner() == A, "a first visitor can keep simulating ordinary wildlife");
+    owner.host_fight = 1660;
+    leader.update(owner, 60);
+    late.flush();
+    require(leader.remote_enemy_owner() == A, "a different map's boss cannot trigger a transfer");
+    owner.host_fight = 1650;
+    leader.update(owner, 80);
+    late.flush();
+    require(leader.local_enemy_owner() && visitor.remote_enemy_owner() == Host &&
+            leader.enemy_restore_seed().enemies.size() == 1 && leader.enemy_restore_seed().enemies[0].health.current == 831,
+            "a real Deep Ozen can bring the guest's existing wildlife back under the host's combat simulation");
+}
+
+void interferer_late_binding() {
+    InterfererVolley volley;
+    require(!volley.clear(9.f, 0.f), "an active 1620 attack cannot start the quiet interval");
+    for (int i = 0; i <= 5; ++i)
+        require(!volley.clear(10.f + .5f * i, 6.f - .5f * i), "let all five delayed fireballs run first");
+    require(!volley.clear(12.5f, 3.5f), "a paused frame cannot establish that the last fireball has spawned");
+    require(volley.clear(12.75f, 3.25f), "an existing 1620 can bind during a later uninterrupted pivot");
+    require(!volley.clear(13.f, 7.f), "a fresh attack timer discards the prior observation");
+    require(!volley.clear(17.f, 3.f), "a gap in observation cannot skip the five delays");
+    require(!volley.clear(17.1f, 0.f), "the start of combat resets the quiet interval");
+}
+
+void ozen_party_defeat() {
+    require(!hold_arena_defeat(-15, false, false, 0) && !hold_arena_defeat(1, false, true, 0) &&
+            hold_arena_defeat(0, false, true, 0) && hold_arena_defeat(-170, false, true, 740) &&
+            !hold_arena_defeat(-170, false, true, 750) && hold_arena_defeat(0, true, false, 810),
+            "only a current teammate prevents defeat, with existing downs protected through resolution");
+    RemotePlayer ally{A, First, OzenArena, 4};
+    ally.combat_maximum = 125;
+    require(fighting_in_arena(ally, First) && !fighting_in_arena(ally, Second), "only this map's fighters count");
+    ally.combat_alive = false;
+    require(!fighting_in_arena(ally, First), "a downed teammate cannot keep the host alive");
+    ally.combat_alive = true;
+    ally.pose.x += 1400;
+    require(!fighting_in_arena(ally, First), "a guest outside the boss field cannot hold the fight");
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& guest = net.sessions[A];
+    auto player = melee_player(1, true);
+    player.campaign = Campaign::deep;
+    player.level = 19;
+    player.health = PlayerHealth{75, 100};
+    host.update(player, 0);
+    guest.update(player, 0);
+    net.flush();
+    EnemyView fight{First, {{7, std::string(DeepOzenMesh), sample(First, 100).pose, {700, 1000}}}};
+    host.update_enemies(fight, 20);
+    net.flush();
+    player.health->current = 0;
+    host.update(player, 50);
+    net.flush();
+    require(host.local_enemy_owner() && guest.remote_enemy_owner() == Host && visible(guest,Host) &&
+            !visible(guest,Host)->combat_alive && guest.submit_enemy_hit({7, 1}),
+            "a downed host still simulates Ozen while a living guest can hit her");
+    net.flush();
+    require(host.take_enemy_hits().size() == 1 && host.send_shared_hit_effect({First,7,{100,12,0},{},0,0,3},0),
+            "a blocked contact can return the stock spark to the striker");
+    net.flush();
+    const auto effects = guest.take_shared_hit_effects();
+    require(effects.size()==1 && effects[0].spark==3 && !effects[0].blood &&
+            guest.take_confirmed_enemy_hits().empty(), "a guard never claims damage or blood");
+    guest.update(player, 60);
+    net.flush();
+    require(!guest.submit_enemy_hit({7, 1}), "a downed guest cannot continue attacking");
+}
+
 void deep_ozen_challenge() {
     Network net{A, B, C};
     auto& host = net.sessions[Host];
@@ -3264,7 +4105,7 @@ void routes_large_body_contacts() {
         require(viewer.visible_enemies().enemies.at(0).flight_angles == view.enemies[0].flight_angles,
                 "an orientation-only update reaches the guest");
     }
-    const auto relayed = [](std::string mesh, float distance) {
+    const auto relayed = [](std::string mesh, float distance, EnemyHit contact = {7, 1}) {
         Network net{A};
         auto& host = net.sessions[Host];
         auto& guest = net.sessions[A];
@@ -3273,13 +4114,158 @@ void routes_large_body_contacts() {
         net.flush();
         host.update_enemies({First, {{7, std::move(mesh), sample(First, distance).pose, {80, 100}}}}, 0);
         net.flush();
-        require(guest.submit_enemy_hit({7, 1}), "guest submits one contact intent");
+        require(guest.submit_enemy_hit(contact), "guest submits one contact intent");
         net.flush();
         return !host.take_enemy_hits().empty();
     };
     require(relayed(std::string(StockSplitjawMesh), -1040), "Splitjaw tail can reach the native physics check");
     require(!relayed(std::string(StockSplitjawMesh), 1600), "reject impossible Splitjaw reach before physics");
     require(!relayed(std::string(StockCorpseWeeperMesh), 1040), "ordinary enemies retain the original limit");
+    const EnemyHit wing{7, 1, std::array<std::int16_t,3>{15,47,61}, std::array<std::int16_t,3>{-16,32,61}};
+    const EnemyHit rear{7, 1, std::array<std::int16_t,3>{-40,0,61}};
+    require(relayed(std::string(StockMothMesh), -42, wing), "a forward sweep can reach a passing wing");
+    require(!relayed(std::string(StockMothMesh), -42, rear) &&
+            !relayed(std::string(StockMothMesh), -42) && !relayed(std::string(StockMothMesh), 376, wing),
+            "no rear sample, unmeasured rear strike or extended reach");
+}
+
+// A swing sends its reliable origin before the contact, even for a stationary player.
+SessionPacket take_fresh_hit(Session& host, Session& guest, PeerId peer) {
+    const auto pose = take(guest);
+    require(pose.peer == Host && pose.reliable && pose.bytes.size() == 35 && pose.bytes.front() == 2,
+            "the host receives reliable movement before the melee intent");
+    deliver(host, peer, pose);
+    const auto hit = take(guest);
+    require(hit.peer == Host && hit.reliable && !hit.bytes.empty() && hit.bytes.front() == 16,
+            "the next packet is the reliable melee intent");
+    return hit;
+}
+
+void animated_contact_frame() {
+    using Point=ContactPose::Point;
+    EnemyHit swing{1,1};
+    require(sample_enemy_sweep(swing,{}, {120,0,20},{-40,0,20},.5f,false) &&
+            swing.prior && swing.sample && (*swing.sample)[0]==40 && valid_enemy_sweep(swing),
+            "the forward contact survives a slow swing ending behind the player");
+    EnemyHit rear{1,1}, stale{1,1};
+    require(!sample_enemy_sweep(rear,{}, {20,0,0},{-40,0,0},.75f,false) &&
+            !sample_enemy_sweep(stale,{}, {250,0,10},{10,0,10},.25f,false),
+            "reject rear-only contacts and discontinuous weapon motion");
+    EnemyHit edge{1,1}, behind{1,1}, distant{1,1};
+    require(sample_enemy_sweep(edge,{}, {-16,50,25},{-28,35,25},.5f,false,{10,42,25},40) &&
+            !sample_enemy_sweep(behind,{}, {-16,50,25},{-28,35,25},.5f,false,{-4,42,25},40) &&
+            !sample_enemy_sweep(distant,{}, {-16,50,25},{-28,35,25},.5f,false,{48,42,25},40),
+            "a moving rear center requires a real forward edge within the weapon radius");
+    EnemyHit initial{7,1}, tangent{7,1}, backward{7,1};
+    require(sample_enemy_sweep(initial,{}, {-12,49,0},{-12,49,0},0,false,{13,46,0},40) &&
+            !initial.prior && possible_pick_edge({},initial) &&
+            !sample_enemy_sweep(tangent,{}, {-40,49,0},{-40,49,0},0,false,{.1f,49,0},40) &&
+            !sample_enemy_sweep(backward,{}, {-12,49,0},{-12,49,0},0,false,{-3,49,0},40),
+            "a stationary initial overlap must have a genuine forward contact inside the pick");
+    for (int frame=0; frame<=20; ++frame) {
+        EnemyHit fast{1,1};
+        require(sample_enemy_sweep(fast,{}, {10,0,12},{230,0,12},frame/20.f,false) &&
+                fast.prior && (*fast.prior)[0]<=10+frame*11 && (*fast.sample)[0]>=10+frame*11 &&
+                valid_enemy_sweep(fast),"every clipped path contains the reported contact and stays bounded");
+    }
+    // Item 4396, Attack_1 from 0.200 to 0.250 seconds. A 10 cm body
+    // touches the 40 cm pick capsule only between these two frames.
+    const Point target{120,35,35}, start{68.34f,59.90f,81.31f}, finish{97.83f,-18.95f,-38.71f};
+    const auto closest = [&](const auto& a,const auto& b) {
+        float dot{},length{};
+        for (int i=0;i<3;++i) {
+            const float axis=static_cast<float>(b[i])-static_cast<float>(a[i]);
+            dot+=(target[i]-a[i])*axis;
+            length+=axis*axis;
+        }
+        return std::clamp(dot/length,0.f,1.f);
+    };
+    EnemyHit pick{1,1};
+    require(ContactPose::distance(start,finish)>146.f && ContactPose::distance(start,target)>50.f &&
+            ContactPose::distance(finish,target)>50.f &&
+            sample_enemy_sweep(pick,{},start,finish,closest(start,finish),false) && pick.prior,
+            "a fast stock pick arc can touch a small enemy between two misses");
+    const auto t=closest(*pick.prior,*pick.sample);
+    Point contact{};
+    for (int i=0;i<3;++i) contact[i]=std::lerp(float((*pick.prior)[i]),float((*pick.sample)[i]),t);
+    require(ContactPose::distance(contact,target)<50.f,"quantized sweep still touches at the original radius");
+    const Point under{10,2,-6}, above{10,2,9};
+    const auto open = [](const Point& p){ return p[2]>=0; };
+    const auto entry = visible_sweep_start(under,above,open);
+    require(entry[0]==10 && entry[1]==2 && entry[2]>=0 && entry[2]<1 &&
+            visible_sweep_start(above,under,open)==above &&
+            visible_sweep_start(under,{10,2,-2},open)==Point{10,2,-2},
+            "keep only the measured section that emerges above a ledge");
+    require(ContactPose::angular_limit(150)==35 && ContactPose::angular_limit(796)>83 &&
+            ContactPose::angular_limit(1500)==90, "angular allowance grows only on long body parts");
+    constexpr ContactPose old{{10,0,5},{},{.5f,.5f,.5f},1000};
+    ContactPose current{{15,0,6},{0,0,.258819f,.965926f},{.5f,.5f,.5f},1065};
+    require(old.matches(current), "translation and rotation of one scaled wing");
+    const ContactPose::Point a{20,0,5}, b{24,8,11};
+    const auto begin=old.in_frame(current,a), end=old.in_frame(current,b);
+    require(ContactPose::distance(begin,{23.660254f,5,6})<.001f &&
+            ContactPose::distance(current.in_frame(old,end),b)<.001f &&
+            std::abs(ContactPose::distance(begin,end)-ContactPose::distance(a,b))<.001f,
+            "moving the test into the limb frame preserves the sweep and its original impact");
+    current.time=1151;
+    require(!old.matches(current) && !current.matches(old), "expired and future samples never contribute");
+    current.time=1080;
+    current.scale[1]=1.f;
+    require(!old.matches(current), "a scaled variant needs a new contact history");
+    current.scale=old.scale;
+    current.center[0]+=36;
+    require(!old.matches(current), "a teleported part cannot be projected back");
+    current.center=old.center;
+    current.rotation={0,0,.707107f,.707107f};
+    require(!old.matches(current), "rapidly flipped components require fresh scene contact");
+    current.rotation={0,0,0,4};
+    require(!old.matches(current), "malformed rotations cannot resize a sweep");
+}
+
+void charge_release_contacts() {
+    for (bool pick : {true,false}) {
+        Network net{A};
+        auto& host=net.sessions[Host];
+        auto& guest=net.sessions[A];
+        auto attacker=melee_player(1,pick);
+        auto release=std::make_shared<ActionAnimation>(*attacker.action_animation);
+        const auto path=pick?PickChargeRelease:BladeChargeRelease;
+        release->asset=std::string(path)+"."+std::string(path.substr(path.rfind('/')+1));
+        attacker.action_animation=release;
+        host.update(sample(First),0);
+        guest.update(attacker,0);
+        net.flush();
+        host.update_enemies({First, {{7,std::string(StockMothMesh),sample(First,100).pose,{80,100}}}},0);
+        net.flush();
+        const auto ready=host.visible_remotes();
+        require(ready.size()==1 && ready.front().preparing_melee && host.take_enemy_hits().empty(),
+                "a live release can prewarm a guest seat without applying a hit");
+        require(!guest.submit_enemy_hit({7,1}),"a release sequence alone cannot issue damage");
+        EnemyHit claim{7,1,std::array<std::int16_t,3>{85,0,12}};
+        claim.weapon_group=pick?1:0;
+        require(!guest.submit_enemy_hit(claim),"a charged swing needs its own mask");
+        claim.weapon_group=pick?0:1;
+        require(guest.submit_enemy_hit(claim),"exact player release with a measured contact");
+        net.flush();
+        const auto hits=host.take_enemy_hits();
+        require(hits.size()==1 && hits[0].charged && hits[0].machete!=pick,
+                "the map owner receives the correct charge type once");
+    }
+}
+
+void cable_registration() {
+    const Pose start{2317,-914,523};
+    for (const auto end : {Pose{2317,-914,-1977}, Pose{2317,-914,600}, Pose{2312,-914,523},
+                           Pose{2690,-1167,89}, Pose{2356,-872,526}}) {
+        const auto initial=rope_start(start,end);
+        require(initial && initial->scale>0, "cable registration uses a positive span");
+        const auto q=initial->rotation;
+        const auto v=q*HeadRotation{100*initial->scale,0,0,0}*q.inverse();
+        require(std::hypot(start.x+v.x-end.x,start.y+v.y-end.y,start.z+v.z-end.z)<.01f,
+                "default cable endpoint begins at the hand or hanging tail");
+    }
+    require(rope_start(start,start)->scale>0 && !rope_start(start,{10,100,9000}),
+            "avoid coincident Verlet particles and invalid remote spans");
 }
 
 void validates_melee_sample() {
@@ -3297,7 +4283,7 @@ void validates_melee_sample() {
     require(!guest.submit_enemy_hit(request), "reject an excessive contact offset before sending");
     request.sample = std::array<std::int16_t, 3>{95, -44, 10};
     require(guest.submit_enemy_hit(request), "an active swing can offer an offset for the native sweep");
-    const auto packet = take(guest);
+    const auto packet = take_fresh_hit(host, guest, A);
     require(packet.bytes.size() == 23, "the optional sample costs six bytes per strike");
     auto truncated = packet, excessive = packet;
     truncated.bytes.pop_back();
@@ -3311,6 +4297,209 @@ void validates_melee_sample() {
     require(contacts.size() == 1 && contacts.front().hit.sample == request.sample &&
             contacts.front().item == 4396 && contacts.front().damage == 30,
             "one admitted contact keeps the signed offset, with item and base power derived by the host");
+    auto premature = packet;
+    premature.bytes.push_back(0x80);
+    deliver(host,A,premature);
+    require(host.take_enemy_hits().empty(), "an attacker cannot authorize its own follow-through");
+    const auto& swing=contacts.front();
+    require(!host.confirm_enemy_hit({swing,1,0,1,{},true}) &&
+            host.confirm_enemy_hit({swing,0,0,1,{},true}) && !host.confirm_enemy_hit({swing,0,0,1,{},true}),
+            "only a geometry miss can request a single later sweep");
+    const auto missed=take(host);
+    auto bad=missed; bad.bytes.push_back(1);
+    deliver(guest,Host,bad);
+    deliver(guest,B,missed);
+    require(!guest.submit_enemy_hit(request),"malformed and foreign requests cannot reopen a swing");
+    deliver(guest,Host,missed);
+    const auto follow=guest.take_confirmed_enemy_hits();
+    require(follow.size()==1 && follow.front().scene_miss && !follow.front().contact,
+            "empty sweep has no visual impact");
+    deliver(host,A,packet);
+    require(host.take_enemy_hits().empty(), "a delayed original packet cannot stand in for fresh contact");
+    request.prior=request.sample;
+    request.sample=std::array<std::int16_t,3>{100,-13,14};
+    SwingContact buffered{7,1000};
+    require(buffered.sample_next(1016) && !buffered.sample_next(1100) && !buffered.resolve(1,{},1032),
+            "follow-through requires another actual weapon sample in the short capture window");
+    buffered.next=request;
+    buffered.origin={12.f,-8.f,4.f};
+    const auto shifted=buffered.resolve(1,{17.f,-5.f,2.f},1109);
+    require(!buffered.sample_next(1048) && shifted && shifted->sample==std::array<std::int16_t,3>{95,-16,16} &&
+            shifted->prior==std::array<std::int16_t,3>{90,-47,12},
+            "both world-space weapon centers survive player movement during an owner response");
+    require(!buffered.resolve(1,{},1151) && !buffered.resolve(1,{68.f,0.f,0.f},1050) &&
+            !buffered.resolve(2,{},1070), "no follow-through after a delay, displacement or new action");
+    buffered.next.sample=std::array<std::int16_t,3>{275,0,0};
+    buffered.next.prior.reset();
+    require(!buffered.resolve(1,{},1050), "movement never grants extra weapon reach");
+    require(guest.submit_enemy_hit(request) && !guest.submit_enemy_hit(request),"one later sweep for the same target");
+    const auto fresh=take_fresh_hit(host,guest,A);
+    deliver(host,A,fresh);
+    deliver(host,A,fresh);
+    const auto retry=host.take_enemy_hits();
+    require(retry.size()==1 && retry[0].hit.follow_through && retry[0].hit.sample==request.sample &&
+            !host.confirm_enemy_hit({retry[0],0,0,1,{},true}) && host.confirm_enemy_hit({retry[0],1,1,1}),
+            "the second physical sample is terminal and can confirm at most one contact");
+    deliver(guest,Host,missed);
+    net.flush();
+    const auto confirmed=guest.take_confirmed_enemy_hits();
+    require(confirmed.size()==1 && !confirmed.front().scene_miss && !guest.submit_enemy_hit(request),
+            "a stale empty response never swallows a real hit or arms a third attempt");
+}
+
+void splitjaw_party_contacts() {
+    // Every attacker can legitimately have the same local swing number.
+    Network net{A,B,C,5,6,7,8,9,10,11,12,13,14,15,16};
+    auto& host=net.sessions[Host];
+    for (auto& [peer,session] : net.sessions) {
+        auto rider=melee_player(1,true);
+        rider.health=PlayerHealth{100,100};
+        rider.level=20;
+        rider.campaign=Campaign::deep;
+        session.update(rider,0);
+        net.flush();
+    }
+    EnemyView fight{First,{{7,std::string(StockSplitjawMesh),sample(First,100).pose,{7200,7200}}}};
+    host.update_enemies(fight,100);
+    net.flush();
+    EnemyHit touch{7,1,std::array<std::int16_t,3>{100,0,20}};
+    for (auto& [peer,session] : net.sessions) if (peer!=Host)
+        require(session.submit_enemy_hit(touch) && !session.submit_enemy_hit(touch),
+                "each guest may send its own Splitjaw contact once");
+    net.flush();
+    const auto accepted=host.take_enemy_hits();
+    require(accepted.size()==MaxGuests,"a full party can connect on the same simulation step");
+    std::set<PeerId> attackers;
+    for (const auto& hit:accepted) {
+        require(hit.hit.enemy==7 && attackers.insert(hit.peer).second && hit.appearance &&
+                host.confirm_enemy_hit({hit,1,1,1,StockContact{{100,0,0},{45,0,0},true}}),
+                "host keeps the accepted weapon contact tied to its owner");
+    }
+    fight.enemies.front().health.current-=static_cast<float>(accepted.size());
+    host.update_enemies(fight,140);
+    net.flush();
+    for (auto& [peer,session] : net.sessions) if (peer!=Host) {
+        const auto hits=session.take_confirmed_enemy_hits();
+        const auto& roster=session.visible_enemies().enemies;
+        require(!session.overflowed() && hits.size()==1 && hits[0].hit.attack==1 &&
+                roster.size()==1 && roster[0].health.current==fight.enemies.front().health.current,
+                "every guest receives one personal hit receipt and the same final boss health");
+    }
+}
+
+void group_swing_contacts() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    host.update(sample(First), 0);
+    auto axe = melee_player(1, true);
+    auto blade = melee_player(1);
+    auto release = std::make_shared<ActionAnimation>(*blade.action_animation);
+    release->asset = "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/"
+                     "A_Seeker_C_Machete_Charge_Atk2_Swing.A_Seeker_C_Machete_Charge_Atk2_Swing";
+    blade.action_animation = release;
+    net.sessions[A].update(axe,0);
+    net.sessions[B].update(blade,0);
+    net.flush();
+    EnemyView view{First,{}};
+    for (unsigned i=1; i<=3; ++i) view.enemies.push_back({i, std::string(StockSplitjawMesh), sample(First,100).pose, {90,100}});
+    auto assets = std::make_shared<EnemyPresentation>();
+    assets->movement = EnemyMovement{200,200,{0,108,210},true};
+    view.enemies[0].presentation = assets;
+    host.update_enemies(view,0);
+    net.flush();
+    const auto& current = net.sessions[A].visible_enemies();
+    require(current.enemies.size()==3 && current.enemies.front().presentation &&
+            current.enemies.front().presentation->movement == assets->movement, "owner movement capsule survives the wire");
+    EnemyHit contact{1,1,std::array<std::int16_t,3>{100,0,0}};
+    require(net.sessions[A].submit_enemy_hit(contact) && !net.sessions[A].submit_enemy_hit(contact),
+            "one stock contact per target and attack");
+    require(!net.sessions[B].submit_enemy_hit(contact), "charged machete requires its charge volume");
+    contact.weapon_group = 1;
+    require(net.sessions[B].submit_enemy_hit(contact), "two guests can hit the same creature");
+    contact.enemy = 2;
+    require(!net.sessions[A].submit_enemy_hit(contact), "a pick cannot borrow the machete radius");
+    contact.weapon_group = 0;
+    contact.prior = std::array<std::int16_t,3>{99,6,4};
+    contact.pick_section = {43,0,0};
+    require(!net.sessions[A].submit_enemy_hit(contact),"a second center must fit the stock pick");
+    contact.pick_section = {-15,5,-2};
+    require(!net.sessions[B].submit_enemy_hit(contact),"a blade cannot add a pick contact");
+    contact.pick_prior=std::array<std::int8_t,3>{43,0,0};
+    require(!valid_enemy_sweep(contact), "secondary start also fits the pick");
+    contact.pick_section={};
+    contact.pick_prior.reset();
+    contact.include_section({2,1,std::array<std::int16_t,3>{85,5,-2},std::array<std::int16_t,3>{84,10,1}});
+    require(contact.pick_prior && valid_enemy_sweep(contact), "retain both real pick trajectories");
+    auto beyond=contact;
+    beyond.prior.reset();
+    require(!valid_enemy_sweep(beyond),"the second measured path needs a first path");
+    beyond.pick_prior.reset();
+    beyond.sample=std::array<std::int16_t,3>{-270,0,0};
+    require(!valid_enemy_sweep(beyond),"a second center cannot extend weapon reach");
+    require(net.sessions[A].submit_enemy_hit(contact), "one measured sweep may contact a second enemy");
+    net.flush();
+    const auto hits = host.take_enemy_hits();
+    require(hits.size() == 3, "host keeps independent hit histories for each weapon");
+    for (const auto& hit : hits) {
+        if (hit.hit.enemy==2)
+            require(hit.hit.pick_section==contact.pick_section && hit.hit.prior==contact.prior &&
+                    hit.hit.section_start()==std::array<std::int16_t,3>{84,10,1} &&
+                    hit.hit.section_center()==std::array<std::int16_t,3>{85,5,-2},
+                    "the owner receives both measured centers in one pick contact");
+        require(hit.charged == (hit.peer==B) && hit.hit.weapon_group == (hit.peer==B),
+                "only the authenticated charged release uses group one");
+        const StockContact surface{{100,8,-4},{7,80,0},true};
+        require(host.confirm_enemy_hit({hit,1,1,1,surface}), "confirmed surface belongs to the actual strike");
+    }
+    net.flush();
+    const auto echoes = net.sessions[A].take_confirmed_enemy_hits();
+    const auto other = net.sessions[B].take_confirmed_enemy_hits();
+    require(echoes.size()==2 && other.size()==1 && other[0].contact && other[0].contact->survived &&
+            other[0].contact->point[1]==8 && other[0].contact->rotation[0]==7,
+            "attacker receives the same host-space particle position and normal as observers");
+    require(!EnemyMovement{5,4,{},true}.valid() && !EnemyMovement{100,100,{0,0,2000},true}.valid(),
+            "invalid movement dimensions cannot be installed");
+}
+
+void traversal_enemy_contacts() {
+    for (const auto* family : {"RopeAccess", "RopeAccess_Air", "WallClimb"}) {
+        for (const bool axe : {true, false}) for (const auto* side : {"_Ct", "_Lt", "_Rt", ""}) {
+            const bool wall = std::string_view(family) == "WallClimb";
+            const bool air = std::string_view(family) == "RopeAccess_Air";
+            const auto leaf = std::string("A_Seeker_C_") + family + (axe ? "_Pickel" : "_Machete") +
+                (wall ? "_Atk" : "_Attack") + side;
+            const auto path = std::string("/Game/MadeInAbyss/Characters/Seeker/Animations/") +
+                (wall ? "WallClimb/" : "RopeAccess/") + leaf + "." + leaf;
+            const bool authored = air || *side;
+            require(traversal_melee_clip(path, axe) == authored && !traversal_melee_clip(path, !axe) &&
+                    !traversal_melee_clip(path + "_Other", axe), "exact traversal weapon, family and side");
+            if (!authored) continue;
+            Network net{A};
+            auto& host = net.sessions[Host];
+            auto& guest = net.sessions[A];
+            auto rider = melee_player(1, axe);
+            auto swing = std::make_shared<ActionAnimation>(*rider.action_animation);
+            swing->asset = path;
+            rider.action_animation = swing;
+            const EnemyHit hit{7, 1, std::array<std::int16_t,3>{-75, 0, 0}};
+            host.update(sample(First), 0);
+            guest.update(rider, 0);
+            net.flush();
+            EnemyView view{First, {{7, std::string(StockMothMesh), sample(First,-90).pose, {80,100}}}};
+            host.update_enemies(view, 0);
+            net.flush();
+            require(!guest.submit_enemy_hit(hit), "no rear traversal hits from the ground");
+            rider.raid_traversal = true;
+            guest.update(rider, 17);
+            net.flush();
+            require(!guest.submit_enemy_hit({7,1}) && guest.submit_enemy_hit(hit) && !guest.submit_enemy_hit(hit),
+                    "a traversal swing requires one measured weapon contact");
+            net.flush();
+            const auto hits = host.take_enemy_hits();
+            require(hits.size() == 1 && hits.front().traversal && hits.front().machete != axe &&
+                    hits.front().item == (axe ? 4396 : 4403), "owner validates the stock traversal attack against a moth");
+        }
+    }
 }
 
 void validates_enemy_hit_intents() {
@@ -3329,9 +4518,9 @@ void validates_enemy_hit_intents() {
     require(guest.host_id() == Host && !host.submit_enemy_hit({7, 1}) && !guest.submit_enemy_hit({8, 1}) &&
             !guest.submit_enemy_hit({7, 2}) && guest.submit_enemy_hit({7, 1}) && !guest.submit_enemy_hit({7, 1}),
             "only an active guest can submit one intent for its current swing and living enemy");
-    const auto hatchet = take(guest);
+    const auto hatchet = take_fresh_hit(host, guest, A);
     require(hatchet.peer == Host && hatchet.reliable && hatchet.bytes.size() == 17 && !guest.next_packet(),
-            "the hit RPC carries identity and epochs without damage, location, or a redundant fresh pose");
+            "the hit RPC carries identity and epochs without damage or a duplicate location");
 
     // Health changing in the same host world must not invalidate a pending legitimate swing.
     host.update(sample(First), 100);
@@ -3359,14 +4548,18 @@ void validates_enemy_hit_intents() {
     require(host.take_enemy_hits().empty(), "a reliable replay cannot apply a completed swing twice");
     require(hits[0].machete && !guest.confirm_enemy_hit({hits[0], 2}) &&
             !host.confirm_enemy_hit({hits[0], 9}) && !host.confirm_enemy_hit({hits[0], 2, 2}) &&
-            host.confirm_enemy_hit({hits[0], 2, 1}), "only bounded stock feedback can follow a native host confirmation");
+            !host.confirm_enemy_hit({hits[0], 2, 1, 0}) && !host.confirm_enemy_hit({hits[0], 2, 1, 3}) &&
+            host.confirm_enemy_hit({hits[0], 2, 1, 2}), "only normal and critical sparks can confirm stock damage");
     const auto confirmation = take(host);
+    auto forged_spark = confirmation;
+    forged_spark.bytes[forged_spark.bytes.size() - 3] = 3;
     auto forged_cue = confirmation;
     forged_cue.bytes[forged_cue.bytes.size() - 2] = 9;
     auto forged_blood = confirmation;
     forged_blood.bytes.back() = 3;
     auto wrong_target = confirmation;
     wrong_target.bytes[1 + sizeof(std::uint32_t) + sizeof(MapId)] = 8;
+    deliver(guest, Host, forged_spark);
     deliver(guest, Host, forged_cue);
     deliver(guest, Host, forged_blood);
     deliver(guest, Host, wrong_target);
@@ -3376,7 +4569,7 @@ void validates_enemy_hit_intents() {
     deliver(guest, Host, confirmation);
     const auto heard = guest.take_confirmed_enemy_hits();
     require(confirmation.reliable && confirmation.peer == A && heard.size() == 1 && heard.front().hit.enemy == 7 &&
-            heard.front().hit.attack == 1 && heard.front().cue == 2 && heard.front().blood == 1,
+            heard.front().hit.attack == 1 && heard.front().cue == 2 && heard.front().blood == 1 && heard.front().spark == 2,
             "a confirmed native hit produces one reliable impact receipt for its attacker");
 
     host.update(sample(First), 500);
@@ -3404,7 +4597,7 @@ void validates_enemy_hit_intents() {
     guest.update(melee_player(3, true), 550);
     net.flush();
     require(guest.submit_enemy_hit({7, 3}), "another instance can be expressed independently");
-    const auto too_soon = take(guest);
+    const auto too_soon = take_fresh_hit(host, guest, A);
     deliver(host, A, too_soon);
     require(host.take_enemy_hits().empty(), "distinct action IDs cannot bypass the host cooldown");
 
@@ -3551,7 +4744,7 @@ void shares_enemies_from_another_map() {
     require(sees_owner_enemy(viewer, 480), "a current owner cannot replay packets from a previous map assignment");
 }
 
-// A live lobby host resumes a guest's world after the relay carries its final stock placement data.
+// A host joins as a viewer, then takes over only when the guest dies or stops publishing.
 void reclaims_guest_map_on_host_arrival(bool unsupported_row) {
     constexpr MapId Forest = 10;
     Network net{A, B, C};
@@ -3602,8 +4795,9 @@ void reclaims_guest_map_on_host_arrival(bool unsupported_row) {
             "a dead host presence does not take over a guest's world");
     host.update(forest, 100);
     net.flush();
-    require(!host.local_enemy_owner() && host.remote_enemy_owner() == A && owner.local_enemy_owner(),
-            "an incomplete roster gives the prior owner a short window to finish sending reliable details");
+    require(!host.local_enemy_owner() && host.remote_enemy_owner() == A && owner.local_enemy_owner() &&
+            host.enemy_authority_map() == Forest && host.enemy_motion_fresh(),
+            "reviving on the same map admits the host to the live guest's simulation");
     std::optional<SessionPacket> late_retry;
     if (!unsupported_row) {
         auto second_anchor = std::make_shared<EnemySpawnAnchor>(*anchor);
@@ -3613,7 +4807,7 @@ void reclaims_guest_map_on_host_arrival(bool unsupported_row) {
     } else {
         host.update(forest, 699);
         require(owner.local_enemy_owner() && !host.local_enemy_owner(),
-                "the host keeps waiting until the agreed restore discovery timeout");
+                "missing placement details do not evict the live simulator");
         owner.update(std::nullopt, 699, false, true);
         late_retry = take(owner);
         host.update(forest, 700);
@@ -3628,6 +4822,20 @@ void reclaims_guest_map_on_host_arrival(bool unsupported_row) {
         owner.update(forest, 705);
         net.flush();
     }
+    const auto takeover = unsupported_row ? 700u : 9900u;
+    if (!unsupported_row) {
+        host.update(forest, 4900);
+        owner.update_enemies(view, 4900);
+        net.flush();
+        host.update(forest, takeover - 1);
+        net.flush();
+        require(owner.local_enemy_owner() && owner.enemy_owner_generation() == old_generation &&
+                host.remote_enemy_owner() == A && viewer.remote_enemy_owner() == A &&
+                host.visible_enemies().enemies.size() == 3 && !host.enemy_restore_seed().map,
+                "a fresh heartbeat extends the guest lease despite a complete roster and a live host");
+        host.update(forest, takeover);
+        net.flush();
+    }
     const auto& seed = host.enemy_restore_seed();
     require(host.local_enemy_owner() && !owner.local_enemy_owner() && owner.enemy_owner_generation() != old_generation &&
             viewer.remote_enemy_owner() == Host && other.local_enemy_owner(),
@@ -3640,7 +4848,7 @@ void reclaims_guest_map_on_host_arrival(bool unsupported_row) {
     require(owner.visible_enemies().enemies.size() == 2 && viewer.visible_enemies().enemies.size() == 2,
             "both guests see the frozen animals before the host's native census");
     deliver(host, A, delayed);
-    host.update_enemies(EnemyView{Second}, 715);
+    host.update_enemies(EnemyView{Second}, takeover + 15);
     net.flush();
     require(!host.enemy_restore_seed().enemies.empty() && host.enemy_restore_seed().enemies.front().pose.x == 190,
             "the retired owner's motion and the host's previous map census cannot change the restore seed");
@@ -3649,15 +4857,15 @@ void reclaims_guest_map_on_host_arrival(bool unsupported_row) {
     view.enemies[0].carry = {};
     view.enemies[0].pose.x = 275;
     view.enemies[0].health.current = 30;
-    host.update_enemies(view, 730);
+    host.update_enemies(view, takeover + 30);
     net.flush();
     require(!host.enemy_restore_seed().map && viewer.visible_enemies().enemies.size() == 2 &&
             viewer.visible_enemies().enemies[0].pose.x == 275 &&
             viewer.visible_enemies().enemies[0].health.current == 30,
             "the restored host resumes updating the same native enemy IDs");
-    owner.update(away, 800);
+    owner.update(away, takeover + 100);
     net.flush();
-    owner.update(forest, 820);
+    owner.update(forest, takeover + 120);
     net.flush();
     require(host.local_enemy_owner() && !owner.local_enemy_owner() && viewer.remote_enemy_owner() == Host,
             "the old guest's subsequent map visit does not take over the host's leases");
@@ -3866,32 +5074,34 @@ void migrates_enemies_on_owner_death(PeerId owner_id, PeerId successor_id, bool 
     const auto respawn_at = slow_reload ? 8000u : 100u;
     owner.update(here, respawn_at);
     net.flush();
+    require(!owner.local_enemy_owner() && owner.remote_enemy_owner() == successor_id && successor.local_enemy_owner(),
+            "a respawned player rejoins the surviving simulator without changing authority");
     if (owner_id == Host) {
-        require(owner.local_enemy_owner() && !successor.local_enemy_owner() &&
-                !owner.enemy_restore_seed().enemies.empty() &&
-                owner.enemy_restore_seed().enemies.front().pose.x == last_authoritative_x,
-                "the respawned lobby host reclaims its map from the guest's retained seed");
+        const auto& returned = owner.visible_enemies().enemies;
+        require(!owner.enemy_restore_seed().map && !returned.empty() && returned.front().pose.x == last_authoritative_x,
+                "the returning lobby host sees the survivor's latest pose without recreating the world");
         if (slow_reload) {
-            const auto& returned = owner.enemy_restore_seed().enemies;
             require(returned.size() == 2 && returned.front().id == 37 && returned.front().health.current == 41 &&
                     returned.front().spawn_anchor && *returned.front().spawn_anchor == *anchor && !returned.front().carry.victim,
-                    "host gets the original wounded bird back without replaying its grab");
+                    "host sees the original wounded bird without replaying its grab");
         }
-    } else {
-        require(!owner.local_enemy_owner() && owner.remote_enemy_owner() == successor_id && successor.local_enemy_owner(),
-                "a respawned guest joins as a viewer while the current owner is present");
     }
     require(owner_id == Host || successor_id == Host || successor.enemy_owner_generation() != generation,
             "guest-to-guest handoff advances the generation");
     native.enemies.front().carry = {};
     native.enemies.front().pose.x = 275;
     native.enemies.front().health.current = 30;
-    (owner_id == Host ? owner : successor).update_enemies(native, respawn_at + 20);
+    successor.update_enemies(native, respawn_at + 20);
     net.flush();
-    const auto& resumed = (owner_id == Host ? viewer : owner).visible_enemies();
+    const auto& resumed = owner.visible_enemies();
     require(resumed.enemies.size() == 1 && resumed.enemies.front().id == 37 &&
             resumed.enemies.front().pose.x == 275 && resumed.enemies.front().health.current == 30,
             "the restored owner resumes movement and damage on the same enemy");
+    if (owner_id == Host) {
+        const auto& observed = viewer.visible_enemies().enemies;
+        require(observed.size() == 1 && observed.front().id == 37 && observed.front().pose.x == 275 &&
+                observed.front().health.current == 30, "the original viewer still receives the same movement and damage");
+    }
 }
 
 // A guest can remain on the same map through several deaths of the lobby host.
@@ -3927,7 +5137,7 @@ void keeps_enemy_identity_on_reclaim(bool prior_census) {
                row.presentation && *row.presentation == *green;
     };
     std::vector<SessionPacket> delayed;
-    for (auto now : {100u, 300u}) {
+    for (auto now : {100u, 5300u}) {
         frog.pose.x += 10;
         host.update_enemies(view, now);
         const auto before = delayed.size();
@@ -3952,10 +5162,15 @@ void keeps_enemy_identity_on_reclaim(bool prior_census) {
         net.flush();
         host.update(here, now + 60);
         net.flush();
+        require(host.remote_enemy_owner() == A && heir.local_enemy_owner() &&
+                matching(host.visible_enemies()) && matching(viewer.visible_enemies()),
+                "a host return keeps the living Croaker with its current simulator");
+        host.update(here, now + 5060);
+        net.flush();
         require(host.local_enemy_owner() && matching(host.enemy_restore_seed()), "host reclaims the living Croaker");
         for (bool resumed : {false, true}) {
             if (resumed) {
-                host.update_enemies(view, now + 80);
+                host.update_enemies(view, now + 5080);
                 net.flush();
             }
             for (const auto& packet : delayed) {
@@ -3985,6 +5200,7 @@ void carries_a_death_snapshot(PeerId owner_id, bool supporter) {
     auto source = here;
     source.companions[0] = companion(1, 72, 135);
     source.appearance_assets = source.companions[0].assets;
+    source.health = PlayerHealth{100, 100};
     victim.update(source, 0);
     arrival.update(away, 0);
     net.flush();
@@ -3994,23 +5210,34 @@ void carries_a_death_snapshot(PeerId owner_id, bool supporter) {
     require(!victim.report_bird_body(report), "corpse collection defaults off");
     host.set_carry_dead(true);
     net.flush();
-    require(victim.carry_dead_enabled() && victim.report_bird_body(report), "the local party can report a verified death");
-    const auto event = take(victim);
-    deliver(host, A, event);
-    require(owner.bird_bodies().empty(), "a different Steam identity cannot report that player's corpse");
-    deliver(host, B, event);
+    require(victim.carry_dead_enabled(), "the lobby enables carrying dead targets");
+    if (supporter) {
+        require(victim.report_bird_body(report), "the local party can report a verified supporter death");
+        const auto event = take(victim);
+        deliver(host, A, event);
+        require(owner.bird_bodies().empty(), "a different Steam identity cannot report that supporter's corpse");
+        deliver(host, B, event);
+    } else {
+        require(!victim.report_bird_body(report) && owner.bird_bodies().empty(),
+                "a guest cannot claim a player body while alive, even when carrying is enabled");
+        source.health->current = 0;
+        victim.update(source, 10);
+    }
     net.flush();
     const auto bodies = owner.bird_bodies();
     require(bodies.size() == 1 && bodies.front().visit && bodies.front().assets && *bodies.front().assets == *source.appearance_assets &&
             bodies.front().companion_instance == instance && arrival.bird_bodies().empty(), "corpse appearance and native slot are map scoped");
     require(!victim.report_bird_body(report), "replayed death serial is rejected");
-    victim.update(away, 20);
-    victim.update(here, 40);
+    if (supporter) {
+        victim.update(away, 20);
+        victim.update(here, 40);
+    }
     arrival.update(here, 40);
     net.flush();
-    require(arrival.bird_bodies().size() == 1 && victim.bird_bodies().size() == 1, "the corpse survives the victim's return and reaches a late viewer");
+    require(arrival.bird_bodies().size() == 1 && victim.bird_bodies().size() == (supporter ? 1u : 0u),
+            "the late viewer sees the body and the victim never duplicates its own player body");
     EnemyView animal{First, {{9, std::string(StockCorpseWeeperMesh), sample(First, 135).pose, {50, 100}}}};
-    const BirdCarry grip{B, 99, slot, instance, 17};
+    const BirdCarry grip{B, 99, slot, instance, bodies.front().death_serial};
     animal.enemies.front().carry = grip;
     owner.update_enemies(animal, 50);
     net.flush();
@@ -4025,15 +5252,24 @@ void carries_a_death_snapshot(PeerId owner_id, bool supporter) {
     const auto dropped = arrival.bird_bodies();
     require(dropped.size() == 1 && dropped.front().spent && dropped.front().pose.z == animal.enemies.front().pose.z,
             "release records the bird's last position for the local falling cosmetic and late viewers");
-    animal.enemies.front().carry = {B, 100, slot, instance, 17};
+    animal.enemies.front().carry = {B, 100, slot, instance, grip.death_serial};
     owner.update_enemies(animal, 125);
     net.flush();
     require(!arrival.visible_enemies().enemies.front().carry.victim, "a released corpse cannot be grabbed again");
     arrival.update(here, 61000);
-    require(arrival.bird_bodies().empty(), "death snapshots expire without subsequent traffic");
+    require(arrival.bird_bodies().size() == (supporter ? 0u : 1u),
+            "supporter bodies expire, but player bodies remain until respawn");
     host.set_carry_dead(false);
     net.flush();
-    require(!victim.carry_dead_enabled() && owner.bird_bodies().empty(), "turning off the host option clears cosmetic bodies");
+    require(!victim.carry_dead_enabled() && owner.bird_bodies().size() == (supporter ? 0u : 1u),
+            "turning off carrying clears only cosmetic supporter bodies");
+    if (!supporter) {
+        source.health->current = 100;
+        victim.update(source, 61010);
+        net.flush();
+        require(owner.bird_bodies().empty() && arrival.bird_bodies().empty(),
+                "positive health on respawn clears the player body for everyone");
+    }
 }
 
 // The stock 80 cm talons attack sphere can touch a capsule's sides and rounded ends.
@@ -4050,8 +5286,8 @@ void checks_corpse_weeper_talon_contact() {
     require(!touches(80, 140), "a diagonal pass outside the rounded end cannot grab the player");
 }
 
-// Runs the same grab, late arrival, firearm rescue, and teardown through both ownership paths.
-void shares_corpse_weeper_carry(PeerId owner_id) {
+// Runs the same grab, late arrival, ranged rescue, and teardown through both ownership paths.
+void shares_corpse_weeper_carry(PeerId owner_id, bool bow = false) {
     Network net{A, B, C};
     auto& host = net.sessions[Host];
     auto& owner = net.sessions[owner_id];
@@ -4105,13 +5341,15 @@ void shares_corpse_weeper_carry(PeerId owner_id) {
     net.flush();
     require(owner.take_bird_shots().empty(), "a melee weapon cannot release the captive as a firearm hit");
 
-    auto gun = std::make_shared<HeldItemAppearance>();
-    gun->mesh = "/Game/MadeInAbyss/Items/3021Handgun/SK_3021Handgun.SK_3021Handgun";
-    gun->socket = "R_Weapon";
-    gun->skeletal = true;
-    shooter.held_item = gun;
+    auto weapon = std::make_shared<HeldItemAppearance>();
+    weapon->mesh = bow ? "/Game/MadeInAbyss/Items/4389Bow/SK_4389Bow.SK_4389Bow"
+                       : "/Game/MadeInAbyss/Items/3021Handgun/SK_3021Handgun.SK_3021Handgun";
+    weapon->socket = bow ? "WeaponSocketL" : "R_Weapon";
+    weapon->skeletal = true;
+    shooter.held_item = weapon;
     auto shot = std::make_shared<ActionAnimation>();
-    shot->asset = "/Game/MadeInAbyss/Characters/Seeker/Animations/Gun/A_Seeker_C_Gun_Aim_Shot.A_Seeker_C_Gun_Aim_Shot";
+    shot->asset = bow ? "/Game/MadeInAbyss/Characters/Seeker/Animations/Bow/A_Seeker_C_Bow_Aim_Shot.A_Seeker_C_Bow_Aim_Shot"
+                      : "/Game/MadeInAbyss/Characters/Seeker/Animations/Gun/A_Seeker_C_Gun_Aim_Shot.A_Seeker_C_Gun_Aim_Shot";
     shot->instance = 2;
     shot->clip_end = 1;
     shooter.action_animation = shot;
@@ -4257,7 +5495,9 @@ void shares_companion_carry(PeerId owner_id) {
     auto tampered = net;
     auto& sender = tampered.sessions[owner_id];
     view.enemies.front().carry = reg;
-    sender.update_enemies(view, 80);
+    auto banked = view;
+    banked.enemies.front().flight_angles = {3,251};
+    sender.update_enemies(banked, 80);
     bool replaced_instance = false;
     while (sender.next_packet()) {
         auto packet = take(sender);
@@ -4480,6 +5720,22 @@ void replicates_enemy_gauge(PeerId owner) {
     deliver(net.sessions[hidden.peer], owner, hidden);
     net.flush();
     require(received() && *received() == *skin, "hiding the gauge keeps the same body and material");
+
+    // The reliable placement key can arrive before the native gauge is
+    // initialized. A normal viewer never receives the migration anchor.
+    auto ice = std::make_shared<EnemyPresentation>();
+    ice->gauge_site = 0x9b7fbafbdbf245f5ull;
+    view.enemies.front().presentation = ice;
+    source.update_enemies(view, 80);
+    net.flush();
+    require(!received(), "a Croaker cannot advertise a hidden ice site");
+    view.enemies = {{8, std::string(enemy_materials::Mesh1150), sample(First).pose, {120, 120}}};
+    view.enemies.front().presentation = ice;
+    source.update_enemies(view, 100);
+    net.flush();
+    require(received() && *received() == *ice, "an emerging Stingerhead can identify its cap without a gauge");
+    source.update_enemies(view, 120);
+    require(!source.next_packet(), "unchanged cap locations do not stream");
 }
 
 // Encounter changes ride reliable presentation updates. No track number or asset path is accepted.
@@ -4596,6 +5852,37 @@ void replicates_enemy_poison(PeerId owner) {
     source.update_enemies(view, 80);
     net.flush();
     require(received() && !received()->poison, "the native stop clears poison through the reliable presentation");
+}
+
+// A returning lobby host receives the surviving simulator's feed on the occupied map.
+void visiting_host_expires_one_shots() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    host.update(sample(Second), 0);
+    owner.update(sample(First), 0);
+    net.flush();
+    auto action = std::make_shared<ActionAnimation>();
+    action->asset = "/Game/MadeInAbyss/Enemies/1040Oryx/Animations/A_1040_Idle.A_1040_Idle";
+    action->instance = 31;
+    action->clip_end = 1;
+    EnemyView view{First, {{7, "/Game/MadeInAbyss/Enemies/1040Oryx/Meshes/SK_1040_Body.SK_1040_Body",
+                            sample(First, 30).pose, {70, 100}, action}}};
+    owner.update_enemies(view, 1);
+    net.flush();
+    host.update(sample(First), 20);
+    net.flush();
+    owner.update_enemies(view, 40);
+    net.flush();
+    require(host.remote_enemy_owner() == A && host.visible_enemies().enemies.size() == 1 &&
+            host.visible_enemies().enemies.front().animation, "host receives an action from the resident owner");
+    host.update(sample(First), 800);
+    require(!host.enemy_motion_fresh() && host.visible_enemies().enemies.size() == 1 &&
+            !host.visible_enemies().enemies.front().animation, "stale guest feed expires only the host's one-shot");
+    owner.update_enemies(view, 810);
+    net.flush();
+    require(host.enemy_motion_fresh() && host.visible_enemies().enemies.size() == 1 &&
+            !host.visible_enemies().enemies.front().animation, "heartbeat must not replay a stale attack");
 }
 
 // Checks enemy action lifetime without changing roster or movement packet sizes.
@@ -5038,7 +6325,7 @@ void continues_guest_combat_after_owner_death() {
     require(hits.size() == 1 && hits.front().peer == C && hits.front().map == Second &&
             hits.front().hit.enemy == 7 && hits.front().damage == 25 && host.take_enemy_hits().empty(),
             "only the new simulator receives the authenticated guest strike");
-    require(successor.confirm_enemy_hit({hits.front(), 2, 1}) &&
+    require(successor.confirm_enemy_hit({hits.front(), 2, 1, 2}) &&
             successor.send_enemy_damage(stock_damage(successor, C, Second, 7, 12)),
             "the successor can confirm the swing and deal native damage back");
     remote.enemies.front().health.current -= hits.front().damage;
@@ -5051,7 +6338,8 @@ void continues_guest_combat_after_owner_death() {
     const auto damage = fighter.take_enemy_damage();
     const auto events = fighter.take_projectile_events();
     const auto& seen = fighter.visible_enemies().enemies;
-    require(fighter.take_confirmed_enemy_hits().size() == 1 && damage.size() == 1 && damage.front().amount == 12 &&
+    const auto receipts = fighter.take_confirmed_enemy_hits();
+    require(receipts.size() == 1 && receipts[0].spark == 2 && damage.size() == 1 && damage.front().amount == 12 &&
             seen.size() == 1 && seen.front().health.current == 55, "guest combat and enemy HP continue during retry");
     require(events.size() == 2 && events.front().map == Second && events.back().map == Second &&
             std::holds_alternative<StockProjectileSpawn>(events.front().event) &&
@@ -5068,7 +6356,82 @@ void continues_guest_combat_after_owner_death() {
             "the host's unrelated map keeps its own enemy and receives no remote combat");
 }
 
+void resolves_enemy_resistance() {
+    // Mons_1270 and its M37 override Mons_1274 share attack 2.
+    std::array<float,7> resistance{};
+    const auto wolf = [&](int leg, int poison) {
+        unsigned draws{};
+        const auto kind = stock_attack_kind(2, 30.f, 2, 100.f, resistance, [&] { return draws++ ? poison : leg; });
+        require(draws == 2, "leg and poison each consume one independent stock roll");
+        return kind;
+    };
+    require(wolf(29,99) == 8 && wolf(30,99) == 6, "unprotected Kudara hit rolls red poison plus 30 percent leg injury");
+    resistance[2] = 12; // DT_AccessoryEffect AccEff_4615
+    resistance[6] = 9;  // AccEff_4631
+    require(wolf(20,88) == 2 && wolf(21,87) == 6 && wolf(21,88) == 0, "each equipped resistance protects its own effect");
+    resistance[6] = 35; // AccEff_4624.Effect2
+    require(wolf(0,88) == 0, "the second accessory effect can fully protect the leg");
+    resistance[2] = resistance[6] = 100;
+    require(wolf(0,1) == 0 && wolf(0,0) == 6, "only abnormal states retain a one percent floor");
+    resistance[3] = 100;
+    require(stock_attack_kind(0, 0, 3, 100, resistance, [] { return 99; }) == 9 &&
+            stock_attack_kind(0, 0, 4, 100, resistance, [] { return 99; }) == 0,
+            "numbness resistance does not block Tama poison");
+}
+
 // Delivers every native damage event once, within its authenticated map visit.
+void routes_guest_attack_slot(PeerId authority) {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[authority];
+    auto& guest = net.sessions[B];
+    auto local = sample(First);
+    local.campaign = Campaign::deep;
+    local.health = PlayerHealth{80,100};
+    host.update(local, 0);
+    if (authority != Host) {
+        local.map = Second;
+        owner.update(local, 0);
+    }
+    net.flush();
+    guest.update(local, 10);
+    net.flush();
+    EnemyView view{local.map, {{7, "/Game/MadeInAbyss/Enemies/1270Wolf/Meshes/SK_1270_Body.SK_1270_Body",
+        local.pose, {100,100}}}};
+    owner.update_enemies(view, 20);
+    net.flush();
+    auto hit = stock_damage(owner, B, local.map, 7, 18);
+    hit.stock_enemy_id = 1270;
+    hit.impact = {0, {}, 2, 1274};
+    auto invalid = hit;
+    invalid.impact.kind = 6;
+    require(!owner.send_enemy_damage(invalid), "resolved poison cannot also request a second resistance roll");
+    invalid = hit;
+    invalid.impact.attack = 9;
+    require(!owner.send_enemy_damage(invalid), "an out-of-range attack is rejected");
+    invalid = hit;
+    invalid.impact.monster = 1190;
+    require(!owner.send_enemy_damage(invalid), "a wolf cannot supply a croaker's attack row");
+    require(owner.send_enemy_damage(hit), "the owner can identify Kudara attack 2 and its stock status override");
+    const auto packet = take(owner);
+    require(packet.bytes.size() >= 7, "the stock selector receipt contains a complete attack descriptor");
+    auto forged = packet;
+    forged.bytes[forged.bytes.size()-7] = 6;
+    deliver(authority == Host ? guest : host, authority, forged);
+    forged = packet;
+    forged.bytes.pop_back();
+    deliver(authority == Host ? guest : host, authority, forged);
+    net.flush();
+    require(guest.take_enemy_damage().empty(), "a mixed class and attack packet never consumes the valid serial");
+    deliver(authority == Host ? guest : host, authority, packet);
+    deliver(authority == Host ? guest : host, authority, packet);
+    net.flush();
+    const auto damage = guest.take_enemy_damage();
+    require(damage.size() == 1 && damage[0].amount == 18 && damage[0].stock_enemy_id == 1270 &&
+            damage[0].impact.attack == 2 && damage[0].impact.monster == 1274 && !damage[0].impact.kind,
+            "one authenticated damage receipt can drive at most one local stock status selection");
+}
+
 void replicates_enemy_damage() {
     Network net{A, B, C};
     auto& host = net.sessions[Host];
@@ -5246,7 +6609,7 @@ void full_party_combat() {
         require(visible_enemies.size() == MaxSharedEnemies && visible_enemies.back().animation,
                 "every guest receives every row and its current animation");
         require(guest.submit_enemy_hit({enemy, 1}), "each guest can submit its own simultaneous strike");
-        deliver(host, peer, take(guest));
+        deliver(host, peer, take_fresh_hit(host, guest, peer));
     }
     const auto hits = host.take_enemy_hits();
     require(hits.size() == MaxGuests, "matching action IDs from fifteen guests are independently accepted");
@@ -5276,7 +6639,7 @@ void full_party_combat() {
         require(damage.size() == count && damage.front().enemy == peer && damage.front().serial == 1 &&
                 damage.back().serial == count && damage.front().amount == (peer == A ? 15.0f : static_cast<float>(peer)),
                 "native damage serials and amounts stay private to each victim");
-        require(confirmed.size() == 1 && confirmed.front().hit.enemy == peer && confirmed.front().hit.attack == 1,
+        require(confirmed.size() == 1 && confirmed.front().hit.enemy == peer && confirmed.front().hit.attack == 1 && confirmed.front().spark == 1,
                 "each guest receives exactly its own contact confirmation");
     }
 }
@@ -5287,13 +6650,16 @@ void shares_gather_survey_receipt() {
     auto& host = net.sessions[Host];
     auto& guest = net.sessions[A];
     auto& observer = net.sessions[B];
-    host.update(sample(First), 0);
-    guest.update(sample(First), 0);
-    observer.update(sample(First), 0);
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    host.update(here, 0);
+    guest.update(here, 0);
+    observer.update(here, 0);
     net.flush();
     const LootView view{First, {{9, LootKind::gather, 0,
         "/Game/MadeInAbyss/Maps/Gimmicks/051/S_Gm051_katakukisou01.S_Gm051_katakukisou01",
         sample(First).pose, {}, 0, TestPickupReach}}};
+    net.seed_loot_owner();
     host.update_loot(view);
     net.flush();
     require(guest.submit_loot_claim(9), "guest can claim an authored stock resource");
@@ -5311,7 +6677,8 @@ void shares_gather_survey_receipt() {
     deliver(guest, Host, receipt);
     net.flush();
     const auto grants = guest.take_loot_grants();
-    require(grants.size() == 1 && grants.front().survey && grants.front().items.front().item == 3201 &&
+    require(grants.size() == 1 && grants.front().survey && grants.front().campaign == here.campaign &&
+            grants.front().items.front().item == 3201 &&
             observer.take_loot_grants().empty(), "only the claimant receives the survey once");
 }
 
@@ -5412,6 +6779,13 @@ void shares_hit_effects_with_observers() {
             received[0].cue == impact.cue && received[0].blood == impact.blood && received[0].spark == impact.spark &&
             observer.take_enemy_damage().empty(), "reliable hit feedback is deduplicated and never modifies damage");
 
+    auto critical = impact;
+    critical.spark = 2;
+    require(host.send_shared_hit_effect(critical, A), "one critical flash goes to observers without replaying the striker's receipt");
+    net.flush();
+    const auto flashes = observer.take_shared_hit_effects();
+    require(flashes.size() == 1 && flashes.front().spark == 2 && striker.take_shared_hit_effects().empty() &&
+            observer.take_enemy_damage().empty(), "a critical flash cannot cause damage");
     require(host.send_shared_hit_effect(impact, A), "a second stock impact may follow the same enemy");
     const auto previous_visit = take(host);
     deliver(observer, Host, previous_visit);
@@ -5456,6 +6830,7 @@ void large_loot_window() {
     view.items.front() = {1, LootKind::fish, 0,
         "/Game/MadeInAbyss/Fishes/2010Gankimasu/Meshes/SK_2010Gankimasu.SK_2010Gankimasu",
         here.pose, fish_pose, 0, TestPickupReach};
+    net.seed_loot_owner();
     host.update_loot(view);
     const auto baseline = take(host);
     require(baseline.reliable && baseline.peer == A && baseline.bytes.size() > MaxSessionPayload &&
@@ -5517,6 +6892,7 @@ void each_guest_gets_nearby_loot() {
         const auto& pose = id < second_pickup ? here.pose : there.pose;
         world.items.push_back({id, LootKind::ground, 0, mesh, pose, {}, 0, TestPickupReach});
     }
+    net.seed_loot_owner();
     host.update_loot(world);
     net.flush();
     require(first.visible_loot().items.size() == MaxSharedLoot && first.visible_loot().items.front().id == 1 &&
@@ -5566,6 +6942,7 @@ void mines_while_holding_fruit() {
     net.flush();
     const LootVisual ore{91, LootKind::ore, 0, "/Game/MadeInAbyss/Maps/Gimmicks/005/S_Gm005_A.S_Gm005_A",
                          player.pose, LootBodyTransform{{1, 12, -22}, {10, 60, 0}}, 0, TestPickupReach};
+    net.seed_loot_owner();
     host.update_loot({First, {ore}});
     net.flush();
     require(!guest.submit_loot_claim(ore.id), "fruit alone cannot break the ore");
@@ -5622,6 +6999,7 @@ void shares_host_ore() {
     other_asset.id = 92;
     other_asset.mesh = "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody";
     LootView world{First, {ore, other_asset}};
+    net.seed_loot_owner();
     host.update_loot(world);
     const auto baseline = take(host);
     require(baseline.reliable && baseline.peer == A, "the host publishes ore on the reliable loot roster");
@@ -5695,6 +7073,7 @@ void replicates_loot_deltas() {
     const std::string other = "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat";
     LootView view{First, {{9, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach},
                           {10, LootKind::ground, 0, other, sample(First, 70).pose, {}, 0, TestPickupReach}}, {14}};
+    net.seed_loot_owner();
     host.update_loot(view);
     const auto baseline = take(host);
     require(baseline.reliable && baseline.peer == A && !host.next_packet(), "loot begins with one same-map baseline");
@@ -5794,6 +7173,19 @@ void replicates_collected_plants() {
     net.flush();
     require(newcomer.visible_loot().depleted_gathers == active.visible_loot().depleted_gathers,
             "late viewers receive settled collected plants in their first full state");
+
+    const HarvestHistory inherited{active.visible_loot().map, active.visible_loot().depleted_gathers};
+    require(inherited.contains(ouba) && !inherited.contains(gather_placement_key(7, 4206)),
+            "a handoff retains the exact plant and item, not a reused index");
+    const auto fresh = gather_placement_key(11, 4201);
+    LootView successor{First, {}, {}, {ouba, fresh}};
+    inherited.include_in(successor);
+    require(successor.depleted_gathers == std::vector<std::uint64_t>({old_plant, ouba, fresh}) &&
+            successor.items.empty() && successor.harvested_plants.empty(),
+            "a successor preserves streamed-out harvests and merges local records without duplicating a claim");
+    LootView elsewhere{Second, {}};
+    inherited.include_in(elsewhere);
+    require(elsewhere.depleted_gathers.empty(), "a harvest cannot transfer between maps");
 
     view.depleted_gathers = {old_plant};
     host.update_loot(view);
@@ -6077,6 +7469,111 @@ void harvested_fallbacks_keep_nearest_rows() {
 }
 
 // Exercises the reliable loot view, claims racing for one source, and a single idempotent grant.
+// A delegated simulator can finish harvesting after the claimant's seat has already gone.
+void delegated_pickup_after_departure() {
+    Network net{A, B, C};
+    auto& host = net.sessions.at(Host);
+    auto& owner = net.sessions.at(A);
+    auto& guest = net.sessions.at(B);
+    auto& observer = net.sessions.at(C);
+    auto here = sample(First, 30);
+    here.campaign = Campaign::deep;
+    here.level = 1;
+    net.flush();
+    host.update(sample(Second), 0);
+    for (auto id : {A, B, C}) net.sessions[id].update(here, 0);
+    net.flush();
+    require(owner.local_enemy_owner(), "a guest simulates the pickup");
+    owner.update_enemies({First, {}}, 1);
+    owner.update_loot({First, {{9, LootKind::ground, 0,
+        "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody", here.pose, {}, 0, TestPickupReach}}});
+    net.flush();
+    require(guest.submit_loot_claim(9), "guest claims the item through the host");
+    net.flush();
+    const auto claims = owner.take_loot_claims();
+    require(claims.size() == 1 && observer.visible_loot().items.size() == 1, "the source is still visible");
+    host.on_peer_left(B);
+    guest.on_peer_left(Host);
+    net.flush();
+    LootGrant grant{B, First, 9, {{3915, 1, -1}}};
+    grant.claimant = claims.front().appearance;
+    grant.campaign = here.campaign;
+    require(owner.send_loot_grant(grant) && !owner.send_loot_grant(grant), "one late native award");
+    net.flush();
+    require(observer.visible_loot().items.empty() && observer.take_loot_grants().empty(),
+            "remove the spent item immediately even without a connected claimant");
+    guest.on_peer_joined(Host);
+    host.on_peer_joined(B);
+    net.flush();
+    guest.update(here, 500);
+    net.flush();
+    host.update(sample(Second), 500);
+    net.flush();
+    const auto result = guest.take_loot_grants();
+    require(result.size() == 1 && result.front().id == 9 && result.front().items.size() == 1 &&
+            result.front().items.front().item == 3915, "only the rejoining claimant collects the outstanding award");
+}
+
+void reconciles_interrupted_loot() {
+    for (int step : {0,1,2,3}) {
+        Network net{A, B};
+        auto& host = net.sessions[Host];
+        auto& guest = net.sessions[A];
+        auto here = sample(First);
+        here.campaign = Campaign::deep;
+        here.level = 1;
+        auto initial = std::make_shared<PlayerStockCheckpoint>();
+        initial->bags[0] = {{3915, 3, -1}, {3915, 2, -1}};
+        here.stock = initial;
+        net.flush(); // Complete admission before the baseline backpack report.
+        for (auto& [id, endpoint] : net.sessions) endpoint.update(here, 0);
+        net.flush();
+        net.seed_loot_owner();
+        host.update_loot({First, {{9, LootKind::ground, 0,
+            "/Game/MadeInAbyss/Items/3915InsectBody/S_3915InsectBody.S_3915InsectBody", here.pose, {}, 0, TestPickupReach}}});
+        net.flush();
+        require(guest.submit_loot_claim(9), "interrupted pickup starts with an accepted source");
+        net.flush();
+        const auto claims = host.take_loot_claims();
+        require(claims.size()==1, "one native claim");
+        LootGrant grant{A, First, 9, {{3915, 2, -1}, {3915, 2, -1}}};
+        grant.claimant = claims.front().appearance;
+        if (step) require(host.send_loot_grant(grant), "owner committed the item");
+        if (step >= 2) {
+            net.flush();
+            auto received = guest.take_loot_grants();
+            require(received.size()==1, "one delivery before disconnect");
+            if (step == 3) guest.confirm_loot_grant(received.front());
+            auto updated = std::make_shared<PlayerStockCheckpoint>(*initial);
+            updated->bags[0][0].count += step == 2 ? 3 : 4;
+            here.stock = updated;
+            guest.update(here, 2000);
+            net.flush();
+        }
+        host.on_peer_left(A);
+        guest.on_peer_left(Host);
+        if (!step) require(host.send_loot_grant(grant), "a late native commit is retained");
+        net.flush();
+        guest.reset(SessionRole::guest, A);
+        guest.on_peer_joined(Host);
+        host.on_peer_joined(A);
+        guest.update(here, 3000);
+        net.flush();
+        host.update(here, 3010);
+        net.flush();
+        const auto recovered = guest.take_loot_grants();
+        if (step == 3) require(recovered.empty(), "a confirmed award cannot pay twice");
+        else {
+            require(recovered.size()==1 && recovered.front().id==9, "one deferred award on rejoin");
+            unsigned count{};
+            for (const auto& item : recovered.front().items) count += item.amount;
+            require(count == (step == 2 ? 1u : 4u), "recovery gives only the outstanding split-stack quantity");
+        }
+        require(net.sessions[B].take_loot_grants().empty() && net.sessions[B].visible_loot().items.empty(),
+                "the observer neither receives nor sees a consumed source");
+    }
+}
+
 void shares_loot_with_one_winner() {
     Network net{A, B, C};
     auto& host = net.sessions[Host];
@@ -6102,6 +7599,7 @@ void shares_loot_with_one_winner() {
                           {13, LootKind::ground, 0, mesh, position.pose, body}}};
     view.depleted_mines = {21, 10, 21, 0};
     view.items.push_back({14, LootKind::gather, 0, "/Game/MadeInAbyss/Maps/Gimmicks/053/S_053.S_053", position.pose});
+    net.seed_loot_owner();
     host.update_loot(view);
     const auto first_roster = take(host);
     const auto second_roster = take(host);
@@ -6211,6 +7709,7 @@ void pickup_reach_matches_host() {
     malformed.id = 18;
     malformed.reach.half_height = 54.0f;
     view.items.push_back(malformed);
+    net.seed_loot_owner();
     host.update_loot(view);
     net.flush();
     require(guest.visible_loot().items.size() == 2 && guest.visible_loot().items[0].reach == reaches &&
@@ -6268,6 +7767,7 @@ void shares_stock_pickup_assets() {
     const LootBodyTransform fruit_pose{{10, 12, 125}, {15, 25, 35}};
     const LootVisual fruit{1, LootKind::fruit, 0, std::string(StockAppleMesh), here.pose, fruit_pose, 0, TestPickupReach};
     const LootView view{First, {fruit}};
+    net.seed_loot_owner();
     host.update_loot(view);
     net.flush();
     require(first.visible_loot().items == view.items && second.visible_loot().items == view.items &&
@@ -6354,6 +7854,7 @@ void shares_explorer_backpack_rewards() {
     auto wrong_mesh = pack;
     wrong_mesh.id = 3;
     wrong_mesh.mesh = light.mesh;
+    net.seed_loot_owner();
     host.update_loot({First, {pack, light, wrong_mesh}});
     net.flush();
     require(first.visible_loot().items == std::vector<LootVisual>{pack, light} && second.visible_loot().items.size() == 2,
@@ -6387,6 +7888,7 @@ void dismantles_at_the_visible_body() {
     require(!close_to_loot(player.pose, narrow), "an inscribed sphere misses the end of a flat body");
     LootVisual other{1, LootKind::corpse, 8, mesh, {0, 15, -70}, {}, 0, {{}, 95, 95}};
     LootView view{First, {other, tail}};
+    net.seed_loot_owner();
     host.update_loot(view);
     net.flush();
     unsigned checks{};
@@ -6419,8 +7921,19 @@ void replicates_corpse_fade() {
     net.flush();
     const std::string mesh = "/Game/MadeInAbyss/Enemies/1180Fuchiitachi/Meshes/SK_1180_Body.SK_1180_Body";
     LootView corpse{First, {{1, LootKind::corpse, 9, mesh, here.pose, {}, 0, TestPickupReach}}};
+    corpse.items[0].body = LootBodyTransform{{0,12,-47},{0,90,0}};
+    corpse.items[0].surface = {true,false,75};
+    net.seed_loot_owner();
     host.update_loot(corpse);
     net.flush();
+    require(observer.visible_loot().items.size() == 1 &&
+            observer.visible_loot().items[0].surface == CorpseSurface{true,false,75},
+            "the guest gets the corpse mesh scale and stock player blocking response");
+    corpse.items[0].surface.companions = true;
+    host.update_loot(corpse);
+    net.flush();
+    require(observer.visible_loot().items[0].surface == CorpseSurface{true,true,75},
+            "settled corpse collision updates independently of the death pose");
     require(claimant.submit_loot_claim(1), "an authenticated live carcass is initially claimable");
     net.flush();
     require(host.take_loot_claims().size() == 1, "remote dismantle creates one native claim");
@@ -6434,9 +7947,10 @@ void replicates_corpse_fade() {
     require(observer.visible_loot().items.size() == 1,
             "an observer keeps the body until its authoritative fade starts");
     corpse.items[0].fade_ms = 875;
+    corpse.items[0].surface = {false,false,75};
     host.update_loot(corpse);
     net.flush();
-    require(claimant.visible_loot().items[0].fade_ms == 875 &&
+    require(claimant.visible_loot().items[0].fade_ms == 875 && !observer.visible_loot().items[0].surface.players &&
             observer.visible_loot().items[0].fade_ms == 875 && !observer.submit_loot_claim(1),
             "claimant and observer retain the same authoritative noninteractive fading body");
     corpse.items[0].fade_ms = 625;
@@ -6498,6 +8012,7 @@ void reports_stock_excavation() {
     guest.update(here, 0);
     observer.update(here, 0);
     net.flush();
+    net.seed_loot_owner();
     host.update_loot({First, {}});
     net.flush();
     require(!guest.submit_mining_completion({Second, 12, 3}) &&
@@ -6534,6 +8049,201 @@ void reports_stock_excavation() {
     net.flush();
     require(observer.visible_loot().depleted_mines == crystal_map.depleted_mines,
             "the reliable snapshot covers every mineral index in the audited 130-point map");
+}
+
+// A verified shot uses the existing throw channel without creating an inventory item.
+void replicates_ranged_flights() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& shooter = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto local = sample(First);
+    host.update(local, 0);
+    viewer.update(local, 0);
+    shooter.update(local, 0);
+    net.flush();
+    PlayerThrowEvent shot{};
+    shot.map = First;
+    shot.pose = local.pose;
+    for (const unsigned ammo : {3101,3102,3103,3104,3105,3106,3201,3202,3203,3204,3205,3206,4803}) {
+        const bool bow = ammo >= 3201;
+        const auto time = ++shot.id * 200;
+        auto weapon = std::make_shared<HeldItemAppearance>();
+        weapon->mesh = bow ? "/Game/MadeInAbyss/Items/4389Bow/SK_4389Bow.SK_4389Bow"
+                           : "/Game/MadeInAbyss/Items/3021Handgun/SK_3021Handgun.SK_3021Handgun";
+        weapon->socket = bow ? "WeaponSocketL" : "WeaponSocketR";
+        weapon->skeletal = true;
+        local.held_item = weapon;
+        host.update(sample(First), time);
+        shooter.update(local, time);
+        viewer.update(sample(First), time);
+        net.flush();
+        require(host.take_throws().empty(), "equipping a ranged weapon never fires");
+        shot.item = ammo;
+        const auto model = ammo == 3105 || ammo == 3106 ? 3101u : ammo;
+        const auto folder = std::to_string(model) + (bow ? "Arrow" : "Bullet");
+        const auto name = "S_" + folder + (bow ? "" : "0" + std::to_string(model - 3100));
+        shot.mesh = "/Game/MadeInAbyss/Items/" + folder + "/" + name + "." + name;
+        shot.pose.velocity.x = bow ? 3000.f : 10000.f;
+        shot.gravity = bow ? -980.f : 0.f;
+        auto bad = shot;
+        bad.item = bow ? 3101 : 3201;
+        bad.mesh = bow ? "/Game/MadeInAbyss/Items/3101Bullet/S_3101Bullet01.S_3101Bullet01"
+                       : "/Game/MadeInAbyss/Items/3201Arrow/S_3201Arrow.S_3201Arrow";
+        bad.pose.velocity.x = 3000;
+        require(!shooter.publish_throw(bad), "reject ammunition from the wrong weapon family");
+        bad = shot;
+        bad.mesh += "X";
+        require(!shooter.publish_throw(bad), "reject mismatched projectile mesh");
+        bad = shot;
+        bad.pose.velocity.x = 11000.f;
+        require(!shooter.publish_throw(bad), "bound shot speed");
+        require(shooter.publish_throw(shot) && !shooter.publish_throw(shot), "one launch per projectile");
+        auto stop = shot;
+        stop.mesh.clear();
+        stop.landed = true;
+        require(!shooter.publish_throw(stop), "a shot cannot register a dropped item");
+        stop.landed = false;
+        require(shooter.publish_throw(stop) && !shooter.publish_throw(stop), "one stop per flight");
+        net.flush();
+        for (auto* endpoint : {&host, &viewer}) {
+            const auto events = endpoint->take_throws();
+            require(events.size() == 2 && events.front().item == ammo && events.front().mesh == shot.mesh &&
+                    events.front().peer == A && events.back().mesh.empty() && !events.back().landed &&
+                    events.front().id == events.back().id, "same-frame launch and stop reach the host and viewer");
+        }
+        require(shooter.take_throws().empty(), "no flight echo to the shooter");
+    }
+}
+
+// The nine native pellets share one trigger pull, even if a wall stops only part of the spread.
+void replicates_shotgun_spread() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& shooter = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto player = sample(First);
+    auto gun = std::make_shared<HeldItemAppearance>();
+    gun->mesh = "/Game/MadeInAbyss/Items/3021Handgun/SK_3021Handgun.SK_3021Handgun";
+    gun->socket = "WeaponSocketR";
+    gun->skeletal = true;
+    player.held_item = gun;
+    host.update(player, 0);
+    shooter.update(player, 0);
+    viewer.update(sample(First), 0);
+    net.flush();
+
+    PlayerThrowEvent shot{};
+    shot.id = 1;
+    shot.map = First;
+    shot.item = 3102;
+    shot.mesh = "/Game/MadeInAbyss/Items/3102Bullet/S_3102Bullet02.S_3102Bullet02";
+    shot.pose = player.pose;
+    shot.pose.velocity.x = 5000;
+    for (int i = 1; i < 9; ++i) shot.spread.push_back({4900.f, 40.f * i, -10.f * i});
+    auto bad = shot;
+    bad.spread.push_back({5000, 0, 0});
+    require(!shooter.publish_throw(bad), "a tenth pellet cannot ride the same shot");
+    bad = shot;
+    bad.spread.back().x = std::numeric_limits<float>::quiet_NaN();
+    require(!shooter.publish_throw(bad), "reject nonfinite pellet velocity");
+    bad.spread.back() = {4000, 4000, 0};
+    require(!shooter.publish_throw(bad), "bound resultant pellet speed");
+    bad = shot;
+    bad.item = 3101;
+    bad.mesh = "/Game/MadeInAbyss/Items/3101Bullet/S_3101Bullet01.S_3101Bullet01";
+    require(!shooter.publish_throw(bad), "ordinary bullets cannot carry spread");
+
+    require(shooter.publish_throw(shot), "one guest launch carries all nine pellets");
+    const auto packet = take(shooter);
+    require(!shooter.next_packet(), "a volley uses only one launch packet");
+    auto truncated = packet;
+    truncated.bytes.pop_back();
+    deliver(host, A, truncated);
+    require(host.take_throws().empty(), "reject incomplete spread before accepting a launch id");
+    deliver(host, A, packet);
+    deliver(host, A, packet);
+    net.flush();
+    PlayerThrowEvent stop{};
+    stop.id = shot.id;
+    stop.map = shot.map;
+    stop.flying = 0x200;
+    require(!shooter.publish_throw(stop), "no stops outside the observed pellet set");
+    stop.flying = 0x1fc;
+    require(shooter.publish_throw(stop) && !shooter.publish_throw(stop), "one partial stop per change");
+    stop.flying = 0x1fd;
+    require(!shooter.publish_throw(stop), "a stopped pellet cannot reappear");
+    stop.flying = 0;
+    require(shooter.publish_throw(stop) && !shooter.publish_throw(stop), "one terminal stop");
+    net.flush();
+    for (auto* peer : {&host, &viewer}) {
+        const auto events = peer->take_throws();
+        require(events.size() == 3 && events[0].peer == A && events[0].spread == shot.spread &&
+                events[0].pose.velocity == shot.pose.velocity && events[1].flying == 0x1fc &&
+                events[2].mesh.empty() && !events[2].flying, "host and observer agree on spread and stops");
+    }
+    require(shooter.take_throws().empty(), "the firing player receives no second volley");
+
+    shot.spread.resize(2);
+    require(host.publish_throw(shot), "host may publish a partial observed spread");
+    net.flush();
+    const auto seen = viewer.take_throws();
+    require(seen.size() == 1 && seen[0].peer == Host && seen[0].spread == shot.spread,
+            "a partial observation never fabricates the missing pellets");
+}
+
+// Deferred projectile creation can straddle the reliable empty-hand update.
+void ranged_unequip_ordering() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& shooter = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto bow = std::make_shared<HeldItemAppearance>();
+    bow->mesh = "/Game/MadeInAbyss/Items/4389Bow/SK_4389Bow.SK_4389Bow";
+    bow->socket = "WeaponSocketL";
+    bow->skeletal = true;
+    const auto equip = [&](std::uint64_t now, auto item, MapId map = First) {
+        auto player = sample(map);
+        player.held_item = item;
+        shooter.update(player, now);
+        host.update(sample(First), now);
+        viewer.update(sample(First), now);
+        net.flush();
+    };
+    PlayerThrowEvent shot{};
+    shot.id = 1;
+    shot.map = First;
+    shot.item = 3201;
+    shot.mesh = "/Game/MadeInAbyss/Items/3201Arrow/S_3201Arrow.S_3201Arrow";
+    shot.pose = sample(First).pose;
+    shot.pose.velocity.x = 3000;
+    equip(0, bow);
+    equip(100, nullptr);
+    equip(250, nullptr);
+    require(shooter.publish_throw(shot), "a bow launch can follow the transient unequip clear");
+    net.flush();
+    require(host.take_throws().size() == 1 && viewer.take_throws().size() == 1 &&
+            visible(viewer, A) && !visible(viewer, A)->held_item, "one shot without re-equipping a replica");
+    ++shot.id;
+    require(!shooter.publish_throw(shot), "a stale weapon cannot supply another shot");
+    equip(300, bow);
+    equip(400, nullptr);
+    equip(550, nullptr);
+    equip(600, nullptr);
+    require(!shooter.publish_throw(shot), "empty frames do not extend the launch window");
+    equip(700, bow);
+    equip(750, nullptr);
+    auto gun = std::make_shared<HeldItemAppearance>(*bow);
+    gun->mesh = "/Game/MadeInAbyss/Items/3021Handgun/SK_3021Handgun.SK_3021Handgun";
+    equip(775, gun);
+    require(!shooter.publish_throw(shot), "a different equipped weapon cancels the old launch");
+    equip(800, nullptr);
+    require(!shooter.publish_throw(shot), "detaching a gun cannot authorize arrows");
+    equip(900, bow);
+    equip(950, nullptr);
+    equip(960, nullptr, Second);
+    equip(970, nullptr);
+    require(!shooter.publish_throw(shot), "a return visit cannot inherit launch eligibility");
 }
 
 // Queue a whole party's throws without changing the enemy owner or granting items.
@@ -6685,11 +8395,17 @@ void replicates_player_throws() {
         require(!sender.publish_throw(landing), "invalid device time is rejected without consuming the landing");
     }
     landing.remaining = 23.25f;
+    for (const float invalid_duration : {0.f, -1.f, 15.f, 23.25f, 751.f, std::nanf("")}) {
+        landing.duration = invalid_duration;
+        require(!sender.publish_throw(landing), "expired, unused and mismatched timer pairs cannot start a device");
+    }
+    landing.duration = 120.f;
     require(sender.publish_throw(landing), "active timer accompanies its matching drop");
     net.flush();
     auto timed = viewer.take_throws();
-    require(timed.size() == 2 && timed[1].remaining == landing.remaining && timed[1].item == 4364,
-            "remaining native device time survives the full guest relay");
+    require(timed.size() == 2 && timed[1].remaining == landing.remaining &&
+            timed[1].duration == landing.duration && timed[1].item == 4364,
+            "original duration and remaining time survive the full guest relay");
 
     Network full{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     for (auto& pair : full.sessions) pair.second.update(here, 0);
@@ -7027,12 +8743,23 @@ void continues_interactions_after_death(bool away) {
     for (auto id : {A, B, C}) net.sessions[id].update(here, 0);
     net.flush();
     const std::string mesh = "/Game/MadeInAbyss/Items/3903SoftMeat/S_3903SoftMeat.S_3903SoftMeat";
-    const LootView stock{First, {{41, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach}}, {5}};
+    const LootView stock{First, {{41, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach}}, {5},
+                         {gather_placement_key(7, 4205)}};
     prior.update_enemies({First, {}}, 1);
     prior.update_loot(stock);
     net.flush();
     require(viewer.visible_loot().items == stock.items, "loot is shared before the owner dies");
     prior.update(std::nullopt, 50, !away, true);
+    if (!away) {
+        // Stop immediately after the assignment, before the roster and handoff-ready messages.
+        while (host.next_packet() && !owner.enemy_owner_generation()) {
+            const auto outgoing = take(host);
+            deliver(net.sessions.at(outgoing.peer), Host, outgoing);
+        }
+        require(owner.enemy_owner_generation() && !owner.local_enemy_owner() &&
+                owner.visible_loot().depleted_gathers == stock.depleted_gathers,
+                "the incoming owner still sees depleted plants while awaiting its stock roster");
+    }
     net.flush();
     require(owner.local_enemy_owner() && viewer.visible_loot().items == stock.items,
             "the last pickup view stays visible during handoff");
@@ -7092,6 +8819,7 @@ void retains_shared_loot_during_host_death() {
     const LootVisual earned{41, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach};
     const LootVisual aborted{42, LootKind::ground, 0, mesh, here.pose, {}, 0, TestPickupReach};
     const LootView stock{First, {earned, aborted}, {5}};
+    net.seed_loot_owner();
     host.update_loot(stock);
     net.flush();
     require(guest.submit_loot_claim(41) && guest.submit_loot_claim(42), "both original claims reach the host before death");
@@ -7116,6 +8844,7 @@ void retains_shared_loot_during_host_death() {
             "the award survives host absence and removes the source for all viewers");
 
     host.update(here, 2);
+    net.seed_loot_owner(2);
     host.update_loot(stock); // A stale stock snapshot cannot resurrect a committed source.
     net.flush();
     require(!host.host_loot_suspended() && visible(guest, Host) &&
@@ -7457,21 +9186,139 @@ void pending_wolf_details_before_retry() {
         const std::string mesh = "/Game/MadeInAbyss/Enemies/1270Wolf/Meshes/SK_1270_Body.SK_1270_Body";
         EnemyView view{First, {{1, mesh, here.pose, {99, 100}}, {2, mesh, here.pose, {100, 100}}}};
         view.enemies.front().spawn_anchor = std::make_shared<EnemySpawnAnchor>(EnemySpawnAnchor{
-            "/Game/MadeInAbyss/Maps/10/Enemies/M10_Enemies_D.M10_Enemies_D:PersistentLevel.Spawn_Wolf_B",
-            "/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1270Wolf.BP_1270Wolf_C", here.pose, here.pose});
+            "/Game/MadeInAbyss/Maps/37/Enemies/M37_Enemies_D.M37_Enemies_D:PersistentLevel.Spawn_Wolf_B",
+            "/Game/MadeInAbyss/Enemies/1270Wolf/AI/BP_1270Wolf.BP_1270Wolf_C", here.pose, here.pose, 0, 0, 1274});
         auto skin = std::make_shared<EnemyPresentation>();
         skin->material_id = 1272;
         view.enemies.back().presentation = skin;
         owner.update_enemies(view, 50);
         // Withdraw after the roster, after its parent anchor, or after both details.
-        for (int i = 0; i < delivered; ++i) deliver(host, A, take(owner));
+        for (int i = 0; i < delivered; ++i) {
+            auto packet = take(owner);
+            deliver(host, A, packet);
+            if (i == 1) {
+                packet.bytes.back() = 0xff; // A negative override cannot replace the valid anchor.
+                deliver(host, A, packet);
+                packet.bytes.pop_back();
+                deliver(host, A, packet);
+            }
+        }
         owner.update(std::nullopt, 85, false, true, true);
         net.flush();
         const auto& seed = survivor.enemy_restore_seed().enemies;
         require(survivor.local_enemy_owner() && seed.size() == 1 && seed[0].id == 1 &&
-                seed[0].spawn_anchor && seed[0].health.current == 99,
+                seed[0].spawn_anchor && seed[0].spawn_anchor->status_id == 1274 && seed[0].health.current == 99,
                 "a pending description must never turn a wolf copy into a second survivor");
     }
+}
+
+// Companions use the same compact speed axis as players, including host-controlled guest seats.
+void shares_native_supporter_stride() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto party = guard_player(10);
+    auto& row = party.companions[0];
+    row = companion(2, 9, 50);
+    row.capsule = CompanionCapsule{35.f, 62.f, {0.f, 0.f, 62.f}};
+    row.pose.velocity.z = 90.f;
+    row.pose.stride.speed = 0.75f;
+    host.update(guard_player(0), 0);
+    owner.update(party, 0);
+    viewer.update(guard_player(20), 0);
+    net.flush();
+    require(std::abs(visible(viewer, A)->companions[0].pose.stride.speed - 0.75f) < 0.003f,
+            "a vertical-only supporter has its native blend on the initial reliable pose");
+    row.pose.stride.speed = 0.f;
+    owner.update(party, 50);
+    net.flush();
+    const auto stopped = visible(viewer, A)->companions[0].pose;
+    require(stopped.stride.speed == 0 && stopped.velocity.z == 90.f,
+            "a native zero scale reaches spectators even at unchanged nonzero velocity");
+
+    host.update_enemies({First, {}}, 50);
+    net.flush();
+    require(owner.remote_enemy_owner() == Host, "the host is the confirmed map simulator");
+    SupportMessage state{};
+    state.peer = A;
+    state.map = First;
+    state.appearance = visible(host, A)->appearance;
+    state.id = row.stock_id;
+    state.instance = row.instance;
+    state.token = 12;
+    state.phase = SupportPhase::state;
+    state.pose = row.pose;
+    state.pose.stride.speed = 0.25f;
+    state.hp = 80.f;
+    require(host.send_support(state), "a living guest's host-owned native slot can send state");
+    net.flush();
+    const auto inbox = owner.take_support();
+    require(inbox.size() == 1 && std::abs(inbox[0].pose.stride.speed - 0.25f) < 0.003f &&
+            inbox[0].pose.velocity.z == 90.f, "live supporter state preserves host movement scale");
+    state.hp = 0.f;
+    state.hidden = true;
+    require(host.send_support(state), "host confirms its active supporter's defeat");
+    net.flush();
+    owner.update(std::nullopt, 100, false, false, true);
+    net.flush();
+    require(host.orphaned_parties().empty() && viewer.orphaned_parties().empty(),
+            "simultaneous owner death cannot reuse a parked original as a living guard");
+}
+
+void transfers_supporter_recovery() {
+    Network net{A};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto party = guard_player(10);
+    auto& row = party.companions[0];
+    row = companion(2, 9, 50);
+    row.capsule = CompanionCapsule{35.f, 62.f, {0.f, 0.f, 62.f}};
+    host.update(guard_player(0), 0);
+    owner.update(party, 0);
+    net.flush();
+    host.update_enemies({First, {}}, 50);
+    net.flush();
+    SupportMessage state{};
+    state.peer = A;
+    state.map = First;
+    state.appearance = visible(host, A)->appearance;
+    state.id = row.stock_id;
+    state.instance = row.instance;
+    state.token = 20;
+    state.phase = SupportPhase::state;
+    state.pose = row.pose;
+    state.hidden = true;
+    state.resurrection_timer = 12.75f;
+    require(host.send_support(state), "host can hand back a defeated supporter's remaining wait");
+    auto packet = take(host);
+    auto truncated = packet;
+    truncated.bytes.resize(truncated.bytes.size() - 2);
+    deliver(owner, Host, truncated);
+    require(owner.take_support().empty(), "an incomplete timer cannot arm a recovery or consume a serial");
+    deliver(owner, Host, packet);
+    auto inbox = owner.take_support();
+    require(inbox.size() == 1 && inbox[0].hp == 0.f && inbox[0].hidden && inbox[0].resurrection_timer == 12.75f,
+            "confirmed native recovery keeps the fractional remaining time");
+    state.resurrection_timer = -1.f;
+    require(!host.send_support(state), "a negative supporter recovery timer is invalid");
+    state.resurrection_timer = 0.f;
+    state.hp = 50.f;
+    require(!host.send_support(state), "a living supporter cannot announce a recovery");
+    state.hp = 0.f;
+    require(host.send_support(state), "zero is a real timer when the stock reappearance is waiting for a safe location");
+    net.flush();
+    inbox = owner.take_support();
+    require(inbox.size() == 1 && inbox[0].resurrection_timer == 0.f, "zero never restarts the full recovery wait");
+    state.hidden = false;
+    require(!host.send_support(state), "the visible death montage does not own the recovery timer");
+    state.resurrection_timer.reset();
+    state.hp = 80.f;
+    require(host.send_support(state), "the recovered supporter returns to ordinary state frames");
+    net.flush();
+    inbox = owner.take_support();
+    require(inbox.size() == 1 && inbox[0].hp == 80.f && !inbox[0].resurrection_timer,
+            "a later living state clears the confirmed wait");
 }
 
 // Exercise both a lobby-host death and the death of a normal guest with two surviving players.
@@ -7507,6 +9354,8 @@ void companions_guard_survivors(PeerId fallen) {
     require(parties.size() == 1, "one guard party per dead owner");
     auto& guard = parties.front().companions[0];
     guard.pose.x = 130;
+    guard.pose.velocity.x = 150.f;
+    guard.pose.stride.speed = 0.6f;
     auto action = std::make_shared<ActionAnimation>();
     action->asset = "/Game/MadeInAbyss/Characters/Test/Animations/A_Attack.A_Attack";
     action->instance = 7;
@@ -7515,7 +9364,8 @@ void companions_guard_survivors(PeerId fallen) {
     simulator.update_guards(parties);
     net.flush();
     auto moving = guarding(observer, fallen);
-    require(moving && moving->companions[0].pose.x == 130 && moving->companions[0].action_animation &&
+    require(moving && std::abs(moving->companions[0].pose.stride.speed - 0.6f) < 0.003f &&
+            moving->companions[0].pose.x == 130 && moving->companions[0].action_animation &&
             moving->companions[0].action_animation->instance == 7, "simulator motion and attack reach the other survivor");
     auto elsewhere = guard_player(0);
     elsewhere.map = Second;
@@ -7621,7 +9471,448 @@ void admission_respects_death() {
 }
 
 // Runs the focused multiplayer protocol and routing checks.
+void seasonal_hats() {
+    using namespace abyss::festive;
+    const auto brim = fit({20.4f,19,0}, true);
+    require(brim.x == 20.4f && std::abs(brim.y-15.2f)<.001f && fit({20.4f,19,0},false).y == 19,
+            "NPC hats narrow around the brim without shifting their seat or changing player hats");
+    static_assert(!in_season(2024,11,27) && in_season(2024,11,28));
+    static_assert(!in_season(2029,11,21) && in_season(2029,11,22));
+    static_assert(in_season(2026,12,31) && in_season(2027,1,1) && !in_season(2027,1,2));
+    Network net{A};
+    auto& host=net.sessions[Host];
+    auto& guest=net.sessions[A];
+    net.flush();
+    guest.set_festive_hats(true);
+    require(!guest.festive_hats(), "guest cannot enable holiday effects");
+    host.set_festive_hats(true);
+    const auto on=take(host);
+    deliver(guest,B,on);
+    require(!guest.festive_hats(), "only the host publishes seasonal state");
+    deliver(guest,Host,on);
+    net.sessions[B].reset(SessionRole::guest,B);
+    net.sessions[B].on_peer_joined(Host);
+    host.on_peer_joined(B);
+    net.flush();
+    require(guest.festive_hats() && net.sessions[B].festive_hats(), "late arrivals match the host calendar");
+    host.set_festive_hats(false);
+    net.flush();
+    deliver(guest,Host,on);
+    require(!guest.festive_hats() && !net.sessions[B].festive_hats(), "old packets cannot bring hats back");
+
+    constexpr Vec up{0,0,1}, forward{1,0,0}, right{0,1,0};
+    for (unsigned i=0; i<MaxPlayers; ++i) {
+        for (unsigned j=0; j<i; ++j) require(lean(i)!=lean(j),"unique lean for each visible player");
+    }
+    Drape hat;
+    auto frame=[&](float x,int n) {
+        return hat.step({x,0,0},up,forward,right,0,1000+16*n);
+    };
+    Fold rest;
+    for(int i=0;i<=120;++i) rest=frame(0,i);
+    require(std::abs(rest.tip.z)>12.f && rest.tip.x<rest.bend.x, "tip hangs to the side under gravity");
+    Fold start, braking, stop;
+    for (int i=121;i<=150;++i) {
+        const auto f=frame((i-120)*5.f,i);
+        if (i==125) start=f;
+        if (i==150) braking=f;
+    }
+    for(int i=151;i<=240;++i) {
+        const auto f=frame(150,i);
+        if (i==155) stop=f;
+    }
+    require(start.tip.y<rest.tip.y-8 && stop.tip.y>braking.tip.y+3, "inertia on acceleration and braking");
+    require(start.bend.y<rest.bend.y && start.bend.y>start.tip.y, "fabric follows with less lag than pom");
+    const auto settled=frame(150,241);
+    require(settled.change(rest)>100.f, "a loose fold stays where it landed instead of snapping back");
+    for (int i=242;i<=300;++i) frame(150,i);
+    const auto still=frame(150,301);
+    require(still.change(settled)<.05f, "loose fabric settles without continuous drift");
+    const auto turn=hat.step({150,0,0},up,right,forward*(-1),0,1000+16*302);
+    require(turn.change(still)>5.f,"turning in place swings the hat");
+    const auto warp=frame(700,303);
+    require(hat.bendSpeed.dot(hat.bendSpeed)==0 && hat.tipSpeed.dot(hat.tipSpeed)==0 &&
+            std::isfinite(warp.tip.dot(warp.tip)), "a teleport clears motion in both links");
+    for (int part=0;part<3;++part) {
+        int count=0;
+        surface(part,start,[&](Vec point,Vec normal){
+            ++count;
+            require(std::isfinite(point.dot(point)) && std::abs(normal.dot(normal)-1)<.001f, "hat vertex is finite with unit normal");
+        });
+        require(count==Sides*(part==0 ? 15 : 11), "mesh buffer size matches fixed topology");
+    }
+}
+
+static void player_gestures() {
+    Network net{A, B};
+    auto player = sample(First);
+    net.sessions[Host].update(player, 0);
+    net.sessions[B].update(sample(Second), 0);
+    net.flush();
+    unsigned number{};
+    for (auto& gesture : PlayerGestures) {
+        auto action = std::make_shared<ActionAnimation>();
+        action->asset = gesture.asset;
+        action->instance = ++number;
+        action->play_rate = 1;
+        action->clip_end = 3;
+        player.action_animation = action;
+        net.sessions[A].update(player, number * 100);
+        net.flush();
+        const auto mirror = visible(net.sessions[Host], A);
+        require(mirror && mirror->action_animation && mirror->action_animation->asset == gesture.asset,
+                "Authenticated player gesture reaches current map");
+        require(!visible(net.sessions[B], A), "No gesture on another map");
+    }
+    for (bool loop : {true, false}) {
+        auto bad = std::make_shared<ActionAnimation>(*player.action_animation);
+        bad->instance = ++number;
+        bad->looping = loop;
+        if (!loop) bad->asset = "/Game/AbyssMultiplayer/Emotes/A_Unknown.A_Unknown";
+        player.action_animation = bad;
+        net.sessions[A].update(player, number * 100);
+        net.flush();
+        const auto mirror = visible(net.sessions[Host], A);
+        require(mirror && (!mirror->action_animation || mirror->action_animation->instance != number),
+                "Unknown and looping gestures are rejected");
+    }
+}
+
+static void lobby_chat() {
+    Network net{A, B};
+    auto& host = net.sessions.at(Host);
+    auto& a = net.sessions.at(A);
+    auto& b = net.sessions.at(B);
+    require(!a.send_chat(L"early"), "No chat before admission");
+    net.flush();
+    host.update(sample(First), 100);
+    a.update(sample(Second), 100);
+    b.update(sample(First), 100);
+    net.flush();
+    require(!host.send_chat(L"  ") && !a.send_chat(L"first\nsecond") &&
+            !a.send_chat(L"hidden\u202e") && !b.send_chat(std::wstring(MaxChatUnits + 1, L'x')) &&
+            !b.send_chat(std::wstring(1, static_cast<wchar_t>(0xd834))), "Invalid chat rejected");
+    const auto words = L"Ready? \u6e96\u5099";
+    require(a.send_chat(words) && !a.send_chat(L"burst") && a.take_chat().empty(), "Guest waits for echo");
+    const auto request = take(a);
+    require(request.reliable && request.peer == Host, "Chat goes to host");
+    auto broken = request;
+    broken.bytes.pop_back();
+    deliver(host, A, broken);
+    broken = request;
+    broken.bytes[6] = '\n';
+    deliver(host, A, broken);
+    broken = request;
+    broken.reliable = false;
+    deliver(host, A, broken);
+    deliver(host, C, request);
+    deliver(b, A, request);
+    require(host.take_chat().empty() && !host.next_packet() && b.take_chat().empty(), "Ignore forged chat");
+    deliver(host, A, request);
+    const auto one = take(host), two = take(host);
+    const auto& receipt = one.peer == B ? one : two;
+    deliver(b, A, receipt);
+    deliver(host, A, receipt);
+    require(b.take_chat().empty() && !host.next_packet(), "A guest cannot publish the host's receipt");
+    deliver(a, Host, one.peer == A ? one : two);
+    deliver(b, Host, receipt);
+    deliver(b, Host, receipt);
+    for (auto* endpoint : {&host, &a, &b}) {
+        const auto lines = endpoint->take_chat();
+        require(lines.size() == 1 && lines.front().author == A && lines.front().text == words,
+                "Same authenticated line exactly once across maps");
+    }
+    host.update(sample(First), 900);
+    net.flush();
+    deliver(host, A, request);
+    require(host.take_chat().empty(), "Stale request stays rejected after cooldown");
+    require(host.send_chat(std::wstring(MaxChatUnits, L'w')), "Full-size host message");
+    net.flush();
+    require(b.take_chat().at(0).author == Host, "Host authorship");
+    a.on_peer_left(Host);
+    require(a.take_chat().empty() && !a.send_chat(L"stale"), "No prior-lobby echo after disconnect");
+    host.reset(SessionRole::idle, 0);
+    require(host.take_chat().empty() && !host.send_chat(L"offline"), "Offline cannot chat");
+}
+
+void shared_route_observers(bool delegated) {
+    Network net{A,B};
+    auto& host=net.sessions.at(Host);
+    auto& first=net.sessions.at(A);
+    auto& observer=net.sessions.at(B);
+    auto local=guard_player(0), away=local;
+    away.map=Second;
+    away.level=6;
+    host.update(delegated?away:local,0);
+    first.update(local,0);
+    observer.update(local,0);
+    net.flush();
+    auto& owner=delegated?first:host;
+    require(owner.local_enemy_owner(),"first entrant simulates this map");
+    owner.update_enemies({First,{}},20);
+    net.flush();
+    if (delegated) {
+        host.update(local,50);
+        net.flush();
+        owner.update_enemies({First,{}},60);
+        net.flush();
+    }
+    LootView loot{First};
+    loot.routes = {{7, RouteKind::domino, 0}, {8, RouteKind::door, 0}, {15, RouteKind::rope, 1}};
+    loot.routes.back().rope_span=RopeSpan{{0,12,300,0},{0,12,-1000,0}};
+    owner.update_loot(loot);
+    net.flush();
+    auto upper=local;
+    upper.rope_anchor=15;
+    upper.raid_traversal=true;
+    auto lower=upper;
+    lower.pose.z=-297;
+    const auto advance_party=[&](int from,int last,const LocalPlayer& h,const LocalPlayer& a) {
+        for (auto i=from;i<=last;++i) {
+            const auto now=static_cast<std::uint64_t>(i)*200;
+            host.update(h,now);
+            first.update(a,now);
+            observer.update(local,now);
+            owner.update_enemies({First,{}},now);
+            owner.update_loot(loot);
+            net.flush();
+        }
+    };
+    const auto grip=[](Session& viewer,PeerId peer) {
+        auto row=visible(viewer,peer);
+        return row?row->rope_anchor:999;
+    };
+    advance_party(1,4,upper,local);
+    require(grip(first,Host)==15 && grip(observer,Host)==15,"both observers see a lone host rider");
+    advance_party(5,9,upper,lower);
+    require(grip(first,Host)==15 && grip(host,A)==15 && grip(observer,Host)==15 && grip(observer,A)==15,
+            "both riders use one anchor, including when a guest simulates the map");
+    advance_party(10,12,local,lower);
+    require(!grip(first,Host) && grip(host,A)==15 && !grip(observer,Host) && grip(observer,A)==15,
+            "one dismount leaves the other grip intact");
+    require(!observer.submit_route({First,7,0,3}) && observer.submit_route({First,7,0,1}),
+            "observers can request a valid domino direction only");
+    net.flush();
+    const auto intents=owner.take_routes();
+    require(intents.size()==1 && intents[0].peer==B && intents[0].kind==RouteKind::domino &&
+            observer.visible_loot().routes.front().value==0,"a request alone does not authorize a transition");
+    loot.routes.front().value=1;
+    owner.update_loot(loot);
+    net.flush();
+    auto& viewer=delegated?host:first;
+    require(viewer.visible_loot().routes.front().value==1 && observer.visible_loot().routes.front().value==1 &&
+            !observer.submit_route({First,7,0,1}),"one committed bridge state reaches both spectators");
+    for (std::uint8_t stage=1;stage<=4;++stage) {
+        loot.routes[1].value=stage;
+        owner.update_loot(loot);
+        net.flush();
+        require(viewer.visible_loot().routes.at(1).value==stage,"rock stages reach every viewer in order");
+    }
+    require(!observer.submit_route({First,8,4,3}),"door damage cannot roll back");
+}
+
+void named_checkpoint_during_join() {
+    for (bool admission_succeeds : {false, true}) {
+        Network net{};
+        auto& host = net.sessions[Host];
+        auto& guest = net.sessions[A];
+        auto here = sample(First);
+        here.campaign = Campaign::deep;
+        here.level = 1;
+        auto there = here;
+        there.map = Second;
+        there.level = 2;
+        const PlayerCheckpoint old{First, 1, Campaign::deep, here.pose};
+        auto stock = std::make_shared<PlayerStockCheckpoint>();
+        stock->money = 800;
+        PlayerCheckpoint chosen{Second, 2, Campaign::deep, there.pose, PlayerVitals{60, 30, 20},
+                                stock, PlayerLiveCheckpoint{}};
+        host.update(here, 0);
+        guest.reset(SessionRole::guest, A);
+        guest.on_peer_joined(Host);
+        host.on_peer_joined(A, old);
+        net.flush();
+        require(guest.take_restore() && !host.request_party_action(PartyAction::bring, A),
+                "admission is in progress and has no playable teleport target");
+        require(host.restore_peer(A, old) && host.restore_peer(A, chosen, true),
+                "the latest named checkpoint can replace a selection during admission");
+        host.update(here, 45000);
+        net.flush();
+        require(!guest.take_peer_restore() && host.take_peer_restore_results().empty(),
+                "the restore timeout does not run before the first visit");
+        guest.complete_restore(admission_succeeds);
+        guest.update(here, 45000);
+        net.flush();
+        const auto command = guest.take_peer_restore();
+        require(command && command->reload_world && command->checkpoint.map == Second &&
+                command->checkpoint.stock && command->checkpoint.stock->money == 800 &&
+                host.take_peer_restore_results().empty(), "an older admission result cannot displace the selected slot");
+        guest.complete_peer_restore(true);
+        guest.update(there, 45100);
+        net.flush();
+        const auto results = host.take_peer_restore_results();
+        require(results.size() == 1 && results.front().peer == A && results.front().restored &&
+                !guest.take_peer_restore(), "the named restore releases protection exactly once");
+        chosen.pose.x = 123;
+        require(guest.publish_save({SaveReason::departure, chosen}), "a restored guest can save on leaving");
+        net.flush();
+        host.on_peer_left(A);
+        const auto saved = host.take_saved_players();
+        require(!guest.departure_pending() && saved.contains(A) && saved.at(A).pose.x == 123 &&
+                saved.at(A).stock && saved.at(A).stock->money == 800, "the newer departure reaches the save queue");
+    }
+}
+
+void delegated_traversal_contacts() {
+    for (const std::string path : {"", "RopeAccess/A_Seeker_C_RopeAccess_Pickel_Attack_Ct",
+                                  "WallClimb/A_Seeker_C_WallClimb_Pickel_Atk_Ct"}) {
+        Network net{A, B};
+        auto& host = net.sessions[Host];
+        auto& owner = net.sessions[A];
+        auto& rider = net.sessions[B];
+        auto player = melee_player(1, true);
+        if (!path.empty()) {
+            auto swing = std::make_shared<ActionAnimation>(*player.action_animation);
+            swing->asset = "/Game/MadeInAbyss/Characters/Seeker/Animations/" + path + "." + path.substr(path.rfind('/') + 1);
+            player.action_animation = swing;
+        }
+        host.update(sample(Second), 0);
+        owner.update(sample(First), 0);
+        rider.update(player, 0);
+        net.flush();
+        owner.update_enemies({First, {{7, std::string(StockMothMesh), sample(First, 90).pose, {80,100}}}}, 0);
+        net.flush();
+        const EnemyHit hit{7, 1, std::array<std::int16_t,3>{75, 0, 0}};
+        if (!path.empty()) {
+            require(!rider.submit_enemy_hit(hit), "a traversal clip alone cannot authorize a climbing hit");
+            player.raid_traversal = true;
+            rider.update(player, 17);
+            net.flush();
+        }
+        require(rider.submit_enemy_hit(hit), "the viewer submits a measured contact");
+        net.flush();
+        const auto hits = owner.take_enemy_hits();
+        require(hits.size() == 1 && hits.front().peer == B && hits.front().traversal == player.raid_traversal &&
+                host.take_enemy_hits().empty(), "only the delegated simulator receives the correct attack type");
+    }
+}
+
+void host_raid_time_on_reentry() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& owner = net.sessions[A];
+    auto& viewer = net.sessions[B];
+    auto here = sample(First);
+    here.campaign = Campaign::deep;
+    here.level = 3;
+    here.health = PlayerHealth{50, 100};
+    auto away = here;
+    away.map = Second;
+    away.level = 4;
+    const auto tick = [&](std::uint64_t now, const LocalPlayer& location, float clock) {
+        auto sim = here;
+        sim.raid_clock = clock;
+        host.update(location, now);
+        owner.update(sim, now);
+        viewer.update(here, now);
+        owner.update_enemies({First, {}}, now);
+        net.flush();
+    };
+    tick(0, away, 0);
+    tick(100, here, 0);
+    for (unsigned second = 1; second <= 14; ++second)
+        tick(100 + 1000 * second, here, static_cast<float>(second));
+    tick(14900, here, 14.8f);
+    const auto before = visible(owner, Host);
+    require(before && before->raid_seconds == 14.8f, "the visiting host earns time on a guest-owned map");
+    tick(15000, away, 14.8f);
+    tick(16000, away, 15.8f);
+    tick(17000, away, 16.8f);
+    tick(17100, here, 16.8f);
+    const auto after = visible(owner, Host);
+    const auto other = visible(owner, B);
+    require(after && after->raid_seconds == before->raid_seconds && other && other->raid_seconds == 16.8f &&
+            owner.local_raid_seconds() == 16.8f, "the host keeps even the partial interval and earns nothing while away");
+    tick(18100, here, 17.8f);
+    tick(18200, away, 17.8f);
+    owner.update(away, 18300);
+    net.flush();
+    host.update(here, 18400);
+    net.flush();
+    const auto transferred = visible(viewer, Host);
+    require(viewer.local_enemy_owner() && transferred && transferred->raid_seconds == 15.f,
+            "a new simulator receives the lobby's confirmed intervals for the returning host");
+}
+
+void stock_map_stamps() {
+    Network net{A, B};
+    auto& host = net.sessions[Host];
+    auto& a = net.sessions[A];
+    auto& b = net.sessions[B];
+    host.update(sample(First), 0);
+    a.update(sample(First), 0);
+    b.update(sample(Second), 0);
+    net.flush();
+    const MapStamp safe{3, {1,2,3}, 3}, risk{8, {4,5,6}, 2}, treasure{8, {4,5,6}, 1};
+    StampBoard stored{};
+    stored[98] = safe;
+    a.seed_stamps(stored);
+    require(!a.stamps(), "guest save cannot seed the server atlas");
+    host.seed_stamps(stored);
+    host.update(sample(First), 1);
+    net.flush();
+    require(a.stamps() && b.stamps() && *a.stamps() == stored && *b.stamps() == stored,
+            "server atlas preserves sparse indices across maps");
+    require(a.edit_stamp({0,risk}) && b.edit_stamp({0,treasure}), "two users can choose a free index concurrently");
+    net.flush();
+    host.update(sample(First), 160);
+    net.flush();
+    require(a.stamps() && *a.stamps() == *b.stamps() && *a.stamps() == *host.stamps() &&
+            (*a.stamps())[98] == safe && (*a.stamps())[0].type && (*a.stamps())[1].type &&
+            (*a.stamps())[0] != (*a.stamps())[1], "simultaneous edits keep both symbols and earlier stamps");
+    require(!a.edit_stamp({0,safe,true}) && !b.edit_stamp({99,risk}) &&
+            !host.edit_stamp({3,{0,{1,2,3},1}}) && !host.edit_stamp({3,{3,{1,2,3},4}}) &&
+            !a.edit_stamp({3,{3,{1,2,std::numeric_limits<float>::infinity()},3}}), "invalid atlas edits rejected");
+    require(b.edit_stamp({98,safe,true}), "a player can remove the displayed marker");
+    net.flush();
+    host.update(sample(First), 320);
+    net.flush();
+    require(!(*a.stamps())[98].type && *a.stamps() == *b.stamps(), "removal is shared");
+    host.seed_stamps(stored);
+    require(!(*host.stamps())[98].type, "Retry cannot roll back a shared change");
+    const MapStamp first{8, {1,2,3}, 1}, second{8, {3,2,1}, 2};
+    require(a.edit_stamp({2,first}) && a.edit_stamp({3,second}), "one guest submits two edits before a host tick");
+    net.flush();
+    host.update(sample(First), 480);
+    net.flush();
+    require((*host.stamps())[2] == first && (*host.stamps())[3] == second && *a.stamps() == *host.stamps(),
+            "the shared board acknowledges the last serial in a burst");
+    require(host.edit_stamp({2,first,true}), "the host can remove a guest marker");
+    host.update(sample(First), 640);
+    net.flush();
+    require(!(*a.stamps())[2].type && *a.stamps() == *host.stamps(), "later host edits still reach the submitting guest");
+    for (std::uint8_t slot = 4; slot <= 12; ++slot) {
+        require(a.edit_stamp({slot, {8, {static_cast<float>(slot),9,6}, 1}}), "the guest can queue a burst of distinct markers");
+    }
+    net.flush();
+    host.update(sample(First), 800);
+    net.flush();
+    require((*a.stamps())[11].type && !(*a.stamps())[12].type && *a.stamps() == *host.stamps(),
+            "even the refused ninth edit is acknowledged with the current atlas");
+    a.on_peer_left(Host);
+    require(!a.stamps(), "a server's markers cannot transfer to the next lobby");
+}
+
 int main() {
+    named_checkpoint_during_join();
+    delegated_traversal_contacts();
+    host_raid_time_on_reentry();
+    stock_map_stamps();
+    shared_route_observers(false);
+    shared_route_observers(true);
+    player_gestures();
+    lobby_chat();
+    seasonal_hats();
     guard_survives_pending_baseline(Host);
     guard_survives_pending_baseline(A);
     guard_survives_pending_baseline(A, true);
@@ -7632,9 +9923,14 @@ int main() {
     mod_channel_transport();
     mod_channel_mailbox_backpressure();
     mod_channel_isolation();
+    stationary_head_turns();
+    shared_headlamps();
+    simulator_camera_offsets();
     visibility_and_movement();
     shares_stock_companions();
     streams_stock_companion_motion();
+    shares_native_supporter_stride();
+    transfers_supporter_recovery();
     sparse_companion_motion();
     shares_stock_companion_tools();
     shares_companion_appearance();
@@ -7642,14 +9938,19 @@ int main() {
     sends_a_prompt_stop();
     replicates_player_stride();
     replicates_retained_crawl_height();
+    shares_raid_traversal();
     sends_sixty_movement_updates_per_second();
     restores_last_playable_location();
     routes_party_teleports_and_slot_restores();
+    checkpoint_replaces_delegated_world();
+    checkpoint_during_defeat();
+    guest_swing_steering();
     recover_interrupted_restores();
     routes_host_heals();
     guards_admin_requests();
     routes_admin_actions();
     restores_guest_vitals();
+    personal_and_party_save_events();
     persists_player_checkpoint_details();
     replicates_outfit_once();
     replicates_held_items_and_actions();
@@ -7674,9 +9975,14 @@ int main() {
     large_enemy_roster();
     sparse_enemy_health(false);
     sparse_enemy_health(true);
+    shares_enemy_bursts(false);
+    shares_enemy_bursts(true);
+    living_enemy_fades(false);
+    living_enemy_fades(true);
     sparse_enemy_motion();
     vine_stopper_aim();
     stock_moth_material_variant();
+    shared_swimmer_scale();
     shared_enemies();
     shares_enemies_from_another_map();
     reclaims_guest_map_on_host_arrival(false);
@@ -7698,19 +10004,32 @@ int main() {
     checks_corpse_weeper_talon_contact();
     shares_corpse_weeper_carry(Host);
     shares_corpse_weeper_carry(A);
+    shares_corpse_weeper_carry(Host, true);
+    shares_corpse_weeper_carry(A, true);
     keeps_reg_flight_moving(Host);
     keeps_reg_flight_moving(A);
     shares_companion_carry(Host);
     shares_companion_carry(A);
     validates_melee_sample();
+    animated_contact_frame();
+    charge_release_contacts();
+    cable_registration();
     validates_enemy_hit_intents();
+    traversal_enemy_contacts();
+    group_swing_contacts();
+    splitjaw_party_contacts();
     routes_large_body_contacts();
+    ozen_invitation();
+    interferer_late_binding();
+    ozen_party_defeat();
     deep_ozen_challenge();
+    story_encounter_scope();
     routes_stock_pvp();
     times_party_threats();
     routes_party_pvp(Host, A, true);
     routes_party_pvp(A, Host, false);
     routes_party_pvp(A, B, false);
+    visiting_host_expires_one_shots();
     replicates_enemy_actions();
     replicates_audited_enemy_assets();
     replicates_enemy_presentation();
@@ -7724,12 +10043,17 @@ int main() {
     replicates_airborne_enemy_death();
     stinger_landing_orders_motion_and_actions();
     late_carcass_keeps_stock_variant();
+    resolves_enemy_resistance();
+    routes_guest_attack_slot(Host);
+    routes_guest_attack_slot(A);
     replicates_enemy_damage();
     bounds_enemy_damage_backlog();
     full_party_combat();
     routes_silkfang_trap();
     shares_hit_effects_with_observers();
     shares_loot_with_one_winner();
+    delegated_pickup_after_departure();
+    reconciles_interrupted_loot();
     shares_gather_survey_receipt();
     large_loot_window();
     each_guest_gets_nearby_loot();
@@ -7750,6 +10074,9 @@ int main() {
     retains_shared_loot_during_host_death();
     continues_interactions_after_death(false);
     continues_interactions_after_death(true);
+    replicates_ranged_flights();
+    replicates_shotgun_spread();
+    ranged_unequip_ordering();
     replicates_player_throws();
     replicates_stock_projectiles();
     requests_stock_spawns();

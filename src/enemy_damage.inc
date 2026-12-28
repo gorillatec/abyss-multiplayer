@@ -1,5 +1,6 @@
 /// Reads an enemy or spawner flag without assuming a native object offset.
 std::optional<bool> enemy_flag(UObject* object, const wchar_t* name) {
+    if (!usable(object)) return std::nullopt;
     const auto size = object->GetClassPrivate()->GetPropertiesSize();
     auto* flag = scalar(object, name, L"BoolProperty", 1, size);
     if (!flag) {
@@ -9,8 +10,19 @@ std::optional<bool> enemy_flag(UObject* object, const wchar_t* name) {
                   std::nullopt;
 }
 
-/// Limits direct stock damage to ordinary Blueprints using the audited native enemy base.
-bool ordinary_enemy_damage_target(AActor* enemy) {
+// The stock inattention test follows AIController and its own blackboard.
+// A valid board may have no current target. Never substitute PlayerActor.
+bool enemy_target_context(AActor* enemy, UObject* controller) {
+    auto* ai = object_field(enemy, L"AIController");
+    if (ai != controller) return false;
+    if (!ai) return !object_field(enemy, L"EnemyController"); // Stock also handles unpossessed enemies.
+    auto* board = object_field(ai, L"BlackboardComponent");
+    return ai->GetWorld() == enemy->GetWorld() && object_field(ai, L"Pawn") == enemy &&
+           object_field(ai, L"OwnerPawn") == enemy && board && board->GetOuterPrivate() == ai;
+}
+
+/// Ordinary damage and the checked guest weapon path require the native enemy base.
+bool ordinary_enemy_damage_target(AActor* enemy, bool allow_challenge = false) {
     auto* type = enemy->GetClassPrivate();
     if (!type->GetPathName().starts_with(L"/Game/MadeInAbyss/Enemies/") ||
         !enemy_flag(enemy, L"bCanBeDamaged").value_or(false) ||
@@ -25,6 +37,8 @@ bool ordinary_enemy_damage_target(AActor* enemy) {
                 return false;
             }
             auto* spawner = object_field(enemy, L"OwnerSpawner");
+            if (allow_challenge && spawner && enemy_flag(spawner,L"bEventBattle")==true)
+                return combat_story(enemy,enemy->GetWorld());
             return !spawner || (enemy_flag(spawner, L"bEventBattle") == false &&
                 (enemy_flag(spawner, L"bInvokeEvent") == false || verified_event_resident(enemy, spawner)));
         }
@@ -45,21 +59,22 @@ FProperty* enemy_hit_result(UFunction* call, const wchar_t* name, UScriptStruct*
     return property && static_cast<FStructProperty*>(property)->GetStruct().Get() == type ? property : nullptr;
 }
 
-/// Obtains an engine-owned weak identity without changing a stock actor's lifetime.
-FWeakObjectPtr enemy_identity(AActor* actor) {
+/// Ask Unreal to assign a weak serial to the actor or one of its primitive components.
+FWeakObjectPtr enemy_identity(AActor* actor, UObject* component = nullptr) {
     FWeakObjectPtr identity;
-    identity = actor;
-    if (identity.Get() == actor) {
+    auto* subject = component ? component : actor;
+    identity = subject;
+    if (identity.Get() == subject) {
         return identity;
     }
     auto* make = function(L"/Script/Engine.GameplayStatics:MakeHitResult", 17, 512, true);
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
-    auto* target = make ? scalar(make, L"HitActor", L"ObjectProperty", sizeof(UObject*), make->GetParmsSize()) : nullptr;
+    auto* target = make ? scalar(make, component ? L"HitComponent" : L"HitActor", L"ObjectProperty", sizeof(UObject*), make->GetParmsSize()) : nullptr;
     if (target && usable(library) && make->GetOuterPrivate() == library->GetClassPrivate()) {
         alignas(16) std::array<std::byte, 512> frame{};
-        *target->ContainerPtrToValuePtr<UObject*>(frame.data()) = actor;
+        *target->ContainerPtrToValuePtr<UObject*>(frame.data()) = subject;
         library->ProcessEvent(make, frame.data());
-        identity = actor;
+        identity = subject;
     }
     return identity;
 }
@@ -70,6 +85,8 @@ struct StockHitPoint {
     FName bone{}; // Set only by the owner's local physics query.
     UObject* shape{}; // Borrowed only for the synchronous host damage call.
     UClass* damage_type{};
+    bool scene_miss{}; // No eligible damage surface was touched. No gameplay callback ran.
+    bool blocked{}; // A real contact rejected by the stock weapon's Guard/Sleeping check.
 };
 
 // Only stock combat effects are transferable. Travel, curse, QTE and scripted throws have their own owners.
@@ -82,20 +99,28 @@ constexpr std::wstring_view ImpactKinds[]{
 static_assert(std::size(ImpactKinds) == EnemyImpact::KindCount);
 constexpr std::wstring_view ImpactPrefix = L"/Script/MadeInAbyss.MIADamageType_";
 
-EnemyImpact stock_enemy_impact(UFunction* event, void* frame) {
+std::uint8_t stock_impact_kind(UClass* type) {
+    if (!usable(type)) return 0;
+    const auto full = type->GetPathName();
+    const std::wstring_view name{full};
+    if (!name.starts_with(ImpactPrefix)) return 0;
+    const auto found = std::ranges::find(ImpactKinds, name.substr(ImpactPrefix.size()));
+    return found == std::end(ImpactKinds) ? 0 : static_cast<std::uint8_t>(found - ImpactKinds);
+}
+
+EnemyImpact stock_enemy_impact(UFunction* event, void* frame, bool* normal = nullptr) {
     EnemyImpact impact;
     const auto size = event->GetParmsSize();
+    UClass* type{};
     if (auto* field = scalar(event, L"DamageTypeClass", L"ClassProperty", sizeof(UClass*), size)) {
-        auto* type = *field->ContainerPtrToValuePtr<UClass*>(frame);
-        if (usable(type)) {
-            const auto full = type->GetPathName();
-            const std::wstring_view name{full};
-            if (name.starts_with(ImpactPrefix)) {
-                const auto found = std::ranges::find(ImpactKinds, name.substr(ImpactPrefix.size()));
-                if (found != std::end(ImpactKinds)) impact.kind = static_cast<std::uint8_t>(found - ImpactKinds);
-            }
-        }
+        type = *field->ContainerPtrToValuePtr<UClass*>(frame);
+    } else if (auto* object = scalar(event, L"DamageType", L"ObjectProperty", sizeof(UObject*), size)) {
+        // BP_OnPostTakeDamage carries the actual damage object, including projectile and area hits.
+        auto* damage = *object->ContainerPtrToValuePtr<UObject*>(frame);
+        if (usable(damage)) type = damage->GetClassPrivate();
     }
+    if (normal) *normal = usable(type) && type == find(L"/Script/MadeInAbyss.MIADamageType_Normal");
+    impact.kind = stock_impact_kind(type);
     auto* field = scalar(event, L"HitFromDirection", L"StructProperty", 3 * sizeof(float), size);
     if (field && static_cast<FStructProperty*>(field)->GetStruct().Get() == find(L"/Script/CoreUObject.Vector")) {
         const auto* v = field->ContainerPtrToValuePtr<float>(frame);
@@ -106,6 +131,29 @@ EnemyImpact stock_enemy_impact(UFunction* event, void* frame) {
         }
     }
     return impact;
+}
+
+// OnHitCollisionOverlap calls GetDamageType before EventSendDamage. For an
+// unpossessed proxy the engine returns Normal before either resistance roll.
+// Keep the original slot, never the actor's possibly newer attack on delivery.
+EnemyImpact direct_enemy_impact(AActor* enemy, UFunction* event, void* frame) {
+    bool normal{};
+    auto impact = stock_enemy_impact(event, frame, &normal);
+    if (!normal || enemy->GetFunctionByNameInChain(L"EventSendDamage") != event) return impact;
+    const AnimRow row{enemy->GetClassPrivate(), enemy};
+    const auto species = animation_field<std::int32_t>(row, L"EnemyId", L"IntProperty").value_or(0);
+    const auto slot = animation_field<std::int32_t>(row, L"AttackID", L"IntProperty").value_or(0);
+    if (species < 1000 || species > 1999 || slot < 1 || slot > 8) return impact;
+    auto monster = species;
+    if (auto* owner = object_field(enemy, L"OwnerSpawner")) {
+        const auto status = animation_field<std::int32_t>({owner->GetClassPrivate(), owner}, L"StatusID", L"IntProperty");
+        if (!status || *status > 1999) return impact;
+        if (*status > 0) monster = *status;
+    }
+    auto candidate = impact;
+    candidate.attack = static_cast<std::uint8_t>(slot);
+    candidate.monster = static_cast<std::uint16_t>(monster);
+    return candidate.valid() && candidate.matches_attack(static_cast<std::uint16_t>(species)) ? candidate : impact;
 }
 
 /// Applies an admitted hit through the game's stock point-damage path.
@@ -246,6 +294,108 @@ float croaker_landing_damage(AActor* enemy, UFunction* event, void* frame) {
         !(std::abs(vector[0]) < 0.01f && std::abs(vector[1]) < 0.01f && std::abs(vector[2] + 1.f) < 0.01f)) return 0;
     const float value = *damage->ContainerPtrToValuePtr<float>(frame);
     return value > 0 && value <= 1000.f ? value : 0;
+}
+
+template<class Read>
+auto read_stock_row(const wchar_t*, const wchar_t*, std::int32_t, Read read) -> decltype(read(AnimRow{}));
+
+// A different lottery or a suppressed spawn can leave no native resident here.
+// Read this player's current accessories, including both effects on each one.
+using GuestResistances = std::array<float, 7>; // EAccEffectKind through AEK_R_LegInjury
+std::optional<std::uint8_t> stock_effect_enum(AnimRow row, const wchar_t* name) {
+    const auto value = animation_field<std::uint8_t>(row, name, L"EnumProperty");
+    return value ? value : animation_field<std::uint8_t>(row, name, L"ByteProperty");
+}
+
+std::optional<GuestResistances> guest_resistances(UObject* status) {
+    const auto attr = menu_ui::struct_storage(status->GetClassPrivate(), status, status->GetClassPrivate()->GetPropertiesSize(),
+        L"Attribute", L"/Script/MadeInAbyss.MIACharacterAttribute");
+    if (!attr.type) return {};
+    const auto gear = menu_ui::struct_storage(attr.type, attr.data, attr.type->GetStructureSize(),
+        L"EquipCostume", L"/Script/MadeInAbyss.MIAEquipCostume");
+    if (!gear.type) return {};
+    auto* field = scalar(gear.type, L"Accessories", L"ArrayProperty", sizeof(FScriptArray), gear.type->GetStructureSize());
+    if (!field) return {};
+    const auto* list = field->ContainerPtrToValuePtr<FScriptArray>(gear.data);
+    GuestResistances resistance{};
+    if (!list->Num()) return resistance;
+    if (list->Num() < 0 || list->Num() > list->Max()) return {};
+    std::array<std::int32_t, 32> ids{};
+    const auto equipped = animation_rows({gear.type,gear.data}, L"Accessories", L"/Script/MadeInAbyss.MIAAccessoryEquipInfo", 32);
+    if (equipped.count != list->Num()) return {};
+    for (int i=0; i<equipped.count; ++i) {
+        const auto id = animation_field<std::int32_t>(equipped.row(i), L"ID", L"IntProperty");
+        if (!id) return {};
+        ids[i] = *id;
+    }
+    for (const auto id : ids) {
+        if (id <= 0) continue;
+        const bool ok = read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAAccessoryEffect",
+            L"/Script/MadeInAbyss.MIAAccessoryEffect", id, [&](AnimRow row) {
+                for (const bool second : {false,true}) {
+                    const auto kind = stock_effect_enum(row, second ? L"Effect2" : L"Effect");
+                    const auto value = animation_field<float>(row, second ? L"Value2" : L"Value", L"FloatProperty");
+                    if (!kind || !value || !std::isfinite(*value)) return false;
+                    if (*kind && *kind < resistance.size()) resistance[*kind] += *value;
+                }
+                return true;
+            });
+        if (!ok) return {};
+    }
+    return resistance;
+}
+
+// Steam 10136809 GetDamageType and MIABattleRecovery::Inflict use independent
+// rolls. Only abnormal states have a minimum 1% chance after resistance.
+std::uint8_t guest_table_kind(UObject* status, const EnemyImpact& hit) {
+    return read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAMonsterInfomation",
+        L"/Script/MadeInAbyss.MIAMonsterInfomation", hit.monster, [&](AnimRow row) -> std::uint8_t {
+            const auto attacks = animation_rows(row, L"AttackInfomations", L"/Script/MadeInAbyss.MIAMonsterAttackInfomation", 8);
+            if (!hit.attack || hit.attack > attacks.count) return 0;
+            const auto attack = attacks.row(hit.attack - 1);
+            const auto site = stock_effect_enum(attack, L"FractureSite");
+            const auto state = stock_effect_enum(attack, L"AbnormalState");
+            const auto injury = animation_field<float>(attack, L"FractureProbability", L"FloatProperty");
+            const auto effect = animation_field<float>(attack, L"OccurAbnormal", L"FloatProperty");
+            if (!site || *site > 2 || !state || *state > 4 || (!*site && !*state) ||
+                !injury || !effect || !std::isfinite(*injury) || !std::isfinite(*effect)) return 0;
+            const auto resistance = guest_resistances(status);
+            if (!resistance) return 0;
+            auto* lib = find(L"/Script/Engine.Default__KismetMathLibrary");
+            auto* random = function(L"/Script/Engine.KismetMathLibrary:RandomInteger", 2, 8, true);
+            if (!usable(lib) || !random || random->GetOuterPrivate() != lib->GetClassPrivate()) return 0;
+            auto* max = scalar(random, L"Max", L"IntProperty", 4, random->GetParmsSize());
+            auto* result = scalar(random, L"ReturnValue", L"IntProperty", 4, random->GetParmsSize());
+            if (!max || !result) return 0;
+            const auto roll = [&] {
+                alignas(8) std::array<std::byte,8> args{};
+                *max->ContainerPtrToValuePtr<std::int32_t>(args.data()) = 100;
+                lib->ProcessEvent(random,args.data());
+                return *result->ContainerPtrToValuePtr<std::int32_t>(args.data());
+            };
+            return stock_attack_kind(*site, *injury, *state, *effect, *resistance, roll);
+        });
+}
+
+// Never call enemy methods on the visual mesh or temporarily switch player zero.
+// A delegated sender must have a corroborating native enemy in this world.
+std::uint8_t guest_damage_kind(AActor* player, AActor* resident, const EnemyImpact& hit, bool delegated) {
+    auto* status = status_manager(player);
+    if (!status || !hit.attack || !hit.valid() || object_field(local_player_controller(player), L"Pawn") != player) return 0;
+    if (!resident) return delegated ? 0 : guest_table_kind(status,hit);
+    auto* call = function(L"/Script/MadeInAbyss.MIAEnemyBase:GetDamageType", 3, 32);
+    if (!call || !usable(resident) || resident->GetWorld() != player->GetWorld() ||
+        !resident->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return 0;
+    const auto size = call->GetParmsSize();
+    auto* slot = scalar(call,L"InAttackID",L"IntProperty",4,size);
+    auto* target = scalar(call,L"Target",L"ObjectProperty",sizeof(UObject*),size);
+    auto* result = scalar(call,L"ReturnValue",L"ClassProperty",sizeof(UClass*),size);
+    if (!slot || !target || !result) return 0;
+    alignas(16) std::array<std::byte,32> args{};
+    *slot->ContainerPtrToValuePtr<std::int32_t>(args.data()) = hit.attack;
+    *target->ContainerPtrToValuePtr<UObject*>(args.data()) = player;
+    resident->ProcessEvent(call,args.data());
+    return stock_impact_kind(*result->ContainerPtrToValuePtr<UClass*>(args.data()));
 }
 
 /// The stock generic damage path handles a valid hit even if its visual source retired before arrival.

@@ -10,6 +10,7 @@ class SharedLootDisplay {
         LootBodyTransform placement; // Last successfully applied stock visual transform.
         LootKind kind; // Keeps a stock fading mesh alive only through its authored tail.
         std::uint16_t corpse_skin{};
+        CorpseSurface surface{};
         RemoteEffectSlot sparkle; // The looping stock marker belongs to the available pickup replica.
         std::optional<GatherSparkle> gather_sparkle{}; // Last authenticated marker setup for a mesh-backed plant.
         ULONGLONG sparkle_attempt{}; // Retry sparingly if the stock Blueprint class has not streamed in yet.
@@ -205,16 +206,47 @@ class SharedLootDisplay {
 
 public:
     /// The same host row can be a newly killed enemy or a body loaded on rejoin.
-    bool touches_carcass(UWorld* world, const LootVisual& item, const EnemyMirror& enemies,
-                         std::span<UObject* const> contacts) const {
-        if (contacts.empty()) return false;
+    AActor* carcass_actor(UWorld* world, const LootVisual& item, const EnemyMirror& enemies) const {
         auto* actor = item.enemy ? enemies.visual_enemy(item.enemy, world) : nullptr;
         if (!actor) {
             const auto found = display_.find(item.id);
-            if (found == display_.end() || found->second.kind != LootKind::corpse) return false;
+            if (found == display_.end() || found->second.kind != LootKind::corpse) return nullptr;
             actor = static_cast<AActor*>(found->second.actor.Get());
         }
-        return SharedLootNative::stock_corpse_reachable(actor, contacts);
+        return usable(actor) && actor->GetWorld() == world ? actor : nullptr;
+    }
+
+    // Only offer a turn when the normal forward interaction missed. The nearest
+    // physical surface can be a tail or wing far from the gimmick's origin.
+    std::uint32_t facing_carcass(AActor* player, UWorld* world, const LootView& view,
+                                 const EnemyMirror& enemies, Pose& facing) const {
+        const std::array<float,3> origin{facing.x, facing.y, facing.z - 35.f};
+        float best = std::hypot(90.f, 40.f, 50.f); // Furthest corner of the stock box.
+        std::uint32_t selected{};
+        for (const auto& item : view.items) {
+            if (item.kind != LootKind::corpse || item.fade_ms || !valid_loot_reach(item.reach)) continue;
+            const auto& offset = item.reach.offset;
+            const float x = item.pose.x + offset[0] - origin[0], y = item.pose.y + offset[1] - origin[1];
+            if (std::hypot(x,y) > item.reach.radius + best ||
+                std::abs(item.pose.z + offset[2] - origin[2]) > item.reach.half_height + 50.f) continue;
+            auto* actor = carcass_actor(world, item, enemies);
+            if (!actor) continue;
+            auto* mesh = object_field(actor, L"SkeletalMeshComponent");
+            if (!mesh) mesh = object_field(actor, L"Mesh");
+            const auto surface = nearest_stock_body(mesh, origin, best);
+            if (!surface) continue;
+            float dx = surface->point[0] - origin[0], dy = surface->point[1] - origin[1];
+            const float distance = std::hypot(dx, dy, surface->point[2] - origin[2]);
+            if (std::hypot(dx,dy) < 1.f) { dx = x; dy = y; }
+            Pose turn = facing;
+            turn.yaw = std::atan2(dy, dx) / DegreesToRadians;
+            if (!close_to_loot(turn,item) || !SharedLootNative::stock_corpse_reachable(
+                    actor, SharedLootNative::carcass_contacts(player,turn))) continue;
+            selected = item.id;
+            best = distance;
+            facing.yaw = turn.yaw;
+        }
+        return selected;
     }
 
     /// Reconciles display-only loot actors with the authoritative same-map roster.
@@ -250,6 +282,11 @@ public:
                 if (carve_loot(entry->second.kind)) {
                     const bool corpse = entry->second.kind == LootKind::corpse;
                     if (corpse && (!item || item->fade_ms) && actor->GetActorEnableCollision()) actor->SetActorEnableCollision(false);
+                    if (corpse && item && !item->fade_ms && item->surface!=entry->second.surface) {
+                        auto* body=object_field(actor,L"SkeletalMeshComponent");
+                        EnemyMirror::bind_carcass(actor,body,object_field(body,L"SkeletalMesh"),item->surface);
+                        entry->second.surface=item->surface;
+                    }
                     death.update(actor, now, item ? item->fade_ms : 0, corpse && item && !item->fade_ms, log,
                                  corpse ? MaxCorpseFadeMs : MaxFishFadeMs);
                 }
@@ -325,7 +362,8 @@ public:
         if (auto* actor = spawn(world, *nearest_source); usable(actor)) {
             const auto identity = enemy_identity(actor);
             if (identity.Get() == actor) {
-                Display visual{identity, {}, visual_pose(*nearest_source), nearest_source->kind, nearest_source->corpse_skin};
+                Display visual{identity, {}, visual_pose(*nearest_source), nearest_source->kind, nearest_source->corpse_skin,
+                               nearest_source->surface};
                 if (nearest_source->kind == LootKind::corpse) visual.death.update(actor, now, 0, true, log);
                 show_pickup_sparkle(actor, visual, *nearest_source, now);
                 display_.emplace(nearest_source->id, std::move(visual));
@@ -529,6 +567,23 @@ private:
         return true;
     }
 
+    // Both legacy mining point Blueprints give their half-scale rock MIA_WorldStatic.
+    // The local duplicate is suppressed, so the displayed rock must answer the
+    // rider's native sweeps. Never restore the separate interaction sphere.
+    static void ore_collision(AActor* actor, UObject* mesh) {
+        using Collision = RemotePlayerCollision;
+        static const FName profile(L"MIA_WorldStatic", FNAME_Find);
+        auto* call = function(L"/Script/Engine.PrimitiveComponent:SetCollisionProfileName", 2, 16);
+        if (!call || !mesh->IsA(static_cast<UClass*>(call->GetOuterPrivate())) || profile == FName{}) return;
+        auto* name = scalar(call, L"InCollisionProfileName", L"NameProperty", sizeof(FName), call->GetParmsSize());
+        if (!name || !scalar(call, L"bUpdateOverlaps", L"BoolProperty", 1, call->GetParmsSize())) return;
+        alignas(16) std::array<std::byte,16> frame{};
+        *name->ContainerPtrToValuePtr<FName>(frame.data()) = profile;
+        mesh->ProcessEvent(call, frame.data());
+        if (Collision::set_enum(mesh, L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled", L"NewType", Collision::QueryOnly) &&
+            Collision::player_response(mesh) == Collision::Block) actor->SetActorEnableCollision(true);
+    }
+
     /// Uses a stock mesh or a stock collection marker on an inert actor.
     static AActor* spawn(UWorld* world, const LootVisual& item) {
         const bool marker = item.kind == LootKind::gather_marker;
@@ -551,9 +606,10 @@ private:
         if (ready && item.body) ready = place(actor, placement);
         if (ready && item.kind == LootKind::corpse) {
             ready = apply_enemy_materials(component, item.mesh, item.corpse_skin) && corpse_pose(component, mesh, item);
-            if (ready) EnemyMirror::bind_carcass(actor, component, mesh);
+            if (ready) EnemyMirror::bind_carcass(actor, component, mesh, item.surface);
         } else if (ready && item.kind == LootKind::ore) {
             ready = set_visual_scale(component, 0.5f);
+            if (ready) ore_collision(actor, component);
         }
         if (ready && renew(actor)) return actor;
         actor->K2_DestroyActor();
@@ -599,10 +655,9 @@ public:
     /// Uses the actual stock action event, before the controller clears its one-frame input state.
     std::uint32_t activation(UObject* receiver, UFunction* event) const {
         if (!item_ || !receiver || !event || owner_.Get() != receiver) return 0;
-        static const FName left_face(L"OnPressedRL", FNAME_Add);
-        static const FName top_face(L"OnPressedRU", FNAME_Add);
-        const auto action = event->GetNamePrivate();
-        return action == left_face || action == top_face ? item_ : 0;
+        // Show uses Activate. OK and RU dispatch AltAction and SpAction respectively.
+        static const FName activate(L"OnPressedRL", FNAME_Add);
+        return event->GetNamePrivate() == activate && opened(action_help(receiver)).value_or(false) ? item_ : 0;
     }
 
     /// A stock system can replace our prompt without our cleanup hiding its message.
@@ -671,7 +726,8 @@ private:
             carve_loot(kind) ? L"Dismantle" : gather_loot(kind) ? L"Gather" : L"Pick up";
         const FString name{prompt};
         alignas(16) std::array<std::byte, 48> conversion{};
-        alignas(16) std::array<std::byte, 48> frame{}; // Zero is stock EGimmickInput::Activate.
+        alignas(16) std::array<std::byte, 48> frame{};
+        *activate->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 0; // EGimmickInput::Activate.
         input->InitializeValue_InContainer(conversion.data());
         text->InitializeValue_InContainer(conversion.data());
         label->InitializeValue_InContainer(frame.data());
@@ -712,20 +768,51 @@ std::optional<bool> important_loot_present(AActor* player, std::uint32_t item) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-/// Reads the native quantity so failed or partial grants cannot be credited twice.
+/// An interface is not a superclass. Require the concrete native implementation before dispatch.
+UFunction* native_interface_method(UObject* component, const wchar_t* interface_path,
+                                   const wchar_t* path, unsigned count, std::size_t capacity) {
+    if (!usable(component) || !UClass::MemberOffsets.contains(L"Interfaces")) return nullptr;
+    auto* call = function(path, count, capacity);
+    auto* owner = call ? static_cast<UClass*>(call->GetOuterPrivate()) : nullptr;
+    if (!usable(owner) || owner != find(interface_path) ||
+        !owner->HasAnyClassFlags(CLASS_Interface)) return nullptr;
+    for (auto* type = component->GetClassPrivate(); usable(type); type = type->GetSuperClass()) {
+        for (const auto& entry : type->GetInterfaces()) {
+            if (entry.Class != owner) continue;
+            if (entry.bImplementedByK2 || entry.PointerOffset <= 0 ||
+                component->GetFunctionByNameInChain(call->GetNamePrivate()) != call) return nullptr;
+            return call;
+        }
+    }
+    return nullptr;
+}
+
+UFunction* stock_backpack_method(AActor* player, UObject* component, const wchar_t* path, unsigned count, std::size_t capacity) {
+    if (!usable(player) || !usable(component) || component->GetOuterPrivate() != player ||
+        !player->GetWorld() || component->GetWorld() != player->GetWorld() ||
+        component->GetClassPrivate() != find(L"/Script/MadeInAbyss.MIABackPackComponent")) return nullptr;
+    return native_interface_method(component, L"/Script/MadeInAbyss.MIABagInterface", path, count, capacity);
+}
+
+/// Mining and grant receipts need the full count, including the copy assigned to an equipment slot.
 std::optional<std::int32_t> stock_item_quantity(AActor* player, std::uint32_t item, bool important) {
+    if (!usable(player) || !item || item > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) return std::nullopt;
     if (important) {
         const auto owned = important_loot_present(player, item);
         return owned ? std::optional<std::int32_t>(*owned ? 1 : 0) : std::nullopt;
     }
-    auto* call = function(L"/Script/MadeInAbyss.MIAPlayerBase:GetHasItemIdNum", 2, 8);
-    auto* id = call ? scalar(call, L"ItemId", L"IntProperty", 4, call->GetParmsSize()) : nullptr;
+    auto* backpack = object_field(player, L"BackpackComponent");
+    auto* call = stock_backpack_method(player, backpack, L"/Script/MadeInAbyss.MIABagInterface:GetHaveItemNum", 2, 8);
+    auto* id = call ? scalar(call, L"ID", L"IntProperty", 4, call->GetParmsSize()) : nullptr;
     auto* result = call ? scalar(call, L"ReturnValue", L"IntProperty", 4, call->GetParmsSize()) : nullptr;
-    if (!id || !result || !player->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return std::nullopt;
+    if (!id || !result || id->GetOffset_Internal() != 0 || result->GetOffset_Internal() != 4) return std::nullopt;
     alignas(16) std::array<std::byte, 8> frame{};
-    *id->ContainerPtrToValuePtr<std::uint32_t>(frame.data()) = item;
-    player->ProcessEvent(call, frame.data());
-    return std::max(0, *result->ContainerPtrToValuePtr<std::int32_t>(frame.data()));
+    *id->ContainerPtrToValuePtr<std::int32_t>(frame.data()) = static_cast<std::int32_t>(item);
+    auto* quantity = result->ContainerPtrToValuePtr<std::int32_t>(frame.data());
+    *quantity = -1; // A missing return must not look like an empty bag.
+    backpack->ProcessEvent(call, frame.data());
+    if (*quantity < 0) return std::nullopt;
+    return *quantity;
 }
 
 /// Distinguishes confirmed inventory writes from a pending or unreadable result.
@@ -746,8 +833,16 @@ void show_stock_loot_receipt(AActor* player, std::uint32_t item) {
     controller->ProcessEvent(call, frame.data());
 }
 
-/// Applies the verified stock list to the locally possessed player, retaining items until they fit.
+/// Apply a pickup to the possessed pawn and retain only measured shortfalls after a write.
 StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::Log log) {
+    auto* controller = object_field(player, L"Controller");
+    auto* backpack = object_field(player, L"BackpackComponent");
+    if (!controller || !backpack || !locally_controlled(controller)) return StockLootResult::waiting;
+    const auto same_recipient = [&] {
+        return object_field(controller, L"Pawn") == player && object_field(player, L"Controller") == controller &&
+               object_field(player, L"BackpackComponent") == backpack;
+    };
+    if (!same_recipient()) return StockLootResult::waiting;
     auto* check = function(L"/Script/MadeInAbyss.MIAPlayerBase:CanAddItems", 2, 32);
     auto* add = function(L"/Script/MadeInAbyss.MIAPlayerBase:AddItems", 1, 32);
     auto* type = static_cast<UScriptStruct*>(find(L"/Script/MadeInAbyss.MIAItem"));
@@ -784,20 +879,28 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
     struct ItemReadback {
         std::int32_t quantity{};
         bool important{};
+        std::uint32_t requested{};
+        bool ambiguous{};
     };
     std::unordered_map<std::uint32_t, ItemReadback> before; // Duplicate stock rows share one quantity check.
     for (const auto& item : grant.items) {
         if (const auto earlier = before.find(item.item); earlier != before.end()) {
             if (earlier->second.important) return StockLootResult::unverified;
+            earlier->second.requested += item.amount;
             continue;
         }
+        // IsImportantItem(false) also covers unknown IDs. Validate the incoming row
+        // before asking the native item constructor to resolve its durability.
+        if (!read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
+            L"/Script/MadeInAbyss.MIAItemInfomation", static_cast<std::int32_t>(item.item),
+            [](AnimRow) { return true; })) return StockLootResult::unverified;
         const auto important = SharedLootNative::important_item(static_cast<std::int32_t>(item.item));
         if (!important) return StockLootResult::waiting;
         if (grant.survey && (*important || grant.items.size() != 1)) return StockLootResult::unverified;
         if (*important && item.amount != 1) return StockLootResult::unverified;
         const auto quantity = stock_item_quantity(player, item.item, *important);
         if (!quantity) return StockLootResult::waiting;
-        before.emplace(item.item, ItemReadback{*quantity, *important});
+        before.emplace(item.item, ItemReadback{*quantity, *important, item.amount});
     }
     std::erase_if(grant.items, [&](const LootStack& row) {
         const auto& owned = before.at(row.item);
@@ -819,17 +922,23 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
         auto* entry = static_cast<std::byte*>(list->GetData()) + index * stride;
         std::memcpy(entry, item_result->ContainerPtrToValuePtr<void>(native.data()), stride);
     }
+    if (!same_recipient()) return StockLootResult::waiting;
+    // CanAddItems checks the player and item list. Only the quantity change proves delivery.
     player->ProcessEvent(check, frame.data());
-    if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data())) return StockLootResult::waiting;
-    player->ProcessEvent(add, frame.data());
+    if (!static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data()) ||
+        !same_recipient()) return StockLootResult::waiting;
+    player->ProcessEvent(add, frame.data()); // Stock AddItems also sets acquisition flags for both bags.
+    if (!same_recipient()) return StockLootResult::unverified;
     bool verified = true; // An unreadable write must never be credited or blindly replayed.
     for (auto& [item, receipt] : before) {
         auto& quantity = receipt.quantity;
         if (receipt.important && quantity != 0) continue; // Already-owned entries were removed from the native batch.
         const auto current = stock_item_quantity(player, item, receipt.important);
-        if (!current) {
+        // A concurrent removal or an unexpectedly large gain makes the amount attributable
+        // to this grant unknowable. Replaying the full stack could award it twice.
+        if (!current || *current < quantity || static_cast<std::uint32_t>(*current - quantity) > receipt.requested) {
             verified = false;
-            quantity = 0;
+            receipt.ambiguous = true;
             continue;
         }
         if (*current > quantity) {
@@ -837,8 +946,8 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
                 verified &= SharedLootNative::gather_survey_receipt(player, true);
                 grant.survey = false; // A backpack retry cannot count the same stock node again.
             }
-            SharedLootNative::apply_quest_receipt(player, item);
             show_stock_loot_receipt(player, item);
+            if (!same_recipient()) return StockLootResult::unverified;
             if (log) {
                 char line[100];
                 std::snprintf(line, sizeof(line), "Guest verified shared item %u quantity %d -> %d.", item, quantity, *current);
@@ -847,13 +956,19 @@ StockLootResult apply_stock_loot(AActor* player, LootGrant& grant, GameBridge::L
         }
         quantity = std::max(0, *current - quantity);
     }
-    if (!verified) return StockLootResult::unverified;
     for (auto& item : grant.items) {
-        auto& granted = before.at(item.item).quantity;
+        auto& receipt = before.at(item.item);
+        // Never replay an ambiguous write. Other IDs can still have a known shortfall.
+        if (receipt.ambiguous) { item.amount = 0; continue; }
+        auto& granted = receipt.quantity;
         const auto amount = std::min(item.amount, static_cast<std::uint32_t>(granted));
         item.amount -= amount;
         granted -= static_cast<std::int32_t>(amount);
     }
     std::erase_if(grant.items, [](const LootStack& item) { return item.amount == 0; });
+    if (!verified) {
+        if (grant.items.empty()) return StockLootResult::unverified;
+        if (log) log("Shared pickup partly unverified. Retrying only measured shortfalls.");
+    }
     return grant.items.empty() ? StockLootResult::granted : StockLootResult::waiting;
 }

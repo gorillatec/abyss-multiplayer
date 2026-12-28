@@ -5,7 +5,28 @@ struct StockProjectileVisual {
     std::string_view flight, impact, vanish;
 };
 
+// BP_1290Bullet7 starts all three Cascade systems together. Its timelines run hit checks only.
+struct LightEaterRingLayer {
+    const wchar_t* component;
+    std::string_view asset;
+    float height;
+};
+constexpr LightEaterRingLayer LightEaterRing[] = {
+    {L"ParticleSystem1", "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Attack7_01.PS_Ene1290_Attack7_01", 80.f},
+    {L"ParticleSystem2", "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Attack7_02.PS_Ene1290_Attack7_02", 170.f},
+    {L"ParticleSystem3", "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Attack7_03.PS_Ene1290_Attack7_03", 135.f}
+};
+
 constexpr StockProjectileVisual StockProjectileVisuals[] = {
+    {StockProjectileKind::light_eater_spread,
+     L"/Game/MadeInAbyss/Enemies/1290Kujaku/AI/BP_1290Bullet1.BP_1290Bullet1_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Attack_5_6.PS_Ene1290_Attack_5_6", {}, {}},
+    {StockProjectileKind::light_eater_homing,
+     L"/Game/MadeInAbyss/Enemies/1290Kujaku/AI/BP_1290Bullet2.BP_1290Bullet2_C",
+     "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Attack1.PS_Ene1290_Attack1", {}, {}},
+    {StockProjectileKind::light_eater_ring,
+     L"/Game/MadeInAbyss/Enemies/1290Kujaku/AI/BP_1290Bullet7.BP_1290Bullet7_C",
+     LightEaterRing[0].asset, {}, {}},
     {StockProjectileKind::inbyo_throw,
      L"/Game/MadeInAbyss/Enemies/1080Inbyou/AI/BP_1080_Bullet.BP_1080_Bullet_C",
      "/Game/MadeInAbyss/Effects/Enemy/1080/PS_Ene1080_Throw.PS_Ene1080_Throw", {}, {}},
@@ -56,9 +77,9 @@ class EnemyProjectileCapture {
     struct Record {
         FWeakObjectPtr actor; // Weak identity detects real actor destruction and prevents slot reuse.
         StockProjectileKind kind{}; // Selects the exact native observation and display.
-        ULONGLONG observed{}; // Receipt time from the bridge's monotonic clock.
+        ULONGLONG observed{}; // Receipt time, then the latest homing sample time.
         ULONGLONG expires{}; // Safety deadline for an actor whose stock end event was missed.
-        std::optional<StockProjectileSpawn> launch; // Held until the next host pump publishes the launch.
+        std::optional<StockProjectileSpawn> launch; // Native launch ID and most recently published motion.
         std::optional<StockProjectileStop> end; // Exact stock phase, captured before native actor destruction completes.
         std::array<float, 3> position{}; // Last known world position for quiet cleanup.
     };
@@ -73,6 +94,13 @@ class EnemyProjectileCapture {
         auto* instigator = object_field(actor, L"Instigator");
         if (!owner || (instigator && owner != instigator)) return false;
         const auto type = owner->GetClassPrivate()->GetPathName();
+        if (kind == StockProjectileKind::light_eater_spread || kind == StockProjectileKind::light_eater_homing ||
+            kind == StockProjectileKind::light_eater_ring) {
+            // SpawnProjectile supplies Owner. Both direct deferred spawns also set Instigator.
+            return type == L"/Game/MadeInAbyss/Enemies/1290Kujaku/AI/BP_1290Kujaku.BP_1290Kujaku_C" &&
+                   (kind == StockProjectileKind::light_eater_spread || instigator == owner) &&
+                   ordinary_enemy(static_cast<AActor*>(owner), world) && enemy_has_no_qte(static_cast<AActor*>(owner));
+        }
         if (kind == StockProjectileKind::croaker_bubble) {
             return type.starts_with(L"/Game/MadeInAbyss/Enemies/1190Frog/AI/") &&
                    ordinary_enemy(static_cast<AActor*>(owner), world) && enemy_has_no_qte(static_cast<AActor*>(owner));
@@ -103,8 +131,8 @@ class EnemyProjectileCapture {
     }
 
     /// Identifies the exact native effect component before borrowing its world transform.
-    static UObject* effect_component(UObject* actor, std::string_view expected) {
-        auto* component = object_field(actor, L"ParticleSystem");
+    static UObject* effect_component(UObject* actor, std::string_view expected, const wchar_t* field = L"ParticleSystem") {
+        auto* component = object_field(actor, field);
         auto* type = static_cast<UClass*>(find(L"/Script/Engine.ParticleSystemComponent"));
         auto* asset = object_field(component, L"Template");
         if (!usable(type) || !component || !component->IsA(type) || !asset) return nullptr;
@@ -129,8 +157,10 @@ class EnemyProjectileCapture {
         const auto motion = AnimRow{movement->GetClassPrivate(), movement};
         const auto gravity = animation_field<float>(motion, L"ProjectileGravityScale", L"FloatProperty");
         const auto velocity = animation_field<std::array<float, 3>>(motion, L"Velocity", L"StructProperty");
-        const bool arc = kind == StockProjectileKind::inbyo_throw;
-        if (!gravity || *gravity != (arc ? 1.0f : 0.0f) || !velocity) return std::nullopt;
+        const bool inbyo = kind == StockProjectileKind::inbyo_throw;
+        const bool spread = kind == StockProjectileKind::light_eater_spread;
+        const bool homing = kind == StockProjectileKind::light_eater_homing;
+        if (!gravity || *gravity != (inbyo ? 1.0f : spread ? 0.1f : 0.0f) || !velocity) return std::nullopt;
         const auto speed = std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]);
         if (!std::isfinite(speed) || speed <= 0.0f) return std::nullopt;
 
@@ -147,21 +177,26 @@ class EnemyProjectileCapture {
         if (!duration || !elapsed || !range || !origin || !emitter ||
             !components(emitter, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", point) ||
             !std::isfinite(*duration) ||
-            !std::isfinite(*elapsed) || !std::isfinite(*range) || *elapsed < 0.0f || *range <= 0.0f) return std::nullopt;
+            !std::isfinite(*elapsed) || !std::isfinite(*range) || *elapsed < 0.0f ||
+            (homing ? *range != 0.0f : *range <= 0.0f)) return std::nullopt;
         const auto location = actor_pose(actor);
         const auto traveled = std::hypot(location.x - (*origin)[0], location.y - (*origin)[1], location.z - (*origin)[2]);
-        if (!std::isfinite(traveled) || traveled >= *range) return std::nullopt;
+        if (!std::isfinite(traveled) || (*range > 0.f && traveled >= *range)) return std::nullopt;
         float gravity_z = 0.f;
         float seconds = *duration - *elapsed;
-        if (arc) {
+        if (stock_projectile_arc(kind)) {
             // Inbyo assigns its throw velocity after BeginPlay. The first movement
             // update may be a vertical drop, even if the spawn vector was horizontal.
-            if (*elapsed <= 0.f || speed > InbyoMaxSpeed + 0.01f ||
-                animation_field<float>(motion, L"MaxSpeed", L"FloatProperty") != InbyoMaxSpeed ||
+            if ((inbyo && (*elapsed <= 0.f || speed > InbyoMaxSpeed + 0.01f)) ||
+                animation_field<float>(motion, L"MaxSpeed", L"FloatProperty") != (spread ? 0.f : InbyoMaxSpeed) ||
                 enemy_flag(movement, L"bIsHomingProjectile") != false) return std::nullopt;
             gravity_z = native_float(movement, L"/Script/Engine.MovementComponent:GetGravityZ").value_or(0.f);
             if (!(gravity_z < 0.f && gravity_z >= -10000.f)) return std::nullopt;
             // Range along an arc is nonlinear. The native stop owns the endpoint.
+        } else if (homing) {
+            // BP_BulletBase treats a zero LifeRange as unlimited. The host supplies turns.
+            if (animation_field<float>(motion, L"MaxSpeed", L"FloatProperty") != 1200.f || speed > 1200.01f)
+                return std::nullopt;
         } else {
             seconds = std::min(seconds, (*range - traveled) / speed);
         }
@@ -189,9 +224,18 @@ class EnemyProjectileCapture {
         Collision::set_enum(sphere, L"/Script/Engine.PrimitiveComponent:SetCollisionEnabled", L"NewType", Collision::QueryOnly);
     }
 
-    /// Reads the Silkfang trap's static beam transform and remaining stock lifetime.
+    /// Sample the native actor after both helper and direct deferred spawns finish.
     static std::optional<StockProjectileSpawn> capture(AActor* actor, StockProjectileKind kind) {
         if (!stock_owner(actor, kind)) return std::nullopt;
+        if (kind == StockProjectileKind::light_eater_ring) {
+            for (const auto& layer : LightEaterRing) {
+                auto* emitter = effect_component(actor, layer.asset, layer.component);
+                if (!emitter || emitter->GetOuterPrivate() != actor) return std::nullopt;
+            }
+            const auto pose = actor_pose(actor);
+            if (!finite(pose)) return std::nullopt;
+            return StockProjectileSpawn{0, kind, pose, stock_flight_limit(kind)};
+        }
         // A visitor can regain a combat pawn while a previously launched block is in flight.
         if (kind == StockProjectileKind::tidal_ice) sweep_ice(actor);
         if (kind != StockProjectileKind::silkfang_strand) return capture_flight(actor, kind);
@@ -263,7 +307,7 @@ public:
         row->end = StockProjectileStop{0, kind, terminal_position(object).value_or(row->position)};
     }
 
-    /// Publishes at most one reliable launch and one terminal state per native projectile.
+    /// Publish one launch and one terminal state per actor, with bounded corrections for homing.
     template <class Spawn, class Stop>
     void tick(UWorld* world, ULONGLONG now, Spawn spawn, Stop stop) {
         for (auto row = records_.begin(); row != records_.end();) {
@@ -301,7 +345,25 @@ public:
                 row = records_.erase(row);
                 continue;
             }
-            if (row->kind == StockProjectileKind::silkfang_strand) { ++row; continue; }
+            if (row->kind == StockProjectileKind::light_eater_homing && now >= row->observed + 75) {
+                row->observed = now;
+                if (auto turn = capture_flight(actor, row->kind); turn && turn->lifetime_ms < row->launch->lifetime_ms) {
+                    const auto& a = turn->pose.velocity;
+                    const auto& b = row->launch->pose.velocity;
+                    // Keep straight flight local. Refresh after half a second even on a steady heading.
+                    if (std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) > 5.f ||
+                        row->launch->lifetime_ms - turn->lifetime_ms >= 500) {
+                        turn->id = row->launch->id;
+                        row->launch = *turn;
+                        turn->kind = StockProjectileKind::light_eater_guidance;
+                        spawn(*turn);
+                    }
+                }
+            }
+            if (row->kind == StockProjectileKind::silkfang_strand || row->kind == StockProjectileKind::light_eater_ring) {
+                ++row;
+                continue;
+            }
             auto point = actor->K2_GetActorLocation();
             const std::array position{static_cast<float>(point.GetX()), static_cast<float>(point.GetY()), static_cast<float>(point.GetZ())};
             if (std::all_of(position.begin(), position.end(), [](float value) { return std::isfinite(value); })) row->position = position;

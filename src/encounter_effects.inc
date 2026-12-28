@@ -3,16 +3,22 @@
 class EncounterEffects {
     static constexpr auto Roar = L"/Game/MadeInAbyss/Effects/Enemy/1090/BluePrints/BP_1090RoarPP.BP_1090RoarPP_C";
     static constexpr auto Blast = L"/Game/MadeInAbyss/Enemies/1190Frog/Blueprints/BP_Ene1190_Explosion.BP_Ene1190_Explosion_C";
-    static constexpr auto Ring = L"/Game/MadeInAbyss/Enemies/1280Kame/Blueprints/BP_1280RIngAttack.BP_1280RIngAttack_C";
+    static constexpr auto Area = L"/Game/MadeInAbyss/Core/Projectiles/BP_ExplosionBase.BP_ExplosionBase_C";
     static constexpr auto Spin = L"/Game/MadeInAbyss/Enemies/1280Kame/Blueprints/BP_1280RotationAttack.BP_1280RotationAttack_C";
-    static constexpr std::string_view Rings[]{
-        "/Game/MadeInAbyss/Effects/Enemy/1280/PS_Ene1280_Rotation_Attack.PS_Ene1280_Rotation_Attack",
-        "/Game/MadeInAbyss/Effects/Enemy/1280/PS_Ene1281_Rotation_Attack.PS_Ene1281_Rotation_Attack",
-        "/Game/MadeInAbyss/Effects/Enemy/1280/PS_Ene1282_Rotation_Attack.PS_Ene1282_Rotation_Attack"
-    };
-    struct Observed { FWeakObjectPtr actor; SceneCueKind kind; };
+    struct Observed { FWeakObjectPtr actor; SceneCueKind kind; std::uint8_t stage{}; };
     std::vector<Observed> observed_;
-    struct Active { FWeakObjectPtr actor; ULONGLONG expires; };
+    std::vector<SceneCue> bursts_;
+    struct Active {
+        FWeakObjectPtr actor;
+        ULONGLONG expires;
+        bool emitter{};
+        void stop() const {
+            if (auto* object = actor.Get(); usable(object)) {
+                if (emitter) EnemyProjectileDisplay::retire(object);
+                else static_cast<AActor*>(object)->K2_DestroyActor();
+            }
+        }
+    };
     std::vector<Active> active_;
 
     /// Use the harmless stock effect's sphere and timeline with the explosion's native settings.
@@ -56,41 +62,112 @@ class EncounterEffects {
     }
 
 public:
+    // Direct Blueprint calls bypass montage notifies and can retire the
+    // source actor immediately. Capture the successful component, once.
+    template<class Enemies>
+    void emitted(UObject* context, UObject* component, UWorld* world, MapId map, const Enemies& enemies) {
+        if (!map || !usable(world) || !usable(context) || !usable(component) || bursts_.size() >= MaxSceneCues ||
+            component->GetWorld() != world) return;
+        auto* asset = object_field(component, L"Template");
+        if (!usable(asset)) return;
+        const auto path = item_name(asset->GetPathName());
+        const auto visual = std::ranges::find(StockBursts, path, &EnemyBurst::particle);
+        if (visual == std::end(StockBursts) || visual->source != BurstSource::emitter) return;
+        // AtLocation supplies WorldContextObject. Attached supplies the
+        // target component. Resolve only this world and an actual resident.
+        auto* actor_type = static_cast<UClass*>(find(L"/Script/Engine.Actor"));
+        if (!usable(actor_type)) return;
+        auto* source = context->IsA(actor_type) ? context : context->GetOuterPrivate();
+        SceneCue cue{SceneCueKind::enemy_burst, map};
+        for (int i = 0; i < 3 && usable(source) && source->IsA(actor_type) && source->GetWorld() == world; ++i) {
+            cue.enemy = enemies.live_enemy_id(static_cast<AActor*>(source));
+            if (cue.enemy) break;
+            source = object_field(source, L"Owner");
+        }
+        std::array<float,3> position{}, rotation{};
+        if (!cue.enemy || !components(component, L"/Script/Engine.SceneComponent:K2_GetComponentLocation", position) ||
+            !components(component, L"/Script/Engine.SceneComponent:K2_GetComponentRotation", rotation)) return;
+        cue.position = {position[0], position[1], position[2], rotation[1]};
+        cue.pitch = rotation[0];
+        cue.roll = rotation[2];
+        cue.stage = static_cast<std::uint8_t>(visual - std::begin(StockBursts));
+        bursts_.push_back(cue);
+    }
+
     /// Capture a real activation, independent of which enemy variant or ability created it.
-    void observe(AActor* actor) {
-        if (!usable(actor) || observed_.size() >= MaxSceneCues) return;
+    void observe(AActor* actor, AActor* host, UWorld* world, MapId map, const EnemyGuestTargets& guests) {
+        if (!usable(actor) || !usable(world) || actor->GetWorld() != world) return;
         static const FName roar(L"BP_1090RoarPP_C", FNAME_Add), blast(L"BP_Ene1190_Explosion_C", FNAME_Add);
-        static const FName ring(L"BP_1280RIngAttack_C", FNAME_Add), spin(L"BP_1280RotationAttack_C", FNAME_Add);
+        static const FName area(L"BP_ExplosionBase_C", FNAME_Add), spin(L"BP_1280RotationAttack_C", FNAME_Add);
         auto* type = actor->GetClassPrivate();
         const auto name = type->GetNamePrivate();
-        const auto* path = name == roar ? Roar : name == blast ? Blast : name == ring ? Ring : name == spin ? Spin : nullptr;
-        if (!path || type->GetPathName() != path ||
+        static const FName pollen(L"BP_1420PollenBase_C", FNAME_Add), explosion(L"BP_1420ExplosionBase_C", FNAME_Add);
+        auto* base = type->GetSuperClass();
+        if (usable(base) && (base->GetNamePrivate() == pollen || base->GetNamePrivate() == explosion)) {
+            auto* plant = static_cast<AActor*>(object_field(actor, L"Owner"));
+            if (!plant || plant->GetWorld() != world || !ordinary_enemy(plant, world)) return;
+            const auto id = animation_field<std::int32_t>({plant->GetClassPrivate(),plant}, L"EnemyId", L"IntProperty");
+            if (!id || *id < 1420 || *id > 1422) return;
+            const bool warning = base->GetNamePrivate() == pollen;
+            const auto short_name = L"BP_" + std::to_wstring(*id) + (warning ? L"Pollen" : L"Explosion");
+            if (type->GetPathName() != L"/Game/MadeInAbyss/Enemies/1420BakuhaShokubutu/Blueprints/" +
+                                       short_name + L"." + short_name + L"_C") return;
+            if (warning) {
+                if (animation_field<UClass*>({plant->GetClassPrivate(),plant}, L"PollenClass", L"ClassProperty") != type) return;
+                EnemyCombatTargets::aim_pollen(actor, plant, host, world, map, guests);
+            }
+            // Only mirror a real stock activation, including a real explosion.
+            // Never infer damage or an explosion from the warning's deadline.
+            if (!usable(actor) || observed_.size() >= MaxSceneCues ||
+                std::ranges::any_of(observed_, [actor](const auto& e){return e.actor.Get()==actor;})) return;
+            const auto key = enemy_identity(actor);
+            if (key.Get() == actor) observed_.push_back({key,SceneCueKind::pollen,
+                static_cast<std::uint8_t>(*id - 1420 + (warning ? 0 : 3))});
+            return;
+        }
+        if (observed_.size() >= MaxSceneCues) return;
+        const bool burst = usable(base) && base->GetNamePrivate() == area && base->GetPathName() == Area;
+        const auto* path = name == roar ? Roar : name == blast ? Blast : name == spin ? Spin : nullptr;
+        if ((!burst && (!path || type->GetPathName() != path)) ||
             std::ranges::any_of(observed_, [actor](const auto& entry) { return entry.actor.Get() == actor; })) return;
         const auto key = enemy_identity(actor);
-        const auto kind = name == roar ? SceneCueKind::roar : name == blast ? SceneCueKind::blast : SceneCueKind::spinner;
+        const auto kind = burst || name == spin ? SceneCueKind::enemy_burst :
+                          name == roar ? SceneCueKind::roar : SceneCueKind::blast;
         if (key.Get() == actor) observed_.push_back({key, kind});
     }
 
     /// Delay one tick so the Blueprint can finish attachment before sampling the effect origin.
     template<class Enemies, class Emit>
     void update(UWorld* world, MapId map, bool owner, ULONGLONG now, const Enemies& enemies, Emit emit) {
+        if (owner) for (const auto& cue : bursts_) if (cue.map == map) emit(cue);
+        bursts_.clear();
         for (const auto& entry : observed_) {
             auto* actor = static_cast<AActor*>(entry.actor.Get());
             if (!owner || !usable(actor) || actor->GetWorld() != world) continue;
-            if (entry.kind == SceneCueKind::spinner) {
-                // The real child actor is the activation, independent of animation loops.
+            if (entry.kind == SceneCueKind::pollen) {
+                const auto pose = actor_pose(actor);
+                if (finite(pose)) emit(SceneCue{entry.kind, map, pose, 0, entry.stage});
+                continue;
+            }
+            if (entry.kind == SceneCueKind::enemy_burst) {
+                // BP_ExplosionBase also handles item damage. Only a real
+                // enemy's activation and its matching local template qualify.
                 auto* parent = static_cast<AActor*>(object_field(actor, L"Owner"));
-                if (!parent || parent->GetWorld() != world) continue;
+                if (!usable(parent) || parent->GetWorld() != world) continue;
                 SceneCue cue{entry.kind, map, actor_pose(actor)};
                 cue.enemy = enemies.live_enemy_id(parent);
                 if (!cue.enemy || !finite(cue.position)) continue;
-                const bool regular = actor->GetClassPrivate()->GetPathName() == Ring;
-                auto* asset = regular ? object_field(actor, L"EmitterTemlate") : object_field(parent, L"RotationEffect");
-                if (!asset) continue;
+                const bool attached = actor->GetClassPrivate()->GetPathName() == Spin;
+                auto* asset = attached ? object_field(parent, L"RotationEffect") : object_field(actor, L"EmitterTemlate");
+                if (!usable(asset)) continue;
                 const auto path = item_name(asset->GetPathName());
-                const auto selected = std::ranges::find(Rings, path);
-                if (selected == std::end(Rings) || regular != (selected == std::begin(Rings))) continue;
-                cue.stage = static_cast<std::uint8_t>(selected - std::begin(Rings));
+                const auto selected = std::ranges::find(StockBursts, path, &EnemyBurst::particle);
+                if (selected == std::end(StockBursts) ||
+                    selected->source != (attached ? BurstSource::rotation : BurstSource::explosion)) continue;
+                cue.stage = static_cast<std::uint8_t>(selected - std::begin(StockBursts));
+                const auto rotation = actor->K2_GetActorRotation();
+                cue.pitch = static_cast<float>(rotation.GetPitch());
+                cue.roll = static_cast<float>(rotation.GetRoll());
                 emit(cue);
                 continue;
             }
@@ -100,35 +177,53 @@ public:
         }
         observed_.clear();
         std::erase_if(active_, [=](const Active& entry) {
-            auto* actor = static_cast<AActor*>(entry.actor.Get());
+            auto* actor = entry.actor.Get();
             if (!usable(actor)) return true;
             if (!owner && actor->GetWorld() == world && now < entry.expires) return false;
-            actor->K2_DestroyActor();
+            entry.stop();
             return true;
         });
     }
 
     /// Only play the local Cascade asset. The explosion and rotation actors deal damage.
-    enum class RingResult { waiting, spawned, rejected };
-    static RingResult show_ring(AActor* replica, const SceneCue& cue) {
-        if (cue.stage >= std::size(Rings) || !usable(replica) || !finite(cue.position)) return RingResult::rejected;
+    enum class BurstResult { waiting, spawned, rejected };
+    static BurstResult show_burst(AActor* replica, const SceneCue& cue) {
+        if (cue.stage >= std::size(StockBursts) || !usable(replica) || !finite(cue.position)) return BurstResult::rejected;
+        const auto& visual = StockBursts[cue.stage];
         bool dispatched{};
-        if (!cue.stage) {
-            if (spawn_stock_particle(replica, Rings[0], {cue.position.x, cue.position.y, cue.position.z},
-                                     {0, cue.position.yaw, 0}, &dispatched)) return RingResult::spawned;
+        if (visual.source != BurstSource::rotation) {
+            if (spawn_stock_particle(replica, visual.particle, {cue.position.x, cue.position.y, cue.position.z + visual.offset_z},
+                                     {cue.pitch, cue.position.yaw, cue.roll}, &dispatched, visual.scale)) return BurstResult::spawned;
         } else {
             CharacterEffect effect;
-            effect.asset = Rings[cue.stage];
-            effect.socket = "@00"; // BP_1281Kame and BP_1282Kame inherit the same attachment.
+            effect.asset = visual.particle;
+            effect.socket = "@00";
             RemoteEffectSlot burst{};
-            if (spawn_remote_effect(burst, replica, effect, false, true, nullptr, &dispatched)) return RingResult::spawned;
+            if (spawn_remote_effect(burst, replica, effect, false, true, nullptr, &dispatched)) return BurstResult::spawned;
         }
-        // Only retry before engine dispatch. An unverified return could already have spawned a particle.
-        return dispatched ? RingResult::rejected : RingResult::waiting;
+        // Retry only before engine dispatch. An unverified return may already have spawned a particle.
+        return dispatched ? BurstResult::rejected : BurstResult::waiting;
     }
 
     /// The stock timeline applies spatial attenuation locally and destroys its own visual actor.
     bool show(AActor* player, const SceneCue& event, ULONGLONG now) {
+        if (event.kind == SceneCueKind::pollen) {
+            if (!usable(player) || !finite(event.position) || event.stage >= 6) return false;
+            const bool warning = event.stage < 3;
+            if (warning && active_.size() >= 8) return false;
+            const std::string asset = warning ? "PS_Ene1420_Pollen_Convergence" :
+                "PS_Ene" + std::to_string(1420 + event.stage - 3) + "_Pollen_Explosion";
+            auto* emitter = spawn_stock_particle(player, "/Game/MadeInAbyss/Effects/Enemy/1420/" + asset + "." + asset,
+                {event.position.x, event.position.y, event.position.z}, {});
+            if (!emitter) return false;
+            if (warning) {
+                FWeakObjectPtr key;
+                key = emitter;
+                if (key.Get() != emitter) { EnemyProjectileDisplay::retire(emitter); return false; }
+                active_.push_back({key,now + (4000u >> event.stage),true});
+            }
+            return true;
+        }
         if (!usable(player) || !finite(event.position) || active_.size() >= 8 ||
             (event.kind != SceneCueKind::roar && event.kind != SceneCueKind::blast)) return false;
         const bool blast = event.kind == SceneCueKind::blast;
@@ -156,9 +251,9 @@ public:
     }
 
     void clear() {
+        bursts_.clear();
         observed_.clear();
-        for (auto& entry : active_)
-            if (auto* actor = static_cast<AActor*>(entry.actor.Get()); usable(actor)) actor->K2_DestroyActor();
+        for (const auto& entry : active_) entry.stop();
         active_.clear();
     }
 };

@@ -59,7 +59,7 @@ void play_menu_sound(std::uint8_t sound) {
 }
 
 /// EButtonAssign values handled specially by WBP_OptionLayout.KeyControl.
-enum class SettingsButton : std::uint8_t { other, reset = 4, previous = 5, next = 6 };
+enum class SettingsButton : std::uint8_t { other, cancel = 2, reset = 4, previous = 5, next = 6 };
 
 /// Resolve the player's actual Reset and tab bindings using the stock Settings mask.
 SettingsButton stock_options_button(UObject* layout, UFunction* on_key_down, void* frame) {

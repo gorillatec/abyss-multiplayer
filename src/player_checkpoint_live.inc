@@ -62,15 +62,53 @@ std::optional<PlayerLiveCheckpoint> checkpoint_conditions(UObject* manager) {
     return result;
 }
 
+// A movement tag may also be owned by a transition. Verify the live ability and its avatar.
+bool active_traversal(AActor* player, const wchar_t* path) {
+    auto* asc = object_field(player, L"AbilitySystemComponent");
+    auto* ability_class = find(path);
+    auto* call = function(L"/Script/MadeInAbyss.MIAAbilitySystemComponent:FindCurrentAbility", 2, 16);
+    auto* kind = call ? scalar(call, L"abilityClass", L"ClassProperty", sizeof(UClass*), call->GetParmsSize()) : nullptr;
+    auto* result = call ? scalar(call, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize()) : nullptr;
+    if (!asc || asc->GetOuterPrivate() != player || !usable(ability_class) || !ability_class->IsA<UClass>() ||
+        !kind || !result || !asc->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+    alignas(16) std::array<std::byte, 16> frame{};
+    *kind->ContainerPtrToValuePtr<UClass*>(frame.data()) = static_cast<UClass*>(ability_class);
+    asc->ProcessEvent(call, frame.data());
+    auto* ability = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
+    return usable(ability) && ability->GetClassPrivate() == ability_class && !ability->HasAnyFlags(RF_ClassDefaultObject) &&
+           enemy_flag(ability,L"bIsActive") == true &&
+           animation_object(ability,L"/Script/GameplayAbilities.GameplayAbility:GetAvatarActorFromActorInfo") == player;
+}
+
+bool active_wall_climb(AActor* player) {
+    return active_traversal(player, L"/Game/MadeInAbyss/Core/Abilities/GA_Player_ClimbWall.GA_Player_ClimbWall_C");
+}
+
 /// Samples the local pawn's live condition data and records whether the current pose is suspended.
-std::optional<PlayerLiveCheckpoint> capture_player_live(AActor* actor) {
+std::optional<PlayerLiveCheckpoint> capture_player_live(AActor* actor, bool* raid_traversal = nullptr) {
+    const auto climbing = checkpoint_player_tag(actor, L"State.Climbing");
+    const bool roping = checkpoint_player_tag(actor, L"State.Roping") == true ||
+                        checkpoint_player_tag(actor, L"State.Roping.Air") == true;
+    // MIASpawnRaidEnemy::IsGround uses these tags, independently of rope installation.
+    if (raid_traversal) *raid_traversal = climbing == true || roping;
     auto result = checkpoint_conditions(checkpoint_abnormal_manager(actor));
     if (!result) return std::nullopt;
-    const auto climbing = checkpoint_player_tag(actor, L"State.Climbing");
+    auto* rope = object_field(actor, L"RopeActor");
+    const bool assisted = checkpoint_player_tag(actor, L"State.RegRope") == true;
+    const bool riding = roping ||
+        (rope && object_field(rope, L"Owner") == actor && enemy_flag(rope, L"bGrabbed") == true);
     const auto curse = checkpoint_player_tag(actor, L"State.AbyssCursing");
     if (!climbing || !curse) return std::nullopt;
-    result->flags = static_cast<std::uint8_t>((*climbing ? PlayerLiveCheckpoint::Climbing : 0u) |
-                                              (*curse ? PlayerLiveCheckpoint::AbyssCurse : 0u));
+    using Live = PlayerLiveCheckpoint;
+    if (assisted) result->flags = Live::Climbing | Live::Assisted;
+    else if (riding) {
+        result->flags = Live::Climbing | Live::Rope;
+        result->rope_anchor = SharedLootNative::gripped_rope(actor);
+    } else if (*climbing) {
+        result->flags = Live::Climbing;
+        if (active_wall_climb(actor)) result->flags |= Live::Wall;
+    }
+    if (*curse) result->flags |= Live::AbyssCurse;
     return result;
 }
 
@@ -79,6 +117,58 @@ FProperty* checkpoint_condition_param(UFunction* call) {
     if (!call) return nullptr;
     auto* state = scalar(call, L"State", L"EnumProperty", 1, call->GetParmsSize());
     return state ? state : scalar(call, L"State", L"ByteProperty", 1, call->GetParmsSize());
+}
+
+// Let the active ability run its normal end callbacks, including rope and movement cleanup.
+bool cancel_player_tag(AActor* player, const wchar_t* name) {
+    auto* asc = object_field(player, L"AbilitySystemComponent");
+    auto* cancel = function(L"/Script/MadeInAbyss.MIAAbilitySystemComponent:BP_CancelAbility", 1, 16);
+    auto* tag = cancel ? scalar(cancel, L"Tag", L"StructProperty", sizeof(FName), cancel->GetParmsSize()) : nullptr;
+    if (!asc || asc->GetOuterPrivate() != player || !tag || !asc->IsA(static_cast<UClass*>(cancel->GetOuterPrivate())) ||
+        static_cast<FStructProperty*>(tag)->GetStruct().Get() != find(L"/Script/GameplayTags.GameplayTag")) return false;
+    alignas(16) std::array<std::byte, 16> args{};
+    *tag->ContainerPtrToValuePtr<FName>(args.data()) = FName(std::wstring(name), FNAME_Find);
+    asc->ProcessEvent(cancel, args.data());
+    return checkpoint_player_tag(player, name) == false;
+}
+
+bool end_climb_for_warp(AActor* player) {
+    for (const auto* tag : {L"State.Roping.Air.FastDown", L"State.Roping", L"State.Climbing"}) {
+        if (checkpoint_player_tag(player, tag) == true && !cancel_player_tag(player, tag)) return false;
+    }
+    auto* cable = object_field(player, L"RopeActor");
+    if (!cable || enemy_flag(cable, L"bGrabbed") != true) return true;
+    if (object_field(cable, L"Owner") != player) return false;
+    // ReleaseRope keeps the pawn's reusable actor. Only RemoveRope withdraws the placement.
+    return menu_ui::set(player, L"/Script/MadeInAbyss.MIAPlayerBase:ReleaseRope",
+                        L"bWantAutoRetrieveRope", L"BoolProperty", false) &&
+           object_field(player, L"RopeActor") == cable && enemy_flag(cable, L"bGrabbed") == false &&
+           checkpoint_player_tag(player, L"Flag.Player.Rope.Catched") == false;
+}
+
+/// Heal only blue poison. At server startup, leave timed effects alone.
+/// The stock manager notifies the ability system when it removes the bit.
+bool recover_blue_poison(AActor* player, bool retry) {
+    auto* manager = checkpoint_abnormal_manager(player);
+    if (!manager || manager->GetOuterPrivate() != player) return false;
+    const auto before = checkpoint_conditions(manager);
+    if (!before) return false;
+    if (before->conditions & 1u) {
+        if (!retry && before->timers[0] != -1.f) return true;
+        auto* clear = function(L"/Script/MadeInAbyss.MIAAbnormalState:RecoveryAbnormalState", 1, 8);
+        auto* state = checkpoint_condition_param(clear);
+        if (!state || !manager->IsA(static_cast<UClass*>(clear->GetOuterPrivate()))) return false;
+        alignas(8) std::array<std::byte, 8> args{};
+        *state->ContainerPtrToValuePtr<std::uint8_t>(args.data()) = 0; // AS_BluePoison
+        manager->ProcessEvent(clear, args.data());
+        if (checkpoint_abnormal_manager(player) != manager) return false;
+        const auto after = checkpoint_conditions(manager);
+        if (!after || (after->conditions & 1u)) return false;
+    }
+    // A loaded pawn can retain the visual ability even after its timer is gone.
+    constexpr auto blue = L"DetrimentalEffect.Player.Poison.Blue";
+    if (checkpoint_player_tag(player, blue) != true) return true;
+    return cancel_player_tag(player, blue);
 }
 
 /// Restores poison, numbness, and limb injuries through their stock add and recovery functions.

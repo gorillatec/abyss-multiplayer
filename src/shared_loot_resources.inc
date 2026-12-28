@@ -382,11 +382,9 @@ private:
         return resource;
     }
 
-    /// Identifies an ordinary authored gathering plant independently of its streamed mesh assets.
+    /// The audited bait subclasses also use collecting records, even without an after mesh.
     static std::uint64_t spent_gather_placement(AActor* actor, const Gather& node) {
-        auto* type = actor->GetClassPrivate();
-        auto* parent = type->GetSuperClass();
-        if (!actor->HasAnyFlags(RF_WasLoaded) || !usable(parent) || parent->GetPathName() != GatheringClass) return 0;
+        if (!actor->HasAnyFlags(RF_WasLoaded) || !gathering_class(actor->GetClassPrivate())) return 0;
         // The map editor renumbers authored copies independently of the concrete stock class suffix.
         return stock_gimmick_placement(actor->GetPathName(), node.map, L"BP_GM_ItemCollecting", true)
             ? gather_placement_key(node.index, node.item) : 0;
@@ -1093,13 +1091,16 @@ private:
     }
 
     /// Restores only the original controls and appearance of the verified leased actor.
-    void clear_mining() {
+    void clear_mining(AActor* player) {
         for (auto& [index, lease] : mining_leases_) {
             auto* actor = static_cast<AActor*>(lease.actor.Get());
             const auto node = usable(actor) ? mining_node(actor, pickup_world(actor)) : std::nullopt;
             if (!node || node->index != index || node->depleted) continue;
             auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1, actor->GetClassPrivate()->GetPropertiesSize());
-            if (field) restore_mining(actor, *node, lease, static_cast<FBoolProperty*>(field));
+            if (field) {
+                restore_mining(actor, *node, lease, static_cast<FBoolProperty*>(field));
+                if (player && lease.enabled) restore_prompt(player, actor);
+            }
         }
         mining_leases_.clear();
     }

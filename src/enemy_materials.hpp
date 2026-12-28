@@ -8,6 +8,25 @@
 namespace abyss {
 namespace enemy_materials {
 
+/// Both retail appearance timelines are linear and last one second. A repeated
+/// sample is a clock correction, never a new animation or an indication of death.
+struct LivingFade {
+    std::uint64_t until{};
+    std::int8_t sample{};
+
+    float alpha(std::int8_t phase, std::uint64_t now) {
+        if (!phase) { *this = {}; return 1.f; }
+        if (phase != sample) {
+            const auto deadline = now + 10u * static_cast<unsigned>(phase < 0 ? -phase : phase);
+            if (!sample || (phase < 0) != (sample < 0) || deadline < until) until = deadline;
+            sample = phase;
+        }
+        const float left = now < until ? float(until - now) * 0.001f : 0.f;
+        return phase < 0 ? left : 1.f - left;
+    }
+    bool leaving(std::uint64_t now) const { return sample < 0 && now < until; }
+};
+
 /// Cooked CharacterMesh0 overrides which differ from the mesh defaults.
 struct Skin {
     std::uint16_t id;

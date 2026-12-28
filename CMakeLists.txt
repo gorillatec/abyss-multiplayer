@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(AbyssMultiplayer VERSION 0.1.146 LANGUAGES CXX)
+project(AbyssMultiplayer VERSION 0.2.0 LANGUAGES CXX)
 
 set(MIA_SDK_DIR "" CACHE PATH "Made in Abyss Modding Kit")
 set(UE4SS_SDK "" CACHE PATH "RE-UE4SS checkout matching the installed loader")
@@ -8,6 +8,7 @@ set(FMT_SDK "" CACHE PATH "fmt checkout matching the UE4SS 4 headers")
 set(ZYDIS_SDK "" CACHE PATH "Zydis checkout with its Zycore dependency for UE4SS headers")
 set(STEAMWORKS_SDK "" CACHE PATH "Steamworks SDK containing public/steam")
 set(STEAM_API_DLL "" CACHE FILEPATH "Matching Windows x64 Steamworks redistributable")
+set(EMOTE_PAK "" CACHE FILEPATH "Cooked in-place player gestures for the release package")
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Build with Microsoft Visual C++ for Windows x64.")
@@ -67,6 +68,7 @@ endforeach()
 
 add_library(AbyssMultiplayer SHARED
     src/mod.cpp
+    src/update_notice.cpp
     src/game_bridge.cpp
     src/position_store.cpp
     src/session.cpp
@@ -97,14 +99,18 @@ target_include_directories(AbyssMultiplayer PRIVATE
 target_link_libraries(AbyssMultiplayer PRIVATE
     "${UE4SS_LIBRARY}"
     "${STEAMWORKS_SDK}/redistributable_bin/win64/steam_api64.lib"
-    user32)
+    user32 winhttp)
 
 install(TARGETS AbyssMultiplayer RUNTIME DESTINATION Mods/AbyssMultiplayer/dlls)
 install(FILES "${STEAM_API_DLL}" DESTINATION Mods/AbyssMultiplayer/dlls RENAME steam_api64.dll)
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/AbyssMultiplayerRuntime/enabled.txt" CONTENT "")
+# UE4SS checks only presence. The distribution channel travels with the installed files.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/AbyssMultiplayerRuntime/enabled.txt" CONTENT "GitHub")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/AbyssMultiplayerRuntime/enabled.txt" DESTINATION Mods/AbyssMultiplayer)
 configure_file(LICENSE release/LICENSE COPYONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/release/LICENSE" DESTINATION Mods/AbyssMultiplayer)
+if(EMOTE_PAK)
+    install(FILES "${EMOTE_PAK}" DESTINATION Content/Paks/~mods RENAME AbyssMultiplayerEmotes_P.pak)
+endif()
 
 set(CPACK_GENERATOR ZIP)
 set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)

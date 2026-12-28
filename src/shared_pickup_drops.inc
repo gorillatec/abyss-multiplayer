@@ -56,15 +56,10 @@
             object_field(actor, L"InteractingCharacter") ||
             registered_device_class(*item) != actor->GetClassPrivate()->GetPathName()) return false;
 
-        auto* device = object_field(actor, L"MIATimedDevice");
-        auto* active = function(L"/Script/MadeInAbyss.MIATimedDeviceComponent:IsActivated", 1, 8);
-        if (!device || !active || device->GetClassPrivate() != active->GetOuterPrivate() ||
-            device->GetOuterPrivate() != actor) return false;
-        auto* result = scalar(active, L"ReturnValue", L"BoolProperty", 1, active->GetParmsSize());
-        if (!result) return false;
-        alignas(8) std::array<std::byte, 8> frame{};
-        device->ProcessEvent(active, frame.data());
-        return !static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
+        const auto clock = throw_landing::device_clock(actor);
+        return clock && clock->remaining == clock->duration &&
+               checked_native_bool(object_field(actor, L"MIATimedDevice"),
+                                   L"/Script/MadeInAbyss.MIATimedDeviceComponent:IsActivated") == false;
     }
 
     /// Uses the stock game instance's food registry and the class defaults selected by that registry.

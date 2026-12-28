@@ -1,6 +1,6 @@
-/// DeepEvent10 suppresses the Forest lottery for early characters. Only an imported
-/// live survivor can use this one-shot site. It never changes the player's scenario.
-class ForestBirdHandoff {
+/// One temporary, non-lottery site per verified survivor. Borrowed level points are never retired.
+class BirdHandoff {
+    friend class RopeRaidSite; // Shares only the transient setup and cleanup helpers.
     FWeakObjectPtr site_;
     std::array<FWeakObjectPtr, 4> points_{};
     std::wstring placement_;
@@ -25,7 +25,7 @@ class ForestBirdHandoff {
         if (!inner || inner->GetElementSize() != sizeof(UObject*) || inner->GetArrayDim() != 1 ||
             inner->GetClass().GetFName().ToString() != kind) return false;
         auto* array = field->ContainerPtrToValuePtr<FScriptArray>(actor);
-        if (array->Num() || entries.empty() || entries.size() > 4) return false;
+        if (array->Num() || entries.empty() || entries.size() > 8) return false;
         array->Add(static_cast<int>(entries.size()), sizeof(UObject*), alignof(UObject*));
         std::copy(entries.begin(), entries.end(), static_cast<UObject**>(array->GetData()));
         return true;
@@ -59,6 +59,83 @@ public:
     void clear() {
         release();
         attempted_ = false;
+        flight_route = nullptr;
+        route_key = 0;
+    }
+
+    bool pending_flight() const { return flight_route && !attempted_; }
+    const MadokajackRoute* flight_route{};
+    std::uint64_t route_key{};
+    // The spawner's construction script creates the two trigger boxes on finish.
+    static bool box_extent(UObject* box, const std::array<float, 3>& size) {
+        auto* fn = function(L"/Script/Engine.BoxComponent:SetBoxExtent", 2, 24);
+        if (!fn || !box->IsA(static_cast<UClass*>(fn->GetOuterPrivate()))) return false;
+        auto* extent = scalar(fn,L"InBoxExtent",L"StructProperty",sizeof(size),fn->GetParmsSize());
+        auto* update = scalar(fn,L"bUpdateOverlaps",L"BoolProperty",1,fn->GetParmsSize());
+        if (!extent || !update) return false;
+        alignas(16) std::array<std::byte,24> frame{};
+        std::memcpy(extent->ContainerPtrToValuePtr<void>(frame.data()), size.data(), sizeof(size));
+        static_cast<FBoolProperty*>(update)->SetPropertyValueInContainer(frame.data(), true);
+        box->ProcessEvent(fn, frame.data());
+        return true;
+    }
+
+    template<class Box>
+    bool resume_flight(UWorld* world, const EnemyRetryRecord& saved, const Box& box) {
+        if (attempted_ || !flight_route || flight_route != madokajack_route(saved, box.level) ||
+            saved.original_present || usable(find(saved.placement.c_str()))) return false;
+        const auto& path = *flight_route;
+        const auto prefix = saved.placement.substr(0, saved.placement.rfind(L'.') + 1);
+        auto* target = static_cast<UClass*>(find(L"/Script/Engine.TargetPoint"));
+        auto* attack = load_stock_class(L"/Game/MadeInAbyss/Enemies/1160Onituchibashi/Blueprints/TP_AttackPoint.TP_AttackPoint_C");
+        auto* site = load_stock_class(L"/Game/MadeInAbyss/Core/AI/Spawner/BP_SpawnMadokajaku.BP_SpawnMadokajaku_C");
+        auto* type = load_stock_class(MadokajackClass.data());
+        if (!usable(target) || !attack || !site || !type || attack->GetSuperClass() != target ||
+            site->GetSuperClass() != find(L"/Script/MadeInAbyss.MIASpawnSimple"))
+            return false;
+        const auto loaded = [world](const std::wstring& name, UClass* expected) -> UObject* {
+            auto* point = find(name.c_str());
+            return usable(point) && point->HasAnyFlags(RF_WasLoaded) && point->GetWorld() == world &&
+                   point->GetClassPrivate() == expected && point->GetPathName() == name ? point : nullptr;
+        };
+        auto* origin = loaded(prefix + L"TP_Madokajaku_" + std::wstring(path.target), target);
+        if (!origin) return false;
+        std::array<UObject*, 8> points{};
+        for (unsigned i=0; i<path.count; ++i) {
+            points[i] = loaded(prefix + L"AP_Madokajaku_" + path.point(i), attack);
+            if (!points[i] || points[i]->GetOuterPrivate() != origin->GetOuterPrivate()) return false;
+        }
+
+        // Keep the non-lottery defaults. Never overwrite EnemyLotteryList or retarget a different route.
+        const auto configure = [&](AActor* actor) {
+            const AnimRow config{site, actor};
+            auto* flag = scalar(actor,L"bUseBoxTerritory",L"BoolProperty",1,site->GetPropertiesSize());
+            if (!flag || animation_field<int>(config,L"RandomGroup",L"IntProperty") != -1 ||
+                animation_field<int>(config,L"StartInhabitNum",L"IntProperty") != 1 ||
+                enemy_flag(actor,L"bInfiniteSpawn") != false || enemy_flag(actor,L"bEventBattle") != false ||
+                enemy_flag(actor,L"bInvokeEvent") != true || !retry_status_matches(saved,spawn_status(actor),MadokajackClass))
+                return false;
+            static_cast<FBoolProperty*>(flag)->SetPropertyValueInContainer(actor,true);
+            return assign(actor,L"SpawnEnemies",L"ClassProperty",std::array<UObject*,1>{type}) &&
+                   assign(actor,L"SpawnTargets",L"ObjectProperty",std::array<UObject*,1>{origin}) &&
+                   assign(actor,L"CheckPoints",L"ObjectProperty",std::span(points).first(path.count));
+        };
+        attempted_ = true;
+        auto* actor = spawn_actor(world,site,path.origin,false,nullptr,configure);
+        if (!actor) return false;
+        site_ = enemy_identity(actor);
+        placement_ = saved.placement;
+        auto* inside = object_field(actor,L"Inside");
+        auto* outside = object_field(actor,L"Outside");
+        HeldItemAppearance offset;
+        offset.location = {box.center[0]-path.origin.x, box.center[1]-path.origin.y, box.center[2]-path.origin.z};
+        if (!inside || !outside || inside->GetOuterPrivate()!=actor || outside->GetOuterPrivate()!=actor ||
+            !make_movable(outside) || !make_movable(inside) || !apply_item_offset(inside,offset) ||
+            !box_extent(outside,box.exit) || !box_extent(inside,box.entry)) {
+            release();
+            return false;
+        }
+        return true;
     }
 
     bool resume(UWorld* world, AActor* script, const EnemyRetryRecord& saved) {
@@ -96,6 +173,8 @@ public:
             route[i] = point;
         }
         const auto setup_site = [&](AActor* spawner) {
+            // Both original placements are gone. Only use the local default if it matches.
+            if (!retry_status_matches(saved, spawn_status(spawner), ForestCorpseWeeperClass)) return false;
             const auto size = site->GetPropertiesSize();
             for (const auto* field : {L"bCheckNavMesh", L"bCheckCharacter", L"bSleeping"}) {
                 auto* prop = scalar(spawner, field, L"BoolProperty", 1, size);
@@ -118,4 +197,16 @@ public:
 };
 
 /// One local gameplay world on the game thread, independent of the number of peers.
-thread_local ForestBirdHandoff forest_handoff;
+thread_local BirdHandoff forest_handoff;
+thread_local std::array<BirdHandoff, 3> flight_sites; // One per independent lottery group.
+
+const BirdHandoff* flight_site(UObject* site) {
+    if (!site || !site->HasAnyFlags(RF_Transient)) return nullptr;
+    for (const auto& flight : flight_sites) if (flight.owns(site)) return &flight;
+    return nullptr;
+}
+
+bool flight_resident(UObject* site, AActor* bird, UWorld* world) {
+    return flight_site(site) && site->GetWorld() == world && bird->GetClassPrivate()->GetPathName() == MadokajackClass &&
+           object_field(bird, L"OwnerSpawner") == site && spawner_tracks_enemy(site, bird);
+}

@@ -1,14 +1,17 @@
 #pragma once
 
 #include "companion_locomotion.hpp"
+#include "head_rotation.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,7 +43,7 @@ struct Velocity {
     bool operator==(const Velocity& other) const { return x == other.x && y == other.y && z == other.z; }
 };
 
-/// Normalized inputs of the player's active ground BlendSpace.
+/// Normalized inputs of the active player or supporter BlendSpace.
 struct Stride {
     float speed{}; ///< Native Speed axis, from standing to full stride.
     float rate{1.0f}; ///< Native AnimPlayRate multiplier.
@@ -53,7 +56,7 @@ struct Pose {
     float z{}; ///< Height along the world Z axis.
     float yaw{}; ///< Heading around the world Z axis.
     Velocity velocity{}; ///< Velocity at the time of this authoritative sample.
-    Stride stride{}; ///< Presentation only, omitted from checkpoints and non-player messages.
+    Stride stride{}; ///< Presentation only, only player and companion messages carry it.
     /// Physical pose equality is independent of visual playback.
     bool operator==(const Pose& other) const {
         return x == other.x && y == other.y && z == other.z && yaw == other.yaw && velocity == other.velocity;
@@ -375,6 +378,20 @@ inline bool valid_enemy_poison_effect(const EnemyPoisonEffect& poison) {
 }
 
 /// Rendering and cosmetic state read from one stock enemy, sent separately from roster and motion.
+// The stock movement capsule is independent of attack triggers, the damage
+// mesh and weak points. Its origin is expressed relative to the visible mesh.
+struct EnemyMovement {
+    std::uint16_t radius{}, half{};
+    std::array<std::int16_t,3> offset{};
+    bool mesh_blocks{};
+    bool operator==(const EnemyMovement&) const = default;
+    bool valid() const {
+        if (!radius) return !half && offset == decltype(offset){};
+        return radius >= 5 && radius <= 500 && half >= radius && half <= 650 &&
+            std::hypot(float(offset[0]), float(offset[1]), float(offset[2])) <= 1200.f;
+    }
+};
+
 struct EnemyPresentation {
     std::string sound_bank; ///< EnemySoundAsset used by stock sound notifies.
     std::array<std::string, MaxEnemyContactCue> impacts; ///< Stock weapon impact cues.
@@ -389,12 +406,13 @@ struct EnemyPresentation {
     std::int16_t gauge_z{}; ///< Height in centimeters above the replicated mesh origin.
     std::uint64_t gauge_site{}; ///< Stock placement key, never a remote object path.
     bool splitjaw_battle{}; ///< Map owner's stock encounter state. Audio stays local.
+    std::optional<EnemyMovement> movement;
     bool operator==(const EnemyPresentation& other) const {
         return sound_bank == other.sound_bank && impacts == other.impacts && blood == other.blood &&
             death == other.death && death_position == other.death_position && max_draw_distance == other.max_draw_distance &&
             poison == other.poison && scale_percent == other.scale_percent && material_id == other.material_id &&
             gauge_id == other.gauge_id && gauge_z == other.gauge_z && gauge_site == other.gauge_site &&
-            splitjaw_battle == other.splitjaw_battle;
+            splitjaw_battle == other.splitjaw_battle && movement == other.movement;
     }
 };
 
@@ -446,14 +464,6 @@ inline float stock_body_melee_limit(std::string_view mesh) {
     };
     for (const auto& [asset, limit] : limits) if (mesh == asset) return limit;
     return 0.f;
-}
-
-/// A body following a wall or banking through the air cannot be positioned by yaw alone.
-inline bool stock_pitch_and_roll(std::string_view mesh) {
-    return mesh == StockCorpseWeeperMesh || mesh == StockSplitjawMesh ||
-        mesh == "/Game/MadeInAbyss/Enemies/1230Yamori/Meshes/SK_1230_Body.SK_1230_Body" ||
-        mesh == "/Game/MadeInAbyss/Enemies/1330Musasabi/Meshes/SK_1330_Body.SK_1330_Body" ||
-        mesh == "/Game/MadeInAbyss/Enemies/1340Tako/Meshes/SK_1340_Body.SK_1340_Body";
 }
 
 /// The stock 1200 family shares one mesh and uses a different body material for each variant.
@@ -524,6 +534,14 @@ inline StockHandoffClip stock_handoff_clip(std::wstring_view path) {
     const auto dot = path.find(L'.');
     const auto asset = path.substr(0, dot);
     if (dot == path.npos || path.substr(dot + 1) != asset.substr(asset.rfind(L'/') + 1)) return {};
+    // The stock flight tree has three passive movement montages and one bite.
+    // accepts_handoff still vetoes active hit windows and scripted sequences.
+    if (asset == L"1120Madokajaku/Montages/AM_1120_Attack_Bite_Attack" ||
+        asset == L"1120Madokajaku/Montages/AM_1120_Move_Flap" ||
+        asset == L"1120Madokajaku/Montages/AM_1120_Move_Glide" ||
+        asset == L"1120Madokajaku/Montages/AM_1120_Move_Glide_End")
+        return {L"/Game/MadeInAbyss/Enemies/1120Madokajaku/AI/BT_1120Madokajaku.BT_1120Madokajaku",
+                asset == L"1120Madokajaku/Montages/AM_1120_Attack_Bite_Attack"};
     if (asset == L"1080Inbyou/Montages/AM_1080_Attack1")
         return {L"/Game/MadeInAbyss/Enemies/1080Inbyou/AI/BT_1080Inbyou.BT_1080Inbyou", true};
     if (asset == L"1180Fuchiitachi/Montages/AM_1180_Idle2_Start" ||
@@ -721,8 +739,12 @@ struct EnemySpawnAnchor {
     std::string enemy_class; ///< Exact cooked Blueprint class, including its variant.
     Pose actor_pose; ///< Native pawn origin at the anchor sample.
     Pose mesh_pose; ///< Visible mesh at the same sample.
+    PeerId raid_rider{}; ///< A managed raid slot follows its climber across simulator changes.
+    std::uint8_t raid_slot{}; ///< One-based index into this placement's SpawnStartTimes.
+    std::int32_t status_id{}; ///< Expected spawner override. Zero uses the enemy class's own monster row.
     bool operator==(const EnemySpawnAnchor& other) const {
         return placement == other.placement && enemy_class == other.enemy_class &&
+               raid_rider == other.raid_rider && raid_slot == other.raid_slot && status_id == other.status_id &&
                actor_pose == other.actor_pose && mesh_pose == other.mesh_pose;
     }
 };
@@ -743,6 +765,8 @@ struct EnemyVisual {
     std::shared_ptr<const EnemySpawnAnchor> spawn_anchor{}; ///< Reliable restore data sent when the native source changes.
     bool settling{}; ///< A terminal montage section is active but the body is still moving.
     bool landed{}; ///< The simulator observed and froze the final mesh transform.
+    std::int8_t fade{}; ///< Living timeline, in 10 ms remaining. Positive enters, negative leaves.
+    std::uint8_t swim_scale{100}; ///< Percent of the stock swimming mesh, independent of catch size.
 };
 
 /// A roster applies only to one playable map. Zero clears the roster.
@@ -751,23 +775,289 @@ struct EnemyView {
     std::vector<EnemyVisual> enemies;
 };
 
+/// The stock climbing and rope notifies swing left, right or behind a fixed-facing
+/// rider. Only these exact clips can use a non-forward contact on a traversal.
+inline bool traversal_melee_clip(std::string_view path, bool pickax) {
+    constexpr std::string_view root = "/Game/MadeInAbyss/Characters/Seeker/Animations/";
+    if (!path.starts_with(root)) return false;
+    path.remove_prefix(root.size());
+    const auto dot = path.find('.');
+    if (dot == path.npos || path.substr(0, dot).substr(path.rfind('/', dot) + 1) != path.substr(dot + 1)) return false;
+    path = path.substr(0, dot);
+    constexpr std::string_view wall = "WallClimb/A_Seeker_C_WallClimb_";
+    constexpr std::string_view rope = "RopeAccess/A_Seeker_C_RopeAccess_";
+    const bool climb = path.starts_with(wall);
+    if (!climb && !path.starts_with(rope)) return false;
+    path.remove_prefix(climb ? wall.size() : rope.size());
+    const bool air = !climb && path.starts_with("Air_");
+    if (air) path.remove_prefix(4);
+    const std::string_view swing = climb ? (pickax ? "Pickel_Atk" : "Machete_Atk") :
+                                          (pickax ? "Pickel_Attack" : "Machete_Attack");
+    if (!path.starts_with(swing)) return false;
+    path.remove_prefix(swing.size());
+    return (air && path.empty()) || path == "_Ct" || path == "_Lt" || path == "_Rt";
+}
+
+/// Manual atlas stamps only. Event markers and discovery flags stay local.
+struct MapStamp {
+    std::int32_t level{};
+    std::array<float, 3> point{};
+    std::uint8_t type{}; // EMappingStampType, None / Treasure / Risk / Safety
+    bool operator==(const MapStamp&) const = default;
+};
+using StampBoard = std::array<MapStamp, 99>; // MIAFlagManagerSubsystem::InitFlagManager
+
+inline bool valid_stamp(const MapStamp& s) {
+    return s.type >= 1 && s.type <= 3 &&
+           ((s.level >= 1 && s.level <= 50) || s.level == 60 || s.level == 80) &&
+           std::ranges::all_of(s.point, [](float x) { return std::abs(x) <= 10'000'000.f; });
+}
+
+struct StampEdit {
+    std::uint8_t slot{};
+    MapStamp stamp;
+    bool remove{};
+};
+
+// A visual enemy has no native AI target. For an otherwise unaimed ground
+// swing, use the combo's unlocked 150 cm / 90 degree limits once, for yaw
+// only. This never supplies a damage claim or extends the weapon sweep.
+inline std::optional<float> guest_swing_yaw(Pose pawn, const std::array<float,3>& point) {
+    const float dx = point[0] - pawn.x, dy = point[1] - pawn.y, dz = point[2] - pawn.z;
+    if (!(dx*dx + dy*dy >= 25.f && dx*dx + dy*dy + dz*dz <= 150.f*150.f && dz <= 100.f)) return {};
+    const float yaw = std::atan2(dy, dx) * 57.29577951f;
+    if (!(std::abs(std::remainder(yaw - pawn.yaw, 360.f)) <= 45.f)) return {};
+    return yaw;
+}
+
 /// A guest reports contact from one stock melee action against one host enemy.
+inline constexpr std::size_t MaxSwingEnemies = 8;
+// MeleeAttackMontageInfo_Player uses these two exact sequences for the
+// normal charged release. A cinematic alone cannot report a contact.
+inline constexpr std::string_view PickChargeRelease =
+    "/Game/MadeInAbyss/Characters/Seeker/Animations/Pickel/A_Seeker_C_Pickel_QTE_Attack_Swing";
+inline constexpr std::string_view BladeChargeRelease =
+    "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_QTE_Atk_Swing";
+inline std::uint8_t melee_group_mask(std::string_view path) {
+    constexpr std::string_view blade = "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_";
+    if (!path.starts_with(blade)) return 1;
+    if (path.substr(0,path.find('.'))==BladeChargeRelease) return 2;
+    path.remove_prefix(blade.size());
+    if (path.starts_with("Charge_Atk")) return 2;
+    return path.starts_with("Atk5_") ? 3 : 1;
+}
+
 struct EnemyHit {
     std::uint32_t enemy{}; ///< Identity from the current host roster.
     std::uint32_t attack{}; ///< Identity of the guest's active reliable action.
     std::optional<std::array<std::int16_t, 3>> sample{}; ///< Swing offset in cm. Only the host can resolve a collision.
     std::optional<std::array<std::int16_t, 3>> prior{}; ///< Optional preceding center relative to the same authenticated pose.
+    std::uint8_t weapon_group{}; ///< Index into the stock notify mask, never a client-supplied radius.
+    // Another part of the same pick can touch on the same frame. Send
+    // only its center delta. Zero means the first sweep was the only one.
+    std::array<std::int8_t,3> pick_section{};
+    bool follow_through{}; ///< Only after the owner reported an empty scene sweep.
+    // A second measured section can touch mid-swing and miss at its end.
+    // Its previous offset is relative to the first section's previous center.
+    std::optional<std::array<std::int8_t,3>> pick_prior{};
+
+    bool has_section() const { return pick_section != decltype(pick_section){}; }
+    std::array<std::int16_t,3> section_center() const {
+        auto center = *sample;
+        for (int i=0; i<3; ++i) center[i] += pick_section[i];
+        return center;
+    }
+    std::array<std::int16_t,3> section_start() const {
+        if (!pick_prior || !prior) return section_center();
+        auto center = *prior;
+        for (int i=0; i<3; ++i) center[i] += (*pick_prior)[i];
+        return center;
+    }
+
+    // Retain the widest pair that actually contacted this enemy. Two
+    // sections can have different motion, so don't infer one from the other.
+    void include_section(const EnemyHit& other) {
+        if (!sample || !other.sample || weapon_group || other.weapon_group ||
+            enemy != other.enemy || attack != other.attack) return;
+        const auto offset = [](auto a, auto b) {
+            return std::array{int(b[0])-a[0],int(b[1])-a[1],int(b[2])-a[2]};
+        };
+        const auto squared = [](auto a) { return a[0]*a[0]+a[1]*a[1]+a[2]*a[2]; };
+        const auto delta = offset(*sample,*other.sample);
+        if (squared(delta) <= squared(pick_section) || squared(delta) > 42*42) return;
+        for (int i=0; i<3; ++i) pick_section[i]=static_cast<std::int8_t>(delta[i]);
+        pick_prior.reset();
+        if (prior && other.prior) {
+            const auto start = offset(*prior,*other.prior);
+            if (squared(start) <= 42*42) {
+                auto& values=pick_prior.emplace();
+                for (int i=0; i<3; ++i) values[i]=static_cast<std::int8_t>(start[i]);
+            }
+        }
+    }
 };
 
-inline bool valid_enemy_sweep(const EnemyHit& hit) {
-    if (!hit.sample) return !hit.prior;
-    const auto& b = *hit.sample;
-    if (std::hypot(float(b[0]), float(b[1]), float(b[2])) > 275.f) return false;
-    if (!hit.prior) return true;
-    const auto& a = *hit.prior;
-    return a != b && std::hypot(float(a[0]), float(a[1]), float(a[2])) <= 275.f &&
-           std::hypot(float(b[0]-a[0]), float(b[1]-a[1]), float(b[2]-a[2])) <= 120.f;
+inline float melee_forward_distance(const Pose& pose, float dx, float dy) {
+    const float yaw = pose.yaw * 0.01745329251994329577f;
+    return dx * std::cos(yaw) + dy * std::sin(yaw);
 }
+
+inline bool forward_melee_sample(const Pose& pose, const std::array<std::int16_t, 3>& d) {
+    return melee_forward_distance(pose,d[0],d[1]) >= 0.f;
+}
+
+// Permit the leading edge of the pick's 40 cm sphere on the first sample.
+// The simulator still requires its own hit point strictly in front.
+inline bool possible_pick_edge(const Pose& pose, const EnemyHit& hit) {
+    return hit.sample && !hit.weapon_group &&
+        melee_forward_distance(pose, (*hit.sample)[0], (*hit.sample)[1]) > -40.f;
+}
+
+inline bool valid_enemy_sweep(const EnemyHit& hit) {
+    if (hit.weapon_group > 1 || (hit.weapon_group && !hit.sample)) return false;
+    if (hit.pick_prior && (!hit.prior || !hit.has_section())) return false;
+    if (!hit.sample) return !hit.prior && !hit.has_section() && !hit.follow_through;
+    const auto& b = *hit.sample;
+    const auto length = [](const auto& v) { return std::hypot(float(v[0]),float(v[1]),float(v[2])); };
+    const auto bounded = [&](const auto& start, const auto& end) {
+        return start!=end && length(start)<=275.f &&
+               std::hypot(float(end[0]-start[0]),float(end[1]-start[1]),float(end[2]-start[2]))<=120.f;
+    };
+    if (length(b)>275.f || (hit.prior && !bounded(*hit.prior,b))) return false;
+    if (hit.has_section()) {
+        // 40 cm between the pick capsule end centers, plus rounding of both endpoints.
+        if (hit.weapon_group || length(hit.pick_section)>42.f) return false;
+        const auto end = hit.section_center();
+        if (length(end)>275.f || (hit.pick_prior &&
+            (length(*hit.pick_prior)>42.f || !bounded(hit.section_start(),end)))) return false;
+    }
+    return true;
+}
+
+// The last center can already be past the target or behind the player
+// when a slow frame ends. Preserve the measured part containing contact,
+// within the same reach, facing and packet length limits.
+inline bool sample_enemy_sweep(EnemyHit& hit, const Pose& player, std::array<float,3> a,
+                               std::array<float,3> b, float time, bool traversal,
+                               const std::array<float,3>& impact = {}, float radius = 0.f) {
+    if (!(time>=0.f && time<=1.f)) return false;
+    const auto encode = [&](const auto& point, auto& target) {
+        const std::array delta{point[0]-player.x,point[1]-player.y,point[2]-player.z};
+        if (!(std::hypot(delta[0],delta[1],delta[2])<=275.f)) return false;
+        auto& value = target.emplace();
+        for (int i=0; i<3; ++i) value[i]=static_cast<std::int16_t>(std::lround(delta[i]));
+        return true;
+    };
+    const float span=std::hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2]);
+    if (!(span<=236.f)) return false;
+    if (span>118.f) {
+        // Reserve two centimetres for rounding both endpoints to the wire.
+        const float width=118.f/span;
+        const float first=std::clamp(time-width*.5f,0.f,1.f-width);
+        for (int i=0;i<3;++i) {
+            const float start=a[i];
+            a[i]=std::lerp(start,b[i],first);
+            b[i]=std::lerp(start,b[i],first+width);
+        }
+        time=(time-first)/width;
+    }
+    if (!encode(b,hit.sample) || (!traversal && !forward_melee_sample(player,*hit.sample))) {
+        for (int i=0;i<3;++i) b[i]=std::lerp(a[i],b[i],std::clamp(time,0.f,1.f));
+        if (!encode(b,hit.sample)) return false;
+        if (!traversal && !forward_melee_sample(player,*hit.sample)) {
+            // The edge of the weapon may still be in front of the player.
+            // The host must independently find a forward impact as well.
+            if (!(radius>0.f && radius<=110.f &&
+                  melee_forward_distance(player,impact[0]-player.x,impact[1]-player.y)>0.f &&
+                  std::hypot(impact[0]-b[0],impact[1]-b[1],impact[2]-b[2])<=radius+.5f)) return false;
+        }
+    }
+    if (a!=b && !encode(a,hit.prior) && time<1.f) return false;
+    if (hit.prior == hit.sample) hit.prior.reset();
+    if (!traversal && !hit.prior && !forward_melee_sample(player,*hit.sample) &&
+        !possible_pick_edge(player,hit)) return false;
+    return valid_enemy_sweep(hit);
+}
+
+// Keep the clear end of a weapon path that emerged from terrain.
+// Never extrapolate beyond either measured point.
+template<class Clear>
+std::array<float,3> visible_sweep_start(std::array<float,3> start, const std::array<float,3>& end, Clear clear) {
+    if (start==end || clear(start)) return start;
+    if (!clear(end)) return end;
+    auto first=end;
+    for (int step=0; step<4; ++step) {
+        std::array<float,3> mid{};
+        for (int i=0; i<3; ++i) mid[i]=(first[i]+start[i])*.5f;
+        if (clear(mid)) first=mid;
+        else start=mid;
+    }
+    return first;
+}
+
+// A wing, horn or tail can move even when the enemy root stays still.
+// These are local samples of one component, never data from a peer.
+struct ContactPose {
+    using Point = std::array<float,3>;
+    Point center{};
+    HeadRotation rotation{};
+    Point scale{};
+    std::uint64_t time{};
+
+    // A small rotation moves an extended horn or tail much further than
+    // its pivot. Bound that correction by the six-degree display lag.
+    static float angular_limit(float lever) {
+        return std::clamp(lever * 0.104672f, 35.f, 90.f); // 2 * sin(3 degrees)
+    }
+    bool matches(const ContactPose& current, float limit = 35.f) const {
+        if (!time || current.time <= time || current.time - time > 150 ||
+            std::abs(rotation.dot(rotation) - 1.f) > .001f ||
+            std::abs(current.rotation.dot(current.rotation) - 1.f) > .001f ||
+            !(std::abs(rotation.dot(current.rotation)) >= .8660254f)) return false;
+        for (int i=0; i<3; ++i)
+            if (!(scale[i] > 0 && std::isfinite(scale[i]) && scale[i] == current.scale[i])) return false;
+        return distance(center, current.center) <= limit;
+    }
+
+    static float distance(const Point& a, const Point& b) {
+        return std::hypot(b[0]-a[0], b[1]-a[1], b[2]-a[2]);
+    }
+
+    Point in_frame(const ContactPose& current, const Point& point) const {
+        const auto delta = (current.rotation * rotation.inverse()).unit();
+        const auto v = delta * HeadRotation{point[0]-center[0],point[1]-center[1],point[2]-center[2],0} * delta.inverse();
+        return {current.center[0]+v.x, current.center[1]+v.y, current.center[2]+v.z};
+    }
+};
+
+// Keep just one later native contact while waiting for the first sweep's
+// result. It can leave the guest only if the map owner found no surface.
+struct SwingContact {
+    std::uint32_t enemy{};
+    std::uint64_t sent{};
+    EnemyHit next{};
+    std::array<float,3> origin{};
+
+    bool sample_next(std::uint64_t now) const {
+        return sent && !next.sample && now > sent && now-sent <= 90;
+    }
+
+    std::optional<EnemyHit> resolve(std::uint32_t attack, Pose current, std::uint64_t now) const {
+        if (!sent || now-sent>150 || next.enemy!=enemy || next.attack!=attack ||
+            !next.sample || !valid_enemy_sweep(next)) return {};
+        const std::array shift{origin[0]-current.x,origin[1]-current.y,origin[2]-current.z};
+        if (!(std::hypot(shift[0],shift[1],shift[2])<=35.f)) return {};
+        // Retain the world-space path even if the player has taken another
+        // step. The server still checks current reach, terrain and geometry.
+        auto hit=next;
+        for (int i=0;i<3;++i) {
+            const auto cm=static_cast<std::int16_t>(std::lround(shift[i]));
+            (*hit.sample)[i]+=cm;
+            if (hit.prior) (*hit.prior)[i]+=cm;
+        }
+        return valid_enemy_sweep(hit) ? std::optional{hit} : std::nullopt;
+    }
+};
 
 /// The host reconstructs these inputs after accepting a hit from the authenticated peer.
 struct GuestEnemyHit {
@@ -779,6 +1069,8 @@ struct GuestEnemyHit {
     std::uint32_t appearance{}; ///< Host-issued lifetime of this guest's current appearance.
     bool machete{}; ///< Weapon family validated against the active stock swing.
     std::uint16_t item{}; ///< Reconstructed on the owner from the previously admitted grip.
+    bool traversal{}; ///< Validated on the map owner, never supplied by a contact packet.
+    bool charged{};
 };
 
 /// A stock hit against another player or one specific member of their party.
@@ -802,10 +1094,18 @@ struct PvpStrike {
 };
 
 /// Describes one stock impact presented to the player who landed the strike.
+struct StockContact {
+    std::array<float, 3> point{}, rotation{};
+    bool survived{};
+};
+
 struct EnemyHitConfirmation {
     EnemyHit hit; ///< Attack ID also deduplicates the reliable receipt.
     std::uint8_t cue{}; ///< Index into the stock enemy's configured impact cues.
     std::uint8_t blood{}; ///< Zero if the native enemy has no configured blood particle.
+    std::uint8_t spark{1}; ///< Confirmed hits can only be normal (1) or critical (2).
+    std::optional<StockContact> contact{};
+    bool scene_miss{}; ///< Request a fresh, still-active sweep. Never play feedback for this.
 };
 
 /// Retains the session identity while a confirmed native hit leaves the game thread.
@@ -813,6 +1113,9 @@ struct HostEnemyHitConfirmation {
     GuestEnemyHit strike;
     std::uint8_t cue{};
     std::uint8_t blood{};
+    std::uint8_t spark{1};
+    std::optional<StockContact> contact{};
+    bool scene_miss{};
 };
 
 /// Presents one confirmed host impact without applying damage to any replica.
@@ -829,9 +1132,24 @@ struct EnemyImpact {
     static constexpr unsigned KindCount = 15;
     std::uint8_t kind{};
     std::array<std::int8_t, 3> direction{};
+    // Direct EventSendDamage against a proxy bypasses the stock player-only roll.
+    // Only this mutually exclusive form needs to resolve a class on the recipient.
+    std::uint8_t attack{};
+    std::uint16_t monster{};
 
-    bool empty() const { return !kind && direction == decltype(direction){}; }
+    bool empty() const { return !kind && !attack && direction == decltype(direction){}; }
+    bool selector_only() const { return attack && !kind && direction == decltype(direction){}; }
+    bool matches_attack(std::uint16_t species) const {
+        if (!attack) return monster == 0;
+        // Two player-only grabs have their own scripted lifecycle. Only the known
+        // animal status overrides may substitute a different monster table row.
+        if ((species == 1650 && attack == 6) || (species == 1651 && attack == 5)) return false;
+        return species == monster || (species == 1070 && monster == 1071) ||
+               (species == 1090 && monster == 1091) || (species == 1270 && monster == 1274) ||
+               (species == 1350 && monster == 1351);
+    }
     bool valid() const {
+        if (attack ? kind || attack > 8 || monster < 1000 || monster > 1999 : monster != 0) return false;
         int squared{};
         for (int component : direction) {
             if (component == -128) return false;
@@ -841,6 +1159,19 @@ struct EnemyImpact {
         return kind < KindCount && (!squared || (squared >= 126 * 126 && squared <= 128 * 128));
     }
 };
+
+// Fallback for a host-confirmed stock attack without a local actor. Roll in
+// GetDamageType order. EMonsAbnormalState lists Tama before Numbness, while
+// EAccEffectKind lists them in the reverse order. Only ailments have a 1% floor.
+inline std::uint8_t stock_attack_kind(std::uint8_t site, float injury, std::uint8_t state, float effect,
+                                      const std::array<float, 7>& resistance, const auto& roll) {
+    if (site > 2 || state > 4 || !std::isfinite(injury) || !std::isfinite(effect)) return 0;
+    constexpr int guards[]{0,1,2,4,3};
+    const auto fracture = site && static_cast<float>(roll() + 1) <= std::trunc(injury - resistance[4 + site]) ? site : 0;
+    const auto ailment = state && effect >= 0.f &&
+        static_cast<float>(roll()) < std::max(1.f, std::trunc(effect - resistance[guards[state]])) ? state : 0;
+    return static_cast<std::uint8_t>(ailment * 3 + fracture);
+}
 
 /// One confirmed stock enemy hit, routed only to its target by the host.
 struct EnemyDamage {
@@ -878,20 +1209,27 @@ struct HostSilkfangTrap {
     SilkfangTrap trap;
 };
 
-inline constexpr std::size_t MaxStockProjectiles = 16; ///< Active stock effects in one host world.
+inline constexpr std::size_t MaxStockProjectiles = 24; ///< A Light-eater wing fires 20 shots in one frame.
 inline constexpr std::uint16_t MaxStockProjectileLifetimeMs = 3000; ///< Native Vine-stopper seed lifetime.
 inline constexpr std::uint16_t MaxStockStrandLifetimeMs = 30000; ///< Native Silkfang ground strand lifetime.
 
 /// Identifies an approved stock visual without a network-provided asset or class path.
 enum class StockProjectileKind : std::uint8_t {
     vine_seed = 1, silkfang_strand = 2, croaker_bubble = 3, akatsutsuso_seed = 4, aotsutsuso_seed = 5, inbyo_throw = 6,
-    tidal_ice = 7
+    tidal_ice = 7, light_eater_spread = 8, light_eater_homing = 9, light_eater_ring = 10,
+    light_eater_guidance = 11 ///< Pose correction for an existing homing shot only.
 };
-/// Both use BP_ProjectileBase movement and disable collision before delayed cleanup.
+inline constexpr bool stock_projectile_arc(StockProjectileKind kind) {
+    return kind == StockProjectileKind::inbyo_throw || kind == StockProjectileKind::light_eater_spread;
+}
+
+/// Native flight deadlines, including the final one-second delay after the last ring timeline.
 inline constexpr std::uint16_t stock_flight_limit(StockProjectileKind kind) {
     if (kind == StockProjectileKind::croaker_bubble) return 1000;
     if (kind == StockProjectileKind::tidal_ice) return 3330;
     if (kind == StockProjectileKind::silkfang_strand) return MaxStockStrandLifetimeMs;
+    if (kind == StockProjectileKind::light_eater_ring) return 6000;
+    if (kind == StockProjectileKind::light_eater_homing || kind == StockProjectileKind::light_eater_guidance) return 12000;
     return MaxStockProjectileLifetimeMs;
 }
 enum class StockProjectileEnd : std::uint8_t { remove = 0, impact = 1, vanish = 2 }; ///< Native end visual, when known.
@@ -943,20 +1281,70 @@ struct StockProjectileEvent {
 };
 
 /// Cosmetic evidence from a stock actor or a verified mining interaction.
-enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine, spinner };
+enum class SceneCueKind : std::uint8_t { roar = 1, blast, mine, enemy_burst, pollen, bamboo };
+// BP_ExplosionBase uses EmitterTemlate, Scale and EffectOffsetZ. Other
+// stock attacks spawn an emitter directly. The wire carries no asset paths,
+// scale, projectile class or damage instructions.
+enum class BurstSource { explosion, rotation, emitter };
+struct EnemyBurst {
+    std::string_view mesh, particle;
+    std::array<float, 3> scale{1, 1, 1};
+    float offset_z{};
+    BurstSource source{BurstSource::explosion};
+};
+inline constexpr std::string_view KameBody = "/Game/MadeInAbyss/Enemies/1280Kame/Meshes/SK_1280_Body.SK_1280_Body";
+inline constexpr std::string_view ZariganiBody = "/Game/MadeInAbyss/Enemies/1020Zarigani/Meshes/SK_1020_Body.SK_1020_Body";
+inline constexpr std::string_view KujakuBody = "/Game/MadeInAbyss/Enemies/1290Kujaku/Meshes/SK_1290_Body.SK_1290_Body";
+/// A challenge reuses a character body. This is never a general enemy or corpse mesh.
+inline constexpr std::string_view DeepOzenMesh =
+    "/Game/MadeInAbyss/Characters/0041Ozen/Meshes/SK_0041_Body.SK_0041_Body";
+inline constexpr EnemyBurst StockBursts[]{
+    {KameBody, "/Game/MadeInAbyss/Effects/Enemy/1280/PS_Ene1280_Rotation_Attack.PS_Ene1280_Rotation_Attack"},
+    {KameBody, "/Game/MadeInAbyss/Effects/Enemy/1280/PS_Ene1281_Rotation_Attack.PS_Ene1281_Rotation_Attack", {1,1,1}, 0, BurstSource::rotation},
+    {KameBody, "/Game/MadeInAbyss/Effects/Enemy/1280/PS_Ene1282_Rotation_Attack.PS_Ene1282_Rotation_Attack", {1,1,1}, 0, BurstSource::rotation},
+    {ZariganiBody, "/Game/MadeInAbyss/Effects/Enemy/1020/PS_Ene1020_Shock_Wave.PS_Ene1020_Shock_Wave", {1.5f,1.5f,1}},
+    {ZariganiBody, "/Game/MadeInAbyss/Effects/Enemy/1020/PS_Ene1020_Shock_Wave_Ring.PS_Ene1020_Shock_Wave_Ring", {1.5f,1.5f,2}},
+    {ZariganiBody, "/Game/MadeInAbyss/Effects/Enemy/1020/PS_Ene1020_Wave.PS_Ene1020_Wave", {1,1,1}, -200},
+    {KujakuBody, "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Attack7.PS_Ene1290_Attack7"},
+    {StockMothMesh, "/Game/MadeInAbyss/Effects/Enemy/1200/PS_Ene1200_Scales.PS_Ene1200_Scales", {1,1,1}, 0, BurstSource::emitter},
+    {"/Game/MadeInAbyss/Enemies/1260Morokutokage/Meshes/SK_1260_Body.SK_1260_Body",
+        "/Game/MadeInAbyss/Effects/Enemy/1260/PS_Ene1260_Attack1_Hit.PS_Ene1260_Attack1_Hit", {1,1,1}, 0, BurstSource::emitter},
+    {KujakuBody, "/Game/MadeInAbyss/Effects/Map/Gimmick/Gm032/PS_Gm032_MirrorHit.PS_Gm032_MirrorHit", {1,1,1}, 0, BurstSource::emitter},
+    {KujakuBody, "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Explosion_On_Fire.PS_Ene1290_Explosion_On_Fire", {1,1,1}, 0, BurstSource::emitter},
+    {KujakuBody, "/Game/MadeInAbyss/Effects/Enemy/1290/PS_Ene1290_Explosion.PS_Ene1290_Explosion", {1,1,1}, 0, BurstSource::emitter},
+    {"/Game/MadeInAbyss/Enemies/1310LeafySeadragon/Meshes/SK_1310_Body.SK_1310_Body",
+        "/Game/MadeInAbyss/Effects/Enemy/1310/PS_Ene1310_Attack5.PS_Ene1310_Attack5", {1,1,1}, 0, BurstSource::emitter},
+    {"/Game/MadeInAbyss/Enemies/1320Ryugunotsukai/Meshes/SK_1320_body.SK_1320_body",
+        "/Game/MadeInAbyss/Effects/Enemy/1320/PS_1320_Attack_Head.PS_1320_Attack_Head", {1,1,1}, 0, BurstSource::emitter},
+    {"/Game/MadeInAbyss/Enemies/1600Interferer1/Meshes/SK_1600_Body.SK_1600_Body",
+        "/Game/MadeInAbyss/Effects/Enemy/1600/PS_Ene1600_Attack3_Crater.PS_Ene1600_Attack3_Crater", {1,1,1}, 0, BurstSource::emitter},
+    {DeepOzenMesh, "/Game/MadeInAbyss/Effects/Enemy/1650/PS_Stone_Hit.PS_Stone_HIt", {1,1,1}, 0, BurstSource::emitter}
+};
 inline constexpr std::size_t MaxSceneCues = 32;
 struct SceneCue {
     SceneCueKind kind{};
     MapId map{};
     Pose position{}; // Detached rings also carry the stock world-space yaw.
     std::uint16_t node{};
-    std::uint8_t stage{};
+    std::uint8_t stage{}; // Pollen 0..2 warn, 3..5 explode. No gameplay asset is sent.
     PeerId peer{}; // The host binds the following values to the sender's current visit.
     std::uint32_t appearance{}, generation{}, serial{};
-    std::uint32_t enemy{}; // Spinner roster ID. Stage selects regular, ice or fire (0..2).
+    std::uint32_t enemy{}; // Map owner's roster identity. Stage indexes StockBursts.
+    std::uint64_t placement{}; // Cooked spike bed identity, resolved against this map only.
+    float pitch{}, roll{};
 };
 
-/// One native throw. Only its launch carries the observed mesh and motion. Bounces carry only a corrected pose.
+// Ranged flights share the bounded item relay. They never create a pickup or consume inventory.
+inline constexpr bool stock_round(std::uint32_t id) { return id >= 3101 && id <= 3106; }
+inline constexpr bool stock_arrow(std::uint32_t id) { return (id >= 3201 && id <= 3206) || id == 4803; }
+inline constexpr bool stock_ammo(std::uint32_t id) { return stock_round(id) || stock_arrow(id); }
+
+inline constexpr std::uint32_t ShotgunAmmo = 3102;
+inline constexpr std::size_t MaxShotgunPellets = 9;
+inline constexpr float PelletSpeed = 5000.f; // BP_3102Bullet projectile movement MaxSpeed, cm/s.
+inline constexpr std::uint64_t PelletLifetimeMs = 250;
+
+/// One native throw or shot. Only its launch carries the observed mesh and motion.
 struct PlayerThrowEvent {
     MapId map{};
     PeerId peer{}; // Supplied by the host from the authenticated connection.
@@ -973,6 +1361,16 @@ struct PlayerThrowEvent {
     std::uint32_t item{}; // Native item identity, or zero for an unverified cosmetic flight.
     bool landed{}; // True only when the original projectile created its registered stock item.
     float remaining{}; // Seconds on a live native device at landing. Zero never starts a new timer.
+    float duration{}; // The donor's full duration, independent of the elapsed time.
+    std::vector<Velocity> spread; // Additional native pellets. The first travels along pose.velocity.
+    std::uint16_t flying{}; // Partial stop only. Bit zero is the first pellet, zero ends the entire flight.
+    std::uint16_t pellet_mask() const {
+        return item == ShotgunAmmo && spread.size() < MaxShotgunPellets ?
+            static_cast<std::uint16_t>((2u << spread.size()) - 1u) : 0;
+    }
+    bool active_device() const {
+        return landed && remaining > 0.f && remaining < duration && duration <= 750.f;
+    }
 };
 inline constexpr std::uint8_t MaxThrowBounces = 12; // Bound repeated contacts on slopes.
 inline constexpr std::size_t MaxPlayerThrows = 4; // Per player, including overlapping flights.
@@ -1008,7 +1406,7 @@ inline constexpr std::size_t MaxLootMeshPath = 160;
 inline constexpr std::uint16_t MaxCorpseFadeMs = 1000; ///< Stock TimeLineDeadFadeOut duration.
 inline constexpr std::uint16_t MaxFishFadeMs = 467; ///< Remaining stock fillet clip after contact.
 inline constexpr std::size_t MaxDepletedMines = 240; ///< Fits large stock maps and the one-byte reliable roster count.
-inline constexpr std::size_t MaxDepletedGathers = 224; ///< Bounded stock plant states within the loot envelope.
+inline constexpr std::size_t MaxDepletedGathers = 240; ///< Map 40 has 230 collection sites including bait.
 inline constexpr std::size_t MaxHarvestedPlants = 64; ///< Nearby stock after-mesh fallbacks per viewer.
 inline constexpr std::size_t MaxHarvestMaterialLeaf = 64; ///< Compact before-material name within the after mesh's directory.
 inline constexpr std::uint16_t MaxHarvestFadeMs = 5000; ///< Upper bound for each authored opacity track.
@@ -1139,6 +1537,14 @@ inline bool valid_gather_sparkle(const GatherSparkle& sparkle) {
            std::all_of(sparkle.scale.begin(), sparkle.scale.end(), [](float value) { return value > 0.0f && value <= 10.0f; });
 }
 
+// The dead creature keeps its own physics asset. These are the two
+// movement responses after BP_GM_DeadEnemy initializes that mesh.
+struct CorpseSurface {
+    bool players{}, companions{};
+    std::uint8_t scale{100};
+    bool operator==(const CorpseSurface&) const = default;
+};
+
 /// A display-only copy of a stock loot source on the host's map.
 struct LootVisual {
     std::uint32_t id{}; ///< Never reused within the host instance.
@@ -1151,9 +1557,11 @@ struct LootVisual {
     LootReach reach{}; ///< The native source overlap volume, sent with its reliable description.
     std::optional<GatherSparkle> sparkle{}; ///< Optional authored emitter on a mesh-backed gather or ore.
     std::uint16_t corpse_skin{}; ///< Local stock variant when a new arrival missed the living enemy.
+    CorpseSurface surface{};
     bool operator==(const LootVisual& other) const {
         return id == other.id && kind == other.kind && enemy == other.enemy && mesh == other.mesh && body == other.body &&
-               corpse_skin == other.corpse_skin && fade_ms == other.fade_ms && reach == other.reach && sparkle == other.sparkle &&
+               corpse_skin == other.corpse_skin && surface == other.surface && fade_ms == other.fade_ms &&
+               reach == other.reach && sparkle == other.sparkle &&
                pose.x == other.pose.x && pose.y == other.pose.y && pose.z == other.pose.z && pose.yaw == other.pose.yaw;
     }
 };
@@ -1216,15 +1624,51 @@ inline std::string harvest_material_path(std::string_view mesh, std::string_view
     return path.append(leaf).append(".").append(leaf);
 }
 
-/// Authored mechanisms with a stock MIAGimmickState slot and an InitializeOnLoaded endpoint.
-enum class RouteKind : std::uint8_t { door = 1, domino, block, seesaw, mirror };
-inline constexpr std::size_t MaxRouteStates = 16; // At most thirteen candidate placements on one retail map.
+/// Authored, map-local mechanisms. Rope ownership uses the stock setup manager.
+enum class RouteKind : std::uint8_t { door = 1, domino, block, seesaw, mirror, rope };
+inline constexpr std::size_t MaxRouteStates = 24; // Map 30 has 19 rope anchors across its streamed sectors.
+struct RopeSpan { Pose top{}, bottom{}; };
+// UE 4.25 registers a CableActor's native root before the deferred
+// spawn callback. Its default end is 100 cm along local X. Orient that
+// span at creation so both Verlet positions start on the actual line.
+struct RopeStart {
+    HeadRotation rotation;
+    float scale{};
+};
+inline std::optional<RopeStart> rope_start(Pose from, Pose to) {
+    const float x=to.x-from.x, y=to.y-from.y, z=to.z-from.z;
+    const float length=std::hypot(x,y,z);
+    if (!std::isfinite(length) || length>6000.f) return {};
+    // Keep distinct particles even when the two hand sockets coincide.
+    if (length<1.f) return RopeStart{{},.01f};
+    const float yaw=.5f*std::atan2(y,x);
+    const float pitch=-.5f*std::atan2(z,std::hypot(x,y));
+    return RopeStart{HeadRotation{0,0,std::sin(yaw),std::cos(yaw)} *
+                     HeadRotation{0,std::sin(pitch),0,std::cos(pitch)},length/100.f};
+}
+struct RopeInstallation { std::uint16_t index{}; PeerId installer{}; };
+using RopeRegistry = std::map<std::pair<Campaign, MapId>, std::map<std::uint16_t, PeerId>>;
+
+// These belong to the whole server. The stock save alone cannot recover
+// a remote rider's installation or the lobby's shared stamp revision.
+struct CheckpointWorld {
+    std::uint64_t revision{};
+    RopeRegistry ropes{};
+    std::shared_ptr<const StampBoard> stamps{};
+};
+
+struct RopeSeed {
+    MapId map{}; ///< Zero means no pending assignment. Only stock map-local indices cross a handoff.
+    std::vector<RopeInstallation> installed;
+};
 struct RouteState {
     std::uint16_t index{}; ///< Map-local GimmickIndex.
     RouteKind kind{};
     std::uint8_t value{}; ///< PickelCount, direction, or a one-based MovableLocations cell.
     std::uint8_t phase{}; ///< Movable rock physics phase.
     std::array<std::int16_t, 6> mesh{}; ///< Relative centimeters and tenths of a degree, only for physics.
+    std::optional<RopeSpan> rope_span{}; ///< Authority-only stock endpoints, never serialized or compared for wire changes.
+    PeerId rope_installer{}; ///< Local observation of a borrowed rope's original payer. Zero denotes a local installation.
 
     bool operator==(const RouteState& other) const {
         return index == other.index && kind == other.kind && value == other.value &&
@@ -1240,9 +1684,10 @@ inline bool valid_route(const RouteState& row) {
         if (std::abs(static_cast<int>(row.mesh[i])) > (physics ? bound : 0)) return false;
     }
     switch (row.kind) {
-    case RouteKind::door: return !row.value || row.value == 4; // The stock loader treats every positive count as open.
+    case RouteKind::door: return row.value <= 4; // PickelCount on the four-hit rock.
     case RouteKind::domino: return row.value <= 2;
     case RouteKind::seesaw: return !row.value;
+    case RouteKind::rope: return row.value <= 1;
     case RouteKind::block: case RouteKind::mirror: return row.value && row.value <= 64;
     default: return false;
     }
@@ -1272,6 +1717,28 @@ struct LootView {
     std::vector<std::uint64_t> depleted_gathers{}; ///< Authored plant placements with a collected stock appearance.
     std::vector<HarvestedPlant> harvested_plants{}; ///< Display-only gray meshes for guests missing the native after component.
     std::vector<RouteState> routes{}; ///< Separate reliable messages share the loot authority's map lifetime.
+};
+
+/// A successor can retain the previous owner's harvested plants during this
+/// visit without changing its private collecting records or copying loot IDs.
+struct HarvestHistory {
+    MapId map{};
+    std::vector<std::uint64_t> placements; // Sorted by the validated loot snapshot.
+
+    bool contains(std::uint64_t placement) const {
+        return placement && std::binary_search(placements.begin(), placements.end(), placement);
+    }
+
+    void include_in(LootView& view) const {
+        if (!map || view.map != map) return;
+        auto& rows = view.depleted_gathers;
+        const auto local = rows.size();
+        for (const auto key : placements) {
+            if (rows.size() >= MaxDepletedGathers) break;
+            if (!std::binary_search(rows.begin(), rows.begin() + local, key)) rows.push_back(key);
+        }
+        if (rows.size() > local) std::inplace_merge(rows.begin(), rows.begin() + local, rows.end());
+    }
 };
 
 /// Mining completions retain a separate bound around the authored rock.
@@ -1386,6 +1853,8 @@ struct LootGrant {
     std::uint32_t id{};
     std::vector<LootStack> items;
     bool survey{}; ///< One ordinary stock gathering completion for the claimant's survey.
+    Campaign campaign{}; ///< Recipient's local campaign at acceptance. Never read from the wire.
+    std::uint32_t claimant{}; ///< Original appearance on native completion, even after departure.
 };
 
 /// Compares ASCII stock names using Unreal's case-insensitive name lookup.
@@ -1414,9 +1883,115 @@ inline bool stock_enemy_mesh(std::string_view path) {
            same_stock_name(path.substr(slash + 1, dot - slash - 1), path.substr(dot + 1));
 }
 
-/// The Deep challenge reuses a character body. This is never a general enemy or corpse mesh.
-inline constexpr std::string_view DeepOzenMesh =
-    "/Game/MadeInAbyss/Characters/0041Ozen/Meshes/SK_0041_Body.SK_0041_Body";
+/// Single-resident story fights. The actor, placement and native victory tag
+/// have to agree in both loaded Deep worlds. Never infer one from a skin.
+struct StoryFight {
+    std::uint16_t id, level, radius;
+    std::string_view mesh;
+    const wchar_t *type, *placement, *tag;
+    std::string_view face{};
+};
+
+inline constexpr StoryFight StoryFights[] = {
+    {1600, 9, 800, "/Game/MadeInAbyss/Enemies/1600Interferer1/Meshes/SK_1600_Body.SK_1600_Body",
+     L"/Game/MadeInAbyss/Enemies/1600Interferer1/AI/BP_1600Interferer1.BP_1600Interferer1_C",
+     L"/Game/MadeInAbyss/Maps/09/Enemies/M09_Enemies_S3019.M09_Enemies_S3019:PersistentLevel.Spawn_Interferer", L"Sub3019"},
+    {1610, 19, 1200, StockInterferer2Mesh,
+     L"/Game/MadeInAbyss/Enemies/1610Interferer2/AI/BP_1610Interferer2.BP_1610Interferer2_C",
+     L"/Game/MadeInAbyss/Maps/19/Enemies/M19_Enemies_S3019.M19_Enemies_S3019:PersistentLevel.Spawn_Interferer2", L"Sub3019"},
+    {1620, 29, 600, "/Game/MadeInAbyss/Enemies/1620Interferer3/Meshes/SK_1620_Body.SK_1620_Body",
+     L"/Game/MadeInAbyss/Enemies/1620Interferer3/AI/BP_1620Interferer3.BP_1620Interferer3_C",
+     L"/Game/MadeInAbyss/Maps/29/Enemies/M29_Enemies_S3019.M29_Enemies_S3019:PersistentLevel.BP_Spawn_Interferer3", L"Sub3019"},
+    {1630, 38, 2300, "/Game/MadeInAbyss/Enemies/1630Interferer4/Meshes/SK_1630_Body.SK_1630_Body",
+     L"/Game/MadeInAbyss/Enemies/1630Interferer4/AI/BP_1630Interferer4.BP_1630Interferer4_C",
+     L"/Game/MadeInAbyss/Maps/38/Enemies/M38_Enemies_S3019.M38_Enemies_S3019:PersistentLevel.BP_Spawn_Interferer4", L"Sub3019"},
+    {1640, 41, 800, "/Game/MadeInAbyss/Enemies/1640Interferer5/Meshes/SK_1640_Body.SK_1640_Body",
+     L"/Game/MadeInAbyss/Enemies/1640Interferer5/AI/BP_1640Interferer5.BP_1640Interferer5_C",
+     L"/Game/MadeInAbyss/Maps/41/Enemies/M41_Enemies_S3019.M41_Enemies_S3019:PersistentLevel.BP_Spawn_Interferer5", L"Sub3019"},
+    {1650, 19, 1200, DeepOzenMesh,
+     L"/Game/MadeInAbyss/Enemies/1650Ozen/AI/BP_1650Ozen.BP_1650Ozen_C",
+     L"/Game/MadeInAbyss/Maps/19/Enemies/M19_Enemies_S4024.M19_Enemies_S4024:PersistentLevel.BP_Spawn_Ozen", L"Chr402410",
+     "/Game/MadeInAbyss/Characters/0041Ozen/Meshes/SK_0041_Face.SK_0041_Face"},
+    {1660, 49, 1400, "/Game/MadeInAbyss/Characters/0051Bondrewd/Meshes/SK_0051_Body.SK_0051_Body",
+     L"/Game/MadeInAbyss/Enemies/1660Bondrewd/AI/BP_1660Bondrewd.BP_1660Bondrewd_C",
+     L"/Game/MadeInAbyss/Maps/49/Enemies/M49_Enemies_C402610.M49_Enemies_C402610:PersistentLevel.BP_SpawnSimple_2", L"Chr402610",
+     "/Game/MadeInAbyss/Characters/0051Bondrewd/Meshes/SK_0051_Face.SK_0051_Face"},
+    {1670, 46, 1500, "/Game/MadeInAbyss/Enemies/1670Dechuanga/Meshes/SK_1670_Body.SK_1670_Body",
+     L"/Game/MadeInAbyss/Enemies/1670Dechuanga/AI/BP_1670Dechuanga.BP_1670Dechuanga_C",
+     L"/Game/MadeInAbyss/Maps/46/Enemies/M46_Enemies_S300450.M46_Enemies_S300450:PersistentLevel.BP_Spawn_Dechuanga", L"Sub300450",
+     "/Game/MadeInAbyss/Enemies/1670Dechuanga/Meshes/SK_1670_Face.SK_1670_Face"},
+    {1680, 50, 1450, "/Game/MadeInAbyss/Characters/0382Tiare/Meshes/SK_0382_Body.SK_0382_Body",
+     L"/Game/MadeInAbyss/Enemies/1680Tiare/AI/BP_1680Tiare.BP_1680Tiare_C",
+     L"/Game/MadeInAbyss/Maps/50/Enemies/M50_Enemies_D2009.M50_Enemies_D2009:PersistentLevel.BP_Spawn_Tiare", L"Deep2009",
+     "/Game/MadeInAbyss/Characters/0382Tiare/Meshes/SK_0382_Face.SK_0382_Face"},
+};
+inline constexpr const auto& DeepOzen = StoryFights[5];
+inline constexpr auto DeepOzenClass = DeepOzen.type;
+// The M19 S4024 arena is attached 10 cm above BP_Spawn_Ozen. Its
+// radius is fixed. Never center party membership on the moving boss.
+inline constexpr Pose OzenArena{-373.48828f, -6533.0674f, 3372.4043f, -90.000824f};
+inline bool in_ozen_arena(const Pose& p) {
+    // Cover the sloped arena floor and an airborne throw, excluding the
+    // lower level of the same map.
+    return p.z >= OzenArena.z - 350.f && p.z <= OzenArena.z + 2500.f &&
+        std::hypot(p.x-OzenArena.x, p.y-OzenArena.y) <= DeepOzen.radius;
+}
+
+// BP_1620Interferer3 schedules five more shots through five consecutive
+// Delay(.4) nodes. A long frame cannot run them all at once. Count distinct
+// intervals on the actor's game clock, never wall time or skipped frames.
+struct InterfererVolley {
+    float last_age{}, last_timer{}, interval_start{};
+    unsigned intervals{};
+
+    bool clear(float age, float timer) {
+        if (!std::isfinite(age) || !(age >= 1.f && timer > 0.f && timer <= 8.f)) {
+            *this = {};
+            return false;
+        }
+        if (!last_age || age < last_age || age - last_age > .5f || timer > last_timer) {
+            interval_start = age;
+            intervals = 0;
+        }
+        last_age = age;
+        last_timer = timer;
+        if (intervals == 5) return age > interval_start;
+        if (age - interval_start >= .4f) {
+            interval_start = age;
+            ++intervals;
+        }
+        return false; // Observe the next tick for the last projectile.
+    }
+};
+
+inline bool starts_ozen_fight(std::span<const std::int32_t> flags) {
+    // DeepEventBase.Chr4024_IsActive(1) and DeepEvent19.OnLevelLoaded.
+    return flags.size() > 42 && flags[35] == -1 && flags[36] == 1 && flags[42] <= 0;
+}
+
+// Only a lethal hit while a second human is fighting can start the
+// co-op down state. The actor must remain alive for the native Ozen tree.
+inline bool hold_arena_defeat(float next_life, bool down, bool has_ally, std::uint64_t age_ms) {
+    return next_life <= 0.f && std::isfinite(next_life) && (down || (has_ally && age_ms < 750));
+}
+inline constexpr auto DeepBondrewdMesh = StoryFights[6].mesh;
+inline constexpr auto DeepTiareMesh = StoryFights[8].mesh;
+inline constexpr std::string_view DeepTiareIdle =
+    "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_Idle.A_Seeker_C_Machete_Idle";
+
+inline constexpr const StoryFight* story_fight(std::string_view mesh) {
+    if (mesh == DeepOzenMesh) return &DeepOzen;
+    if (mesh == DeepBondrewdMesh) return &StoryFights[6];
+    if (mesh == DeepTiareMesh) return &StoryFights[8];
+    if (!mesh.starts_with("/Game/MadeInAbyss/Enemies/16")) return nullptr;
+    for (auto& fight : StoryFights) if (mesh == fight.mesh) return &fight;
+    return nullptr;
+}
+
+inline constexpr const StoryFight* story_fight(std::uint16_t id) {
+    if (id < 1600 || id > 1680 || id % 10 != 0) return nullptr;
+    return &StoryFights[(id - 1600) / 10];
+}
 
 inline constexpr std::string_view StockAotsutsusoMesh =
     "/Game/MadeInAbyss/Enemies/1390HoudaiShokubutsu/Meshes/SK_1390_Body.SK_1390_Body";
@@ -1424,6 +1999,8 @@ inline constexpr std::string_view StockAotsutsusoMesh =
 /// Resolves the authored animation family for the stock enemy mesh.
 inline std::string_view stock_enemy_animation_family(std::string_view mesh) {
     if (mesh == DeepOzenMesh) return "/Game/MadeInAbyss/Enemies/1650Ozen";
+    if (mesh == DeepBondrewdMesh) return "/Game/MadeInAbyss/Enemies/1660Bondrewd";
+    if (mesh == DeepTiareMesh) return "/Game/MadeInAbyss/Enemies/1680Tiare";
     if (mesh == StockInterferer2Mesh) return "/Game/MadeInAbyss/Enemies/1610Interferer2";
     if (mesh == StockAotsutsusoMesh) return "/Game/MadeInAbyss/Enemies/1370HoudaiShokubutsu";
     constexpr std::string_view Hammerbeak =
@@ -1464,7 +2041,10 @@ inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) 
         return clip.substr(0, family.size()) == family && clip.substr(family.size(), Animations.size()) == Animations;
     };
     // Both smaller Swarm-shocker variants have their own clips and inherit stock Orange clips.
-    if (!in_family(root) && !((mesh == BlueSwarmShocker || mesh == PurpleSwarmShocker) &&
+    const bool machete = mesh == DeepTiareMesh &&
+        (clip.starts_with("/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_") ||
+         clip.starts_with("/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_M_Machete_"));
+    if (!machete && !in_family(root) && !((mesh == BlueSwarmShocker || mesh == PurpleSwarmShocker) &&
         in_family(SharedSwarmAnimations))) return false;
     const auto slash = clip.rfind('/');
     const auto dot = clip.find('.');
@@ -1477,6 +2057,8 @@ inline bool stock_enemy_animation(std::string_view mesh, std::string_view clip) 
 
 /// Terminal clip for a corpse received without its live enemy's death montage.
 inline std::string stock_corpse_animation(std::string_view mesh) {
+    if (mesh == DeepTiareMesh)
+        return "/Game/MadeInAbyss/Characters/Seeker/Animations/Machete/A_Seeker_C_Machete_Die_Stand.A_Seeker_C_Machete_Die_Stand";
     constexpr std::string_view Root = "/Game/MadeInAbyss/Enemies/";
     const auto family = stock_enemy_animation_family(mesh);
     if (family.size() < Root.size() + 4) return {};
@@ -1580,6 +2162,24 @@ struct CompanionSample {
 /// Index zero corresponds to native Party slot one.
 using CompanionRoster = std::array<CompanionSample, MaxStockCompanions>;
 
+/// Stock headlamp in pawn space. Normal spot, climbing spot, then the softer point fill.
+struct LampLight {
+    std::array<std::int8_t, 3> offset{}; // 2 cm steps for spots, 8 cm for the projected fill.
+    std::int16_t pitch{}, yaw{}; // Hundredths of a degree.
+    std::uint8_t intensity{}, radius{}, inner{}, outer{}; // Radius in 50 cm steps.
+    bool operator==(const LampLight&) const = default;
+
+    bool valid(std::size_t slot) const {
+        if (!intensity) return *this == LampLight{};
+        const auto [x, y, z] = offset;
+        if (!radius || x*x + y*y + z*z > 100*100) return false;
+        if (slot == 2) return intensity <= 15 && radius <= 9 && !pitch && !yaw && !inner && !outer;
+        return intensity <= (slot ? 200 : 250) && radius <= (slot ? 12 : 80) &&
+               std::abs(pitch) <= 9000 && std::abs(yaw) <= 18000 && inner < outer && outer <= 85;
+    }
+};
+using Headlamp = std::array<LampLight, 3>;
+
 /// Snapshot of the local controlled pawn.
 inline constexpr std::size_t MaxSavedItemsPerBag = 1024; ///< Bounds each native inventory snapshot independently.
 inline constexpr std::size_t MaxSavedEquipment = 64; ///< Bounds native costume and held-item slot arrays.
@@ -1589,6 +2189,7 @@ inline constexpr auto MaxPlayerCheckpointPacket = MaxPlayerDetailBytes + 64;
 inline constexpr std::uint8_t PlayerDetailsOpcode = 42;
 inline constexpr std::uint8_t PlayerJoinOpcode = 6;
 inline constexpr std::uint8_t PlayerRestoreOpcode = 36;
+inline constexpr std::uint8_t PlayerSaveOpcode = 0xEF;
 
 /// One stock FMIAItem stack, including the native durability or work field.
 struct PlayerSavedItem {
@@ -1598,25 +2199,71 @@ struct PlayerSavedItem {
     }
 };
 
+/// The ring sorts and merges stacks. Zero means explicitly unselected and maps to INDEX_NONE.
+inline std::optional<std::int32_t> setting_row(const std::vector<PlayerSavedItem>& items, std::int32_t id) {
+    if (!id) return -1;
+    if (id < 0 || items.size() > MaxSavedItemsPerBag) return std::nullopt;
+    const auto row = std::find_if(items.begin(), items.end(), [id](const PlayerSavedItem& item) {
+        return item.id == id && item.count > 0;
+    });
+    if (row == items.end()) return std::nullopt;
+    return static_cast<std::int32_t>(row - items.begin());
+}
+
 /// Player-owned values from the native inventory and equipment schemas.
 struct PlayerStockCheckpoint {
     std::int32_t money{}, backpack_id{}, selected_item{};
     std::array<std::vector<PlayerSavedItem>, 3> bags; ///< Backpack, storage box, and important/quest items.
     std::vector<std::int32_t> companions, equipped_items, costume;
-    bool operator==(const PlayerStockCheckpoint& other) const {
+    using Settings = std::array<std::int32_t, 3>; ///< Bullet, arrow and bait IDs, independent of the held item.
+    std::optional<Settings> setting_items{}; ///< Older checkpoints did not record ring choices.
+    struct Accessory {
+        std::int32_t part{}, id{}, index{};
+        bool operator==(const Accessory&) const = default;
+    };
+    struct Equipment {
+        std::vector<Accessory> accessories;
+        // One native EquipWork marker per stack. Identical IDs can have different reservations.
+        std::array<std::vector<std::uint8_t>, 3> reservations;
+        bool operator==(const Equipment&) const = default;
+    };
+    std::optional<Equipment> equipment{}; ///< Absent on pre-v3 saves, distinct from no equipped accessories.
+
+    bool matches_saved(const PlayerStockCheckpoint& other) const {
         return money == other.money && backpack_id == other.backpack_id && selected_item == other.selected_item &&
                bags == other.bags && companions == other.companions &&
-               equipped_items == other.equipped_items && costume == other.costume;
+               equipped_items == other.equipped_items && costume == other.costume &&
+               (!other.setting_items || setting_items == other.setting_items) &&
+               (!other.equipment || equipment == other.equipment);
+    }
+    bool operator==(const PlayerStockCheckpoint& other) const {
+        return setting_items.has_value() == other.setting_items.has_value() &&
+               equipment.has_value() == other.equipment.has_value() && matches_saved(other);
     }
 };
 
 /// Stock condition state and observations of transient gameplay abilities.
 struct PlayerLiveCheckpoint {
-    static constexpr std::uint8_t Climbing = 1; ///< Last observed stock wall-climb state.
-    static constexpr std::uint8_t AbyssCurse = 2; ///< Last observed active Abyss Curse ability.
+    static constexpr std::uint8_t Climbing = 1; ///< Suspended. Older checkpoints may not specify the mode.
+    static constexpr std::uint8_t AbyssCurse = 2;
+    static constexpr std::uint8_t Wall = 4, Rope = 8, Assisted = 16;
+    static constexpr std::uint8_t Modes = Wall | Rope | Assisted;
     std::uint8_t flags{}, conditions{};
     std::array<float, 6> timers{};
-    bool operator==(const PlayerLiveCheckpoint& other) const { return flags == other.flags && conditions == other.conditions && timers == other.timers; }
+    std::uint32_t rope_anchor{}; // Map-local anchor. The checkpoint pose supplies height and swing.
+    bool riding() const { return rope_anchor || (flags & Rope); }
+    bool wall() const { return (flags & Wall) != 0; }
+    bool valid_traversal() const {
+        const unsigned mode = flags & Modes;
+        return !(flags & ~(Climbing | AbyssCurse | Modes)) && !(mode & (mode - 1)) &&
+               (!(mode || rope_anchor) || (flags & Climbing)) &&
+               (!rope_anchor || (rope_anchor <= 1024 && (!mode || mode == Rope)));
+    }
+    void clear_blue_poison() {
+        conditions = static_cast<std::uint8_t>(conditions & ~1u);
+        timers[0] = 0.f;
+    }
+    bool operator==(const PlayerLiveCheckpoint& other) const { return flags == other.flags && conditions == other.conditions && rope_anchor == other.rope_anchor && timers == other.timers; }
     bool operator!=(const PlayerLiveCheckpoint& other) const { return !(*this == other); }
 };
 
@@ -1628,7 +2275,8 @@ inline bool same_stock_checkpoint(const std::shared_ptr<const PlayerStockCheckpo
 
 /// Only authenticated checkpoint messages use the larger reliable payload limit.
 inline constexpr bool large_player_checkpoint_packet(std::uint8_t opcode, bool from_host) {
-    return from_host ? opcode == PlayerJoinOpcode || opcode == PlayerRestoreOpcode : opcode == PlayerDetailsOpcode;
+    return from_host ? opcode == PlayerJoinOpcode || opcode == PlayerRestoreOpcode
+                     : opcode == PlayerDetailsOpcode || opcode == PlayerSaveOpcode;
 }
 
 /// Snapshot of the local controlled pawn.
@@ -1648,6 +2296,13 @@ struct LocalPlayer {
     std::shared_ptr<const PlayerStockCheckpoint> stock{}; ///< Latest native persistent player data.
     std::optional<PlayerLiveCheckpoint> live{}; ///< Live conditions and movement observations.
     bool crawl_at_middle_waist{}; ///< The stock crawl retained the low-walk capsule.
+    std::uint16_t rope_anchor{}; ///< GimmickIndex of the gripped stock rope, or zero when released.
+    float raid_clock{-1.f}; ///< Stock SpawnManager.MapStayTime, negative when unavailable.
+    bool raid_traversal{}; ///< Stock climbing/roping state, separate from an installed cable.
+    std::optional<std::array<std::int8_t, 3>> camera_offset{}; ///< Camera relative to the pawn in 5 cm units.
+    HeadSample head{}; ///< Cosmetic, independent of pawn facing and movement.
+    std::uint16_t host_fight{}; ///< Local observation only. Never decoded from another player.
+    Headlamp lamp{};
 };
 
 /// Durable player location and optional native stats. Resuming clears velocity.
@@ -1677,6 +2332,20 @@ struct RemotePlayer {
     CompanionRoster companions{}; ///< Stock supporters from this exact authenticated appearance.
     bool crawl_at_middle_waist{}; ///< The stock crawl retained the low-walk capsule.
     float combat_maximum{}; ///< Latest authenticated health cap. Zero means unavailable.
+    std::uint16_t rope_anchor{}; ///< Map-authorized grip for this appearance, or zero when released.
+    float raid_seconds{}; ///< This player's living time in the current occupied map.
+    bool raid_traversal{}; ///< Rider state of this map appearance. Never grants a rope grip.
+    std::array<std::int8_t, 3> camera_offset{}; ///< Only used for stock character distance scoring.
+    HeadSample head{};
+    Headlamp lamp{};
+    // Derived on the map owner from an authenticated action and weapon.
+    // Never sent, and never a damage request.
+    bool preparing_melee{};
 };
+
+inline bool fighting_in_arena(const RemotePlayer& peer, MapId map) {
+    return peer.peer && peer.appearance && map && peer.map == map && peer.combat_alive &&
+           peer.combat_maximum > 0 && in_ozen_arena(peer.pose);
+}
 
 } // namespace abyss

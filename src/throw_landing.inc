@@ -56,23 +56,24 @@ ItemTransform transform_for(const PlayerThrowEvent& event) {
             {event.pose.x, event.pose.y, event.pose.z}, {1, 1, 1}};
 }
 
-/// Only transport a timer actually running on the child after the stock device transfer.
-float live_timer(AActor* drop) {
-    auto* device = object_field(drop, L"MIATimedDevice");
-    if (!device || device->GetOuterPrivate() != drop) return 0;
-    const auto flag = [&](const wchar_t* path) -> std::optional<bool> {
-        auto* call = function(path, 1, 8);
-        if (!call || call->GetOuterPrivate() != device->GetClassPrivate()) return {};
-        auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
-        if (!result) return {};
-        alignas(8) std::array<std::byte, 8> frame{};
-        device->ProcessEvent(call, frame.data());
-        return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
-    };
-    if (flag(L"/Script/MadeInAbyss.MIATimedDeviceComponent:IsActivated") != true ||
-        flag(L"/Script/MadeInAbyss.MIATimedDeviceComponent:IsExpired") != false) return 0;
-    const auto seconds = animation_field<float>({device->GetClassPrivate(), device}, L"RemainTime", L"FloatProperty");
-    return seconds && *seconds > 0 && *seconds <= 750 ? *seconds : 0;
+// IsActivated requires a particle. The stock clock still counts down without it.
+// A reset component holds a full timer and a transferred donor retains stale seconds.
+struct DeviceClock {
+    float duration{}, remaining{};
+    bool running() const { return remaining > 0 && remaining < duration && duration <= 750; }
+};
+
+std::optional<DeviceClock> device_clock(AActor* actor) {
+    auto* device = object_field(actor, L"MIATimedDevice");
+    if (!device || device->GetOuterPrivate() != actor ||
+        !menu_ui::is_a(device, L"/Script/MadeInAbyss.MIATimedDeviceComponent") ||
+        enemy_flag(device, L"bTransferred") != false) return {};
+    const AnimRow row{device->GetClassPrivate(), device};
+    const auto duration = animation_field<float>(row, L"DurationTime", L"FloatProperty");
+    const auto remaining = animation_field<float>(row, L"RemainTime", L"FloatProperty");
+    if (!duration || !remaining || !(*duration > 0 && *duration <= 750) || !std::isfinite(*remaining) ||
+        *remaining > *duration) return {};
+    return DeviceClock{*duration, *remaining};
 }
 
 /// Remote devices are local to this map assignment. Only their own native component measures time.
@@ -92,7 +93,8 @@ public:
             if (!usable(child)) return true;
             if (owns_world && child->GetWorld() == world) {
                 if (!entry.verify_by) return false;
-                const float seconds = live_timer(child);
+                const auto clock = device_clock(child);
+                const float seconds = clock && clock->running() ? clock->remaining : 0.f;
                 if (seconds > 0 && seconds <= entry.limit && enemy_flag(child, L"bInteractable") == false &&
                     enemy_flag(child, L"bGimmickSerializable") == false && enemy_flag(child, L"bInAdvance") == true) {
                     entry.verify_by = 0;
@@ -147,29 +149,39 @@ bool unlist_device(UObject* game, AActor* actor) {
 }
 
 /// Start only the time actually left on the sender, with no second local projectile or pickup.
-bool start_device(AActor* actor, float remaining) {
+bool start_device(AActor* actor, const PlayerThrowEvent& event, float table_limit) {
     auto* device = object_field(actor, L"MIATimedDevice");
     auto* start = function(L"/Script/MadeInAbyss.MIATimedDeviceComponent:Start", 5, 48);
     if (!device || device->GetOuterPrivate() != actor || !start || device->GetClassPrivate() != start->GetOuterPrivate() ||
-        !(remaining > 0 && remaining <= 750) || live_timer(actor) > 0) return false;
+        !event.active_device() || enemy_flag(device, L"bTransferred") != false ||
+        checked_native_bool(device, L"/Script/MadeInAbyss.MIATimedDeviceComponent:IsActivated") != false ||
+        native_bool(device, L"/Script/Engine.ActorComponent:IsComponentTickEnabled")) return false;
     const auto size = start->GetParmsSize();
     auto* on = scalar(start, L"bSwitchOn", L"BoolProperty", 1, size);
     auto* inherit = scalar(start, L"bTakeOverHideFlag", L"BoolProperty", 1, size);
     auto* duration = scalar(device, L"DurationTime", L"FloatProperty", sizeof(float),
                             device->GetClassPrivate()->GetPropertiesSize());
-    if (!on || !inherit || !duration || !scalar(start, L"takeOverTimedDevice", L"ObjectProperty", sizeof(UObject*), size) ||
+    auto* left = scalar(device, L"RemainTime", L"FloatProperty", sizeof(float),
+                        device->GetClassPrivate()->GetPropertiesSize());
+    if (!on || !inherit || !duration || !left || !scalar(start, L"takeOverTimedDevice", L"ObjectProperty", sizeof(UObject*), size) ||
         !scalar(start, L"AttachToComponent", L"ObjectProperty", sizeof(UObject*), size)) return false;
     auto* seconds = duration->ContainerPtrToValuePtr<float>(device);
-    if (!(*seconds > 0 && *seconds <= 750)) return false;
-    *seconds = remaining;
+    // Item table times and cooked component defaults can differ. Never let the
+    // network extend the duration beyond both local definitions.
+    if (!(*seconds > 0 && *seconds <= 750) || (event.duration > table_limit && event.duration != *seconds)) return false;
+    *seconds = event.duration;
     alignas(16) std::array<std::byte, 48> frame{};
     static_cast<FBoolProperty*>(on)->SetPropertyValueInContainer(frame.data(), true);
     static_cast<FBoolProperty*>(inherit)->SetPropertyValueInContainer(frame.data(), true);
     device->ProcessEvent(start, frame.data());
-    // IsActivated can still be false in the Start callback. Confirm it after a native update.
-    if (!usable(device) || !usable(actor)) return false;
-    const auto applied = animation_field<float>({device->GetClassPrivate(), device}, L"RemainTime", L"FloatProperty");
-    return applied && *applied > 0 && *applied <= remaining && remaining - *applied <= 0.05f;
+    // A fresh Start seeds the full clock minus 0.001 s. Do not charge the donor
+    // again, restart an expired child, or overwrite a transfer during a callback.
+    if (!usable(device) || !usable(actor) || object_field(actor, L"MIATimedDevice") != device) return false;
+    const auto applied = device_clock(actor);
+    if (!applied || applied->duration != event.duration || applied->remaining <= 0.f ||
+        !native_bool(device, L"/Script/Engine.ActorComponent:IsComponentTickEnabled")) return false;
+    *left->ContainerPtrToValuePtr<float>(device) = std::min(applied->remaining, event.remaining);
+    return true;
 }
 
 bool apply(AActor* player, const PlayerThrowEvent& event, GameBridge::Log log, Devices& devices) {
@@ -186,13 +198,15 @@ bool apply(AActor* player, const PlayerThrowEvent& event, GameBridge::Log log, D
     const bool apple = item == 3901;
     if (event.skeletal != apple) return false;
     const bool timed = event.remaining != 0;
+    float table_limit{};
     if (timed) {
-        if (apple || devices.full() || !(event.remaining > 0 && event.remaining <= 750)) return false;
+        if (apple || devices.full() || !event.active_device()) return false;
         const auto limit = read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAThrowingEffect",
             L"/Script/MadeInAbyss.MIAThrowingEffect", item, [](AnimRow row) {
                 return animation_field<std::int32_t>(row, L"Time", L"IntProperty");
             });
-        if (!limit || event.remaining > *limit) return false;
+        if (!limit || *limit <= 0 || *limit > 750) return false;
+        table_limit = static_cast<float>(*limit);
     }
     const auto path = timed ? std::wstring(registered_device_class(item)) :
                       apple ? std::wstring(Apple) : lure_class(game, item);
@@ -239,7 +253,7 @@ bool apply(AActor* player, const PlayerThrowEvent& event, GameBridge::Log log, D
     }
     // Apple [38] and the shared projectile's jump to bytecode offset 154 both do this.
     actor->ProcessEvent(disable, nullptr);
-    if (timed && (!usable(actor) || !unlist_device(game, actor) || !start_device(actor, event.remaining) ||
+    if (timed && (!usable(actor) || !unlist_device(game, actor) || !start_device(actor, event, table_limit) ||
                   !devices.track(actor, event.remaining))) {
         if (usable(actor)) actor->K2_DestroyActor();
         if (log) log("Could not verify the stock device transfer. Discarded the remote device.");

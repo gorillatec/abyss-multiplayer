@@ -23,6 +23,9 @@
     std::map<std::uint16_t, RouteWitness> guest_routes_;
     std::vector<RouteRequest> route_changes_;
 
+#include "shared_ropes.inc"
+#include "rope_grips.inc"
+
     static UObject* route_state(UWorld* world) {
         if (!native_server_save.active() || native_server_save.loading() || !usable(world)) return nullptr;
         auto* game = object_field(world, L"OwningGameInstance");
@@ -38,6 +41,10 @@
     /// Only stock Blueprint loaders with audited map-state reads are eligible.
     static RouteKind route_kind(AActor* actor) {
         const auto type = actor->GetClassPrivate()->GetPathName();
+        if (type == L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Kaginematsu.BP_GM_Kaginematsu_C" ||
+            type == L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_Kaginematsu1.BP_GM_Kaginematsu1_C" ||
+            type == L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_HakenFoundation.BP_GM_HakenFoundation_C")
+            return RouteKind::rope;
         if (!type.starts_with(L"/Game/MadeInAbyss/Maps/Gimmicks/") &&
             !type.starts_with(L"/Game/MadeInAbyss/Placeables/Gimmicks/")) return {};
         auto* load = actor->GetFunctionByNameInChain(L"InitializeOnLoaded");
@@ -140,7 +147,7 @@
         RouteVector origin{pose.x, pose.y, pose.z};
         if (kind == RouteKind::door) {
             if (stock_number(actor, L"RockLife") != 4) return {};
-            row.value = data.value == 4 ? 4 : 0;
+            row.value = static_cast<std::uint8_t>(data.value);
         } else if (kind == RouteKind::domino) {
             row.value = static_cast<std::uint8_t>(data.value);
         } else if (kind == RouteKind::block || kind == RouteKind::mirror) {
@@ -199,8 +206,94 @@
         return std::min(red, blue) <= 62500.f && row.value == (red <= blue ? 1 : 2);
     }
 
-    /// Use the same native state and collision/visual setup that the retail game uses after loading.
-    static bool apply_route(UObject* state, AActor* actor, const RouteState& row, const RouteState* prior = nullptr) {
+    // BP_GM_SecretDoorRock indexes both arrays by the just-completed hit.
+    // InitializeOnLoaded treats a positive count as an open door, so it is
+    // unsafe for a partial break. Don't fire the tool's damage callback here.
+    static bool show_rock_stage(AActor* actor, std::uint8_t count, bool live) {
+        auto* current = stock_integer(actor,L"PickelCount");
+        if (!current || !count || count>4 || stock_number(actor,L"RockLife")!=4) return false;
+        const auto asset = [&](const wchar_t* name) -> UObject* {
+            auto* entries = stock_array_view(actor,name,L"ObjectProperty",sizeof(UObject*),8);
+            return entries && entries->Num()>=count ? static_cast<UObject**>(entries->GetData())[count-1] : nullptr;
+        };
+        auto* mesh = object_field(actor,L"RockStaticMeshLogic");
+        auto* stage = asset(L"RockStaticMeshes");
+        if (count<4) {
+            auto* change = function(L"/Script/Engine.StaticMeshComponent:SetStaticMesh",2,24);
+            auto* arg = change ? scalar(change,L"NewMesh",L"ObjectProperty",sizeof(UObject*),change->GetParmsSize()) : nullptr;
+            if (!arg || !menu_ui::is_a(stage,L"/Script/Engine.StaticMesh") || !mesh ||
+                mesh->GetOuterPrivate()!=actor || !mesh->IsA(static_cast<UClass*>(change->GetOuterPrivate()))) return false;
+            alignas(16) std::array<std::byte,24> data{};
+            *arg->ContainerPtrToValuePtr<UObject*>(data.data())=stage;
+            mesh->ProcessEvent(change,data.data());
+            if (!usable(actor) || object_field(mesh,L"StaticMesh")!=stage) return false;
+        }
+        *current=count;
+        if (!live) return true;
+        auto* body = object_field(actor,L"RockMeshLogic");
+        auto* clip = asset(L"RockAnimations");
+        auto* play = function(L"/Script/Engine.SkeletalMeshComponent:PlayAnimation",2,16);
+        auto* arg = play ? scalar(play,L"NewAnimToPlay",L"ObjectProperty",sizeof(UObject*),play->GetParmsSize()) : nullptr;
+        if (arg && body && body->GetOuterPrivate()==actor && body->IsA(static_cast<UClass*>(play->GetOuterPrivate())) &&
+            menu_ui::is_a(clip,L"/Script/Engine.AnimSequence") &&
+            object_field(clip,L"Skeleton")==object_field(object_field(body,L"SkeletalMesh"),L"Skeleton") &&
+            menu_ui::set(body,L"/Script/Engine.ActorComponent:SetComponentTickEnabled",L"bEnabled",L"BoolProperty",true)) {
+            alignas(16) std::array<std::byte,16> data{};
+            *arg->ContainerPtrToValuePtr<UObject*>(data.data())=clip;
+            body->ProcessEvent(play,data.data()); // Non-looping.
+        }
+        return true;
+    }
+
+    // The loaded pose and the live transition are separate Blueprint paths.
+    // Only an observed state change may run a mechanism's motion. Never replay
+    // BeginInteraction, a helper pawn's montage or the associated item cost.
+    static bool play_route(AActor* actor, const RouteState& row, const RouteVector& from, const RouteVector& to) {
+        if (!usable(actor) || object_field(actor, L"InteractingCharacter")) return false;
+        if (row.kind == RouteKind::domino) {
+            const bool both = object_field(actor,L"PlayerPosition_Blue") != nullptr;
+            auto* body = object_field(actor,L"DominoStonesMeshLogic");
+            auto* animation = object_field(actor, !both ? L"DonimoStonesAnimation" :
+                row.value == 1 ? L"DominoStonesAnimation_Red" : L"DominoStonesAnimation_Blue");
+            auto* play = actor->GetFunctionByNameInChain(L"PlayDominoStonesAnimation");
+            auto* wall = actor->GetFunctionByNameInChain(L"DestroyInvisibleWall");
+            auto* disable = function(L"/Script/MadeInAbyss.MIAGimmickBase:DisableInteraction",0,0);
+            if (!body || body->GetOuterPrivate()!=actor || !menu_ui::is_a(animation,L"/Script/Engine.AnimSequence") ||
+                !usable(play) || play->GetNumParms() || play->GetParmsSize() || !usable(wall) ||
+                wall->GetNumParms()!=static_cast<unsigned>(both) || wall->GetParmsSize()>8 ||
+                !disable || !actor->IsA(static_cast<UClass*>(disable->GetOuterPrivate()))) return false;
+            alignas(8) std::array<std::byte,8> args{};
+            if (both) {
+                auto* side = scalar(actor,L"bRedSide",L"BoolProperty",1,actor->GetClassPrivate()->GetPropertiesSize());
+                auto* red = scalar(wall,L"bRedSide",L"BoolProperty",1,wall->GetParmsSize());
+                if (!side || !red) return false;
+                static_cast<FBoolProperty*>(side)->SetPropertyValueInContainer(actor,row.value==1);
+                // The live two-sided graph calls DestroyInvisibleWall(false).
+            }
+            actor->ProcessEvent(disable,nullptr);
+            actor->ProcessEvent(wall,args.data());
+            if (usable(actor)) actor->ProcessEvent(play,nullptr);
+            return true;
+        }
+        if ((row.kind != RouteKind::block && row.kind != RouteKind::mirror) || row.phase || same_cell(from,to)) return false;
+        auto* timeline = object_field(actor,L"Timeline_MoveStone");
+        auto* move = actor->GetFunctionByNameInChain(L"MoveStone");
+        alignas(16) std::array<std::byte,32> args{};
+        if (!timeline || timeline->GetOuterPrivate()!=actor || !usable(move) ||
+            move->GetNumParms()!=2 || move->GetParmsSize()>args.size()) return false;
+        auto* start = route_vector(move,L"StartLocation",args.data());
+        auto* end = route_vector(move,L"EndLocation",args.data());
+        if (!start || !end) return false;
+        *start=from;
+        *end=to;
+        // Both native timelines test IsValid(InteractingCharacter) before
+        // moving a pawn. Here only the rock, attached effects and sound run.
+        actor->ProcessEvent(move,args.data());
+        return true;
+    }
+
+    static bool apply_route(UObject* state, AActor* actor, const RouteState& row, const RouteState* prior = nullptr,
+                            bool observed = false) {
         if (!valid_route(row) || object_field(actor, L"InteractingCharacter") || !stock_idle(actor)) return false;
         auto* load = actor->GetFunctionByNameInChain(L"InitializeOnLoaded");
         if (!usable(load) || load->GetNumParms() != 1 || load->GetParmsSize() > 8) return false;
@@ -235,10 +328,17 @@
                 data.mesh[2] -= 100.f;
             }
         }
+        if (row.kind==RouteKind::door && row.value<4) {
+            if (!show_rock_stage(actor,row.value,observed || prior)) return false;
+            return route_data(state,row,data,true);
+        }
         if (!route_data(state, row, data, true)) return false;
+        if ((observed || prior) && play_route(actor,row,{pose.x,pose.y,pose.z},data.location)) return true;
         alignas(8) std::array<std::byte, 8> args{};
         static_cast<FBoolProperty*>(flag)->SetPropertyValueInContainer(args.data(), true);
         actor->ProcessEvent(load, args.data());
+        if (row.kind==RouteKind::door && (observed || prior) && usable(actor))
+            show_rock_stage(actor,row.value,true);
         if (prior && row.kind == RouteKind::block) {
             // The two falling variants release their stock physics constraint at a particular cell.
             auto* end = actor->GetFunctionByNameInChain(L"OnMoveEnd");
@@ -356,13 +456,43 @@ public:
 
 private:
 
-    void capture_routes(RouteScan& scan, LootView& view) {
-        host_routes_.clear();
+    void capture_routes(AActor* player, RouteScan& scan, LootView& view, bool ropes_only=false) {
+        if (!ropes_only) host_routes_.clear();
         if (!scan.state || scan.sites.size() > MaxRouteStates) return;
-        host_routes_ = std::move(scan.sites);
-        for (const auto& [index, site] : host_routes_) {
+        reconcile_ropes(scan,true);
+        if (!ropes_only) host_routes_ = std::move(scan.sites);
+        const auto& sites = ropes_only ? scan.sites : host_routes_;
+        for (const auto& [index, site] : sites) {
+            if (ropes_only && site.kind != RouteKind::rope) continue;
             auto* actor = static_cast<AActor*>(site.actor.Get());
             if (!usable(actor)) continue;
+            if (site.kind == RouteKind::rope) {
+                if (auto placed = installed_rope(player, actor)) {
+                    auto loan = borrowed_at(index,*placed);
+                    const auto prior = pending_ropes_.find(index);
+                    if (loan != borrowed_ropes_.end() && loan->second.pending_removal) {
+                        *placed = false;
+                        if (!using_rope(player,index)) {
+                            withdraw_rope(loan->second,true);
+                            borrowed_ropes_.erase(loan);
+                        }
+                    } else if (!*placed && (loan != borrowed_ropes_.end() || prior != pending_ropes_.end())) {
+                        const auto owner = loan != borrowed_ropes_.end() ? loan->second.owner : prior->second;
+                        // A busy hook or unloaded helper is not evidence that someone removed the rope.
+                        if (!borrow_rope(player, actor, index, owner)) continue;
+                        loan = borrowed_ropes_.find(index);
+                        *placed = true;
+                    }
+                    pending_ropes_.erase(index);
+                    view.routes.push_back({index, site.kind, static_cast<std::uint8_t>(*placed)});
+                    if (*placed) {
+                        saw_ropes_=true;
+                        if (!ropes_only) view.routes.back().rope_span = rope_span(actor);
+                        if (loan != borrowed_ropes_.end()) view.routes.back().rope_installer = loan->second.owner;
+                    }
+                }
+                continue;
+            }
             if (const auto row = read_route(scan.state, actor, site.kind, index)) view.routes.push_back(*row);
         }
     }
@@ -371,11 +501,16 @@ private:
     /// different save or streaming a new actor into the scene must never count as an interaction.
     void mirror_routes(AActor* player, const RouteScan& scan, const LootView& view, ULONGLONG now) {
         if (!scan.state || scan.sites.size() > MaxRouteStates) return;
+        reconcile_ropes(scan);
         for (const auto& remote : view.routes) {
             const auto it = scan.sites.find(remote.index);
             if (it == scan.sites.end() || remote.kind != it->second.kind) continue;
             auto* actor = static_cast<AActor*>(it->second.actor.Get());
             if (!usable(actor)) continue;
+            if (remote.kind == RouteKind::rope) {
+                mirror_rope(player, actor, remote, view.map, now);
+                continue;
+            }
             if (remote.kind == RouteKind::seesaw && supported_board(player, actor)) {
                 if (route_changes_.size() < MaxRouteStates) route_changes_.push_back({view.map, remote.index, 0, 1});
                 continue; // Never reposition a body supporting the local pawn.
@@ -397,8 +532,11 @@ private:
             if (seen.pending && now < seen.pending && seen.local == remote) continue;
             seen.pending = 0;
             // Already toppled bridges have permanently destroyed one of their invisible walls.
-            if ((remote.kind == RouteKind::domino || remote.kind == RouteKind::door) && local->value) continue;
-            if (apply_route(scan.state, actor, remote)) {
+            if ((remote.kind == RouteKind::domino && local->value) ||
+                (remote.kind == RouteKind::door && local->value >= remote.value)) continue;
+            const bool observed = seen.local == *local && seen.local.index == remote.index &&
+                                  seen.local.value != remote.value && !seen.local.phase;
+            if (apply_route(scan.state, actor, remote, nullptr, observed)) {
                 if (remote.kind == RouteKind::seesaw) rest_board(actor);
                 seen.local = remote;
             }
@@ -406,9 +544,32 @@ private:
     }
 
 public:
+    // Jumping Rock's replacement can render before the first network census.
+    // Play only its silent, already-fallen pose. The normal route loader owns
+    // the saved direction and wall changes once fresh state arrives.
+    static void show_retry_bridge(AActor* actor, Campaign campaign) {
+        // The placed actor lives in the streamed ProtMap_GM_Domino package.
+        auto* world = pickup_world(actor);
+        if (!usable(world) || !actor->HasAnyFlags(RF_WasLoaded) || !native_server_save.active() ||
+            world->GetPathName() != L"/Game/MadeInAbyss/Maps/08/Map08.Map08" ||
+            player_campaign(world) != campaign || object_field(world, L"OwningGameInstance") != native_server_save.instance() ||
+            actor->GetPathName() != L"/Game/MadeInAbyss/Maps/08/ProtMap_GM_Domino.ProtMap_GM_Domino:PersistentLevel.BP_GM_DominoStones_2" ||
+            stock_number(actor, L"GimmickIndex") != 7 || route_kind(actor) != RouteKind::domino ||
+            object_field(actor, L"InteractingCharacter")) return;
+        auto* mesh = object_field(actor, L"DominoStonesMeshLogic");
+        auto* clip = object_field(actor, L"DonimoStonesAfterAnimation"); // Retail spelling.
+        auto* play = actor->GetFunctionByNameInChain(L"PlayAfterAnimation");
+        // Without this asset the Blueprint falls back to the full collapse.
+        if (!mesh || mesh->GetOuterPrivate() != actor || !clip ||
+            clip->GetPathName() != L"/Game/MadeInAbyss/Maps/Gimmicks/004/Animations/A_MapGimmick001_After.A_MapGimmick001_After" ||
+            !usable(play) || !play->HasAnyFunctionFlags(FUNC_BlueprintEvent) ||
+            play->GetNumParms() || play->GetParmsSize()) return;
+        actor->ProcessEvent(play, nullptr);
+    }
+
     std::vector<RouteRequest> take_route_changes() { return std::exchange(route_changes_, {}); }
 
-    bool finish_route(const GuestRouteRequest& event, UWorld* world) {
+    bool finish_route(AActor* player, const GuestRouteRequest& event, UWorld* world) {
         const auto& request = event.request;
         if (!tracking(world, request.map) || !event.peer || !event.appearance) return false;
         const auto it = host_routes_.find(request.index);
@@ -416,6 +577,11 @@ public:
         auto* actor = static_cast<AActor*>(it->second.actor.Get());
         auto* state = route_state(world);
         if (!state || !usable(actor) || pickup_world(actor) != world || stock_number(actor, L"GimmickIndex") != request.index) return false;
+        if (event.kind == RouteKind::rope) {
+            if (!accept_rope(player, actor, event)) return false;
+            next_host_sample_ = 0;
+            return true;
+        }
         if (event.kind == RouteKind::seesaw) {
             if (request.from || request.to != 1 || !finite(event.claimant) ||
                 loot_distance_squared(actor_pose(actor), event.claimant) > 1400.f * 1400.f ||

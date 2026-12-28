@@ -36,10 +36,32 @@ bool Session::support_scope(SupportMessage& m, bool receiving) const {
     return true;
 }
 
+/// A vacant display slot retires the spectator's model. Use a fresh baseline when it returns.
+void Session::show_support_to_viewers(PeerId peer, Guest& guest, std::size_t slot, std::uint32_t hidden_token) {
+    auto& party = guest.presence;
+    auto& display = party.support_display[slot];
+    const bool changed = static_cast<bool>(display.hidden_token) != static_cast<bool>(hidden_token);
+    display.hidden_token = hidden_token;
+    if (hidden_token) {
+        display.instance = party.companions[slot].instance;
+        display.stock_id = party.companions[slot].stock_id;
+        display.host_visit = local_.epoch;
+        display.expires = now_ms_ + SupportLeaseMs;
+    }
+    if (!changed) return;
+    if (!display.revision) display.revision = party.companion_revisions[slot];
+    advance(display.revision);
+    if (!guards_.count(peer)) forward_companions(peer, party, guest.appearance, slot, true);
+}
+
 bool Session::send_support(SupportMessage m) {
     if (!support_scope(m, false) || outbox_.size() >= (role_ == SessionRole::host ? HostOutboxLimit : GuestOutboxLimit) / 2) return false;
     auto bytes = packet(Kind::live_support);
-    append(bytes, std::uint8_t{1});
+    // Only a hidden, defeated host supporter has a native recovery timer. Keep other frames unchanged.
+    const bool recovering = m.phase == SupportPhase::state && m.resurrection_timer.has_value();
+    if (recovering && (m.hp != 0.f || !m.hidden || !std::isfinite(*m.resurrection_timer) || *m.resurrection_timer < 0.f))
+        return false;
+    append(bytes, static_cast<std::uint8_t>(recovering ? 5 : m.phase == SupportPhase::state ? 4 : 1));
     append(bytes, static_cast<std::uint8_t>(m.phase));
     append(bytes, advance(support_serial_));
     append(bytes, m.guest_visit);
@@ -51,13 +73,39 @@ bool Session::send_support(SupportMessage m) {
     append(bytes, m.instance);
     append(bytes, m.token);
     if (m.phase == SupportPhase::state) {
-        if (!valid_sample(m.pose) || !(m.hp >= 0 && m.hp <= HealthLimit) ||
-            (m.action && (!valid_action(*m.action) || !valid_locomotion_animation(m.action->asset)))) return false;
-        append_pose(bytes, m.pose);
+        const auto pose = valid_sample(m.pose);
+        if (!pose || !(m.hp >= 0 && m.hp <= HealthLimit)) return false;
+        append_player_pose(bytes, *pose);
         append_scalar(bytes, m.hp);
-        append_action(bytes, m.action);
+        append(bytes, static_cast<std::uint8_t>(m.hidden));
+        if (recovering) append_scalar(bytes, *m.resurrection_timer);
+        // An unsupported cosmetic must never interrupt movement or the lease heartbeat.
+        const bool tool = m.presentation && m.held_item && valid_item(*m.held_item);
+        const bool child = tool && m.attachment && valid_attachment(m.held_item, *m.attachment);
+        const bool blend = m.presentation && m.locomotion && valid_companion_locomotion(*m.locomotion);
+        append(bytes, static_cast<std::uint8_t>((m.presentation ? 1 : 0) | (tool << 1) | (child << 2) | (blend << 3)));
+        if (tool) append_item(bytes, m.held_item);
+        if (child) append_item(bytes, m.attachment);
+        if (blend) append_text(bytes, *m.locomotion);
+        if (m.action && valid_action(*m.action) && valid_locomotion_animation(m.action->asset))
+            append_action(bytes, m.action);
     }
-    return enqueue(m.peer, true, std::move(bytes));
+    if (!enqueue(m.peer, true, std::move(bytes))) return false;
+    if (role_ == SessionRole::host) {
+        auto& guest = guests_.at(m.peer);
+        if (m.phase == SupportPhase::state) {
+            auto& state = guest.presence.support_display[m.slot];
+            state.down = m.hp <= 0.f;
+            state.instance = m.instance;
+            state.stock_id = m.id;
+            state.host_visit = local_.epoch;
+            state.expires = now_ms_ + SupportLeaseMs;
+            show_support_to_viewers(m.peer, guest, m.slot, m.hidden ? m.token : 0);
+        }
+        else if (m.phase == SupportPhase::release && guest.presence.support_display[m.slot].hidden_token == m.token)
+            show_support_to_viewers(m.peer, guest, m.slot, 0);
+    }
+    return true;
 }
 
 void Session::receive_support(PeerId sender, const std::uint8_t* bytes, std::size_t size) {
@@ -67,16 +115,47 @@ void Session::receive_support(PeerId sender, const std::uint8_t* bytes, std::siz
     m.peer = sender;
     std::uint8_t version{}, phase{}, campaign{};
     std::uint32_t serial{};
-    if (!reader.read(version) || version != 1 || !reader.read(phase) || !reader.read(serial) || !serial ||
+    if (!reader.read(version) || (version < 1 || version > 5) || !reader.read(phase) || !reader.read(serial) || !serial ||
         !reader.read(m.guest_visit) || !reader.read(m.host_visit) || !reader.read(m.map) ||
         !reader.read(campaign) || campaign != static_cast<std::uint8_t>(local_.campaign) ||
         !reader.read(m.slot) || !reader.read(m.id) || !reader.read(m.instance) || !reader.read(m.token)) return;
     m.phase = static_cast<SupportPhase>(phase);
+    if (version >= 2 && m.phase != SupportPhase::state) return;
     if (!support_scope(m, true) || !newer_epoch(serial, support_seen_[sender])) return;
-    if (m.phase == SupportPhase::state && (!reader.pose(m.pose) || !reader.scalar(m.hp, HealthLimit) || m.hp < 0 ||
-        (!reader.empty() && (!read_action(reader, m.action) || !valid_locomotion_animation(m.action->asset))))) return;
+    if (m.phase == SupportPhase::state) {
+        std::uint8_t hidden{};
+        if (!(version >= 4 ? reader.player_pose(m.pose) : reader.pose(m.pose)) ||
+            !reader.scalar(m.hp, HealthLimit) || m.hp < 0 ||
+            (version >= 2 && (!reader.read(hidden) || hidden > 1))) return;
+        if (version == 5) {
+            float remaining{};
+            if (!hidden || m.hp != 0.f || !reader.scalar(remaining, std::numeric_limits<float>::max()) || remaining < 0.f) return;
+            m.resurrection_timer = remaining;
+        }
+        m.sequence = static_cast<std::uint16_t>(serial);
+        if (version >= 3) {
+            std::uint8_t flags{};
+            if (!reader.read(flags) || flags > 15 || (flags && !(flags & 1))) return;
+            m.presentation = flags & 1;
+            if ((flags & 2) && !read_item(reader, m.held_item, true)) return;
+            if ((flags & 4) && (!read_item(reader, m.attachment, true) ||
+                                !valid_attachment(m.held_item, *m.attachment))) return;
+            if (flags & 8) {
+                std::string key;
+                if (!reader.text(key, MaxCompanionLocomotion) || !valid_companion_locomotion(key)) return;
+                m.locomotion = std::make_shared<const std::string>(std::move(key));
+            }
+        }
+        if (!reader.empty() && (!read_action(reader, m.action) || !valid_locomotion_animation(m.action->asset))) return;
+        m.hidden = hidden != 0;
+    }
     if (!reader.empty()) return;
     support_seen_[sender] = serial;
+    if (role_ == SessionRole::host && m.phase == SupportPhase::release) {
+        auto& guest = guests_.at(sender);
+        if (guest.presence.support_display[m.slot].hidden_token == m.token)
+            show_support_to_viewers(sender, guest, m.slot, 0);
+    }
     support_inbox_.push_back(std::move(m));
 }
 
@@ -99,10 +178,28 @@ void Session::begin_guard(PeerId peer, const Presence& source, std::uint32_t app
     actors.companions = source.companions;
     actors.companion_revisions = source.companion_revisions;
     actors.companion_detail_revisions = source.companion_detail_revisions;
+    // Existing spectators seed the guard from their displayed revisions, including vacant slots.
+    for (std::size_t i = 0; i < MaxStockCompanions; ++i) {
+        // A parked guest original must retain its capsule to receive a future
+        // resurrection. It is not a living guard while its own active loan is down.
+        const auto& state = source.support_display[i];
+        const auto& member = source.companions[i];
+        if (state.down && state.host_visit == local_.epoch && now_ms_ < state.expires &&
+            state.instance == member.instance && state.stock_id == member.stock_id)
+            actors.companions[i] = {};
+        if (!state.revision) continue;
+        actors.companion_revisions[i] = source.display_revision(i);
+        advance(actors.companion_revisions[i]);
+    }
+    if (!companion_mask(actors.companions)) {
+        guards_.erase(peer);
+        return;
+    }
     for (auto& slot : actors.companions) {
         slot.action_animation.reset();
         slot.effects.reset();
         slot.pose.velocity = {};
+        slot.pose.stride = {};
     }
     for (const auto& [viewer, guest] : guests_) send_guard(viewer, guest.presence, peer, party);
 }
@@ -168,7 +265,7 @@ void Session::relay_guard(PeerId sender, PeerId peer, GuardParty& party, std::si
         if (action) append_action(bytes, sample.action_animation);
         else {
             append(bytes, sample.sequence);
-            append_pose(bytes, sample.pose);
+            append_player_pose(bytes, sample.pose);
         }
         enqueue(host_peer_, action || !has_velocity(sample.pose), std::move(bytes));
         return;
@@ -195,9 +292,10 @@ void Session::update_guards(const std::vector<RemotePlayer>& parties) {
             auto& sample = party.actors.companions[i];
             const auto& next = updated.companions[i];
             if (!sample.stock_id || sample.instance != next.instance || sample.stock_id != next.stock_id) continue;
-            if (due && valid_sample(next.pose) &&
-                (changed(sample.pose, next.pose) || has_velocity(sample.pose) != has_velocity(next.pose))) {
-                sample.pose = next.pose;
+            const auto pose = due ? valid_sample(next.pose) : std::nullopt;
+            if (pose && (changed(sample.pose, *pose) || has_velocity(sample.pose) != has_velocity(*pose) ||
+                         sample.pose.stride.speed != pose->stride.speed)) {
+                sample.pose = *pose;
                 ++sample.sequence;
                 relay_guard(local_id_, updated.peer, party, i, false);
             }
@@ -249,7 +347,7 @@ void Session::receive_guard(PeerId sender, const std::uint8_t* bytes, std::size_
             } else {
                 Pose pose{};
                 std::uint16_t sequence{};
-                if (!reader.read(sequence) || !newer(sequence, slot.sequence) || !reader.pose(pose) || !reader.empty()) return;
+                if (!reader.read(sequence) || !newer(sequence, slot.sequence) || !reader.player_pose(pose) || !reader.empty()) return;
                 slot.sequence = sequence;
                 slot.pose = pose;
             }
@@ -278,6 +376,7 @@ void Session::receive_guard(PeerId sender, const std::uint8_t* bytes, std::size_
                 slot.action_animation.reset();
                 slot.effects.reset();
                 slot.pose.velocity = {};
+                slot.pose.stride = {};
             }
         }
     } else if (kind == Kind::guard_stop && reader.empty()) {

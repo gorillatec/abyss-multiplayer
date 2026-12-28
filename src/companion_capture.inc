@@ -75,6 +75,8 @@ bool stock_companion_action_particle(std::string_view path) {
 /// Samples visible stock supporters without taking ownership of their actors.
 class CompanionCapture {
     friend class CompanionGuards;
+    friend class LiveSupport;
+    friend class PeerHealthHud;
 
     /// Mark only our temporary actors before the stock Blueprint registers them with the local Party.
     /// The mark lives on the transient actor, never on a save, class default or global actor list.
@@ -197,6 +199,19 @@ class CompanionCapture {
                 (path == GenericSupporter && !story_only && supporter == profile.wire)) return profile.wire;
         }
         return 0;
+    }
+
+    // Only synthetic guards or builds without a reflected speed getter need this default.
+    static constexpr float FallbackSpeed = 420.f;
+    static float movement_scale(AActor* actor, const Velocity& v) {
+        if (v.x == 0 && v.y == 0 && v.z == 0) return 0.f;
+        float limit = FallbackSpeed;
+        if (auto* movement = actor ? object_field(actor, L"CharacterMovement") : nullptr; usable(movement)) {
+            if (const auto scale = native_float(actor, L"/Script/MadeInAbyss.MIACharacterBase:GetMovementSpeedScale"))
+                return std::clamp(*scale, 0.f, 1.f);
+            limit = native_float(movement, L"/Script/Engine.MovementComponent:GetMaxSpeed").value_or(FallbackSpeed);
+        }
+        return std::min(1.f, std::hypot(v.x, v.y, v.z) / std::max(limit, 1.f));
     }
 
     /// Uses the live stock mesh as the display origin and preserves native world velocity.
@@ -524,6 +539,7 @@ public:
                 continue;
             }
             row.pose = *pose;
+            row.pose.stride.speed = movement_scale(actor, row.pose.velocity);
             // Keep the stock death animation visible while withdrawing its movement and grab target.
             if (!actor->GetActorEnableCollision() || !PeerHealthHud::living(actor)) row.capsule.reset();
             else if (!row.capsule) row.capsule = RemotePlayerCollision::measure(actor, row.pose);

@@ -88,7 +88,7 @@ public:
     }
 
     /// One read-only query covers all bodies in the player's stock demolition box.
-    static std::vector<UObject*> carcass_contacts(AActor* player, const Pose& pose) {
+    static std::vector<UObject*> carcass_contacts(AActor* player, const Pose& pose, bool local_box = false) {
         auto* player_type = static_cast<UClass*>(find(
             L"/Game/MadeInAbyss/Core/Characters/Player/BP_PlayerCoreLogic.BP_PlayerCoreLogic_C"));
         if (!usable(player) || !usable(player_type) || !player->IsA(player_type) ||
@@ -121,8 +121,11 @@ public:
 
         const auto center = aligned(pose, {60.0f, 0.0f, -35.0f, 0.0f});
         const auto half_yaw = std::remainder(center.yaw, 360.0f) * DegreesToRadians * 0.5f;
-        const ItemTransform placement{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
-                                      {center.x, center.y, center.z}, {1, 1, 1}};
+        ItemTransform placement{{0, 0, std::sin(half_yaw), std::cos(half_yaw)},
+                                {center.x, center.y, center.z}, {1, 1, 1}};
+        // Guest preview uses the actual DemolitionCollision component. The server
+        // and proposed turns reconstruct it at the corresponding player pose.
+        if (local_box && !item_world_transform(box, FName{}, placement)) return {};
         alignas(16) std::array<std::byte, 128> frame{};
         *component->ContainerPtrToValuePtr<UObject*>(frame.data()) = box;
         std::memcpy(transform->ContainerPtrToValuePtr<void>(frame.data()), &placement, sizeof(placement));

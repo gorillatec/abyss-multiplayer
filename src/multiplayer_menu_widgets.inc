@@ -183,10 +183,31 @@ StructStorage image_brush(UObject* image) {
 /// Reuses the parchment from the game's common confirmation dialogue.
 bool set_parchment(UObject* image) {
     return stock_brush(image_brush(image), "/Game/MadeInAbyss/UI/Common/Textures/SPR_YesNoWindow.SPR_YesNoWindow",
-                       {.09f, .16f, .09f, .10f});
+                       {.045f, .085f, .045f, .045f});
 }
 
-/// Uses the retail map's player marker for each member of the party icon.
+/// Keep the native editor and caret. Paint just its field with the game's handwritten strips.
+void style_editor(UObject* editor, bool chat = false) {
+    const auto style = struct_storage(editor, editor, editor->GetClassPrivate()->GetPropertiesSize(),
+                                     L"WidgetStyle", L"/Script/SlateCore.EditableTextBoxStyle");
+    if (!style.type) return;
+    const auto size = style.type->GetStructureSize();
+    for (auto* state : {L"BackgroundImageNormal", L"BackgroundImageHovered", L"BackgroundImageFocused"}) {
+        auto brush = struct_storage(style.type, style.data, size, state, L"/Script/SlateCore.SlateBrush");
+        const auto* art = chat
+            ? "/Game/MadeInAbyss/UI/Event/Textures/SPR_EventChoicePlateNml.SPR_EventChoicePlateNml"
+            : std::wstring_view(state) == L"BackgroundImageFocused"
+            ? "/Game/MadeInAbyss/UI/Event/Textures/SPR_EventChoicePlateFocus.SPR_EventChoicePlateFocus"
+            : "/Game/MadeInAbyss/UI/Save/Textures/SPR_SaveSlotBlank0.SPR_SaveSlotBlank0";
+        stock_brush(brush, art, {.16f, .16f, .16f, .16f});
+    }
+    auto padding = struct_storage(style.type, style.data, size, L"Padding", L"/Script/SlateCore.Margin");
+    const std::array<float, 4> inset{chat ? 24.f : 18.f, 5, chat ? 44.f : 24.f, 5};
+    if (padding.type && padding.type->GetStructureSize() == sizeof(inset))
+        std::memcpy(padding.data, inset.data(), sizeof(inset));
+}
+
+/// Uses the retail map's player marker beside each party count.
 bool set_player_icon(UObject* image) {
     const auto brush = image_brush(image);
     return stock_brush(brush,
@@ -248,16 +269,31 @@ bool set_button_art(UObject* button, std::string_view normal, std::string_view f
     return true;
 }
 
-/// Stock Settings tab brushes also serve as the fallback for title artwork.
+/// Only the actual Settings tab uses tab artwork.
 constexpr std::string_view OptionTab = "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateNml.SPR_OptionTabPlateNml";
 constexpr std::string_view OptionTabHighlight =
     "/Game/MadeInAbyss/UI/Option/Textures/SPR_OptionTabPlateFocus.SPR_OptionTabPlateFocus";
 constexpr std::array<float, 4> OptionTabMargins{.16f, .18f, .16f, .18f};
 
-/// Settings owns its own hover. The server menu uses a single mouse and keyboard cursor.
-bool set_button_style(UObject* button, bool focused = false, bool native_hover = true) {
-    const auto art = focused ? OptionTabHighlight : OptionTab;
-    return set_button_art(button, art, native_hover ? OptionTabHighlight : art, OptionTabMargins, false);
+/// Settings owns its own hover.
+bool set_button_style(UObject* button) {
+    return set_button_art(button, OptionTab, OptionTabHighlight, OptionTabMargins, false);
+}
+
+/// Smaller commands use the same green and amber plates as Orth's destination list.
+bool set_command_style(UObject* button, bool selected) {
+    constexpr auto off = "/Game/MadeInAbyss/UI/Common/Textures/SPR_StageSelectPlateOff.SPR_StageSelectPlateOff";
+    constexpr auto on = "/Game/MadeInAbyss/UI/Common/Textures/SPR_StageSelectPlateOn.SPR_StageSelectPlateOn";
+    const auto* art = selected ? on : off;
+    return set_button_art(button, art, art, {}, true);
+}
+
+/// Browser entries are ink on paper. Use the game's painted choice stroke for selection.
+bool set_choice_style(UObject* button, bool selected) {
+    constexpr auto off = "/Game/MadeInAbyss/UI/Event/Textures/SPR_EventChoicePlateNml.SPR_EventChoicePlateNml";
+    constexpr auto on = "/Game/MadeInAbyss/UI/Event/Textures/SPR_EventChoicePlateFocus.SPR_EventChoicePlateFocus";
+    const auto* art = selected ? on : off;
+    return set_button_art(button, art, art, {}, true);
 }
 
 /// WBP_OptionListPlate joins two pieces of parchment behind the label and its value.
@@ -452,52 +488,6 @@ bool send_text(UObject* widget, UFunction* call, const wchar_t* parameter, const
     if (ready) widget->ProcessEvent(call, frame.data());
     text->DestroyValue_InContainer(frame.data());
     return ready;
-}
-
-/// Uses the resident retail footer so the game chooses the current keyboard or pad glyphs.
-UObject* create_help_line(UObject* controller) {
-    auto* line = create_shell(controller, L"/Game/MadeInAbyss/Art/UI/WBP_HelpLine.WBP_HelpLine_C");
-    if (!line || !is_a(object_field(line, L"HelpPanel"), L"/Script/UMG.HorizontalBox")) return nullptr;
-
-    // Follow WBP_OptionFooter. The help parser converts logical icons to the active input layout.
-    auto* library = find(L"/Script/MadeInAbyss.Default__MIAUIFunctionLibrary");
-    auto* kind = function(L"/Script/MadeInAbyss.MIAUIFunctionLibrary:GetButtonTextureKind", 1, 1, true);
-    auto* guide = function(L"/Script/MadeInAbyss.MIAUIFunctionLibrary:GetUIHelpText", 2, 32, true);
-    if (!usable(library) || !kind || !guide || library->GetClassPrivate() != kind->GetOuterPrivate() ||
-        library->GetClassPrivate() != guide->GetOuterPrivate()) return nullptr;
-    auto* clear = line->GetFunctionByNameInChain(L"ClearHelp");
-    auto* texture = line->GetFunctionByNameInChain(L"SetTextureKind");
-    auto* add_help = line->GetFunctionByNameInChain(L"AddIconMessageHelp");
-    if (!usable(clear) || clear->GetNumParms() || !usable(texture) || texture->GetNumParms() != 2 ||
-        texture->GetParmsSize() > 2 || !usable(add_help) || add_help->GetNumParms() != 4 ||
-        add_help->GetParmsSize() > 32) return nullptr;
-    auto* input = scalar(texture, L"InKind", L"EnumProperty", 1, texture->GetParmsSize());
-    auto* id = scalar(guide, L"ID", L"IntProperty", sizeof(int), guide->GetParmsSize());
-    auto* text = text_parameter(guide, L"ReturnValue");
-    const auto bytes = add_help->GetParmsSize();
-    auto* message = scalar(add_help, L"Message", L"StrProperty", sizeof(FString), bytes);
-    auto* spacing = scalar(add_help, L"SpaceX", L"FloatProperty", sizeof(float), bytes);
-    auto* added = scalar(add_help, L"ReturnValue", L"BoolProperty", 1, bytes);
-    if (!input || !id || !text || !message || !spacing || !added) return nullptr;
-
-    line->ProcessEvent(clear, nullptr);
-    std::array<std::byte, 2> device{};
-    library->ProcessEvent(kind, input->ContainerPtrToValuePtr<void>(device.data()));
-    line->ProcessEvent(texture, device.data());
-    alignas(16) std::array<std::byte, 32> lookup{}, frame{};
-    *id->ContainerPtrToValuePtr<int>(lookup.data()) = 11; // Stock Move Cursor, Confirm, Close.
-    text->InitializeValue_InContainer(lookup.data());
-    library->ProcessEvent(guide, lookup.data());
-    const auto label = text->ContainerPtrToValuePtr<FText>(lookup.data())->ToString();
-    text->DestroyValue_InContainer(lookup.data());
-    if (label.empty()) return nullptr;
-    const FString source{label.c_str()};
-    message->InitializeValue_InContainer(frame.data());
-    message->CopyCompleteValue(message->ContainerPtrToValuePtr<void>(frame.data()), &source);
-    *spacing->ContainerPtrToValuePtr<float>(frame.data()) = 16.f;
-    line->ProcessEvent(add_help, frame.data());
-    message->DestroyValue_InContainer(frame.data());
-    return static_cast<FBoolProperty*>(added)->GetPropertyValueInContainer(frame.data()) ? line : nullptr;
 }
 
 } // namespace menu_ui

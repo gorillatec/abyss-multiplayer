@@ -113,7 +113,8 @@ class SharedLootNative {
     std::unordered_map<std::int32_t, SpentGather> spent_gathers_; // Retains state through a sublevel unload.
     std::unordered_map<std::uint16_t, FWeakObjectPtr> host_mines_; // Verified live host mining placements.
     std::unordered_map<std::uint16_t, FWeakObjectPtr> guest_unspent_mines_; // A local transition requires this exact prior witness.
-    std::vector<std::uint64_t> guest_spent_gathers_; // Latest host view used by guest discovery and stream-in.
+    HarvestHistory guest_harvests_; // Last confirmed host view, also valid on a same-world takeover.
+    bool inherited_harvests_{}, rescan_harvests_{};
     std::vector<std::uint64_t> guest_harvested_keys_; // Settled host visuals may enter range without a new harvest.
     std::set<std::uint64_t> animated_gathers_; // Native fades temporarily stand in for the host's settled visuals.
     std::vector<MiningCompletion> completed_mines_; // Newly finished stock excavations for the network pump.
@@ -143,14 +144,15 @@ class SharedLootNative {
     }
 
     /// Asks the native interaction gate without invoking the pickup or cutting animation.
-    static std::optional<bool> stock_interaction(AActor* actor) {
+    static std::optional<bool> stock_interaction(AActor* actor, std::uint8_t command = 0) {
         auto* call = actor->GetFunctionByNameInChain(L"IsInteractable");
         if (!usable(call) || call->GetNumParms() != 2 || call->GetParmsSize() > 8) return std::nullopt;
         auto* input = scalar(call, L"gimmickInput", L"EnumProperty", 1, call->GetParmsSize());
         if (!input) input = scalar(call, L"gimmickInput", L"ByteProperty", 1, call->GetParmsSize());
         auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
         if (!input || !result) return std::nullopt;
-        alignas(16) std::array<std::byte, 8> frame{}; // EGimmickInput::Activate.
+        alignas(16) std::array<std::byte, 8> frame{};
+        *input->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = command;
         actor->ProcessEvent(call, frame.data());
         return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
     }
@@ -225,7 +227,7 @@ private:
     }
 
     /// Reads the shared native busy guard before a remotely requested stock pickup.
-    static bool stock_idle(AActor* actor) {
+    static bool stock_idle(UObject* actor) {
         auto* busy = function(L"/Script/MadeInAbyss.MIAGimmickBase:IsBusy", 1, 8);
         if (!busy || !actor->IsA(static_cast<UClass*>(busy->GetOuterPrivate()))) return false;
         auto* busy_result = scalar(busy, L"ReturnValue", L"BoolProperty", 1, busy->GetParmsSize());
@@ -271,6 +273,7 @@ private:
     static void start_corpse_fade(Source& source, AActor* enemy, ULONGLONG now, std::uint16_t remaining) {
         source.consumed = true;
         source.fade_until = now + remaining;
+        source.visual.surface.players = source.visual.surface.companions = false;
         if (auto* mesh = object_field(enemy, L"Mesh")) {
             if (auto body = corpse_body(enemy, mesh)) source.visual.body = *body;
         }
@@ -395,8 +398,10 @@ private:
             auto* component = object_field(candidate.corpse, L"Mesh");
             auto mesh = mesh_path(component, L"SkeletalMesh");
             if (!stock_enemy_mesh(mesh) || mesh.size() > MaxLootMeshPath) return std::nullopt;
-            return LootVisual{0, LootKind::corpse, candidate.enemy, std::move(mesh), candidate.pose,
-                              corpse_body(candidate.corpse, component)};
+            LootVisual item{0, LootKind::corpse, candidate.enemy, std::move(mesh), candidate.pose,
+                            corpse_body(candidate.corpse, component)};
+            if (item.body) item.surface=EnemyMirror::corpse_surface(candidate.corpse,component);
+            return item;
         }
         if (candidate.kind == SourceKind::fish) {
             auto fish = fish_on_ground(candidate.actor);
@@ -554,8 +559,8 @@ private:
             auto* field = scalar(actor, L"bInteractable", L"BoolProperty", 1,
                                  actor->GetClassPrivate()->GetPropertiesSize());
             if (field) static_cast<FBoolProperty*>(field)->SetPropertyValueInContainer(actor, prior.interactable);
-            actor->SetActorEnableCollision(prior.collision);
             actor->SetActorHiddenInGame(prior.hidden);
+            actor->SetActorEnableCollision(prior.collision);
         }
         if (prior.body) restore_body(*prior.body);
     }
@@ -616,20 +621,118 @@ private:
         return true;
     }
 
-    /// Restores guest-side native loot actors when leaving the shared map.
-    void clear_guest() {
-        clear_mining();
+    // Use the pawn's actual interaction primitive. Its capsule can overlap a different volume.
+    static bool interaction_overlap(AActor* player, UObject* actor, UObject* interaction, UObject* zone) {
+        auto* sensor = object_field(interaction, L"InteractionCollisionComponent");
+        if (!zone || zone->GetOuterPrivate() != actor || !sensor || sensor->GetOuterPrivate() != player) return false;
+        auto* overlaps = function(L"/Script/Engine.PrimitiveComponent:IsOverlappingComponent", 2, 16);
+        if (!overlaps || !zone->IsA(static_cast<UClass*>(overlaps->GetOuterPrivate())) ||
+            !sensor->IsA(static_cast<UClass*>(overlaps->GetOuterPrivate()))) return false;
+        auto* other = scalar(overlaps, L"OtherComp", L"ObjectProperty", sizeof(UObject*), overlaps->GetParmsSize());
+        auto* result = scalar(overlaps, L"ReturnValue", L"BoolProperty", 1, overlaps->GetParmsSize());
+        if (!other || !result) return false;
+        alignas(8) std::array<std::byte, 16> args{};
+        *other->ContainerPtrToValuePtr<UObject*>(args.data()) = sensor;
+        zone->ProcessEvent(overlaps, args.data());
+        return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(args.data());
+    }
+
+    // A restored collision can already overlap the pawn, with no new BeginOverlap
+    // edge. Replay just the matching stock help, never Interact, Use or a reward.
+    static bool reopen_pickup_help(AActor* player, AActor* actor, UObject* interaction) {
+        if (object_field(local_player_controller(player), L"Pawn") != player ||
+            object_field(actor, L"InteractingCharacter")) return false;
+        const bool simple = menu_ui::is_a(actor,
+            L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickInteractable.BP_GimmickInteractable_C");
+        if (!simple && !menu_ui::is_a(actor,
+            L"/Game/MadeInAbyss/Core/Gimmicks/BP_GimmickItemOnMap.BP_GimmickItemOnMap_C")) return false;
+        // The simple overlap graph uses its authored input. The separate Get branch uses Activate.
+        std::uint8_t command{};
+        if (simple) {
+            const AnimRow row{actor->GetClassPrivate(), actor};
+            auto input = animation_field<std::uint8_t>(row, L"DefaultGimmickInput", L"EnumProperty");
+            if (!input) input = animation_field<std::uint8_t>(row, L"DefaultGimmickInput", L"ByteProperty");
+            if (!input || *input > 2) return false;
+            command = *input;
+        }
+        if (stock_interaction(actor, command) != true) return false;
+        auto* help = object_field(actor, simple ? L"ActionHelp" : L"ActionHelpToGet");
+        auto* zone = object_field(actor, simple ? L"InteractionCollisionLogicTemporary" : L"InteractionCollisionLogic");
+        if (!help || help->GetOuterPrivate() != actor || enemy_flag(help, L"bInitialized") != true ||
+            !interaction_overlap(player,actor,interaction,zone)) return false;
+        alignas(8) std::array<std::byte, 16> args{};
+        auto* opened = help->GetFunctionByNameInChain(L"IsOpened");
+        if (!usable(opened) || opened->GetNumParms() != 1 || opened->GetParmsSize() > args.size()) return false;
+        auto* state = scalar(opened, L"bOpened", L"BoolProperty", 1, opened->GetParmsSize());
+        if (!state) return false;
+        help->ProcessEvent(opened, args.data());
+        if (static_cast<FBoolProperty*>(state)->GetPropertyValueInContainer(args.data())) return false;
+        auto* show = actor->GetFunctionByNameInChain(simple ? L"ShowActionHelp" : L"ShowActionHelpIfInteractable");
+        if (!usable(show) || show->GetNumParms() != (simple ? 0 : 1) || show->GetParmsSize() > args.size()) return false;
+        if (!simple) {
+            auto* get = scalar(show, L"bToGet", L"BoolProperty", 1, show->GetParmsSize());
+            if (!get) return false;
+            static_cast<FBoolProperty*>(get)->SetPropertyValueInContainer(args.data(), true);
+        }
+        actor->ProcessEvent(show, args.data());
+        return true;
+    }
+
+    // The stock interaction list can prune disabled pickups. Restoring visibility
+    // alone will not put them back. Use the possessed pawn's own AddUnique path.
+    static bool restore_prompt(AActor* player, AActor* actor) {
+        if (!usable(player) || !usable(actor) || pickup_world(actor) != player->GetWorld() ||
+            enemy_flag(actor, L"bHidden") != false || enemy_flag(actor, L"bInteractable") != true ||
+            !actor->GetActorEnableCollision() || object_field(actor, L"InteractingCharacter") || !stock_idle(actor)) return false;
+        auto* interaction = object_field(player, L"GimmickInteraction");
+        auto* pc = object_field(player, L"Controller");
+        if (!interaction || interaction->GetOuterPrivate() != player || !pc ||
+            object_field(pc, L"Pawn") != player || !locally_controlled(pc)) return false;
+        auto* add = function(L"/Script/MadeInAbyss.MIAGimmickInteractionComponent:AddGimmick", 2, 16);
+        if (!add || !interaction->IsA(static_cast<UClass*>(add->GetOuterPrivate()))) return false;
+        auto* target = scalar(add, L"Gimmick", L"ObjectProperty", sizeof(AActor*), add->GetParmsSize());
+        auto* immediate = scalar(add, L"bImmediate", L"BoolProperty", 1, add->GetParmsSize());
+        if (!target || !immediate) return false;
+        const auto registered = [&] {
+            auto* list = stock_array_view(interaction, L"InteractableGimmicks", L"ObjectProperty", sizeof(AActor*), 16384);
+            if (!list || !list->Num()) return false;
+            const auto* items = static_cast<AActor* const*>(list->GetData());
+            return std::find(items, items + list->Num(), actor) != items + list->Num();
+        };
+        const bool missing = !registered();
+        if (missing) {
+            alignas(8) std::array<std::byte, 16> frame{};
+            *target->ContainerPtrToValuePtr<AActor*>(frame.data()) = actor;
+            static_cast<FBoolProperty*>(immediate)->SetPropertyValueInContainer(frame.data(), true);
+            interaction->ProcessEvent(add, frame.data());
+            if (!usable(actor) || !registered()) return false;
+        }
+        return reopen_pickup_help(player, actor, interaction) || missing;
+    }
+
+    /// Only a same-world handoff should re-register the old map's pickups.
+    void clear_guest(AActor* player = nullptr, GameBridge::Log log = nullptr, bool keep_harvests = false) {
+        clear_mining(player);
         glass_rocks_.clear();
         guest_routes_.clear();
         route_changes_.clear();
         guest_unspent_mines_.clear();
-        guest_spent_gathers_.clear();
+        inherited_harvests_ = rescan_harvests_ = keep_harvests;
+        if (!keep_harvests) guest_harvests_ = {};
         guest_harvested_keys_.clear();
         animated_gathers_.clear();
         completed_mines_.clear();
-        for (const auto& prior : hidden_) restore(prior);
-        hidden_.clear();
-        guest_world_ = FWeakObjectPtr{};
+        bool repaired = false;
+        std::erase_if(hidden_, [&](const VisibilityLease& prior) {
+            if (keep_harvests && prior.gathering && guest_harvests_.contains(prior.gathering->placement)) return false;
+            restore(prior);
+            if (player && !prior.body && prior.interactable && !prior.hidden &&
+                (!prior.gathering || prior.gathering->phase != GatherLease::Phase::spent) &&
+                restore_prompt(player, static_cast<AActor*>(prior.actor.Get()))) repaired = true;
+            return true;
+        });
+        if (repaired && log) log("Restored native pickup prompts after map ownership changed.");
+        if (!keep_harvests) guest_world_ = FWeakObjectPtr{};
         next_guest_sample_ = 0;
     }
 
@@ -667,11 +770,22 @@ private:
             return;
         }
         if (dead) hide_body(dead, state->body);
-        if (state->gathering) {
+        refresh_suppression(actor, *state, dead != nullptr, view);
+    }
+
+    void refresh_suppression(AActor* actor, VisibilityLease& state, bool dead, const LootView* view) {
+        // Stock Delay(0) can finish registration after our BeginPlay suppression.
+        // Retain a real late enable, not the default disabled state from construction.
+        if (!dead && !state.interactable && enemy_flag(actor, L"bInteractable") == true) {
+            state.interactable = true;
+            state.collision = state.collision || actor->GetActorEnableCollision();
+            state.hidden = state.hidden && enemy_flag(actor, L"bHidden").value_or(true);
+        }
+        if (state.gathering) {
             if (actor->GetActorEnableCollision() || enemy_flag(actor, L"bInteractable").value_or(false)) {
                 if (!hide(actor, true)) return;
             }
-            show_gather_lease(actor, *state->gathering, view);
+            show_gather_lease(actor, *state.gathering, view);
             return;
         }
         if (!enemy_flag(actor, L"bHidden").value_or(false) || actor->GetActorEnableCollision() ||
@@ -696,8 +810,7 @@ private:
 
     /// Uses the local actor's original meshes and materials without changing its stock save record.
     void show_gather_lease(AActor* actor, GatherLease& lease, const LootView* view) {
-        const bool spent = lease.placement && std::binary_search(guest_spent_gathers_.begin(), guest_spent_gathers_.end(),
-                                                                 lease.placement);
+        const bool spent = guest_harvests_.contains(lease.placement);
         if (!spent) {
             if (lease.fade) {
                 restore_gather_fade(actor, *lease.fade);
@@ -734,6 +847,10 @@ public:
     bool observe_fade(AActor* enemy, std::uint32_t enemy_id, ULONGLONG now) {
         auto* world = static_cast<UWorld*>(host_world_.Get());
         if (!world || !map_ || !usable(enemy) || pickup_world(enemy) != world) return false;
+        // OnActivityEnd shares this timeline with death. Never turn a living
+        // retirement into a reliable corpse fade on the other machines.
+        if (PeerHealthHud::living(enemy) &&
+            native_float(enemy, L"/Script/MadeInAbyss.MIACharacterBase:GetHealth").value_or(0.f) > 0.f) return false;
         const auto published = std::find_if(sources_.begin(), sources_.end(), [&](const auto& entry) {
             return entry.second.kind == SourceKind::corpse && entry.second.corpse.Get() == enemy;
         });
@@ -885,9 +1002,10 @@ public:
             const auto node = gathering ? gather(actor, world, false) : std::nullopt;
             const auto collected = node ? gathering_state(*node) : std::nullopt;
             if (node && collected) {
-                if (const auto placement = spent_gather_placement(actor, *node);
-                    placement && (*collected <= 0 || object_field(gather_part(actor, 1), L"StaticMesh"))) {
-                    gather_observations.push_back({actor, node->index, placement, *collected > 0});
+                if (const auto placement = spent_gather_placement(actor, *node)) {
+                    const bool inherited = inherited_harvests_ && guest_harvests_.contains(placement);
+                    gather_observations.push_back({actor, node->index, placement, inherited || *collected > 0});
+                    if (inherited) return; // A local zero must not republish the previous owner's spent plant.
                 }
             }
             const auto published = sources_.find(actor);
@@ -993,7 +1111,7 @@ public:
             return left.distance < right.distance;
         });
         LootView view{map, {}};
-        capture_routes(routes, view);
+        capture_routes(player, routes, view);
         view.depleted_mines.assign(spent_mines_.begin(), spent_mines_.end());
         view.depleted_gathers.reserve(spent_gathers_.size());
         for (const auto& entry : spent_gathers_) {
@@ -1002,6 +1120,7 @@ public:
             if (state.appearance) view.harvested_plants.push_back(*state.appearance);
         }
         std::sort(view.depleted_gathers.begin(), view.depleted_gathers.end());
+        if (inherited_harvests_) guest_harvests_.include_in(view);
         std::ranges::sort(view.harvested_plants, {}, &HarvestedPlant::placement);
         for (const auto& entry : sources_) {
             const auto& source = entry.second;
@@ -1057,7 +1176,11 @@ public:
             }
             if (cached.settle_at && now >= cached.settle_at) {
                 cached.settle_at = 0;
-                if (const auto body = corpse_body(entry.corpse, object_field(entry.corpse, L"Mesh"))) cached.visual.body = body;
+                auto* mesh=object_field(entry.corpse,L"Mesh");
+                if (const auto body=corpse_body(entry.corpse,mesh)) {
+                    cached.visual.body=body;
+                    cached.visual.surface=EnemyMirror::corpse_surface(entry.corpse,mesh);
+                }
                 if (const auto reach = stock_loot_reach(entry.actor, entry.kind, entry.corpse, cached.visual.pose))
                     cached.visual.reach = *reach;
             } else if (moved || !valid_loot_reach(cached.visual.reach)) {
@@ -1066,6 +1189,28 @@ public:
             view.items.push_back(cached.visual);
         }
         return view;
+    }
+
+    /// A viewer can press Activate before the first loot roster or a streamed rock's
+    /// next visibility scan. Decline only the duplicate stock ore interaction before
+    /// it can set busy and award locally. The shared prompt still uses the owner claim.
+    static bool decline_local_ore(UObject* receiver, UFunction* call, void* frame,
+                                  const FWeakObjectPtr& controlled, UWorld* world) {
+        static const FName interact(L"Interact", FNAME_Add);
+        if (!call || call->GetNamePrivate() != interact || !frame || !usable(receiver)) return false;
+        static const FName stone(L"BP_GM_MiningPoint_C", FNAME_Add), crystal(L"BP_GM_MiningPoint_Crystal_C", FNAME_Add);
+        const auto type = receiver->GetClassPrivate()->GetNamePrivate();
+        if ((type != stone && type != crystal) || receiver->GetFunctionByNameInChain(L"Interact") != call) return false;
+        auto* player = controlled.Get();
+        auto* participant = scalar(call, L"Actor", L"ObjectProperty", sizeof(UObject*), call->GetParmsSize());
+        auto* result = scalar(call, L"ReturnValue", L"BoolProperty", 1, call->GetParmsSize());
+        if (!participant || !result || !usable(player) || player->GetWorld() != world ||
+            *participant->ContainerPtrToValuePtr<UObject*>(frame) != player) return false;
+        const auto node = mining_node(static_cast<AActor*>(receiver), world);
+        if (!node || node->minigame || node->depleted || !stock_idle(receiver) ||
+            object_field(receiver, L"InteractingCharacter")) return false;
+        static_cast<FBoolProperty*>(result)->SetPropertyValueInContainer(frame, false);
+        return true;
     }
 
     /// Commits the reported rock on the host only after checking the actual stock placement and reach.
@@ -1211,18 +1356,55 @@ public:
         return decline("Host declined shared loot because its stock pickup state changed.");
     }
 
-    /// Hides locally duplicated loot that is already represented by the host roster.
-    void suppress(AActor* player, UWorld* world, const LootView* view, ULONGLONG now) {
-        if (!view || !usable(world)) {
-            clear_guest();
+    /// When a viewer takes over the same world, release all temporary overrides
+    /// except the exact plants already collected during this shared visit.
+    void own_loot(AActor* player, UWorld* world, MapId map, ULONGLONG now, GameBridge::Log log) {
+        const bool same = usable(world) && guest_world_.Get() == world && map && guest_harvests_.map == map;
+        if (!same || guest_harvests_.placements.empty()) {
+            clear_guest(same ? player : nullptr, log);
             return;
         }
-        if (guest_world_.Get() != world) {
+        if (!inherited_harvests_) {
+            clear_guest(player, log, true);
+            next_host_sample_ = 0;
+        }
+        if (now < next_guest_sample_) return;
+        next_guest_sample_ = now + SampleInterval;
+        std::erase_if(hidden_, [&](const VisibilityLease& prior) {
+            auto* actor = static_cast<AActor*>(prior.actor.Get());
+            return !usable(actor) || pickup_world(actor) != world;
+        });
+        for (auto& prior : hidden_) {
+            auto* actor = static_cast<AActor*>(prior.actor.Get());
+            if (usable(actor)) refresh_suppression(actor, prior, false, nullptr);
+        }
+        // Catch a streamed plant whose BeginPlay ran before its stock setup.
+        if (rescan_harvests_) {
+            rescan_harvests_ = !for_each_stock_actor(player, world, GatheringClass, [&](AActor* actor) {
+                suppress_inherited_plant(actor, world);
+            }, pickup_world);
+        }
+    }
+
+    void suppress_inherited_plant(AActor* actor, UWorld* world) {
+        const auto node = gather(actor, world, false);
+        if (node && guest_harvests_.contains(spent_gather_placement(actor, *node)) &&
+            !object_field(actor, L"InteractingCharacter") && stock_idle(actor)) suppress_actor(actor, world);
+    }
+
+    /// Hides locally duplicated loot that is already represented by the host roster.
+    void suppress(AActor* player, UWorld* world, const LootView* view, ULONGLONG now, GameBridge::Log log) {
+        if (!view || !usable(world)) {
+            clear_guest(world && guest_world_.Get() == world ? player : nullptr, log);
+            return;
+        }
+        if (guest_world_.Get() != world || guest_harvests_.map != view->map) {
             clear_guest();
             guest_world_ = world;
         }
-        if (guest_spent_gathers_ != view->depleted_gathers) {
-            guest_spent_gathers_ = view->depleted_gathers;
+        if (inherited_harvests_ || guest_harvests_.map != view->map || guest_harvests_.placements != view->depleted_gathers) {
+            inherited_harvests_ = rescan_harvests_ = false;
+            guest_harvests_ = {view->map, view->depleted_gathers};
             next_guest_sample_ = 0;
         }
         if (!std::ranges::equal(guest_harvested_keys_, view->harvested_plants, {}, std::identity{}, &HarvestedPlant::placement)) {
@@ -1287,19 +1469,26 @@ public:
         return usable(emitter) && emitter->GetOuterPrivate() == type ? emitter : nullptr;
     }
 
-    /// Identifies a still-selected suppressed local pickup without claiming unrelated stock actions.
+    /// Ignore stale selection only while the suppressed native pickup is idle.
     bool suppressed_loot(UObject* actor) const {
         auto* world = guest_world_.Get();
         return world && usable(actor) && actor->GetWorld() == world &&
                std::any_of(hidden_.begin(), hidden_.end(), [actor](const VisibilityLease& prior) {
                    return prior.actor.Get() == actor;
-               });
+               }) && stock_idle(actor);
     }
 
     /// Stock BeginPlay may precede pickup-state registration, so the bounded census retries discovery.
     void actor_started(AActor* actor) {
         auto* world = static_cast<UWorld*>(guest_world_.Get());
         if (!world || !usable(actor) || pickup_world(actor) != world) return;
+        if (inherited_harvests_) {
+            if (gathering_class(actor->GetClassPrivate())) {
+                rescan_harvests_ = true;
+                suppress_inherited_plant(actor, world);
+            }
+            return;
+        }
         if (const auto mine = mining_node(actor, world); mine && !mine->minigame) {
             suppress_legacy_ore(actor, *mine);
         } else {
@@ -1319,6 +1508,7 @@ public:
 
     /// Restores all temporarily hidden stock loot and clears retained host state.
     void clear() {
+        clear_ropes();
         clear_impacts();
         clear_guest();
         range_.restore();

@@ -1,6 +1,9 @@
 #pragma once
 
+#include "chat.hpp"
+
 #include "mod_channel_types.hpp"
+#include "server_save_game.hpp"
 
 #include <array>
 #include <cstddef>
@@ -36,6 +39,8 @@ struct Moderation {
 struct PeerRestore {
     PlayerCheckpoint checkpoint; ///< Destination and optional saved gauges.
     bool same_map_only{}; ///< Prevent same-map moves from following a player into a later map.
+    bool teleport{}; ///< Only a successful party warp creates a new personal recovery point.
+    bool reload_world{}; ///< A named world restore also replaces a same-map scene.
 };
 
 /// Outcome reported by the authenticated recipient of a named checkpoint load.
@@ -50,6 +55,7 @@ enum class CompanionDetail : std::size_t { action, effects, held_item, locomotio
 using CompanionDetailRevisions = std::array<std::array<std::uint32_t, static_cast<std::size_t>(CompanionDetail::count)>, MaxStockCompanions>;
 
 /// The guest can request or acknowledge a supporter, only the host supplies combat state.
+inline constexpr std::uint64_t SupportLeaseMs = 1800;
 enum class SupportPhase : std::uint8_t { request, offer, ack, state, release };
 struct SupportMessage {
     PeerId peer{};
@@ -61,6 +67,12 @@ struct SupportMessage {
     Pose pose{};
     float hp{};
     std::shared_ptr<const ActionAnimation> action;
+    bool hidden{}; ///< The host's native supporter can disappear after its death montage.
+    std::uint16_t sequence{}; // Derived from the accepted host serial.
+    bool presentation{};
+    std::shared_ptr<const HeldItemAppearance> held_item, attachment;
+    std::shared_ptr<const std::string> locomotion;
+    std::optional<float> resurrection_timer; ///< Host's remaining native seconds after the defeated supporter disappears.
 };
 
 /// Routes presence and movement through the host. All methods run on the session pump.
@@ -77,6 +89,14 @@ public:
 
     /// Validates one message from an authenticated transport peer.
     void on_message(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
+
+    /// Lobby chat survives map travel. Guests display their own messages only on the host echo.
+    bool send_chat(std::wstring_view text);
+    std::vector<ChatMessage> take_chat() { return std::exchange(chat_, {}); }
+
+    void seed_stamps(const StampBoard& saved);
+    bool edit_stamp(const StampEdit& edit);
+    std::shared_ptr<const StampBoard> stamps() const { return stamps_; }
 
     /// Samples the local player at a monotonic millisecond timestamp.
     void update(std::optional<LocalPlayer> player, std::uint64_t now_ms, bool retain_host_loot = false,
@@ -121,6 +141,9 @@ public:
     bool abort_bird_carry(std::uint32_t enemy, BirdCarry carry);
     /// Consumes confirmed shots awaiting release by this map's simulation owner.
     std::vector<BirdShot> take_bird_shots();
+    /// Only the host computes the seasonal window.
+    void set_festive_hats(bool active);
+    bool festive_hats() const { return festive_hats_; }
     /// Allows the lobby host to enable temporary dead player and companion targets.
     void set_carry_dead(bool enabled);
     bool carry_dead_enabled() const { return carry_dead_; }
@@ -133,6 +156,10 @@ public:
     /// Reports motion freshness independently of reliable enemy lifetime.
     bool enemy_motion_fresh() const;
     /// Exposes the authenticated host for guest-side world presentation.
+    bool guest_admitted() const { return role_ == SessionRole::guest && admitted_; }
+    /// A short-lived invitation to the host's actual Deep encounter.
+    std::uint64_t fight_offer() const;
+    bool join_fight(std::uint64_t offer);
     PeerId host_id() const { return host_peer_; }
     /// The host owns the rule. Guests receive the current setting with their admission.
     void set_pvp_enabled(bool enabled);
@@ -194,6 +221,7 @@ public:
     bool send_loot_grant(const LootGrant& grant);
     /// Consumes committed loot results addressed to this guest.
     std::vector<LootGrant> take_loot_grants();
+    void confirm_loot_grant(const LootGrant& grant);
     /// Reports one completed native excavation to the current host.
     bool submit_mining_completion(const MiningCompletion& node);
     /// Hands same-map completions to the host's stock mining bridge.
@@ -201,6 +229,11 @@ public:
     /// Request a locally observed route change and consume authenticated requests on the map owner.
     bool submit_route(const RouteRequest& request);
     std::vector<GuestRouteRequest> take_routes();
+    RopeSeed take_rope_seed();
+    void load_ropes(RopeRegistry saved) { stored_ropes_ = std::move(saved); }
+    const RopeRegistry& saved_ropes() const { return stored_ropes_; }
+    void observe_installations(const LootView& view);
+    float local_raid_seconds() const;
 
     /// Hands a guest the host's reliable restore request once.
     std::optional<PlayerCheckpoint> take_restore();
@@ -216,20 +249,27 @@ public:
     bool request_party_action(PartyAction action, PeerId target = 0);
     /// Consume a still-authorized kick or ban on the host pump.
     std::optional<Moderation> take_moderation();
-    /// Sends one connected guest their checkpoint from a slot selected by the host.
-    bool restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint);
+    /// Queue a connected guest's selected checkpoint until their first eligible visit.
+    bool restore_peer(PeerId peer, const PlayerCheckpoint& checkpoint, bool reload_world = false);
+    void replace_world(const PlayerCheckpoint& host, const CheckpointWorld& world = {});
     /// Requests full native health for one authenticated guest's current map visit.
     bool heal_peer(PeerId peer);
     /// Consumes one authenticated host heal for the local guest's current visit.
     std::optional<MapId> take_heal();
     /// Hands the game thread the latest valid menu command for the local guest.
     std::optional<PeerRestore> take_peer_restore();
+    bool take_checkpoint_retry() { return std::exchange(checkpoint_retry_, false); }
     /// Acknowledges a consumed named-slot restore after native completion.
     void complete_peer_restore(bool restored);
     /// Returns the latest matched acknowledgments from the connected guests.
     std::vector<PeerRestoreResult> take_peer_restore_results();
     /// Returns last playable positions, including peers currently between maps.
     std::vector<std::pair<PeerId, PlayerCheckpoint>> checkpoints() const;
+    bool publish_save(PlayerSave save);
+    bool departure_pending() const { return departure_serial_ != 0; }
+    std::optional<PartySaveRequest> take_party_save();
+    std::map<PeerId, PlayerCheckpoint> take_saved_players(bool closing = false, bool restoring = false);
+    bool has_saved_players() const { return !saved_players_.empty(); }
 
     /// Copies the players currently visible in the local map.
     std::vector<RemotePlayer> visible_remotes() const;
@@ -265,20 +305,42 @@ private:
         std::shared_ptr<const CharacterEffects> effects{}; // Active cosmetic components for this map presence.
         std::shared_ptr<const std::string> locomotion_animation{}; // Selected gait clip for this map presence.
         bool crawl_at_middle_waist{}; // Optional stance on the reliable loop detail.
+        bool raid_traversal{}; // Native tag match, carried on the same detail even without a clip.
+        std::array<std::int8_t, 3> camera_offset{};
+        std::optional<std::uint64_t> camera_at{};
+        HeadSample head{};
+        Headlamp lamp{};
+        std::uint16_t head_sequence{};
+        std::optional<std::uint64_t> head_at{};
         CompanionRoster companions{}; // Supported native slots for this exact player appearance.
         std::array<std::uint32_t, MaxStockCompanions> companion_revisions{}; // Reliable slot lifetimes and appearance revisions.
         CompanionDetailRevisions companion_detail_revisions{}; // Independent visual revisions per slot.
+        // The host may withdraw a spectator's visual without changing the owner's slot or revision.
+        struct SupportDisplay {
+            std::uint32_t revision{}, hidden_token{}, instance{}, host_visit{};
+            std::uint64_t expires{};
+            std::uint16_t stock_id{};
+            bool down{}; // Last host-simulated health, independent of cosmetic hiding.
+        };
+        std::array<SupportDisplay, MaxStockCompanions> support_display{};
+        std::uint32_t display_revision(std::size_t slot) const {
+            return support_display[slot].revision ? support_display[slot].revision : companion_revisions[slot];
+        }
         std::uint32_t last_cue{}, cue_count{};
         std::uint64_t next_mine_cue{}, cue_window{};
         struct Flights {
             std::uint32_t latest{};
             std::uint64_t next_launch{};
+            // At most one in-flight visual may follow a reliable unequip in this visit.
+            std::uint64_t unequipped_until{};
+            bool was_bow{};
             struct Flight {
                 std::uint32_t id{};
                 std::uint64_t expires{};
                 std::uint8_t bounce{};
                 std::uint32_t item{};
                 std::array<float, 3> origin{};
+                std::uint16_t flying{};
             };
             std::array<Flight, MaxPlayerThrows> active{};
         } flights{};
@@ -298,24 +360,44 @@ private:
     };
 
     /// A rejected native load protects its disk seed, while interrupted travel can resume on fresh input.
-    enum class CheckpointState { writable, restoring, awaiting_sample, failed };
+    enum class CheckpointState { writable, admitting, restoring, awaiting_sample, failed };
 
     /// A host-assigned appearance ID distinguishes reconnects and map re-entry.
+    struct SwingHistory {
+        std::uint32_t attack{};
+        std::array<std::uint32_t, MaxSwingEnemies> targets{};
+        std::uint8_t requested{}, used{};
+        std::uint8_t bit(const EnemyHit& hit) const;
+        bool permits(const EnemyHit& hit) const;
+        void remember(const EnemyHit& hit);
+        bool reopen(const EnemyHit& hit);
+    };
     struct Guest {
         Presence presence{};
+        std::uint32_t stamp_sent{}, stamp_request{};
+        std::uint64_t next_stamp{};
         std::uint32_t appearance{};
         std::optional<PlayerCheckpoint> checkpoint{};
         std::optional<PlayerVitals> vitals{}; // Survives travel until this guest disconnects.
         std::uint32_t pending_restore_serial{}; // Only this outstanding named command can be acknowledged.
+        std::optional<PeerRestore> named_restore; // Retain the selected row through death and stock Retry.
+        Campaign last_campaign{};
+        std::uint32_t retry_visit{}; // Ask the stock defeat menu once per death.
+        std::uint32_t last_save{}, requested_save{};
+        std::uint64_t next_save{}, next_balloon{}, departing_until{};
+        bool saved_arrival{};
         std::uint32_t last_party_command{}; // Reject duplicate reliable intents on this connection.
+        std::uint64_t offered_fight{};
         std::uint64_t next_party_command{}; // Bound bursts of delegated actions.
+        std::uint32_t last_chat{};
+        std::uint64_t next_chat{};
         std::uint64_t restore_deadline{}; // Bound the wait for a terminal response from this guest.
         CheckpointState checkpoint_state{CheckpointState::writable};
         std::uint32_t enemy_revision{}; // Last enemy roster queued for this map visit.
         std::uint32_t first_enemy_revision{}; // Earliest roster sent in the current host world.
         std::uint32_t enemy_owner_generation{}; // Last map assignment sent to this visit.
         std::uint32_t latest_action{}; // Monotonic stock animation instance last received.
-        std::uint32_t last_enemy_attack{}; // Last accepted hit for this map visit.
+        SwingHistory enemy_swing;
         std::uint32_t last_bird_shot{}; // Latest firearm contact accepted in this map visit.
         std::uint32_t last_body_serial{}; // Monotonic stock death receipt from this connection.
         std::uint32_t last_pvp_attack{}; // One victim per authenticated stock swing.
@@ -328,6 +410,12 @@ private:
         std::uint32_t loot_revision{}; // Latest reliable loot baseline or delta queued for this map visit.
         std::uint32_t route_request{};
         std::uint64_t next_route_request{};
+        std::uint32_t grip_serial{};
+        std::uint16_t declared_grip{}; // The lobby witnesses the viewer's own request before relaying any grip.
+        std::uint64_t next_grip{};
+        RouteRequest rope_intent{}; // A delegated owner can only confirm this viewer's own witnessed change.
+        std::uint64_t rope_intent_until{};
+        std::uint64_t raid_joined_at{}; // A new visit or revival never earns an earlier clock interval.
         LootView sent_loot; // The bounded view this guest uses as its reliable delta base.
         std::set<std::uint32_t> loot_requests; // Requests awaiting a native result for this appearance.
         SpawnBudget spawn_budget; // Incoming natural detection limit for the authenticated guest.
@@ -346,6 +434,14 @@ private:
         std::uint64_t received_at{}; // Local time of the latest accepted batch.
     };
 
+    using RaidTimes = std::map<PeerId, std::uint32_t>; // Milliseconds by player, independent of combat slots.
+    struct Raid {
+        RaidTimes times;
+        std::uint64_t budget_at{}; // The lobby bounds the elected simulator's elapsed time.
+        std::uint32_t serial{};
+        bool inherit_stock{}; // Only the first host on a fresh map inherits the stock clock.
+    };
+
     /// One active map's owner and the relay's cached roster when a guest simulates it.
     struct EnemyMap {
         PeerId owner{};
@@ -357,7 +453,13 @@ private:
         bool retrying{}; // The authenticated owner has lost its pawn during a stock death retry.
         bool handoff{}; // The frozen roster remains authoritative until the successor publishes its first roster.
         PeerId retry_origin{}; // Retains a pending handoff while the original owner is still retrying.
-        std::uint64_t host_claim_at{}; // Bounded wait for a delegated world's reliable stock placement data.
+        std::uint64_t host_claim_at{}; // Fail over only if the simulator stops publishing.
+        std::uint32_t host_view{}; // Public host appearance admitted to this generation.
+        RouteRequest host_rope_intent{};
+        std::uint64_t host_rope_until{};
+        std::map<std::uint16_t, PeerId> ropes{}; // Lives with the occupied campaign/map, across owner changes.
+        std::uint32_t rope_serial{};
+        Raid raid{};
     };
 
     /// The subject allows unsent updates for each player to be coalesced independently.
@@ -377,7 +479,10 @@ private:
     bool enqueue(PeerId peer, bool reliable, std::vector<std::uint8_t> bytes, PeerId subject = 0,
                  std::uint32_t enemy = 0);
     /// Sends a reliable command scoped to the connected guest's current map visit.
-    bool queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint, bool teleport);
+    bool queue_peer_restore(PeerId peer, const PlayerCheckpoint& checkpoint, bool teleport, bool reload_world = false);
+    void resume_checkpoint(PeerId peer, Guest& guest);
+    const EnemyVisual* live_fight() const;
+    void update_fight_offer();
     /// Send the current membership only when delegation is active or the last grant ended.
     void publish_party_roles(bool changed = false);
     /// Apply the same targeting rules to the menu and authenticated incoming requests.
@@ -487,20 +592,24 @@ private:
     /// Clears the old map's enemy authority and notifies guests that received it.
     void clear_enemies(bool keep_roster = false);
     /// Refreshes assignments when an authenticated presence or map visit changes.
-    void reconcile_enemy_maps();
-    /// Checks the living lobby host and the completeness of a delegated map's stock restore data.
-    bool can_reclaim_enemy_map(const EnemyMapKey& key, const EnemyMap& map) const;
-    /// Reuses the same frozen roster and fresh lease for a death or the host's arrival.
+    void reconcile_enemy_maps(bool host_fight = false);
+    /// Returns only a live assignment for the host's current visit.
+    const EnemyMap* visiting_map() const;
+    /// Keep anchored residents only when another living player stays in this exact world.
+    void handoff_departing_owner(PeerId peer, const Presence& visit, std::uint32_t generation);
+    /// Reuses the same frozen roster and fresh lease for travel, death or the host's arrival.
     void begin_enemy_handoff(const EnemyMapKey& key, EnemyMap& map, const EnemyFeed& source,
-                             PeerId successor, std::uint32_t successor_epoch);
+                             PeerId successor, std::uint32_t successor_epoch, bool anchored_only = false);
     /// Reserves or releases an existing assignment on the lobby host when its owner's presence changes.
     void update_retry_owner(PeerId peer, const Presence& after, bool hold);
     /// Host-owned body announcement, expiry and release handling.
+    void player_body(PeerId peer, const Presence& source, std::uint32_t appearance, bool dead);
     bool record_bird_body(BirdBody body, const Presence& source, std::uint32_t appearance);
     void send_bird_body(PeerId peer, std::uint32_t epoch, const BirdBody& body, std::uint32_t remaining_ms);
     void receive_bird_body(PeerId sender, const std::uint8_t* bytes, std::size_t size, bool reliable);
     void settle_bird_body(BirdCarry prior, const Pose& pose, const EnemyView& after, Campaign campaign);
     void clear_missing_body_grips();
+    void send_festive_rule(PeerId viewer);
     void send_body_rule(PeerId viewer);
     /// Drops transient combat state from a retained roster and starts a fresh reliable revision.
     static void freeze_survivors(EnemyFeed& feed, MapId map);
@@ -564,11 +673,30 @@ private:
     void send_routes(PeerId peer, Guest& guest);
     void receive_routes(const std::uint8_t* bytes, std::size_t size);
     void receive_route_request(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
+    bool receive_rope_grip(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size, bool relay = false);
+    bool relay_routes(std::vector<std::uint8_t>& out, const std::uint8_t* data, std::size_t size, const Guest& owner, Guest& viewer);
+    void receive_installations(PeerId peer, Guest& owner, const std::uint8_t* bytes, std::size_t size);
+    void stage_ropes(const EnemyMap& map);
+    float raid_seconds(PeerId peer) const;
+    void update_raid_clock(float sample);
+    void advance_raid(RaidTimes& times, const Presence& visit, std::uint32_t generation, std::uint32_t elapsed);
+    void send_raid_time();
+    void route_camera(PeerId subject, const Presence& source, std::uint32_t appearance);
+    void route_head(PeerId subject, const Presence& source, std::uint32_t appearance);
+    void receive_raid_time(PeerId peer, const Guest& owner, const std::uint8_t* bytes, std::size_t size);
+    void update_rope_grips(std::uint16_t anchor);
+    void release_grip(PeerId peer);
+    void clear_grips();
     /// Applies a host grant or decline for a pending guest loot claim.
     void receive_loot_grant(const std::uint8_t* bytes, std::size_t size);
 
     /// Validates guest-authored map and movement messages using transport identity.
     void receive_guest(PeerId peer, const std::uint8_t* bytes, std::size_t size, bool reliable);
+    bool relay_chat(PeerId sender, std::wstring_view text);
+    bool apply_stamp(const StampEdit& edit);
+    void send_stamps(PeerId peer, Guest& guest);
+    void receive_stamps(PeerId peer, const std::uint8_t* bytes, std::size_t size);
+    void receive_chat(PeerId peer, const std::uint8_t* bytes, std::size_t size);
     void send_pvp_rule(PeerId peer);
     void receive_pvp_contact(PeerId peer, Guest& guest, const std::uint8_t* bytes, std::size_t size);
     void receive_pvp_damage(const std::uint8_t* bytes, std::size_t size);
@@ -578,6 +706,7 @@ private:
 
     /// Validates the host's visibility and movement messages for the active local map.
     void receive_host(const std::uint8_t* bytes, std::size_t size, bool reliable);
+    void receive_map_result(const std::uint8_t* bytes, std::size_t size, bool reliable);
 
     /// Session identity and the one host connection on guests.
     SessionRole role_{SessionRole::idle};
@@ -586,7 +715,14 @@ private:
     std::map<PeerId, bool> party_roles_; // Admitted Steam guests and their session-only grants.
     std::uint32_t party_revision_{}; // Invalidate pending intents on membership and role changes.
     std::uint32_t party_command_{}; // Guest-side monotonically increasing intent ID.
+    std::uint32_t fight_revision_{}, fight_actor_{}, fight_epoch_{};
+    std::uint64_t fight_ticket_{}, next_fight_check_{};
     std::deque<Moderation> moderation_; // At most one pending removal per guest.
+    std::vector<ChatMessage> chat_;
+    std::uint32_t chat_serial_{}, received_chat_{};
+    std::shared_ptr<const StampBoard> stamps_;
+    std::uint32_t stamp_revision_{}, stamp_request_{};
+    std::uint64_t next_chat_{};
     bool admitted_{}; // The guest may publish a map only after host admission or restore.
     bool received_join_{}; // A second join message cannot replace an in-flight checkpoint.
     std::optional<PlayerCheckpoint> restore_{};
@@ -594,6 +730,8 @@ private:
     std::optional<MapId> heal_map_{}; // A single full heal is enough for this local visit.
     std::uint32_t heal_serial_{}; // Commands advance on the host and reject replays on the guest.
     bool queued_named_restore_{}; // Cross-map party teleports do not acknowledge a saved slot.
+    bool checkpoint_retry_{};
+    std::uint32_t retry_visit_{};
     std::uint32_t peer_restore_serial_{}; // Commands advance on the host and reject replays on a guest.
     std::uint32_t active_peer_restore_{}; // Guest command currently applying natively.
     std::map<PeerId, PeerRestoreResult> peer_restore_results_; // Latest outcome awaiting persistence handling.
@@ -612,6 +750,7 @@ private:
     std::map<PeerId, std::uint32_t> support_seen_;
     std::uint32_t support_serial_{};
     bool support_scope(SupportMessage& message, bool receiving) const;
+    void show_support_to_viewers(PeerId peer, Guest& guest, std::size_t slot, std::uint32_t hidden_token);
     void receive_support(PeerId sender, const std::uint8_t* bytes, std::size_t size);
     void begin_guard(PeerId peer, const Presence& source, std::uint32_t appearance);
     void end_guard(PeerId peer);
@@ -623,6 +762,8 @@ private:
     // Only the active delegated owner tracks per-viewer combat cooldowns and reliable loot delta bases.
     std::map<PeerId, Guest> map_viewers_;
     bool runs_map() const;
+    bool map_viewer_ready() const;
+    std::uint32_t map_appearance(PeerId peer) const;
     std::uint32_t map_appearance() const {
         return role_ == SessionRole::guest ? assigned_enemy_generation_ : local_appearance_;
     }
@@ -631,6 +772,10 @@ private:
     void receive_map_event(PeerId sender, const std::uint8_t* bytes, std::size_t size);
     std::map<PeerId, Presence> replicas_;
     std::optional<PlayerCheckpoint> local_checkpoint_{};
+    std::uint32_t save_serial_{}, party_save_serial_{}, departure_serial_{};
+    std::optional<PartySaveRequest> party_save_;
+    std::map<PeerId, PlayerCheckpoint> saved_players_; // Immutable until the disk writer takes them.
+    void save_for_party(PeerId source, Campaign campaign);
 
     std::optional<PlayerHealth> local_health_; // Last valid value, retained through map changes.
     std::map<PeerId, PlayerHealth> peer_health_; // Bounded session roster, excluding the local player.
@@ -650,15 +795,15 @@ private:
     std::optional<PlayerLiveCheckpoint> reported_live_; // Last reported condition and movement flags.
     std::uint32_t details_epoch_{}; // A fresh map always reports its own conditions.
     std::uint64_t next_details_ms_{}; // Sparse reliable updates, even when conditions have active timers.
-    bool report_checkpoint_details_{true}; // Keep a rich saved record if initial application fails.
+    bool checkpoint_writable_{true}; // A failed restore protects the full saved character until a successful restore or rejoin.
     std::uint64_t next_vitals_ms_{}; // Earliest next changed report.
-    bool report_vitals_{true}; // A failed checkpoint restore preserves the host's saved gauges.
 
     EnemyFeed enemy_feed_; // Current local publisher or received roster.
     EnemyView enemy_restore_seed_; // Reliable handoff state consumed by the first restored local publication.
     bool awaiting_enemy_seed_{}; // Incomplete successor assignment must never enable native simulation.
     std::map<EnemyMapKey, EnemyMap> enemy_maps_; // Host only, bounded by occupied maps.
     std::optional<EnemyMapKey> retry_enemy_map_; // Owner's world while the local pawn is absent.
+    std::optional<EnemyMapKey> loading_world_; // Reserve the restored host map through the first possession.
     bool awaiting_enemy_census_{}; // A missing bridge sample cannot clear the returned owner's survivors.
     PeerId assigned_enemy_owner_{}; // Guest-only authority announced by the lobby host.
     std::uint32_t assigned_enemy_generation_{}; // Rejects packets from an earlier map owner.
@@ -669,11 +814,17 @@ private:
     std::uint64_t now_ms_{}; // Last session pump timestamp for expiration.
     std::optional<Pose> latest_local_pose_{}; // Latest valid sample, not necessarily the last pose sent.
     std::shared_ptr<const PlayerStockCheckpoint> latest_local_stock_; // Stock selection when a tool is stowed on a wall.
-    std::uint32_t submitted_enemy_attack_{}; // Prevents multiple local intents for one swing.
+    SwingHistory submitted_swing_; // One per actual target during a stock swing.
     std::uint32_t submitted_bird_shot_{}; // Deduplicates local stock projectile contacts.
     std::vector<BirdShot> bird_shots_; // Bounded owner inbox for the active grab.
-    struct BodyRecord { BirdBody body; std::uint64_t expires{}; };
+    struct BodyRecord {
+        BirdBody body;
+        std::uint64_t expires{};
+        bool expired(std::uint64_t now) const { return body.companion_slot && expires <= now; }
+    };
     std::vector<BodyRecord> bodies_; // Host tracks occupied maps; guests retain only their own map.
+    bool festive_hats_{};
+    std::uint32_t festive_revision_{};
     bool carry_dead_{}; // Defaults off and follows the host's setting.
     std::uint32_t body_rule_revision_{}, local_body_serial_{};
     BirdCarry last_native_carry_{}; // Pins a grab to the victim's original visit through map travel.
@@ -693,10 +844,11 @@ private:
     std::vector<SharedHitEffect> shared_hit_effects_; // Bounded guest inbox awaiting the game thread.
 
     std::vector<PlayerThrowEvent> throw_events_; // Reliable arrival order, independent of enemy ownership.
-    /// Remembers a launch long enough to match its stop without a continuous feed.
+    /// Match native stops and any homing corrections to the original launch.
     struct ProjectileLife {
         std::uint64_t expires{}; ///< Local monotonic deadline including brief stop grace.
         std::vector<std::pair<PeerId, std::uint32_t>> viewers{}; ///< Host-only viewer IDs and appearances at launch.
+        std::uint16_t homing_ms{}; ///< Decreasing stock time remaining, zero for every other shot.
     };
     std::map<std::uint32_t, ProjectileLife> projectiles_; // Active launches on this side of the session.
     std::uint32_t last_projectile_spawn_{}; // Monotone ID rejects replays after stop or expiry.
@@ -720,7 +872,33 @@ private:
     std::vector<GuestMiningCompletion> mining_completions_; // Native host validations still pending.
     std::vector<GuestRouteRequest> route_requests_;
     std::uint32_t route_serial_{}, route_received_{};
+    RopeRegistry stored_ropes_; // Server placements survive the last player leaving a map.
+    RopeSeed rope_seed_;
+    RaidTimes delegated_raid_;
+    std::uint64_t host_raid_joined_at_{}; // First creditable time for the host visiting a guest-owned map.
+    float last_raid_clock_{-1.f};
+    std::uint32_t raid_pending_{}, raid_serial_{};
+    std::uint64_t next_raid_report_{};
+    std::map<std::uint16_t, PeerId> observed_ropes_; // Never infer removal from an unseeded or unloaded anchor.
+    struct RopeGrip { std::uint32_t appearance{}; std::uint16_t anchor{}; };
+    std::map<PeerId, RopeGrip> rope_grips_; // Current authority's validated riders, including the local acknowledgment.
+    std::uint16_t requested_grip_{};
+    std::uint64_t retry_grip_{};
+    bool grips_changed_{};
     std::vector<LootGrant> loot_grants_; // Verified results awaiting the guest game thread.
+    // Native consumption and receipt in the backpack are separate commits.
+    struct Award {
+        LootGrant grant;
+        PeerId owner{};
+        std::uint32_t generation{};
+        bool sent{};
+        std::uint64_t reserved_until{};
+        std::shared_ptr<const PlayerStockCheckpoint> before;
+    };
+    std::vector<Award> awards_; // Bounded by the native claim budget and this lobby.
+    bool reserve_award(PeerId peer, const Guest& guest, std::uint32_t id, PeerId owner, std::uint32_t generation);
+    void reconcile_awards(PeerId peer, Campaign campaign, const std::shared_ptr<const PlayerStockCheckpoint>& stock);
+    void recover_awards(PeerId peer, Guest& guest);
 
     /// Steam appearance and add-on registration lifetime of one negotiated endpoint.
     struct ModChannelPeer {

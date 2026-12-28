@@ -266,22 +266,23 @@ std::optional<CheckpointSlot> read_slot_header(std::istream& file, std::uint64_t
     unsigned version{};
     CheckpointSlot slot{id, {}, 0};
     if (!(header >> signature >> version >> std::quoted(slot.name)) ||
-        signature != SlotSignature || version != 1 || !valid_name(slot.name)) return std::nullopt;
+        signature != SlotSignature || (version != 1 && version != 2) || !valid_name(slot.name)) return std::nullopt;
     host = read_id(header);
     if (!host || !(header >> slot.level) || !slot.level || slot.level > MaxLevel) return std::nullopt;
     count = read_id(header);
+    if (version==2 && !(slot.world=read_id(header))) return std::nullopt;
     if (!count || !(header >> std::ws).eof()) return std::nullopt;
     return slot;
 }
 
 /// Loads the complete slot from the same file handle that supplied its validated header.
 std::optional<CheckpointRecords> read_slot_records(std::istream& file, PeerId host, std::uint32_t level,
-                                                   std::uint64_t count) {
+                                                   std::uint64_t count, CheckpointWorld& world) {
     CheckpointRecords players;
     auto campaign = Campaign::unknown;
     bool found_host{};
     std::vector<char> buffer(MaxSlotLineBytes + 1);
-    while (file.peek() != std::char_traits<char>::eof()) {
+    while (players.size() < count && file.peek() != std::char_traits<char>::eof()) {
         std::istringstream input(read_line(file, buffer.data(), buffer.size()));
         input.imbue(std::locale::classic());
         const auto peer = read_id(input);
@@ -292,21 +293,68 @@ std::optional<CheckpointRecords> read_slot_records(std::istream& file, PeerId ho
         if (peer == host) found_host = checkpoint->level == level;
         players.emplace_back(peer, *checkpoint);
     }
-    if (!found_host || players.size() != count || !file.eof() || file.bad()) return std::nullopt;
+    if (!found_host || players.size() != count) return std::nullopt;
+    if (world.revision) {
+        // The counted tail is committed atomically with the player rows.
+        unsigned anchors{}, icons{};
+        if (!(file >> anchors >> icons) || anchors > 128 * MaxRouteStates || icons > StampBoard{}.size()) return {};
+        for (unsigned i = 0; i < anchors; ++i) {
+            const auto map = read_id(file), index = read_id(file), installer = read_id(file);
+            auto& sites = world.ropes[{campaign, map}];
+            if (!map || !index || index > 1024 || !installer || sites.size() >= MaxRouteStates ||
+                !sites.emplace(static_cast<std::uint16_t>(index), installer).second) return {};
+        }
+        auto board = std::make_shared<StampBoard>();
+        for (unsigned i = 0; i < icons; ++i) {
+            unsigned slot{}, type{};
+            MapStamp icon{};
+            if (!(file >> slot >> type >> icon.level >> icon.point[0] >> icon.point[1] >> icon.point[2]) ||
+                slot >= board->size() || (*board)[slot].type || type > 3) return {};
+            icon.type = static_cast<std::uint8_t>(type);
+            if (!valid_stamp(icon)) return {};
+            (*board)[slot] = icon;
+        }
+        world.stamps = std::move(board);
+        file >> std::ws;
+    }
+    if (file.peek() != std::char_traits<char>::eof() || file.bad()) return {};
     return players;
 }
 
 /// Writes either an updated or a new slot using the normal versioned checkpoint encoding.
 template<typename Records>
 bool write_slot(const fs::path& path, std::string_view label, PeerId host, std::uint32_t level,
-                const Records& snapshot, bool replace) {
+                const Records& snapshot, bool replace, const CheckpointWorld& world) {
     std::ostringstream record;
     record.imbue(std::locale::classic());
-    record << SlotSignature << " 1 " << std::quoted(label) << ' ' << host << ' ' << level << ' '
-           << snapshot.size() << '\n';
+    record << SlotSignature << (world.revision ? " 2 " : " 1 ") << std::quoted(label) << ' ' << host << ' ' << level << ' '
+           << snapshot.size();
+    if (world.revision) record << ' ' << world.revision;
+    record << '\n';
     for (const auto& [peer, checkpoint] : snapshot) {
         record << peer << ' ';
         if (!write_checkpoint(record, checkpoint, ' ')) return false;
+    }
+    if (world.revision) {
+        std::size_t anchors{};
+        for (const auto& [key, sites] : world.ropes) {
+            if (key.first != snapshot.begin()->second.campaign || !key.second || sites.size() > MaxRouteStates) return false;
+            anchors += sites.size();
+        }
+        if (anchors > 128 * MaxRouteStates) return false;
+        const auto icons = world.stamps ? std::ranges::count_if(*world.stamps, [](const MapStamp& s) { return s.type != 0; }) : 0;
+        record << anchors << ' ' << icons << '\n';
+        for (const auto& [key, sites] : world.ropes) for (const auto& [index, installer] : sites) {
+            if (!index || index > 1024 || !installer) return false;
+            record << key.second << ' ' << index << ' ' << installer << '\n';
+        }
+        if (world.stamps) for (std::size_t i = 0; i < world.stamps->size(); ++i) {
+            const auto& icon = (*world.stamps)[i];
+            if (!icon.type) continue;
+            if (!valid_stamp(icon)) return false;
+            record << i << ' ' << unsigned(icon.type) << ' ' << icon.level << ' ' << icon.point[0] << ' '
+                   << icon.point[1] << ' ' << icon.point[2] << '\n';
+        }
     }
     return record && commit(path, record.str(), replace);
 }
@@ -402,7 +450,7 @@ std::vector<CheckpointSlot> PositionStore::slots() const noexcept {
 }
 
 std::optional<std::uint64_t> PositionStore::save_slot(std::uint64_t id, std::string_view name, PeerId host,
-                                                      const CheckpointRecords& current) const noexcept {
+                                                      const CheckpointRecords& current, const CheckpointWorld& world) const noexcept {
     if (root_.empty() || !host) return std::nullopt;
     try {
         const auto own = std::find_if(current.begin(), current.end(), [host](const auto& row) { return row.first == host; });
@@ -441,21 +489,27 @@ std::optional<std::uint64_t> PositionStore::save_slot(std::uint64_t id, std::str
             if (label.empty()) label = slot->name;
         }
         if (!valid_name(label)) return std::nullopt;
-        if (write_slot(slot_path(root_, id), label, host, own->second.level, snapshot, !create)) return id;
+        if (write_slot(slot_path(root_, id), label, host, own->second.level, snapshot, !create, world)) return id;
     } catch (...) {
         // Atomic replacement preserves the previous snapshot when saving fails.
     }
     return std::nullopt;
 }
 
-std::optional<CheckpointRecords> PositionStore::load_slot(std::uint64_t id) const noexcept {
+std::optional<CheckpointRecords> PositionStore::load_slot(std::uint64_t id, CheckpointWorld* world, PeerId owner) const noexcept {
+    if (world) *world = {};
     if (root_.empty() || !id) return std::nullopt;
     try {
         std::ifstream file(slot_path(root_, id), std::ios::binary);
         PeerId host{};
         std::uint64_t count{};
         const auto slot = read_slot_header(file, id, host, count);
-        if (slot) return read_slot_records(file, host, slot->level, count);
+        if (slot && (!owner || host==owner)) {
+            CheckpointWorld loaded{slot->world};
+            auto players = read_slot_records(file, host, slot->level, count, loaded);
+            if (world && players) *world = std::move(loaded);
+            return players;
+        }
     } catch (...) {
         // The caller can keep its active profile if a slot cannot be loaded.
     }
@@ -470,10 +524,11 @@ std::optional<std::uint64_t> PositionStore::duplicate_slot(std::uint64_t id, Pee
         std::uint64_t count{};
         const auto slot = read_slot_header(file, id, owner, count);
         if (!slot || owner != host) return std::nullopt;
-        const auto players = read_slot_records(file, owner, slot->level, count);
+        CheckpointWorld world{slot->world};
+        const auto players = read_slot_records(file, owner, slot->level, count, world);
         if (!players) return std::nullopt;
         const auto copy = next_slot_id(root_ / L"slots");
-        if (copy && write_slot(slot_path(root_, copy), duplicate_name(slot->name), host, slot->level, *players, false)) {
+        if (copy && write_slot(slot_path(root_, copy), duplicate_name(slot->name), host, slot->level, *players, false, world)) {
             return copy;
         }
     } catch (...) {
@@ -501,7 +556,7 @@ bool PositionStore::delete_slot(std::uint64_t id, PeerId host) const noexcept {
 }
 
 std::optional<PositionStore> PositionStore::activate_profile(std::string_view name,
-                                                             const CheckpointRecords& records) const noexcept {
+                                                            const CheckpointRecords& records, const RopeRegistry& ropes) const noexcept {
     if (root_.empty()) return std::nullopt;
     try {
         name = trimmed_name(name);
@@ -519,6 +574,7 @@ std::optional<PositionStore> PositionStore::activate_profile(std::string_view na
         for (const auto& [peer, checkpoint] : records) {
             if (!next.save(peer, checkpoint)) return std::nullopt;
         }
+        if (!ropes.empty() && !next.save_ropes(ropes)) return std::nullopt;
         std::ostringstream record;
         record.imbue(std::locale::classic());
         record << ProfileSignature << " 1 " << id << ' ' << std::quoted(next.server_name_) << '\n';
@@ -527,6 +583,35 @@ std::optional<PositionStore> PositionStore::activate_profile(std::string_view na
         // A partial seeding never becomes the active autosave.
     }
     return std::nullopt;
+}
+
+// Profile-local anchor records only. Never persist actor pointers or replay a paid setup.
+RopeRegistry PositionStore::load_ropes() const {
+    if (directory_.empty()) return {};
+    std::ifstream file(directory_ / L"ropes-v1.txt", std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() > 256 * 1024 || !file.seekg(0)) return {};
+    RopeRegistry result;
+    unsigned campaign{}, index{};
+    MapId map{};
+    PeerId installer{};
+    while (file >> std::ws && !file.eof()) {
+        if (!(file >> campaign >> map >> index >> installer) || campaign < 1 || campaign > 2 ||
+            !map || !index || index > 1024 || !installer) return {};
+        auto& anchors = result[{static_cast<Campaign>(campaign), map}];
+        if (anchors.size() >= MaxRouteStates || !anchors.emplace(static_cast<std::uint16_t>(index), installer).second)
+            return {};
+    }
+    return result;
+}
+
+bool PositionStore::save_ropes(const RopeRegistry& placements) const {
+    if (directory_.empty()) return false;
+    std::ostringstream data;
+    for (const auto& [key, anchors] : placements)
+        for (const auto& [index, installer] : anchors)
+            data << static_cast<unsigned>(key.first) << ' ' << key.second << ' ' << index << ' ' << installer << '\n';
+    fs::create_directories(directory_);
+    return commit(directory_ / L"ropes-v1.txt", data.str());
 }
 
 bool PositionStore::pvp_enabled() const noexcept {
@@ -598,6 +683,42 @@ RecoveryStore RecoveryStore::local(std::wstring_view slot) {
     constexpr std::wstring_view prefix = L"AbyssMP_";
     const auto root = host_data_root(std::stoull(std::wstring(slot.substr(prefix.size()))));
     return {root.empty() ? root : root / L"recovery", slot};
+}
+
+// Keep the last verified floor independent of row zero and the four personal balloon saves.
+static fs::path landing_path(const fs::path& slot, MapId map, std::uint32_t level, Campaign campaign) {
+    return slot.native() + L"." + std::to_wstring(map) + L"." + std::to_wstring(level) +
+           L"." + campaign_folder(campaign) + L".landing";
+}
+
+bool RecoveryStore::remember_landing(const PlayerCheckpoint& point) const noexcept {
+    if (file_.empty() || !valid(point) || !supported_level(point.level) || !point.live ||
+        !valid_player_details(point) || (point.live->flags & PlayerLiveCheckpoint::Climbing)) return false;
+    try {
+        std::ostringstream record;
+        record.imbue(std::locale::classic());
+        if (!write_checkpoint(record, {point.map, point.level, point.campaign, point.pose}, ' ')) return false;
+        fs::create_directories(file_.parent_path());
+        return commit(landing_path(file_, point.map, point.level, point.campaign), record.str());
+    } catch (...) {
+        return false;
+    }
+}
+
+std::optional<Pose> RecoveryStore::landing(MapId map, std::uint32_t level, Campaign campaign) const noexcept {
+    if (file_.empty() || !map || !supported_level(level) || !campaign_folder(campaign)) return {};
+    try {
+        std::ifstream file(landing_path(file_, map, level, campaign), std::ios::binary);
+        std::istringstream line(read_line(file));
+        if (!file || file.eof() || file.peek() != std::char_traits<char>::eof() || file.bad()) return {};
+        line.imbue(std::locale::classic());
+        const auto point = read_checkpoint(line);
+        if (!point || point->map != map || point->level != level || point->campaign != campaign ||
+            point->live || point->stock || point->vitals) return {};
+        return point->pose;
+    } catch (...) {
+        return {};
+    }
 }
 
 static bool complete_recovery(const PlayerCheckpoint& p) {
@@ -696,12 +817,13 @@ std::optional<HostedServer> HostedServerStore::find(std::uint64_t id) const noex
         std::istringstream record(read_line(file));
         record.imbue(std::locale::classic());
         std::string signature;
-        unsigned version{}, campaign{}, public_lobby{}, pvp{}, carry_dead{};
+        unsigned version{}, campaign{}, public_lobby{}, pvp{}, carry_dead{}, festive{1};
         HostedServer server;
         server.id = id;
         if (!(record >> signature >> version >> campaign >> server.last_hosted >> server.runtime_seconds >>
               public_lobby >> pvp >> carry_dead >> std::quoted(server.name)) || signature != ServerSignature ||
-            version != 1 || campaign > static_cast<unsigned>(Campaign::deep) ||
+            (version != 1 && version != 2) || (version == 2 && (!(record >> festive) || festive > 1)) ||
+            campaign > static_cast<unsigned>(Campaign::deep) ||
             public_lobby > 1 || pvp > 1 || carry_dead > 1 || !valid_name(server.name) ||
             !(record >> std::ws).eof()) return std::nullopt;
         server.campaign = static_cast<Campaign>(campaign);
@@ -709,6 +831,7 @@ std::optional<HostedServer> HostedServerStore::find(std::uint64_t id) const noex
         server.public_lobby = public_lobby != 0;
         server.pvp = pvp != 0;
         server.carry_dead = carry_dead != 0;
+        server.festive_hats = festive != 0;
         return server;
     } catch (...) {
         return std::nullopt;
@@ -757,9 +880,9 @@ bool HostedServerStore::update(const HostedServer& server) const noexcept {
     try {
         std::ostringstream record;
         record.imbue(std::locale::classic());
-        record << ServerSignature << " 1 " << static_cast<unsigned>(server.campaign) << ' ' <<
+        record << ServerSignature << " 2 " << static_cast<unsigned>(server.campaign) << ' ' <<
             server.last_hosted << ' ' << server.runtime_seconds << ' ' << server.public_lobby << ' ' <<
-            server.pvp << ' ' << server.carry_dead << ' ' << std::quoted(server.name) << '\n';
+            server.pvp << ' ' << server.carry_dead << ' ' << std::quoted(server.name) << ' ' << server.festive_hats << '\n';
         return record && commit(directory_ / std::to_wstring(server.id) / L"server.dat", record.str());
     } catch (...) {
         return false;
@@ -788,6 +911,7 @@ bool HostedServerStore::duplicate_checkpoints(const HostedServer& source, Hosted
             if (error) return false;
         }
         destination.name = duplicate_name(source.name);
+        destination.festive_hats = source.festive_hats;
         destination.last_hosted = source.last_hosted;
         destination.runtime_seconds = source.runtime_seconds;
         return update(destination);

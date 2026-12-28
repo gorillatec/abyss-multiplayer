@@ -1,6 +1,7 @@
 #pragma once
 
 #include "public_lobby.hpp"
+#include "chat.hpp"
 #include "types.hpp"
 
 #include <cstdint>
@@ -13,9 +14,9 @@ namespace abyss {
 /// A user action transferred from the Unreal UI to the session owner.
 enum class MenuAction {
     invite, leave, save, load, new_server, new_public_server, browse_public, join_public, teleport, teleport_all,
-    pvp, heal, kick, ban, unban, duplicate_slot, delete_slot, carry_dead,
+    pvp, heal, kick, ban, unban, duplicate_slot, delete_slot, carry_dead, festive_hats,
     accept_invite, start_server, duplicate_server, delete_server, toggle_server_pvp, toggle_server_visibility,
-    teleport_to_player, grant_admin, revoke_admin
+    teleport_to_player, grant_admin, revoke_admin, chat_display, chat_transparency, chat_delay, join_fight
 };
 
 /// One click, with a selected player or slot and an optional display name.
@@ -30,6 +31,7 @@ struct MenuSlot {
     std::uint64_t id{};
     std::wstring name;
     std::uint32_t level{};
+    bool world{};
     bool operator==(const MenuSlot&) const = default;
 };
 
@@ -40,6 +42,7 @@ struct MenuServerSave {
     std::uint64_t runtime_seconds{};
     bool pvp{};
     bool public_lobby{};
+    bool festive_hats{true};
     bool operator==(const MenuServerSave&) const = default;
 };
 
@@ -56,6 +59,7 @@ struct MenuPlayer {
 
 /// Supplies labels and permissions without exposing Steam or disk I/O to Unreal.
 struct MenuView {
+    ChatSettings chat;
     std::wstring server_name;
     std::shared_ptr<const std::vector<MenuSlot>> slots; ///< Replaced only when the slot catalog changes.
     std::vector<MenuPlayer> players;
@@ -72,6 +76,7 @@ struct MenuView {
     bool host_world_ready{};
     bool can_manage_bans{};
     bool pvp_enabled{};
+    bool festive_hats{true};
     bool carry_dead_enabled{}; ///< Allows Corpse-Weepers to pick up fallen players and supporters.
     bool can_browse_public{};
     bool joining_public{};
@@ -81,6 +86,7 @@ struct MenuView {
     bool can_change_rules{}; ///< Active lobby host rights, including while in Orth.
     bool admin{}; ///< The local guest has been granted party controls.
     bool party_ready{}; ///< A playable local pawn is ready for player actions.
+    std::uint64_t fight{}; ///< Only the guest can respond to the current invitation.
     /// An empty Steam profile has no saved records yet.
     const std::vector<MenuSlot>& slot_list() const {
         static const std::vector<MenuSlot> empty;

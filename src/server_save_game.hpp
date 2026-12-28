@@ -41,6 +41,24 @@ inline std::wstring server_save_slot(PeerId local, PeerId host, std::uint64_t se
     return L"AbyssMP_" + std::to_wstring(local) + L"_" + std::to_wstring(host) + L"_" + std::to_wstring(server);
 }
 
+// Named worlds are immutable and host-local. A duplicate slot can share
+// the archive until an overwrite commits a new version of its player list.
+inline std::wstring checkpoint_world_slot(std::wstring_view active, std::uint64_t revision) {
+    if (!revision || !valid_server_save_slot(active)) return {};
+    const auto a=active.find(L'_',8), b=active.rfind(L'_');
+    if (a==active.npos || a>=b || active.substr(8,a-8)!=active.substr(a+1,b-a-1)) return {};
+    return std::wstring(active.substr(0,b+1))+std::to_wstring(revision)+L"_World";
+}
+
+inline bool valid_checkpoint_world(std::wstring_view name) {
+    constexpr std::wstring_view suffix=L"_World";
+    if (name.size()<=suffix.size() || name.substr(name.size()-suffix.size())!=suffix) return false;
+    name.remove_suffix(suffix.size());
+    if (!valid_server_save_slot(name)) return false;
+    const auto a=name.find(L'_',8), b=name.rfind(L'_');
+    return name.substr(8,a-8)==name.substr(a+1,b-a-1);
+}
+
 /// Only carry a selection backed by an item on the saved character. The town stash
 /// cannot supply a consumed item. Fall back to the stock weapon if it is still carried.
 inline std::int32_t recovery_selection(const PlayerStockCheckpoint& saved, std::int32_t weapon) {
@@ -78,6 +96,20 @@ public:
 private:
     bool balloon_{};
     std::optional<int> pending_;
+};
+
+/// Player saves originate from a completed native write. Party requests contain no other player's data.
+enum class SaveReason : std::uint8_t { none, arrival, balloon, teleport, party, manual, departure };
+
+struct PlayerSave {
+    SaveReason reason{};
+    PlayerCheckpoint point;
+    std::uint32_t serial{}; // Echoed only for an automatic party save.
+};
+
+struct PartySaveRequest {
+    MapId map{};
+    std::uint32_t serial{};
 };
 
 /// Commands submitted by the session pump and serviced on Unreal's game thread.
@@ -131,43 +163,53 @@ struct ServerRoutes {
     }
 };
 
-/// Coalesce native saves within a single world visit. A successful stock SaveGame also satisfies a request.
+/// Coalesce authorized saves in one visit. A confirmed balloon choice satisfies the pending request.
 class ServerSaveSchedule {
 public:
-    enum class Reason { none, arrival, balloon };
+    using Reason = SaveReason;
 
-    void enter(std::uint64_t now) {
+    void enter(std::uint64_t now, bool resume = false) {
         *this = {};
+        if (resume) return;
         pending_ = Reason::arrival;
         due_ = now + 1000; // Allow possession, admission and the stock arrival autosave to finish first.
     }
 
+    void request(std::uint64_t now, std::uint32_t serial) {
+        if (pending_ == Reason::balloon || (!serial && pending_ == Reason::party)) return;
+        pending_ = serial ? Reason::party : Reason::teleport;
+        serial_ = serial;
+        due_ = now;
+    }
+
+    std::uint32_t serial() const { return serial_; }
     void begin_balloon() { saved_during_use_ = false; }
 
     void end_balloon(std::uint64_t now, bool cancelled) {
         if (cancelled || saved_during_use_) return;
         pending_ = Reason::balloon;
+        serial_ = 0;
         due_ = now + 250; // Queue outside the ability's callback, after stock input and HUD restoration.
     }
 
-    void written(std::uint64_t now) {
+    void written() {
         pending_ = Reason::none;
+        serial_ = 0;
         saved_during_use_ = true;
-        quiet_until_ = now + 1000;
     }
 
-    bool allow_periodic(std::uint64_t now) const { return pending_ == Reason::none && now >= quiet_until_; }
-
     /// Keep a deferred request armed while a transition, other save or unavailable pawn prevents the write.
-    Reason poll(std::uint64_t now) {
-        if (pending_ == Reason::none || now < due_) return Reason::none;
+    Reason poll(std::uint64_t now, bool entrance_ready = false) {
+        if (pending_ == Reason::none || (now < due_ && !(entrance_ready && pending_ == Reason::arrival)))
+            return Reason::none;
         due_ = now + 1000;
         return pending_;
     }
 
 private:
     Reason pending_{};
-    std::uint64_t due_{}, quiet_until_{};
+    std::uint64_t due_{};
+    std::uint32_t serial_{};
     bool saved_during_use_{};
 };
 
@@ -181,6 +223,10 @@ struct ServerSaveCommand {
     std::wstring character_name{}; ///< Local suggestion for the first Deep character on this server.
     std::uint64_t hosting{}; ///< Only the owner chooses lots from a native profile.
     ServerRoutes routes{}; ///< Guests use the original lobby owner's choice.
+    PartySaveRequest capture{}; ///< A nonzero serial identifies a host-issued party save.
+    bool closing{}; ///< Persist the native world only for server shutdown.
+    std::uint64_t world_revision{}; ///< Local named save or reload, never a path from a peer.
+    std::shared_ptr<const PlayerCheckpoint> world_player{}; ///< Matching host record on a named load.
 
     /// Only automatic writes may be deferred. A switch must always receive its flush result.
     bool automatic() const noexcept { return operation == ServerSaveOperation::persist && !request; }
@@ -191,6 +237,8 @@ struct ServerSaveResult {
     std::uint64_t request{};
     bool success{};
     ServerRoutes routes{}; ///< Set before the host publishes its dedicated Deep world.
+    std::optional<PlayerSave> player{};
+    bool scripted_arrival{}; ///< Native story owns the entry warp, even before possession.
 };
 
 } // namespace abyss

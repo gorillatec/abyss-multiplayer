@@ -16,12 +16,17 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
   -DFMT_SDK="<fmt 11.2.0 source directory>" `
   -DZYDIS_SDK="<Zydis checkout including Zycore>" `
   -DSTEAMWORKS_SDK="<Steamworks SDK directory>" `
+  -DEMOTE_PAK="<path to AbyssMultiplayerEmotes_P.pak>" `
   -DSTEAM_API_DLL="<path to steam_api64.dll>"
 cmake --build build --config Release
 cmake --install build --config Release --prefix dist/AbyssMultiplayer
 ```
 
 The install step stages the mod with the generated `Mods/AbyssMultiplayer/enabled.txt` marker that UE4SS uses. For local installation, follow the [README](README.md#install).
+
+For an emote-enabled build, generate the original sequences in `extras/emotes` and pass the cooked pack to CMake. A DLL-only build can omit this option. Release ZIPs must include the pack.
+
+Package the Vortex installer separately with `extras/vortex/index.js`, `info.json`, `README.txt` and the root `LICENSE` together at the ZIP root. Test it with `node tests/vortex_updates.js`. Passing a game root as the last argument also exercises installation against the deployed UE4SS files without writing to the installation.
 
 ## Lua add-on networking
 

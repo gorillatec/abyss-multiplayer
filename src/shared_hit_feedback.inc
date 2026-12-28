@@ -3,6 +3,44 @@ constexpr std::array<const wchar_t*, MaxEnemyContactCue> EnemyImpactFields{
     L"DamageFromPickel", L"DamageFromMachete", L"DamageFromGun", L"DamageFromBow", L"DamageFromReg"};
 constexpr std::string_view StockHumanHitBlood = "/Game/MadeInAbyss/Effects/Common/Blood/PS_Hit_Blood.PS_Hit_Blood";
 
+/// A native melee contact schedules a reset through the weapon's owner. Detaching
+/// the weapon doesn't cancel it. The longest stock supporter delay is one second
+/// (also the timer fallback), and player delays are at most 0.3 seconds.
+class MeleeHitStops {
+    struct Contact {
+        FWeakObjectPtr owner;
+        float until{}, crossed{};
+    };
+    std::vector<Contact> contacts_;
+    static constexpr auto Clock = L"/Script/Engine.Actor:GetGameTimeSinceCreation";
+public:
+    void observe(AActor* owner) {
+        const auto age = native_float(owner, Clock);
+        if (!age) return;
+        // A later hit extends the wait for every earlier timer on this owner.
+        std::erase_if(contacts_, [owner](const Contact& hit) { return !hit.owner.Get() || hit.owner.Get() == owner; });
+        contacts_.push_back({enemy_identity(owner), *age + 1.f});
+    }
+
+    bool pending(UWorld* world, AActor* retiring = nullptr) {
+        bool waiting = false;
+        for (auto& hit : contacts_) {
+            auto* owner = hit.owner.Get();
+            if (!usable(owner) || (retiring && owner != retiring) || owner->GetWorld() != world) continue;
+            const auto age = native_float(owner, Clock);
+            if (age && *age > hit.until) {
+                // Pawn retirement can run before the world's timer tick. Require
+                // another advancing game frame, even after a pause or hitch.
+                if (hit.crossed && *age > hit.crossed) { hit.owner = FWeakObjectPtr{}; continue; }
+                hit.crossed = *age;
+            }
+            waiting = true;
+        }
+        return waiting;
+    }
+};
+thread_local MeleeHitStops melee_hit_stops;
+
 /// Reads a typed, canonical stock sound or particle from the live enemy.
 std::string enemy_cosmetic_asset(AActor* enemy, const wchar_t* field, const wchar_t* type_path, std::string_view root) {
     auto* asset = object_field(enemy, field);
@@ -53,6 +91,7 @@ struct GuestMeleeContact {
     std::array<float, 3> point{};
     std::array<float, 3> blood_rotation{};
     ULONGLONG expires{};
+    FName tag{};
 };
 
 /// Converts the hit normal using the stock weapon Blueprint's +90-degree pitch rotation.
@@ -94,6 +133,13 @@ std::optional<bool> stock_melee_blocked(UObject* weapon, AActor* target) {
     return static_cast<FBoolProperty*>(output)->GetPropertyValueInContainer(native.data());
 }
 
+// Only the simulator's stock roll decides critical hits. A weak point alone is not a critical.
+bool stock_critical_hit(UStruct* type, void* result) {
+    if (!usable(type) || !result) return false;
+    auto* critical = scalar(type, L"bCritical", L"BoolProperty", 1, type->GetStructureSize());
+    return critical && static_cast<FBoolProperty*>(critical)->GetPropertyValueInContainer(result);
+}
+
 /// Copies one stock hit without retaining the native event frame or running the attack.
 std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFunction* call, void* frame,
                                                        AActor* target, MapId map, std::uint32_t enemy) {
@@ -108,8 +154,7 @@ std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFuncti
     auto* normal = scalar(hit_type, L"ImpactNormal", L"StructProperty", sizeof(StockHitPoint::normal), hit_size);
     auto* kind = scalar(attack_type, L"WeaponKind", L"EnumProperty", 1, attack_size);
     if (!kind) kind = scalar(attack_type, L"WeaponKind", L"ByteProperty", 1, attack_size);
-    auto* critical = scalar(attack_type, L"bCritical", L"BoolProperty", 1, attack_size);
-    if (!hit || !attack || !point || !normal || !kind || !critical) return std::nullopt;
+    if (!hit || !attack || !point || !normal || !kind) return std::nullopt;
     auto* stats = attack->ContainerPtrToValuePtr<void>(frame);
     const auto family = *kind->ContainerPtrToValuePtr<std::uint8_t>(stats);
     if (family != 1 && family != 6) return std::nullopt; // SDK EWeaponKind Pickel or Machete.
@@ -117,7 +162,7 @@ std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFuncti
     const auto blocked_result = stock_melee_blocked(weapon, target);
     if (!blocked_result) return std::nullopt;
     const bool blocked = *blocked_result;
-    const bool critical_hit = static_cast<FBoolProperty*>(critical)->GetPropertyValueInContainer(stats);
+    const bool critical_hit = stock_critical_hit(attack_type, stats);
 
     using Vector = std::array<float, 3>;
     auto* sample = hit->ContainerPtrToValuePtr<void>(frame);
@@ -130,7 +175,8 @@ std::optional<SharedHitEffect> capture_stock_weapon_hit(UObject* weapon, UFuncti
 
 /// Creates a stock world-space Cascade emitter with engine-managed cleanup.
 UObject* spawn_stock_particle(AActor* context, std::string_view path, const std::array<float, 3>& point,
-                              const std::array<float, 3>& rotation, bool* dispatched = nullptr) {
+                              const std::array<float, 3>& rotation, bool* dispatched = nullptr,
+                              std::array<float, 3> size_scale = {1, 1, 1}) {
     auto* library = find(L"/Script/Engine.Default__GameplayStatics");
     auto* spawn = function(L"/Script/Engine.GameplayStatics:SpawnEmitterAtLocation", 9, 96, true);
     auto* asset = load_typed_asset(path, L"/Script/Engine.ParticleSystem", L"ParticleSystem");
@@ -152,7 +198,7 @@ UObject* spawn_stock_particle(AActor* context, std::string_view path, const std:
     *emitter->ContainerPtrToValuePtr<UObject*>(frame.data()) = asset;
     *location->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = point;
     *rotator->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = rotation;
-    *scale->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = {1, 1, 1};
+    *scale->ContainerPtrToValuePtr<std::array<float, 3>>(frame.data()) = size_scale;
     static_cast<FBoolProperty*>(cleanup)->SetPropertyValueInContainer(frame.data(), true);
     static_cast<FBoolProperty*>(activate)->SetPropertyValueInContainer(frame.data(), true);
     if (dispatched) *dispatched = true;

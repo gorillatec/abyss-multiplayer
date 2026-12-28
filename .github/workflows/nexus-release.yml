@@ -43,6 +43,8 @@ jobs:
 
           prefix = "Mods/AbyssMultiplayer/"
           files = [prefix + f for f in ("dlls/main.dll", "dlls/steam_api64.dll", "enabled.txt", "LICENSE")]
+          if tuple(map(int, tag[1:].split("."))) >= (0, 1, 186):
+              files.append("Content/Paks/~mods/AbyssMultiplayerEmotes_P.pak")
           with zipfile.ZipFile(io.BytesIO(download("AbyssMultiplayer-" + tag + ".zip"))) as src:
               if sorted(n for n in src.namelist() if not n.endswith("/")) != sorted(files) or sum(f.file_size for f in src.infolist()) > 64000000:
                   raise SystemExit("Review the new package layout")
@@ -52,6 +54,8 @@ jobs:
               expected = res.read(65537)
           if not 0 < len(expected) <= 65536 or payload[prefix + "LICENSE"].replace(b"\r\n", b"\n") != expected:
               raise SystemExit("Release license missing or different from tagged LICENSE")
+          # This edition uses the manager's local update information only.
+          payload[prefix + "enabled.txt"] = b"Nexus"
           payload["Setup/MemberVariableLayout.ini"] = download("MemberVariableLayout.ini")
           with zipfile.ZipFile("AbyssMultiplayer-" + tag + ".zip", "x") as dest:
               for path,data in payload.items():

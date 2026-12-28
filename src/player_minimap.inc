@@ -142,6 +142,23 @@ class PlayerMinimap {
     }
 
 public:
+    // The stock map tab calls ResetIcons on close. Ordinary minimap ticks only
+    // move the existing icons, so a remote edit needs the same rebuild.
+    static bool refresh_stamps(UObject* controller) {
+        auto* hud = object_field(controller, L"WBP_HUDLayout");
+        auto* minimap = object_field(hud, L"WBP_MiniMap");
+        if (!minimap || minimap->GetClassPrivate() != class_at(MinimapClass) ||
+            stock_menu_flag(minimap, L"bUnknownArea") || !object_field(minimap, L"MapAtlas") ||
+            !object_field(minimap, L"WBP_MiniMapIconPlate") ||
+            !object_field(minimap, L"WBP_MiniMapIconPlate_Foreground")) return false;
+        auto* reset = minimap->GetFunctionByNameInChain(L"ResetIcons");
+        if (!usable(reset) || reset->GetOuterPrivate() != minimap->GetClassPrivate() ||
+            !reset->HasAnyFunctionFlags(FUNC_BlueprintEvent) || reset->GetNumParms() || reset->GetParmsSize())
+            return false;
+        minimap->ProcessEvent(reset, nullptr);
+        return true;
+    }
+
     void clear() {
         hide_markers();
         map_ = 0;

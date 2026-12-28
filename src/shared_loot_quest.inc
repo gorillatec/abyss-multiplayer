@@ -66,38 +66,6 @@
         return true;
     }
 
-public:
-    /// Mirrors the stock item-obtained event after a verified grant to the possessed recipient.
-    static bool apply_quest_receipt(AActor* player, std::uint32_t item) {
-        if (!usable(player) || !item || item > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) return false;
-        auto* controller = object_field(player, L"Controller");
-        auto* instance = object_field(player->GetWorld(), L"OwningGameInstance");
-        if (!instance || !controller || object_field(controller, L"Pawn") != player || !locally_controlled(controller)) return false;
-        auto* get = function(L"/Script/Engine.SubsystemBlueprintLibrary:GetGameInstanceSubsystem", 3, 32, true);
-        auto* library = find(L"/Script/Engine.Default__SubsystemBlueprintLibrary");
-        auto* type = static_cast<UClass*>(find(L"/Script/MadeInAbyss.MIAFlagManagerSubsystem"));
-        auto* obtain = function(L"/Script/MadeInAbyss.MIAFlagManagerSubsystem:ObtainItemFlagOn", 1, 8);
-        if (!get || !usable(library) || get->GetOuterPrivate() != library->GetClassPrivate() ||
-            !usable(type) || !obtain || obtain->GetOuterPrivate() != type) return false;
-        const auto size = get->GetParmsSize();
-        auto* context = scalar(get, L"ContextObject", L"ObjectProperty", sizeof(UObject*), size);
-        auto* requested = scalar(get, L"Class", L"ClassProperty", sizeof(UClass*), size);
-        auto* result = scalar(get, L"ReturnValue", L"ObjectProperty", sizeof(UObject*), size);
-        auto* id = scalar(obtain, L"Id", L"IntProperty", sizeof(std::int32_t), obtain->GetParmsSize());
-        if (!context || !requested || !result || !id) return false;
-        alignas(16) std::array<std::byte, 32> frame{};
-        *context->ContainerPtrToValuePtr<UObject*>(frame.data()) = player;
-        *requested->ContainerPtrToValuePtr<UClass*>(frame.data()) = type;
-        library->ProcessEvent(get, frame.data());
-        auto* flags = *result->ContainerPtrToValuePtr<UObject*>(frame.data());
-        if (!usable(flags) || !flags->IsA(type) || flags->GetOuterPrivate() != instance) return false;
-        alignas(16) std::array<std::byte, 8> receipt{};
-        *id->ContainerPtrToValuePtr<std::int32_t>(receipt.data()) = static_cast<std::int32_t>(item);
-        flags->ProcessEvent(obtain, receipt.data());
-        return true;
-    }
-
-private:
     static constexpr std::wstring_view MarkingPickupClass =
         L"/Game/MadeInAbyss/Placeables/Gimmicks/BP_GM_MarkingItem.BP_GM_MarkingItem_C";
 

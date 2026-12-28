@@ -89,6 +89,44 @@ FScriptArray* apparel(Record attributes, bool equipment) {
                        IntType, sizeof(std::int32_t), MaxSavedEquipment);
 }
 
+// FMIAAccessoryEquipInfo is a byte enum followed by two aligned integers.
+// Check the reflected layout before copying these value-only rows.
+struct AccessoryRow {
+    std::uint8_t part, padding[3];
+    std::int32_t id, index;
+};
+
+FScriptArray* accessory_list(Record attributes) {
+    constexpr auto path = L"/Script/MadeInAbyss.MIAAccessoryEquipInfo";
+    auto* type = static_cast<UScriptStruct*>(find(path));
+    if (!usable(type)) return nullptr;
+    auto* part = scalar(type, L"Part", L"EnumProperty", 1, sizeof(AccessoryRow));
+    if (!part) part = scalar(type, L"Part", L"ByteProperty", 1, sizeof(AccessoryRow));
+    auto* id = scalar(type, L"ID", IntType, 4, sizeof(AccessoryRow));
+    auto* index = scalar(type, L"Index", IntType, 4, sizeof(AccessoryRow));
+    if (!part || !id || !index || part->GetOffset_Internal() != 0 ||
+        id->GetOffset_Internal() != 4 || index->GetOffset_Internal() != 8) return nullptr;
+    const auto costume = struct_record(attributes, L"EquipCostume", L"/Script/MadeInAbyss.MIAEquipCostume");
+    return stock_array(costume, L"Accessories", L"StructProperty", sizeof(AccessoryRow), MaxSavedEquipment, path);
+}
+
+bool valid_accessories(const PlayerStockCheckpoint& stock, const PlayerStockCheckpoint::Equipment& equipment) {
+    if (!valid_equipment(stock)) return false;
+    constexpr auto lookup = L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation";
+    constexpr auto row_type = L"/Script/MadeInAbyss.MIAItemInfomation";
+    for (const auto& a : equipment.accessories) {
+        if (!read_stock_row(lookup, row_type, a.id, [](AnimRow row) {
+                return animation_field<std::uint8_t>(row, L"Kind", L"EnumProperty") == 20 ||
+                       animation_field<std::uint8_t>(row, L"Kind2", L"EnumProperty") == 20; // IK_Accessory
+            })) return false;
+        const auto part = stock.costume[a.part];
+        if (part <= 0 || !read_stock_row(lookup, row_type, part, [&](AnimRow row) {
+                return animation_field<std::int32_t>(row, L"AccessorySlot", IntType).value_or(0) > a.index;
+            })) return false;
+    }
+    return true;
+}
+
 /// Makes an independent compact copy of a stock ID array.
 std::vector<std::int32_t> ids(FScriptArray* list) {
     if (!list || !list->Num()) return {};
@@ -96,21 +134,30 @@ std::vector<std::int32_t> ids(FScriptArray* list) {
     return {first, first + list->Num()};
 }
 
-/// Reads an item array from a verified bag using the stock item field names.
-std::optional<std::vector<PlayerSavedItem>> copy_items(Record bag) {
-    auto* array = stock_array(bag, L"Items", L"StructProperty", ItemStride, MaxSavedItemsPerBag, ItemType);
+/// Bags and the status manager's three sorted lists use the same stock item rows.
+std::optional<std::vector<PlayerSavedItem>> copy_items(Record owner, const wchar_t* field = L"Items",
+                                                      std::vector<std::uint8_t>* reservations = nullptr) {
+    auto* array = stock_array(owner, field, L"StructProperty", ItemStride, MaxSavedItemsPerBag, ItemType);
     auto* type = static_cast<UScriptStruct*>(find(ItemType));
     if (!array || !usable(type)) return std::nullopt;
     const auto cell = [type](const wchar_t* name) { return scalar(type, name, IntType, 4, ItemStride); };
     auto* id = cell(L"ID");
     auto* count = cell(L"Num");
     auto* work = cell(L"Work");
-    if (!id || !count || !work) return std::nullopt;
+    if (!id || !count || !work || id->GetOffset_Internal() != 0 || count->GetOffset_Internal() != 4 ||
+        work->GetOffset_Internal() != 8) return std::nullopt;
     std::vector<PlayerSavedItem> result;
     result.reserve(array->Num());
     auto* data = static_cast<std::byte*>(array->GetData());
     for (std::int32_t i = 0; i < array->Num(); ++i) {
         auto* row = data + i * ItemStride;
+        if (reservations) {
+            // Steam 10136809 uses the unreflected fourth word for the equipment marker.
+            std::int32_t marker{};
+            std::memcpy(&marker, row + 12, sizeof(marker));
+            if (!valid_reservation(marker)) return std::nullopt;
+            reservations->push_back(static_cast<std::uint8_t>(marker));
+        }
         result.push_back({*id->ContainerPtrToValuePtr<std::int32_t>(row),
                           *count->ContainerPtrToValuePtr<std::int32_t>(row),
                           *work->ContainerPtrToValuePtr<std::int32_t>(row)});
@@ -118,14 +165,74 @@ std::optional<std::vector<PlayerSavedItem>> copy_items(Record bag) {
     return result;
 }
 
-/// Reads the actual held item before consulting the ring menu's weapon selection.
-std::optional<std::int32_t> held_item_id(AActor* actor) {
-    auto* held = function(L"/Script/MadeInAbyss.MIASeekerBase:GetCurrentHoldingItemId", 1, 8);
+struct SettingList { const wchar_t* name; std::uint8_t kind; };
+constexpr SettingList SettingLists[]{{L"BulletList", 5}, {L"ArrowList", 6}, {L"BaitList", 24}}; // EItemKind
+
+/// Both methods use a one-byte itemKind and a signed row index. The setter broadcasts changes.
+bool setting_index(UObject* status, std::uint8_t kind, std::int32_t& index, bool write) {
+    auto* call = function(write ? L"/Script/MadeInAbyss.MIACharacterStatus:SetSettingIndex"
+                                : L"/Script/MadeInAbyss.MIACharacterStatus:GetSettingIndex", 2, 8);
+    if (!call || !usable(status) || !status->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return false;
+    auto* selector = scalar(call, L"itemKind", L"EnumProperty", 1, call->GetParmsSize());
+    alignas(16) std::array<std::byte, 8> frame{};
+    auto* row = stock_int({call, frame.data(), call->GetParmsSize()}, write ? L"Index" : L"ReturnValue");
+    if (!selector || !row) return false;
+    *selector->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = kind;
+    if (write) *row = index;
+    status->ProcessEvent(call, frame.data());
+    if (!write) index = *row;
+    return true;
+}
+
+/// Unused weapons can retain a stale choice after the last stack moves out of the backpack.
+std::optional<PlayerStockCheckpoint::Settings> selected_settings(
+    UObject* status, const std::vector<PlayerSavedItem>* backpack = nullptr) {
+    PlayerStockCheckpoint::Settings selected{};
+    for (std::size_t i = 0; i < selected.size(); ++i) {
+        const auto [name, kind] = SettingLists[i];
+        std::int32_t index{};
+        if (!setting_index(status, kind, index, false)) return std::nullopt;
+        if (index == -1) continue;
+        const auto rows = copy_items(object_record(status), name);
+        if (!rows) return std::nullopt;
+        if (index < 0 || static_cast<std::size_t>(index) >= rows->size()) {
+            if (backpack) continue;
+            return std::nullopt;
+        }
+        const auto& item = (*rows)[index];
+        if (item.id > 0 && item.count > 0 && (!backpack || setting_row(*backpack, item.id))) selected[i] = item.id;
+    }
+    return selected;
+}
+
+/// Check the requested category against the same two database fields used by GetItemIdList.
+bool valid_settings(const PlayerStockCheckpoint& saved) {
+    if (!saved.setting_items) return true;
+    for (std::size_t i = 0; i < saved.setting_items->size(); ++i) {
+        const auto id = (*saved.setting_items)[i];
+        if (!id) continue;
+        if (!setting_row(saved.bags[0], id) ||
+            !read_stock_row(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:GetMIAItemInfomation",
+                L"/Script/MadeInAbyss.MIAItemInfomation", id, [kind = SettingLists[i].kind](AnimRow row) {
+                    return animation_field<std::uint8_t>(row, L"Kind", L"EnumProperty") == kind ||
+                           animation_field<std::uint8_t>(row, L"Kind2", L"EnumProperty") == kind;
+                })) return false;
+    }
+    return true;
+}
+
+/// The equipment row and its spawned item have independent native getters.
+std::optional<std::int32_t> hand_id(UObject* actor, const wchar_t* getter) {
+    auto* held = function(getter, 1, 8);
     auto* id = held ? scalar(held, L"ReturnValue", IntType, 4, held->GetParmsSize()) : nullptr;
-    if (!id || !actor->IsA(static_cast<UClass*>(held->GetOuterPrivate()))) return std::nullopt;
+    if (!id || !usable(actor) || !actor->IsA(static_cast<UClass*>(held->GetOuterPrivate()))) return std::nullopt;
     alignas(16) std::array<std::byte, 8> frame{};
     actor->ProcessEvent(held, frame.data());
     return std::max(*id->ContainerPtrToValuePtr<std::int32_t>(frame.data()), 0);
+}
+
+std::optional<std::int32_t> held_item_id(AActor* actor) {
+    return hand_id(actor, L"/Script/MadeInAbyss.MIASeekerBase:GetCurrentHoldingItemId");
 }
 
 /// Read the ring weapon independently of a consumable temporarily held in the other slot.
@@ -157,7 +264,8 @@ bool known_item(std::set<std::int32_t>& known, std::int32_t id) {
 
 /// Prepares native item rows from stock IDs before replacing a single byte of inventory.
 bool prepare_items(FScriptArray& prepared, const std::vector<PlayerSavedItem>& items,
-                   std::set<std::int32_t>& stock_ids) {
+                   std::set<std::int32_t>& stock_ids, const std::vector<std::uint8_t>& reservations) {
+    if (reservations.size() != items.size()) return false;
     if (items.empty()) return true;
     auto* library = find(L"/Script/MadeInAbyss.Default__MIADatabaseFunctionLibrary");
     auto* make = function(L"/Script/MadeInAbyss.MIADatabaseFunctionLibrary:MakeMIAItem", 4, 64, true);
@@ -176,7 +284,8 @@ bool prepare_items(FScriptArray& prepared, const std::vector<PlayerSavedItem>& i
         result.size != ItemStride || items.size() > MaxSavedItemsPerBag) return false;
     prepared.Add(static_cast<std::int32_t>(items.size()), ItemStride, alignof(std::int32_t));
     auto* output = static_cast<std::byte*>(prepared.GetData());
-    for (const auto& item : items) {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
         const bool empty = item.id <= 0;
         if (item.id < -1 || item.count < 0 || item.count > 1'000'000 ||
             (empty ? item.count != 0 : !known_item(stock_ids, item.id))) return false;
@@ -195,6 +304,8 @@ bool prepare_items(FScriptArray& prepared, const std::vector<PlayerSavedItem>& i
         *output_count = item.count;
         *output_work = item.work; // Preserve stored Work after stock construction.
         std::memcpy(output, result.data, ItemStride);
+        const std::int32_t marker = reservations[i];
+        std::memcpy(output + 12, &marker, sizeof(marker));
         result_field->DestroyValue_InContainer(frame.data());
         output += ItemStride;
     }
@@ -246,15 +357,6 @@ bool select_item(AActor* actor, UObject* status, std::int32_t item) {
     return static_cast<FBoolProperty*>(result)->GetPropertyValueInContainer(frame.data());
 }
 
-/// Refreshes cached stock bag weight when the live component provides the native interface event.
-void refresh_backpack(UObject* backpack) {
-    auto* refresh = backpack ? backpack->GetFunctionByNameInChain(L"UpdateBackpackWeight") : nullptr;
-    if (usable(refresh) && refresh->HasAnyFunctionFlags(FUNC_Native) && !refresh->GetNumParms() &&
-        !refresh->GetParmsSize() && backpack->IsA(static_cast<UClass*>(refresh->GetOuterPrivate()))) {
-        backpack->ProcessEvent(refresh, nullptr);
-    }
-}
-
 /// Restores the stock hired roster. The game's next level preload owns spawning its actors.
 bool set_companions(UObject* instance, FScriptArray* roster, const std::vector<std::int32_t>& saved) {
     const auto existing = ids(roster);
@@ -291,25 +393,35 @@ std::shared_ptr<const PlayerStockCheckpoint> capture_player_stock(AActor* actor)
     auto* supporters = stock_array(object_record(state.instance), L"HiredSupporter", IntType, 4, MaxSavedCompanions);
     auto* equipped = apparel(state.attribute, true);
     auto* costume = apparel(state.attribute, false);
-    if (!money || !backpack_id || !supporters || !equipped || !costume) return {};
+    auto* accessories = accessory_list(state.attribute);
+    if (!money || !backpack_id || !supporters || !equipped || !costume || !accessories) return {};
     PlayerStockCheckpoint snapshot;
+    auto& gear = snapshot.equipment.emplace();
+    auto* rows = static_cast<const AccessoryRow*>(accessories->GetData());
+    for (int i = 0; i < accessories->Num(); ++i)
+        gear.accessories.push_back({rows[i].part, rows[i].id, rows[i].index});
     snapshot.money = *money;
     snapshot.backpack_id = *backpack_id;
     snapshot.selected_item = selected_item(actor, state.status);
     for (std::size_t i = 0; i < snapshot.bags.size(); ++i) {
-        auto items = copy_items(state.bags[i]);
+        auto items = copy_items(state.bags[i], L"Items", &gear.reservations[i]);
         if (!items) return {};
         snapshot.bags[i] = std::move(*items);
     }
     snapshot.companions = ids(supporters);
     snapshot.equipped_items = ids(equipped);
     snapshot.costume = ids(costume);
+    snapshot.setting_items = selected_settings(state.status, &snapshot.bags[0]);
+    if (!snapshot.setting_items || status_manager(actor) != state.status) return {};
     return std::make_shared<const PlayerStockCheckpoint>(std::move(snapshot));
 }
 
 /// Replaces bounded player-owned stock inventory after validating shape and preparing all native rows.
 bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
     using namespace checkpoint_native;
+    PlayerStockCheckpoint::Equipment legacy;
+    if (!saved.equipment) legacy = legacy_equipment(saved, capture_player_stock(actor).get());
+    const auto& gear = saved.equipment ? *saved.equipment : legacy;
     const auto state = stock_player(actor);
     auto* money = stock_int(object_record(state.instance), L"Money");
     auto* backpack_id = stock_int(state.bags[0], L"ID");
@@ -319,9 +431,24 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
     std::array<FScriptArray, 4> incoming{};
     const std::array<FScriptArray*, 4> clothes{apparel(state.attribute, true), apparel(state.attribute, false),
         apparel(state.saved_attribute, true), apparel(state.saved_attribute, false)};
-    if (!money || !backpack_id || !backpack_mirror || !supporters || saved.money < 0 || saved.backpack_id < -1 ||
+    if (!money || !backpack_id || !backpack_mirror || !supporters ||
+        saved.money < 0 || saved.money > 9'999'999 || saved.backpack_id < -1 ||
         saved.selected_item < -1 ||
-        static_cast<std::size_t>(supporters->Num()) != saved.companions.size()) return false;
+        static_cast<std::size_t>(supporters->Num()) != saved.companions.size() || !valid_settings(saved) ||
+        !valid_accessories(saved, gear)) return false;
+    const std::array<FScriptArray*, 2> accessories{accessory_list(state.attribute), accessory_list(state.saved_attribute)};
+    std::array<FScriptArray, 2> incoming_accessories, previous_accessories;
+    auto* update_bonuses = function(L"/Script/MadeInAbyss.MIACharacterStatus:UpdateAccessoryParamater", 0, 0);
+    if (!update_bonuses || !usable(state.status) ||
+        !state.status->IsA(static_cast<UClass*>(update_bonuses->GetOuterPrivate()))) return false;
+    for (std::size_t i = 0; i < accessories.size(); ++i) {
+        if (!accessories[i]) return false;
+        if (gear.accessories.empty()) continue;
+        incoming_accessories[i].Add(static_cast<int>(gear.accessories.size()), sizeof(AccessoryRow), alignof(AccessoryRow));
+        auto* dest = static_cast<AccessoryRow*>(incoming_accessories[i].GetData());
+        for (const auto& a : gear.accessories)
+            *dest++ = AccessoryRow{static_cast<std::uint8_t>(a.part), {}, a.id, a.index};
+    }
     std::set<std::int32_t> verified_ids;
     std::array<std::vector<std::int32_t>, 4> previous_parts;
     for (std::size_t i = 0; i < clothes.size(); ++i) {
@@ -343,18 +470,55 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
             })) return false;
     for (std::size_t i = 0; i < bags.size(); ++i) {
         bags[i] = stock_array(state.bags[i], L"Items", L"StructProperty", ItemStride, MaxSavedItemsPerBag, ItemType);
-        if (!bags[i] || !prepare_items(incoming[i], saved.bags[i % 3], verified_ids)) return false;
+        if (!bags[i] || !prepare_items(incoming[i], saved.bags[i % 3], verified_ids, gear.reservations[i % 3])) return false;
     }
     const auto previous_selected = selected_item(actor, state.status);
     if (saved.selected_item > 0 && saved.selected_item != previous_selected &&
         !known_item(verified_ids, saved.selected_item)) return false;
     const auto saved_roster = ids(supporters);
+    // Raw bag swaps bypass the stock weight and ammunition cache updates.
+    auto* refresh = stock_backpack_method(actor, state.backpack_component,
+        L"/Script/MadeInAbyss.MIABagInterface:UpdateBackpackWeight", 0, 0);
+    auto* settings = function(L"/Script/MadeInAbyss.MIACharacterStatus:UpdateAllSettingItemList", 0, 0);
+    if (!refresh || !settings || !usable(state.status) ||
+        !state.status->IsA(static_cast<UClass*>(settings->GetOuterPrivate()))) return false;
+    // Stock selection and party callbacks can replace the pawn or its components.
+    // Never write through the old bag and apparel views on a different visit.
+    auto* world = actor->GetWorld();
+    const auto same_player = [&] {
+        return usable(actor) && actor->GetWorld() == world && object_field(world, L"OwningGameInstance") == state.instance &&
+               object_field(actor, L"BackpackComponent") == state.backpack_component && status_manager(actor) == state.status;
+    };
+    const auto previous_bag = copy_items(state.bags[0]);
+    if (!previous_bag) return false;
+    const auto previous_settings = selected_settings(state.status, &*previous_bag);
+    if (!previous_settings || !same_player()) return false;
+    // UpdateAllSettingItemList can only retain choices from the outgoing bag. Older saves
+    // leave that decision to the game. New saves resolve each choice on the rebuilt list.
+    const auto rebuild_settings = [&](const std::optional<PlayerStockCheckpoint::Settings>& choices) {
+        state.status->ProcessEvent(settings, nullptr);
+        if (!same_player()) return false;
+        if (!choices) return true;
+        for (std::size_t i = 0; i < choices->size(); ++i) {
+            const auto [name, kind] = SettingLists[i];
+            const auto rows = copy_items(object_record(state.status), name);
+            if (!rows) return false;
+            auto index = setting_row(*rows, (*choices)[i]);
+            std::int32_t current{};
+            if (!index || !setting_index(state.status, kind, current, false) || !same_player()) return false;
+            if (current != *index && (!setting_index(state.status, kind, *index, true) || !same_player())) return false;
+        }
+        return selected_settings(state.status) == choices && same_player();
+    };
     const auto previous_money = *money;
-    if (!set_money(state.instance, money, saved.money) || !set_companions(state.instance, supporters, saved.companions)) {
+    if (!set_money(state.instance, money, saved.money) || !same_player() ||
+        !set_companions(state.instance, supporters, saved.companions)) {
+        if (!same_player()) return false;
         set_money(state.instance, money, previous_money);
-        set_companions(state.instance, supporters, saved_roster);
+        if (same_player()) set_companions(state.instance, supporters, saved_roster);
         return false;
     }
+    if (!same_player()) return false;
     std::array<FScriptArray, 4> previous_items;
     const auto previous_backpack = *backpack_id;
     const auto previous_mirror = *backpack_mirror;
@@ -364,26 +528,41 @@ bool restore_player_stock(AActor* actor, const PlayerStockCheckpoint& saved) {
     }
     *backpack_id = saved.backpack_id;
     *backpack_mirror = saved.backpack_id;
+    for (std::size_t i = 0; i < accessories.size(); ++i) {
+        previous_accessories[i].MoveAssign(*accessories[i], sizeof(AccessoryRow), alignof(AccessoryRow));
+        accessories[i]->MoveAssign(incoming_accessories[i], sizeof(AccessoryRow), alignof(AccessoryRow));
+    }
     for (std::size_t i = 0; i < clothes.size(); ++i) {
         const auto& parts = i % 2 ? saved.costume : saved.equipped_items;
         if (!parts.empty()) std::ranges::copy(parts, static_cast<std::int32_t*>(clothes[i]->GetData()));
     }
-    refresh_backpack(state.backpack_component);
-    if (select_item(actor, state.status, saved.selected_item)) return true;
+    state.backpack_component->ProcessEvent(refresh, nullptr);
+    if (!same_player()) return false;
+    const bool selected = select_item(actor, state.status, saved.selected_item);
+    if (!same_player()) return false;
+    if (selected && rebuild_settings(saved.setting_items)) {
+        // Refresh only after the last fallible operation. The stock callback can clamp current HP.
+        state.status->ProcessEvent(update_bonuses, nullptr);
+        return same_player();
+    }
+    if (!same_player()) return false;
     /// A rejected inventory selection leaves the existing player-owned data available.
     for (std::size_t i = 0; i < bags.size(); ++i) {
         bags[i]->MoveAssign(previous_items[i], ItemStride, alignof(std::int32_t));
     }
     *backpack_id = previous_backpack;
     *backpack_mirror = previous_mirror;
+    for (std::size_t i = 0; i < accessories.size(); ++i)
+        accessories[i]->MoveAssign(previous_accessories[i], sizeof(AccessoryRow), alignof(AccessoryRow));
     for (std::size_t i = 0; i < clothes.size(); ++i) {
         if (!previous_parts[i].empty()) {
             std::ranges::copy(previous_parts[i], static_cast<std::int32_t*>(clothes[i]->GetData()));
         }
     }
-    refresh_backpack(state.backpack_component);
-    set_money(state.instance, money, previous_money);
-    set_companions(state.instance, supporters, saved_roster);
-    select_item(actor, state.status, previous_selected);
+    state.backpack_component->ProcessEvent(refresh, nullptr);
+    if (same_player()) set_money(state.instance, money, previous_money);
+    if (same_player()) set_companions(state.instance, supporters, saved_roster);
+    if (same_player()) select_item(actor, state.status, previous_selected);
+    if (same_player()) rebuild_settings(previous_settings);
     return false;
 }

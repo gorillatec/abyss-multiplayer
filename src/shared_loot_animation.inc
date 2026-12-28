@@ -21,6 +21,7 @@ public:
     }
 
     /// The movement lock belongs to the exact still-possessed local player.
+    bool active() const { return controller_.Get() != nullptr; }
     bool owns(AActor* player) const {
         return owns_player(controller_.Get(), player);
     }
@@ -51,46 +52,99 @@ private:
     FWeakObjectPtr controller_; // Never clear the controller's entire ignore stack.
 };
 
-/// Borrow a real backpack pick for one dig. The original ring slot remains selected.
-class MiningHand {
-    FWeakObjectPtr pawn_; ///< Only the pawn that started the excavation may restore its hand.
-    std::int32_t previous_{}, pick_{}; ///< Zero represents empty hands.
+/// Guest montages skip the interacting Blueprint. Balance the same temporary
+/// hand stack it would own, without replaying an interaction or awarding items.
+class LootHand {
+    FWeakObjectPtr pawn_;
+    std::int32_t previous_{}, temporary_{};
+    bool active_{};
+
+    static UFunction* method(AActor* player, bool restore) {
+        auto* call = native_interface_method(player, L"/Script/MadeInAbyss.MIAHoldingItemInterface",
+            restore ? L"/Script/MadeInAbyss.MIAHoldingItemInterface:RestoreHoldingItemTemporary"
+                    : L"/Script/MadeInAbyss.MIAHoldingItemInterface:ChangeHoldingItemTemporary", 2, 8);
+        if (!call || !scalar(call, L"bUpdateRingMenuSelectingItemState", L"BoolProperty", 1, call->GetParmsSize()) ||
+            !scalar(call, restore ? L"Delay" : L"ItemId", restore ? L"FloatProperty" : L"IntProperty",
+                    4, call->GetParmsSize())) return nullptr;
+        return call;
+    }
+
+    template<class T>
+    static void dispatch(AActor* player, UFunction* call, T value) {
+        constexpr bool restore = std::is_same_v<T, float>;
+        const auto size = call->GetParmsSize();
+        auto* arg = scalar(call, restore ? L"Delay" : L"ItemId", restore ? L"FloatProperty" : L"IntProperty", 4, size);
+        auto* ring = scalar(call, L"bUpdateRingMenuSelectingItemState", L"BoolProperty", 1, size);
+        alignas(8) std::array<std::byte, 8> frame{};
+        *arg->ContainerPtrToValuePtr<T>(frame.data()) = value;
+        static_cast<FBoolProperty*>(ring)->SetPropertyValueInContainer(frame.data(), true);
+        player->ProcessEvent(call, frame.data());
+    }
 
 public:
     /// An active swap must never become the saved equipment selection.
-    bool active() const { return pick_ != 0; }
+    bool active() const { return active_; }
 
-    /// Resolve the stock inventory kind before starting the contact animation.
-    bool equip(AActor* player) {
+    bool prepare(AActor* player, LootKind kind) {
+        if (kind == LootKind::explorer_pack || kind == LootKind::gather) return true;
         const auto held = checkpoint_native::held_item_id(player);
         if (!held || active()) return false;
-        if (mining_pick(*held)) return true;
+        std::int32_t item{};
+        if (kind == LootKind::ore) {
+            if (mining_pick(*held)) return true;
+            item = pick_id(player);
+            if (item <= 0) return false;
+        }
+        if (*held == item) return true;
+        auto* change = method(player, false);
+        const auto pawn = enemy_identity(player);
+        if (pawn.Get() != player || !change || !method(player, true)) return false;
+        pawn_ = pawn;
+        previous_ = *held;
+        temporary_ = item;
+        active_ = true;
+        dispatch(player, change, item);
+        return active_ && pawn.Get() == player && checkpoint_native::held_item_id(player) == item;
+    }
+
+    void restore(bool completed) {
+        auto* player = static_cast<AActor*>(pawn_.Get());
+        pawn_ = FWeakObjectPtr{};
+        if (!std::exchange(active_, false) || !usable(player)) return;
+        const auto current = checkpoint_native::held_item_id(player);
+        // Never re-equip over a newer selection. Pop only our saved hand on interruption.
+        if (current != temporary_ || !PeerHealthHud::living(player)) {
+            auto* pop = native_interface_method(player, L"/Script/MadeInAbyss.MIAHoldingItemInterface",
+                L"/Script/MadeInAbyss.MIAHoldingItemInterface:RestoreHoldingItemId", 3, 16);
+            if (!pop) return;
+            const auto size = pop->GetParmsSize();
+            auto* id = scalar(pop, L"outItemId", L"IntProperty", 4, size);
+            auto* peek = scalar(pop, L"bDontPop", L"BoolProperty", 1, size);
+            if (!id || !peek || !scalar(pop, L"outIsEmptyHand", L"BoolProperty", 1, size)) return;
+            alignas(8) std::array<std::byte, 16> frame{};
+            static_cast<FBoolProperty*>(peek)->SetPropertyValueInContainer(frame.data(), true);
+            player->ProcessEvent(pop, frame.data());
+            if (*id->ContainerPtrToValuePtr<int>(frame.data()) != previous_) return;
+            static_cast<FBoolProperty*>(peek)->SetPropertyValueInContainer(frame.data(), false);
+            player->ProcessEvent(pop, frame.data());
+        } else if (auto* call = method(player, true)) {
+            dispatch(player, call, completed ? .2f : 0.f);
+        }
+    }
+
+private:
+    static std::int32_t pick_id(AActor* player) {
         auto* status = status_manager(player);
         auto* query = function(L"/Script/MadeInAbyss.MIACharacterStatus:GetItemIdByKind", 2, 8);
-        if (!status || !query || !status->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return false;
+        if (!status || !query || !status->IsA(static_cast<UClass*>(query->GetOuterPrivate()))) return 0;
         auto* kind = scalar(query, L"InKind", L"EnumProperty", 1, query->GetParmsSize());
         auto* result = scalar(query, L"ReturnValue", L"IntProperty", 4, query->GetParmsSize());
-        if (!kind || !result) return false;
+        if (!kind || !result) return 0;
         alignas(8) std::array<std::byte, 8> frame{};
         *kind->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = 13; // EItemKind::IK_Pickel.
         status->ProcessEvent(query, frame.data());
         const auto id = *result->ContainerPtrToValuePtr<std::int32_t>(frame.data());
-        if (!mining_pick(id) || stock_item_quantity(player, id, false).value_or(0) <= 0) return false;
-        const auto pawn = enemy_identity(player);
-        if (pawn.Get() != player || !checkpoint_native::change_hand(player, id)) return false;
-        pawn_ = pawn;
-        previous_ = *held;
-        pick_ = id;
-        return true;
-    }
-
-    /// Do not overwrite a newer hand selection made by a player or a scripted action.
-    void restore() {
-        auto* player = static_cast<AActor*>(pawn_.Get());
-        const auto pick = std::exchange(pick_, 0);
-        pawn_ = FWeakObjectPtr{};
-        if (usable(player) && checkpoint_native::held_item_id(player) == pick)
-            checkpoint_native::change_hand(player, previous_);
+        return mining_pick(id) && stock_item_quantity(player, id, false).value_or(0) > 0 ? id : 0;
     }
 };
 

@@ -21,8 +21,11 @@ bool prevent_character_base(UObject* component) {
 
 /// Keeps one query-only player capsule at the remote pawn's raw network position.
 struct RemotePlayerCollision {
+    friend class EnemyMirror;
+    friend class BambooTraps; // Check the authored pressure plate's query mode.
     friend class BirdRagdoll; // The cosmetic corpse uses the same checked native collision setters.
     friend class EnemyProjectileCapture;
+    friend class SharedLootDisplay; // Restore only the stock ore mesh's query collision.
 private:
     static constexpr std::uint8_t PawnPlayer = 29; // Retail ECC_GameTraceChannel16.
     static constexpr std::uint8_t Ignore = 0, Block = 2, QueryOnly = 1;
@@ -38,6 +41,8 @@ private:
     Size size_{};
     Size local_size_{};
     bool armed_{}; // Waits for initial or post-death separation before enabling.
+    std::uint16_t shared_rope_{};
+    bool above_{};
 
     /// Resolves only the expected native root capsule of a stock player or trigger.
     static UObject* capsule(AActor* actor, const wchar_t* property) {
@@ -77,7 +82,8 @@ private:
     }
 
     /// Reads or writes just the retail player movement response, independently of other channels.
-    static std::optional<std::uint8_t> player_response(UObject* component, std::optional<std::uint8_t> set = {}) {
+    static std::optional<std::uint8_t> player_response(UObject* component, std::optional<std::uint8_t> set = {},
+                                                       std::uint8_t pawn_channel = PawnPlayer) {
         auto* call = function(set ? L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel" :
             L"/Script/Engine.PrimitiveComponent:GetCollisionResponseToChannel", 2, 8);
         if (!call || !component->IsA(static_cast<UClass*>(call->GetOuterPrivate()))) return std::nullopt;
@@ -85,7 +91,7 @@ private:
         auto* response = enum_field(call, set ? L"NewResponse" : L"ReturnValue", call->GetParmsSize());
         if (!channel || !response) return std::nullopt;
         alignas(8) std::array<std::byte, 8> frame{};
-        *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = PawnPlayer;
+        *channel->ContainerPtrToValuePtr<std::uint8_t>(frame.data()) = pawn_channel;
         auto* value = response->ContainerPtrToValuePtr<std::uint8_t>(frame.data());
         if (set) *value = *set;
         component->ProcessEvent(call, frame.data());
@@ -93,16 +99,17 @@ private:
     }
 
     /// Reads the local capsule's native dimensions and rejects an unrelated component scale.
-    static std::optional<Size> dimensions(UObject* component) {
+    static std::optional<Size> dimensions(UObject* component, bool enemy = false) {
         if (!component) return std::nullopt;
         const auto radius = native_float(component, L"/Script/Engine.CapsuleComponent:GetScaledCapsuleRadius");
         const auto height = native_float(component, L"/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight");
-        if (!radius || !height || *radius < 5.0f || *radius > 100.0f || *height < *radius || *height > 200.0f) return std::nullopt;
+        if (!radius || !height || !(*radius >= 5.f && *radius <= (enemy ? 500.f : 100.f) &&
+            *height >= *radius && *height <= (enemy ? 650.f : 200.f))) return std::nullopt;
         return Size{*radius, *height};
     }
 
     /// Configures a unit-scale native capsule while the surrounding actor is still collision-disabled.
-    static bool configure(UObject* component, Size size) {
+    static bool configure(UObject* component, Size size, std::uint8_t channel = PawnPlayer) {
         auto* resize = function(L"/Script/Engine.CapsuleComponent:SetCapsuleSize", 3, 16);
         auto* overlap = function(L"/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents", 1, 8);
         if (!resize || !overlap || !component->IsA(static_cast<UClass*>(resize->GetOuterPrivate())) ||
@@ -121,10 +128,10 @@ private:
         generate->SetPropertyValueInContainer(frame.data(), false);
         component->ProcessEvent(overlap, frame.data());
         if (!set_enum(component, L"/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels", L"NewResponse", Ignore) ||
-            !set_enum(component, L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", PawnPlayer) ||
+            !set_enum(component, L"/Script/Engine.PrimitiveComponent:SetCollisionObjectType", L"Channel", channel) ||
             player_response(component, Block) != Block || player_response(component) != Block ||
-            get_enum(component, L"/Script/Engine.PrimitiveComponent:GetCollisionObjectType") != PawnPlayer) return false;
-        const auto actual = dimensions(component);
+            get_enum(component, L"/Script/Engine.PrimitiveComponent:GetCollisionObjectType") != channel) return false;
+        const auto actual = dimensions(component, channel != PawnPlayer);
         return actual && std::abs(actual->radius - size.radius) < 0.1f &&
             std::abs(actual->half_height - size.half_height) < 0.1f &&
             get_enum(component, L"/Script/Engine.PrimitiveComponent:GetCollisionEnabled").has_value() &&
@@ -194,16 +201,34 @@ public:
 
     /// Drop only the remote movement blocker. Unreal retains ownership of the real player.
     void suspend() {
+        shared_rope_ = 0;
         if (!armed_) return;
         if (auto* blocker = actor(); usable(blocker)) blocker->SetActorEnableCollision(false);
         armed_ = false;
     }
 
     /// Check the destination before moving even an already solid capsule into a newly warped player.
-    void update(Pose remote, Pose local, bool allowed) {
+    void update(Pose remote, Pose local, bool allowed, std::uint16_t shared_rope = 0) {
         auto* blocker = static_cast<AActor*>(actor_.Get());
         if (!usable(blocker)) return;
-        if (!allowed || !finite(remote) || !finite(local) || !separated(remote, local)) return suspend();
+        if (!allowed || !finite(remote) || !finite(local)) return suspend();
+        if (shared_rope) {
+            // Stock roping sweeps the rider's capsule. Riders can share XY while
+            // vertically separated. Never move a late blocker through the rider.
+            const float clearance = size_.half_height + local_size_.half_height;
+            // If a rider swings around the other or reconnects beyond the
+            // contact band, use their actual side instead of pinning a stale stop.
+            if (shared_rope_ != shared_rope || std::abs(remote.z-local.z) > clearance) {
+                above_ = remote.z > local.z;
+                shared_rope_ = shared_rope;
+            }
+            const float side = above_ ? 1.f : -1.f;
+            if ((remote.z-local.z)*side < clearance)
+                remote.z = local.z + side * clearance;
+        } else {
+            shared_rope_ = 0;
+            if (!separated(remote, local)) return suspend();
+        }
         if (remote.x != pose_.x || remote.y != pose_.y || remote.z != pose_.z) {
             if (!set_pose(blocker, remote)) return suspend();
             pose_ = remote;

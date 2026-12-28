@@ -28,6 +28,68 @@ void require(bool ok, const char* description) {
 
 /// Reconciles two identical species without binding the wrong placement, variant, or dead resident.
 int main() {
+    auto wolf = survivor(1, 0, 70, L"Spawn_Wolf_B", L"BP_1270Wolf_C");
+    // A bite can be paused only by the checked attack path, never as a passive flight.
+    const auto flight_clip = [](std::wstring name) {
+        return L"/Game/MadeInAbyss/Enemies/1120Madokajaku/Montages/AM_1120_" + name + L".AM_1120_" + name;
+    };
+    constexpr auto tree = L"/Game/MadeInAbyss/Enemies/1120Madokajaku/AI/BT_1120Madokajaku.BT_1120Madokajaku";
+    const auto bite = flight_clip(L"Attack_Bite_Attack");
+    require(stock_handoff_clip(bite).tree == tree && pausable_enemy_attack(bite) && !passive_enemy_montage(bite),
+            "a Madokajack bite must pass the live tree and notify veto");
+    for (auto movement : {L"Move_Flap", L"Move_Glide", L"Move_Glide_End"}) {
+        const auto clip = flight_clip(movement);
+        require(stock_handoff_clip(clip).tree == tree && passive_enemy_montage(clip) && !pausable_enemy_attack(clip),
+                "a stock flight can be parked after the active bite ends");
+    }
+    require(stock_handoff_clip(flight_clip(L"Damage")).tree.empty() &&
+            stock_handoff_clip(flight_clip(L"Die")).tree.empty() && stock_handoff_clip(bite + L"_other").tree.empty(),
+            "damage, death and unverified variants are not transferable flight clips");
+    // Map 22 can independently roll A+B on the departing peer and only C locally.
+    for (const auto& route : MadokajackRoutes) {
+        const auto m = std::to_wstring(route.level);
+        const auto site = L"/Game/MadeInAbyss/Maps/" + m + L"/Enemies/M" + m +
+                          L"_Enemies.M" + m + L"_Enemies:PersistentLevel.Spawn_Madokajaku_" + std::wstring(route.site);
+        auto flight = survivor(16, route.origin.x, 62, site.c_str(), MadokajackClass.data());
+        auto marker = std::make_shared<EnemySpawnAnchor>();
+        flight.enemy.spawn_anchor = marker;
+        flight.enemy.mesh = MadokajackMesh;
+        require(madokajack_route(flight,route.level) == &route && route.count <= 8 && route.group < 3 &&
+                !madokajack_route(flight,route.level + 1), "each stock flight uses its own streamed map and group");
+        flight.imported = true;
+        EnemyView view{}, waiting{};
+        auto unrelated = flight;
+        unrelated.enemy.id = 17;
+        std::array<std::uint32_t, 3> claims{};
+        claims[route.group] = flight.enemy.id;
+        retain_pending_enemies(view, waiting, {flight, unrelated}, 0, true, false, claims);
+        require(view.enemies.size() == 1 && waiting.enemies.size() == 1 &&
+                view.enemies.front().id == 16 && view.enemies.front().health.current == 62,
+                "only the reserved survivor retains its ID and health through a bite");
+        view.enemies.clear();
+        retain_pending_enemies(view, waiting, {flight}, 0, true, false);
+        require(view.enemies.empty() && waiting.enemies.empty(), "the extended flight grace must expire");
+        marker->status_id = 1121;
+        require(!madokajack_route(flight,route.level), "no Madokajack status override");
+        marker->status_id = 0;
+        flight.enemy.health.current = 0;
+        require(!madokajack_route(flight,route.level), "dead Madokajacks cannot claim a flight");
+        flight.enemy.health.current = 60;
+        flight.placement += L"_other";
+        require(!madokajack_route(flight,route.level), "a similar name is not a verified route");
+    }
+    require(MadokajackRoutes[1].point(3) == L"B4_7" && MadokajackRoutes[2].point(1) == L"C2_1" &&
+            MadokajackRoutes[4].point(5) == L"A6", "preserve Map 21 suffixes and Map 22 checkpoint order");
+    auto anchor = std::make_shared<EnemySpawnAnchor>();
+    wolf.enemy.spawn_anchor = anchor;
+    require(retry_status_matches(wolf, 0, wolf.enemy_class) &&
+            !retry_status_matches(wolf, 0, L"BP_1271Wolf_C"), "no override requires the original class");
+    const auto plain = *anchor;
+    anchor->status_id = 1274;
+    require(*anchor != plain && retry_status_matches(wolf, 1274, wolf.enemy_class) &&
+            !retry_status_matches(wolf, 0, wolf.enemy_class) && !retry_status_matches(wolf, 1271, wolf.enemy_class) &&
+            !retry_status_matches(wolf, std::nullopt, wolf.enemy_class), "keep the original spawner's monster row");
+
     const auto yellow = [](int i) { return i == 2; };
     require(retry_spawn_index(3, 3, 1, true, yellow) == 2, "a streamed table can restore a different stock roll");
     require(!retry_spawn_index(3, 2, 1, true, yellow), "a class without its native size cannot spawn");
@@ -111,6 +173,32 @@ int main() {
     forest.front().enemy.mesh = StockCorpseWeeperMesh;
     forest.push_back(saved);
     require(!forest_lottery_retry(forest, b, bird, 1), "two saved Forest birds cannot claim one new resident");
+
+    const auto azure = L"/Game/MadeInAbyss/Enemies/1020Zarigani/AI/BP_1021Zarigani.BP_1021Zarigani_C";
+    const auto spawn_b = L"/Game/MadeInAbyss/Maps/19/Enemies/M19_Enemies.M19_Enemies:PersistentLevel.Spawn_Zarigani_B";
+    const auto spawn_c = L"/Game/MadeInAbyss/Maps/19/Enemies/M19_Enemies.M19_Enemies:PersistentLevel.Spawn_Zarigani_C";
+    std::vector<EnemyRetryRecord> imported{survivor(204, -794, 831, spawn_b, azure)};
+    auto& crab = imported.front();
+    crab.enemy.health.maximum = 1200;
+    crab.enemy.mesh = ZariganiBody;
+    crab.imported = true;
+    const auto alternate = resident_lottery_retry(imported, spawn_c, azure, ZariganiBody);
+    require(alternate && alternate->survivor == 0 && alternate->rule->species == 1021 &&
+            alternate->rule->group == 0 && alternate->index == 2 && !alternate->rule->check_stop,
+            "Map 19 can retain its Azure when the successor rolled C instead of B");
+    require(!resident_lottery_retry(imported, spawn_b, azure, ZariganiBody) &&
+            !resident_lottery_retry(imported, spawn_c, bird, ZariganiBody) &&
+            !resident_lottery_retry(imported, spawn_c, azure, StockMothMesh) &&
+            !resident_lottery_retry(imported, L"/Game/MadeInAbyss/Maps/17/Enemies/M17_Enemies.M17_Enemies:PersistentLevel.Spawn_Zarigani_C",
+                                    azure, ZariganiBody), "never borrow an unrelated site, actor or map");
+    crab.original_present = true;
+    require(!resident_lottery_retry(imported, spawn_c, azure, ZariganiBody), "never replace the surviving original");
+    crab.original_present = false;
+    crab.enemy.health.current = 0;
+    require(!resident_lottery_retry(imported, spawn_c, azure, ZariganiBody), "never resurrect a defeated Azure");
+    crab.enemy.health.current = 831;
+    imported.push_back(crab);
+    require(!resident_lottery_retry(imported, spawn_c, azure, ZariganiBody), "reject ambiguous lottery survivors");
 
     EnemyView roster{10}, pending;
     forest[1].enemy.id = 51;

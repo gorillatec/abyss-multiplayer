@@ -1,4 +1,5 @@
 #include "position_store.hpp"
+#include "player_checkpoint_codec.hpp"
 #include "server_save_game.hpp"
 
 #include <chrono>
@@ -61,6 +62,146 @@ bool matches(const PlayerCheckpoint& left, const PlayerCheckpoint& right) {
            same_stock_checkpoint(left.stock, right.stock) && left.live == right.live;
 }
 
+void ring_settings() {
+    PlayerCheckpoint point, decoded;
+    auto stock = std::make_shared<PlayerStockCheckpoint>();
+    stock->bags[0] = {{3101, 3, 0}, {3102, 5, 0}, {3201, 5, 0}, {4374, 1, 0}};
+    point.stock = stock;
+    const auto legacy = encode_player_details(point);
+    require(legacy.size() == 38 + 4 * 12 && legacy[0] == 1 &&
+            decode_player_details(legacy.data(), legacy.size(), decoded) && !decoded.stock->setting_items,
+            "legacy stock must leave ring choices unspecified");
+    stock->setting_items = PlayerStockCheckpoint::Settings{3102, 3201, 4374};
+    require(stock->matches_saved(*decoded.stock) && !same_stock_checkpoint(point.stock, decoded.stock),
+            "legacy Retry accepts current choices while the next sample publishes them");
+    auto bytes = encode_player_details(point);
+    require(bytes.size() == legacy.size() + 12 && bytes[0] == 2 &&
+            decode_player_details(bytes.data(), bytes.size(), decoded) && same_stock_checkpoint(point.stock, decoded.stock),
+            "round trip all three ring choices");
+    require(!decode_player_details(bytes.data(), bytes.size() - 1, decoded), "accepted incomplete settings");
+    bytes[0] = 4;
+    require(!decode_player_details(bytes.data(), bytes.size(), decoded), "accepted unknown stock format");
+    bytes[0] = 2;
+    bytes.back() = 128;
+    require(!decode_player_details(bytes.data(), bytes.size(), decoded) && same_stock_checkpoint(point.stock, decoded.stock),
+            "invalid bait changed the previous checkpoint");
+    auto& bag = stock->bags[0];
+    std::swap(bag[0], bag[1]);
+    require(setting_row(bag, 3102) == 0 && setting_row(bag, 3101) == 1 && setting_row(bag, 0) == -1 &&
+            !setting_row(bag, 3103), "resolve the saved ID after reorder without choosing a substitute");
+    bag[0].count = 0;
+    require(!valid_player_details(point), "selected an empty stack");
+    (*stock->setting_items)[0] = 0;
+    require(valid_player_details(point), "an explicit empty choice is valid with other ammo available");
+
+    // Two identical accessories in different stacks must keep the reservation on the equipped copy.
+    stock->costume = {3322}; // Old Cave Raider Hat has two sockets.
+    bag.insert(bag.end(), {{3322, 1, 6}, {4610, 1, 0}, {4610, 1, 0}});
+    auto& equipment = stock->equipment.emplace();
+    equipment.accessories = {{0, 4610, 1}};
+    equipment.reservations[0] = {0, 0, 0, 0, 1, 0, 11};
+    bytes = encode_player_details(point);
+    require(!bytes.empty() && bytes[0] == 3 && decode_player_details(bytes.data(), bytes.size(), decoded) &&
+            same_stock_checkpoint(point.stock, decoded.stock), "accessory socket and exact stack survive the codec");
+    require(!decode_player_details(bytes.data(), bytes.size() - 1, decoded), "reject a truncated accessory");
+    bytes[bytes.size() - 4] = 10;
+    require(!decode_player_details(bytes.data(), bytes.size(), decoded) && same_stock_checkpoint(point.stock, decoded.stock),
+            "reject invalid socket without replacing the last good record");
+    auto older = *stock;
+    older.equipment.reset();
+    require(legacy_equipment(older, stock.get()) == equipment, "keep compatible native slots for a legacy record");
+    const auto no_native = legacy_equipment(older, nullptr);
+    require(no_native.accessories.empty() && no_native.reservations[0][4] == 1 && !no_native.reservations[0][6],
+            "old records recover the worn garment without inventing accessories");
+    older.costume[0] = 3323;
+    require(legacy_equipment(older, stock.get()).accessories.empty(), "never carry a socket onto a different garment");
+    equipment.accessories.push_back({0, 4610, 1});
+    require(!valid_player_details(point), "reject two assignments to the same socket");
+    equipment.accessories.pop_back();
+    equipment.reservations[0].back() = 255;
+    require(!valid_player_details(point), "reject an invalid native reservation");
+    equipment.reservations[0].pop_back();
+    require(!valid_player_details(point), "reject missing stack markers");
+    equipment.reservations[0].push_back(0);
+    equipment.accessories.clear();
+    bytes = encode_player_details(point);
+    require(!bytes.empty() && decode_player_details(bytes.data(), bytes.size(), decoded) && decoded.stock->equipment &&
+            decoded.stock->equipment->accessories.empty(), "explicitly unequipped accessories survive the codec");
+}
+
+// Simulate disconnect, host movement, named save and a process restart using real disk codecs.
+void disconnect_then_save(const fs::path& root, PlayerCheckpoint guest) {
+    guest.live->flags = PlayerLiveCheckpoint::Climbing | PlayerLiveCheckpoint::Rope;
+    guest.live->rope_anchor = 29;
+    const auto world = PositionStore::open_active(root);
+    require(world.save(SecondPlayer, guest), "write the disconnect snapshot");
+    auto host = guest;
+    host.pose.x += 1530.f;
+    host.live = PlayerLiveCheckpoint{};
+    host.vitals = PlayerVitals{180, 70, 50};
+    auto inventory = std::make_shared<PlayerStockCheckpoint>(*host.stock);
+    inventory->money += 110;
+    host.stock = inventory;
+    require(world.save(FirstPlayer, host), "commit the freshly captured host");
+    const auto slot = world.save_slot(0, "Camp", FirstPlayer, {{FirstPlayer, host}});
+    require(slot.has_value(), "write a host slot without the offline player in the live roster");
+    const auto reopened = PositionStore::open_active(root);
+    const auto loaded = reopened.load_slot(*slot);
+    require(loaded && loaded->size()==2, "slot retains disconnected players");
+    const auto resumed = reopened.activate_profile("Camp", *loaded);
+    require(resumed.has_value(), "reopen the named slot");
+    for (auto* store : {&reopened, &*resumed}) {
+        const auto a = store->load(FirstPlayer);
+        const auto b = store->load(SecondPlayer);
+        require(a && b && matches(*a, host) && matches(*b, guest),
+                "reopening retains the host's new snapshot and the guest's earlier snapshot");
+    }
+}
+
+// A party balloon can replace the automatic Retry row while the recipient is on a wall.
+void landing_history(const fs::path& root, PlayerCheckpoint floor) {
+    using Live = PlayerLiveCheckpoint;
+    floor.level = 3;
+    floor.live = Live{};
+    const auto slot = server_save_slot(FirstPlayer, SecondPlayer, 9);
+    const RecoveryStore store(root, slot);
+    require(store.remember_landing(floor), "verified landing was not saved");
+    const auto path = fs::directory_iterator(root)->path();
+    require(fs::file_size(path) < 256 && store.history().empty(), "landing should contain a pose only");
+    auto expected = floor.pose;
+    expected.velocity = {};
+    auto wall = floor;
+    wall.pose.z += 800;
+    wall.live->flags = Live::Climbing | Live::Wall;
+    require(store.save(0, floor) && store.save(4, floor) && store.save(0, wall), "set up suspended Retry");
+    auto invalid = wall;
+    invalid.live->flags = Live::Rope;
+    require(!store.remember_landing(wall) && !store.remember_landing(invalid), "suspended or invalid landing accepted");
+    invalid.live.reset();
+    require(!store.remember_landing(invalid), "a missing traversal observation cannot prove a landing");
+    invalid.live = Live{};
+    invalid.pose.x = std::numeric_limits<float>::infinity();
+    require(!store.remember_landing(invalid), "unbounded landing accepted");
+    const RecoveryStore reopened(root, slot);
+    require(reopened.landing(Map, 3, Campaign::deep) == expected &&
+            !reopened.landing(Map+1, 3, Campaign::deep) && !reopened.landing(Map, 4, Campaign::deep) &&
+            !reopened.landing(Map, 3, Campaign::hello) &&
+            !RecoveryStore(root, server_save_slot(SecondPlayer, FirstPlayer, 9)).landing(Map, 3, Campaign::deep),
+            "landing must stay with its player, server, campaign and map");
+    const auto lock = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(lock != INVALID_HANDLE_VALUE, "could not lock prior landing");
+    floor.pose.y += 42;
+    const bool replaced = store.remember_landing(floor);
+    CloseHandle(lock);
+    require(!replaced && store.landing(Map, 3, Campaign::deep) == expected, "failed replacement lost prior landing");
+    int active = -1;
+    const auto latest = store.latest(Map, 3, Campaign::deep, &active);
+    require(latest && active == 0 && matches(*latest, wall) && store.history().count(4),
+            "remembering ground must not change a native Retry selection or a balloon row");
+    std::ofstream(path, std::ios::app | std::ios::binary) << "junk";
+    require(!store.landing(Map, 3, Campaign::deep), "damaged landing data must be ignored");
+}
+
 // Writes one deliberately malformed record to the test file.
 void corrupt(const fs::path& directory, const char* contents) {
     std::ofstream file(record(directory, SecondPlayer), std::ios::binary);
@@ -70,6 +211,7 @@ void corrupt(const fs::path& directory, const char* contents) {
 } // namespace
 
 int main() {
+    ring_settings();
     const ScratchDirectory scratch;
     const PositionStore store(scratch.path);
     const PlayerCheckpoint first{Map, 1, Campaign::deep, {1234.5678f, -12.25f, 0.25f, 178.5f, {7, 8, 9}},
@@ -223,17 +365,28 @@ int main() {
     stock->backpack_id = 1;
     stock->selected_item = 4396;
     for (std::int32_t item_id = 4396; item_id < 4780; ++item_id) stock->bags[0].push_back({item_id, 1, 23});
+    stock->bags[0].push_back({3201, 5, 0});
+    stock->setting_items = PlayerStockCheckpoint::Settings{0, 3201, 0};
     stock->bags[1] = {{4123, 4, 0}};
     stock->bags[2] = {{4179, 1, 0}};
     stock->companions = {1, 2};
     stock->equipped_items = {4396, 4397};
-    stock->costume = {21, 22};
+    stock->costume = {3322, 3509};
+    stock->bags[0].insert(stock->bags[0].end(), {{3322, 1, 0}, {3509, 1, 0}});
+    auto& gear = stock->equipment.emplace();
+    for (std::size_t i = 0; i < stock->bags.size(); ++i) gear.reservations[i].resize(stock->bags[i].size());
+    gear.accessories = {{1, 4610, 0}};
+    gear.reservations[0][4610 - 4396] = 20;
+    gear.reservations[0][gear.reservations[0].size() - 2] = 1;
+    gear.reservations[0].back() = 2;
     detailed.stock = stock;
     PlayerLiveCheckpoint live{};
     live.flags = 3;
     live.conditions = 9;
     live.timers = {3.5f, 0.0f, 0.0f, 12.25f, 0.0f, 0.0f};
     detailed.live = live;
+    landing_history(scratch.path / L"landings", detailed);
+    disconnect_then_save(scratch.path / L"disconnect" / L"players", detailed);
     auto details_only = detailed;
     details_only.vitals.reset();
     require(expanded.save(FirstPlayer, detailed) && expanded.save(SecondPlayer, details_only),
@@ -242,6 +395,34 @@ int main() {
     require(saved && matches(*saved, detailed), "version-three player state changed after reload");
     saved = expanded.load(SecondPlayer);
     require(saved && matches(*saved, details_only), "expanded checkpoint required gauges");
+
+    // The old suspended bit remains readable. New saves distinguish wall, placed rope and Reg.
+    const PositionStore traversal_store(scratch.path / L"traversal" / L"deep" / L"players");
+    using Live = PlayerLiveCheckpoint;
+    for (const auto kind : {Live::Wall, Live::Rope, Live::Assisted}) {
+        auto point = detailed;
+        point.live->flags |= kind;
+        point.live->rope_anchor = kind == Live::Rope ? 37 : 0;
+        require(traversal_store.save(SecondPlayer, point), "traversal save failed");
+        const auto traversal = traversal_store.load(SecondPlayer);
+        require(traversal && traversal->live && matches(*traversal, point) && traversal->live->flags == point.live->flags &&
+                traversal->live->rope_anchor == point.live->rope_anchor, "traversal state survived save and reload");
+    }
+    auto legacy_rope = detailed;
+    legacy_rope.live->rope_anchor = 17;
+    require(traversal_store.save(SecondPlayer, legacy_rope), "store a pre-mode rope checkpoint");
+    const auto old_rope = traversal_store.load(SecondPlayer);
+    require(old_rope && old_rope->live && old_rope->live->rope_anchor == 17, "read a pre-mode rope checkpoint");
+    auto invalid_grip = legacy_rope;
+    invalid_grip.live->flags |= Live::Wall;
+    require(!traversal_store.save(SecondPlayer, invalid_grip), "a wall climb cannot name an installed rope");
+    invalid_grip.live->rope_anchor = 0;
+    invalid_grip.live->flags |= Live::Assisted;
+    require(!traversal_store.save(SecondPlayer, invalid_grip), "reject conflicting traversal modes");
+    invalid_grip.live->flags = Live::Rope;
+    require(!traversal_store.save(SecondPlayer, invalid_grip), "a rope mode requires a suspended player");
+    const auto retained = traversal_store.load(SecondPlayer);
+    require(retained && matches(*retained, legacy_rope), "invalid traversal must preserve the last verified checkpoint");
 
     auto next_location = first;
     next_location.pose.x += 10;
@@ -297,6 +478,26 @@ int main() {
     require(after_delete && *after_delete > *utf8_copy, "a retired ID was reused");
     saved = expanded.load(FirstPlayer);
     require(saved && matches(*saved, moved), "slot duplication or deletion changed the active autosave");
+    CheckpointWorld revision{123};
+    require(expanded.load_slot(*detailed_slot, &revision, FirstPlayer) && !revision.revision,
+            "old checkpoints remain player-only");
+    CheckpointWorld camp{1001};
+    camp.ropes[{moved.campaign, moved.map}][4] = SecondPlayer;
+    auto icons = std::make_shared<StampBoard>();
+    (*icons)[98] = {19, {100.25f, -54.5f, 3200.f}, 2};
+    camp.stamps = icons;
+    const auto world_slot = expanded.save_slot(0, "Camp", FirstPlayer, {{FirstPlayer, moved}}, camp);
+    require(world_slot && expanded.load_slot(*world_slot, &revision, FirstPlayer) && revision.revision == 1001 &&
+            expanded.slots().back().world == revision.revision && revision.ropes == camp.ropes &&
+            revision.stamps && *revision.stamps == *camp.stamps, "world reference, shared ropes and stamps are preserved");
+    const auto copied_world = expanded.duplicate_slot(*world_slot, FirstPlayer);
+    require(copied_world && expanded.save_slot(*world_slot, {}, FirstPlayer, {{FirstPlayer, moved}}, {1002}) &&
+            expanded.load_slot(*world_slot, &revision, FirstPlayer) && revision.revision == 1002 && revision.ropes.empty() &&
+            expanded.load_slot(*copied_world, &revision, FirstPlayer) && revision.revision == 1001 &&
+            revision.ropes == camp.ropes && revision.stamps && *revision.stamps == *camp.stamps,
+            "overwriting a checkpoint preserves the copy's earlier world");
+    require(!expanded.load_slot(*world_slot, &revision, SecondPlayer) && !revision.revision && !revision.stamps,
+            "an unrelated host cannot select a checkpoint archive");
 
     auto over_limit = detailed;
     auto overstock = std::make_shared<PlayerStockCheckpoint>(*stock);
@@ -353,18 +554,25 @@ int main() {
     auto oldest = worlds.create("First world", Campaign::deep, false, true, false);
     auto newest = worlds.create("Newer world", Campaign::deep, true, false, true);
     require(oldest && newest && worlds.list().empty(), "only successfully hosted worlds are listed");
+    oldest->festive_hats = false;
     oldest->last_hosted = 80;
     oldest->runtime_seconds = 3800;
     newest->last_hosted = 90;
     require(worlds.update(*oldest) && worlds.update(*newest), "could not publish hosted worlds");
+    // Pre-hat servers have no trailing preference.
+    const auto legacy_record = scratch.path / L"AbyssMultiplayer" / L"worlds" / std::to_wstring(FirstPlayer) /
+                               L"servers" / std::to_wstring(newest->id) / L"server.dat";
+    std::ofstream(legacy_record) << "ABYSS_SERVER 1 2 90 0 1 0 1 \"Newer world\"\n";
     const auto listed = worlds.list();
     require(listed.size() == 2 && listed[0].id == newest->id && listed[1].runtime_seconds == 3800 &&
             listed[1].pvp && listed[0].public_lobby, "the catalog lost runtime, ordering, or per-world settings");
+    require(listed[0].festive_hats && !listed[1].festive_hats, "festive setting must be per world");
     require(worlds.checkpoints(oldest->id).save(SecondPlayer, second) &&
             !worlds.checkpoints(newest->id).load(SecondPlayer), "worlds share a guest checkpoint path");
     auto copy = worlds.create(oldest->name, oldest->campaign, oldest->public_lobby, oldest->pvp, oldest->carry_dead);
     require(copy && worlds.duplicate_checkpoints(*oldest, *copy), "could not duplicate an isolated hosted world");
     const auto copied = worlds.find(copy->id);
+    require(copied && !copied->festive_hats, "duplicated world keeps festive preference");
     const auto copied_guest = worlds.checkpoints(copy->id).load(SecondPlayer);
     require(copied && copied_guest && copied->name == "First world (Copy)" && matches(*copied_guest, second) &&
             copied->runtime_seconds == oldest->runtime_seconds,
@@ -390,17 +598,17 @@ int main() {
     ServerSaveSchedule schedule;
     using Reason = ServerSaveSchedule::Reason;
     schedule.enter(1000);
-    require(!schedule.allow_periodic(1500) && schedule.poll(1999) == Reason::none &&
+    require(schedule.poll(1500) == Reason::none && schedule.poll(1999) == Reason::none &&
             schedule.poll(2000) == Reason::arrival && schedule.poll(2999) == Reason::none &&
             schedule.poll(3000) == Reason::arrival, "settle a map first and retry an unavailable pawn sparsely");
-    schedule.written(3000);
-    require(schedule.poll(4000) == Reason::none && !schedule.allow_periodic(3500) &&
-            schedule.allow_periodic(4000), "coalesce automatic writes after the stock save succeeds");
+    schedule.written();
+    require(schedule.poll(3500) == Reason::none && schedule.poll(4000) == Reason::none &&
+            schedule.poll(30000) == Reason::none, "elapsed time alone never schedules a player save");
     schedule.begin_balloon();
     schedule.end_balloon(4100, true);
     require(schedule.poll(5000) == Reason::none, "cancelling a balloon should not create a save");
     schedule.begin_balloon();
-    schedule.written(5100);
+    schedule.written();
     schedule.end_balloon(5200, false);
     require(schedule.poll(6000) == Reason::none, "stock Mail Balloon save must not be duplicated");
     schedule.begin_balloon();
@@ -410,10 +618,29 @@ int main() {
     schedule.enter(6450);
     require(schedule.poll(7350) == Reason::none && schedule.poll(7450) == Reason::arrival,
             "new world supersedes the old balloon action");
-    schedule.written(7500);
+    schedule.written();
     require(schedule.poll(10000) == Reason::none, "saved destination should not require another automatic write");
 
+    schedule.enter(10500);
+    require(schedule.poll(10500, true) == Reason::arrival, "capture a settled entrance before the player walks away");
+    schedule.enter(11000, true);
+    require(schedule.poll(60000) == Reason::none, "loading or retrying a profile never creates a new entrance");
+    schedule.request(61000, 0);
+    require(schedule.poll(61000) == Reason::teleport, "a completed teleport creates a personal automatic recovery point");
+    schedule.written();
+    schedule.request(61100, 17);
+    require(schedule.poll(61100) == Reason::party && schedule.serial() == 17, "a party save keeps its request identity");
+    schedule.enter(62000, true);
+    require(schedule.poll(90000) == Reason::none && !schedule.serial(), "a different world discards a pending party request");
+
     const auto native = server_save_slot(FirstPlayer, SecondPlayer, oldest->id);
+    const auto active_world = server_save_slot(FirstPlayer, FirstPlayer, oldest->id);
+    const auto archive = checkpoint_world_slot(active_world, 1001);
+    require(valid_checkpoint_world(archive) && !valid_server_save_slot(archive) &&
+            !valid_checkpoint_world(active_world) && !valid_checkpoint_world(native + L"_World") &&
+            !valid_checkpoint_world(archive + L"_World") && checkpoint_world_slot(native, 1001).empty() &&
+            checkpoint_world_slot(active_world, 0).empty() && checkpoint_world_slot(L"Slot00", 1001).empty(),
+            "world archives are host-only and disjoint from player, active and stock saves");
     require(valid_server_save_slot(native) && native != server_save_slot(SecondPlayer, SecondPlayer, oldest->id) &&
             native != server_save_slot(FirstPlayer, SecondPlayer, newest->id) &&
             !valid_server_save_slot(L"Slot00") && !valid_server_save_slot(L"AbyssMP_1_2_.."),

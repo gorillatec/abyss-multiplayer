@@ -1,4 +1,4 @@
-name: Package the drag-and-drop download
+name: Package AbyssMultiplayer.zip
 on:
   release:
     types: [published]
@@ -53,7 +53,7 @@ jobs:
                   raise SystemExit("Expected a published release")
               assets = {a["name"]: a for a in release["assets"] if a["state"] == "uploaded" and a["size"] > 0}
               if drag_drop.ASSET in assets:
-                  print("Drag-and-drop ZIP already published.")
+                  print("AbyssMultiplayer.zip already published.")
                   sys.exit(0)
               if manual in assets and layout in assets:
                   break

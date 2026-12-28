@@ -8,7 +8,7 @@ Back up your saves before playing. The mod is still in testing, and story events
 
 Close the game. Everyone needs the same mod version.
 
-1. [Download the Drag-and-Drop ZIP](https://github.com/gorillatec/abyss-multiplayer/releases/latest/download/AbyssMultiplayer-Drag-and-Drop.zip) and extract it.
+1. [Download AbyssMultiplayer.zip](https://github.com/gorillatec/abyss-multiplayer/releases/latest/download/AbyssMultiplayer.zip) and extract it.
 2. In Steam, right-click the game → **Manage → Browse local files**.
 3. Drag the extracted **`MadeInAbyss-BSFD`** folder into the window Steam opened, beside **`MadeInAbyss.exe`**. Merge the folders and replace the mod files.
 

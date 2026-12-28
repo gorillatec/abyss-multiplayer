@@ -4,17 +4,17 @@ Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Ste
 
 Back up your saves before playing. The mod is still in testing, and story events can overwrite your autosave.
 
-## Install
+## Install or update
 
-1. Download the mod ZIP from [Releases](https://github.com/gorillatec/abyss-multiplayer/releases). Everyone needs the same version.
-2. Install [UE4SS 4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) unless your release specifies another version.
-3. In Steam, right-click the game and choose **Manage → Browse local files**. Open `MadeInAbyss-BSFD\Binaries\Win64`.
-4. Extract the ZIP where you see `UE4SS.dll`. This may be in `Win64` or `Win64\ue4ss`.
-5. Put [MemberVariableLayout.ini](extras/MemberVariableLayout.ini) beside `UE4SS.dll`. If the file already exists, merge the three `[UClass]` entries.
+Close the game. Everyone needs the same mod version.
+
+1. [Download the Drag-and-Drop ZIP](https://github.com/gorillatec/abyss-multiplayer/releases/latest/download/AbyssMultiplayer-Drag-and-Drop.zip) and extract it.
+2. In Steam, right-click the game → **Manage → Browse local files**.
+3. Drag the extracted **`MadeInAbyss-BSFD`** folder into the window Steam opened, beside **`MadeInAbyss.exe`**. Merge the folders and replace the mod files.
+
+UE4SS and emotes are included. Launch through Steam and press **F6**.
 
 ## Play
-
-Launch the game through Steam. Select **Multiplayer** or press **F6**.
 
 - **Host** a game with **New Server** or **Load Server**, then choose **Invite Friends**.
 - **Join** through a Steam invite or select a public server from the list.

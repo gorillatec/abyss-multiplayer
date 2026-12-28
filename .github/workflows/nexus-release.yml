@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    if: github.repository == 'gorillatec/abyss-multiplayer' && !github.event.release.prerelease
+    if: github.repository == 'gorillatec/abyss-multiplayer' && !github.event.release.prerelease && vars.NEXUS_PUBLISH_ENABLED == 'true' && vars.NEXUS_FILE_ID == '8693682'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -4,31 +4,17 @@ Play *Made in Abyss: Binary Star Falling into Darkness* with friends through Ste
 
 Back up your saves before playing. The mod is still in testing, and story events can overwrite your autosave.
 
-## Install
+## Install or update
 
-**First time on Steam?** Close the game. Everyone in the lobby needs the same mod version.
+Close the game. Everyone needs the same mod version.
 
-1. [Download the v0.2.0 Drag-and-Drop ZIP](https://github.com/gorillatec/abyss-multiplayer/releases/download/v0.2.0/AbyssMultiplayer-v0.2.0-Drag-and-Drop.zip) and extract it. UE4SS and emotes are included.
+1. [Download the Drag-and-Drop ZIP](https://github.com/gorillatec/abyss-multiplayer/releases/latest/download/AbyssMultiplayer-Drag-and-Drop.zip) and extract it.
 2. In Steam, right-click the game → **Manage → Browse local files**.
-3. Drag the extracted **`MadeInAbyss-BSFD`** folder into the **`MadeInAbyss-BSFD`** folder Steam opened. Drop it beside `MadeInAbyss.exe` and merge the folders.
+3. Drag the extracted **`MadeInAbyss-BSFD`** folder into the window Steam opened, beside **`MadeInAbyss.exe`**. Merge the folders and replace the mod files.
 
-Launch through Steam and press **F6** to open Multiplayer.
-
-<details>
-<summary>Already using UE4SS or Vortex?</summary>
-
-**UE4SS 4.0.0** · Keep your loader and settings. Inside the extracted `MadeInAbyss-BSFD` folder, copy these parts only.
-
-- Copy `Content` into the game’s inner `MadeInAbyss-BSFD` folder, beside `Binaries`. The emote file goes in `Content\Paks\~mods\AbyssMultiplayerEmotes_P.pak`.
-- From `Binaries\Win64`, copy `Mods` and `MemberVariableLayout.ini` beside your active `UE4SS.dll` in `Win64` or `Win64\ue4ss`. If you use a custom layout, merge the three `[UClass]` entries.
-
-**Vortex** · Add the [Vortex installer](https://github.com/gorillatec/abyss-multiplayer/releases/download/v0.2.0/Abyss-Multiplayer-Vortex-Installer-1.1.0.zip) under **Extensions**, restart Vortex, then install and deploy UE4SS and the main mod through Vortex. [Vortex setup guide](https://github.com/gorillatec/abyss-multiplayer/blob/v0.2.0/extras/vortex/README.txt)
-
-</details>
+UE4SS and emotes are included. Launch through Steam and press **F6**.
 
 ## Play
-
-Launch the game through Steam. Select **Multiplayer** or press **F6**.
 
 - **Host** a game with **New Server** or **Load Server**, then choose **Invite Friends**.
 - **Join** through a Steam invite or select a public server from the list.

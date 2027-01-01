@@ -1,5 +1,7 @@
 /build/
 /dist/
+/promotion/
+/.github/workflows/
 /enabled.txt
 /tests/build/
 /tests/temp/

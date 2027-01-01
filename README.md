@@ -10,7 +10,7 @@ Close the game. Everyone needs the same mod version.
 
 1. [Download AbyssMultiplayer.zip](https://github.com/gorillatec/abyss-multiplayer/releases/latest/download/AbyssMultiplayer.zip) and extract it.
 2. In Steam, right-click the game → **Manage → Browse local files**.
-3. Drag the extracted **`MadeInAbyss-BSFD`** folder into the window Steam opened, beside **`MadeInAbyss.exe`**. Merge the folders and replace the mod files.
+3. Drag the extracted **`MadeInAbyss-BSFD`** folder into an empty spot in the window Steam opened. Merge folders and replace files when prompted.
 
 UE4SS and emotes are included. Launch through Steam and press **F6**.
 

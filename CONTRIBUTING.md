@@ -59,6 +59,8 @@ Use copied saves for in-game testing. Follow the [manual playtest checklist](tes
 
 Review `git diff --cached` and run `python -B tests/check_public.py` to screen the Git index. Add `--since origin/main` before pushing to check new commits and their email metadata too. Check your Git author name separately. GitHub offers a [no-reply address](https://docs.github.com/en/account-and-profile/reference/email-addresses-reference) for public commits.
 
+Keep `.github/workflows/` and `promotion/` out of the public repository. The source check rejects either directory, even if it appears only in an intermediate commit checked with `--since`.
+
 Keep personal details, local paths, credentials, copied saves and raw test results private. Use relative paths or configuration placeholders in examples. The check covers common patterns only. Review release archives, crash reports and screenshots separately before sharing.
 
 ## Local build ZIP

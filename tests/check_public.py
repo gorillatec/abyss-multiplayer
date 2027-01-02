@@ -37,13 +37,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--since", help="Also inspect all commits after this base through HEAD")
     args = parser.parse_args()
-    trees = [("index", git("ls-files", "--stage", "-z"))]
+    trees = [("index", git("ls-files", "--stage", "--full-name", "-z", "--", ":/"))]
     findings = 0
     if args.since:
         base = git("rev-parse", "--verify", "--end-of-options", args.since + "^{commit}").decode().strip()
         for commit in git("rev-list", base + "..HEAD").decode().splitlines():
             findings += screen(commit[:10], git("cat-file", "commit", commit))
-            trees.append((commit[:10], git("ls-tree", "-rz", commit)))
+            trees.append((commit[:10], git("ls-tree", "--full-tree", "-rz", commit)))
 
     seen = set()
     with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -59,6 +59,10 @@ def main():
                 seen.add((raw, oid))
                 name = raw.decode("utf-8", errors="replace")
                 path = PurePosixPath(name.lower())
+                if path.parts[:1] == ("promotion",) or path.parts[:2] == (".github", "workflows"):
+                    print(f"{source} - release tooling is excluded from public source")
+                    findings += 1
+                    continue
                 if any(pattern.search(raw) for pattern in RULES.values()):
                     print(f"{source} - potentially private filename withheld")
                     findings += 1
